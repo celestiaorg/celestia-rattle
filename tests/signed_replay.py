@@ -10,13 +10,13 @@ ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/
 # must fail the differential test until a keeper has been ported.
 ANTE_ONLY = {
     b"/ibc.core.client.v1.MsgIBCSoftwareUpgrade",
-    b"/ibc.core.channel.v1.MsgChannelUpgradeOpen",
     b"/ibc.core.channel.v1.MsgChannelUpgradeCancel",
     b"/ibc.core.channel.v1.MsgChannelUpgradeTimeout",
-    b"/ibc.core.channel.v1.MsgChannelUpgradeConfirm",
-    b"/ibc.core.channel.v1.MsgChannelUpgradeTry",
 }
 SUPPORTED = ANTE_ONLY | {
+    b"/ibc.core.channel.v1.MsgChannelUpgradeOpen",
+    b"/ibc.core.channel.v1.MsgChannelUpgradeConfirm",
+    b"/ibc.core.channel.v1.MsgChannelUpgradeTry",
     b"/ibc.applications.interchain_accounts.host.v1.MsgModuleQuerySafe",
     b"/ibc.core.channel.v1.MsgTimeoutOnClose",
     b"/ibc.core.channel.v1.MsgChannelCloseConfirm",

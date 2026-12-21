@@ -35,4 +35,4 @@ def verify(network, through):
 
 if __name__ == "__main__":
     verify("ibc-edge", 171)
-    verify("ibc-upgrades", 106)
+    verify("ibc-upgrades", 122)
