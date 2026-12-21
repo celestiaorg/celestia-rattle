@@ -149,7 +149,13 @@ fn main() {
                                     .from_address
                             }
                         };
-                        let addr = x_auth::parse_bech32(&sender).unwrap();
+                        let addr = if first.type_url
+                            == "/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission"
+                        {
+                            x_staking::addr::val_from_string(&sender).unwrap()
+                        } else {
+                            x_auth::parse_bech32(&sender).unwrap()
+                        };
                         let Some(mut account) = x_auth::get_account(&mut ctx, &addr).unwrap()
                         else {
                             continue;

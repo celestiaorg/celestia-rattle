@@ -253,7 +253,15 @@ The distribution hooks close reward periods before each stake change,
 retain whole coins for later withdrawal, and return the fractional part
 to the community pool. Run `python3 tests/test_rewards.py` for a direct
 comparison of store commitments and transaction events, including rollback.
-Exported distribution histories are unsupported.
+The transaction router also supports MsgSetWithdrawAddress,
+MsgWithdrawDelegatorReward and MsgWithdrawValidatorCommission. Claims
+on active continuous and delayed vesting schedules extend the original
+vesting balance for matching denominations. Run
+`python3 tests/test_withdraw.py` for payout and rollback comparisons.
+After the signed build, `python3 tests/signed_rewards.py` compares
+direct signatures, signer addresses, events and four commitments against
+the Rust ante handler and router. Exported distribution histories and
+claims against jailed validators are unsupported.
 
 ## Mint
 

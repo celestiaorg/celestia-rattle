@@ -43,8 +43,8 @@ def start(sender):
     return msg(5,msg(1,data[1])+msg(2,data[2])+msg(5,json.dumps(app).encode())+num(6,1))
 
 
-def sign(key,sender,seq=7,chain=b"bank-test",account=12,mode=1,timeout=0):
-    body=msg(1,send(sender,B,37))+num(3,timeout)
+def sign(key,sender,seq=7,chain=b"bank-test",account=12,mode=1,timeout=0,messages=None):
+    body=b"".join(msg(1,m) for m in (messages or [send(sender,B,37)]))+num(3,timeout)
     pk=msg(1,b"/cosmos.crypto.secp256k1.PubKey")+msg(2,msg(1,public(key)))
     signer=msg(1,pk)+msg(2,msg(1,num(1,mode)))+num(3,seq)
     fee=msg(1,msg(1,b"utia")+msg(2,b"800"))+num(2,200000)
