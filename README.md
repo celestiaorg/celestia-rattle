@@ -462,8 +462,9 @@ custom Hyperlane state and network upgrades are outside its scope.
 
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
-and blob networks, both vesting networks and comet-queries. It checks 264
-commits and 97 transaction results against celestia-rs, including proposal
+and blob networks, both vesting and staking networks, staking-lifecycle,
+cli and comet-queries. It checks 444
+commits and 149 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -477,9 +478,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,410 empty blocks and 212 signed blocks run without
+pinned recordings, 1,410 empty blocks and 219 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 245 selected signed transaction results match byte for byte,
+effects. All 252 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -528,3 +529,8 @@ reward periods, slashing indexes and promotion into the active set.
 MsgCancelUnbondingDelegation restores shares by creation height, adjusts
 both balances on partial cancellation and transfers funds between staking
 pools when the validator is bonded.
+
+MsgBeginRedelegate moves stake between validators, closes both reward
+periods and queues pending entries under both validator indexes. It checks
+for transitive redelegations. Slashing stake that has moved to a different
+validator during the evidence window is still unsupported.

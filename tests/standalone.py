@@ -6,7 +6,8 @@ from protocol import fields, oracle
 from signed_check import execute
 from signed_replay import ROOT, values
 
-NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", "v9-vesting")
+NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", "v9-vesting",
+            "staking", "v9-staking", "cli", "staking-lifecycle")
 
 
 def run(net):

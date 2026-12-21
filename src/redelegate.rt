@@ -1,0 +1,253 @@
+// Redelegations use the staking ID sequence but a separate completion
+// queue. The destination receives shares immediately, without a payout.
+use crate::{
+    Res, bank,
+    cache::Cache,
+    gas::{read, write},
+    proto::{Msg, bytes, integer, message},
+    staking::{self, operator},
+    state::Tree,
+    unbond::{id_key, pair_key, sortable_time},
+};
+pub const URL: &[u8] = b"/cosmos.staking.v1beta1.MsgBeginRedelegate";
+
+fn triple(prefix: u8, a: &[u8], b: &[u8], c: &[u8]) -> Vec<u8> {
+    let mut key = pair_key(prefix, a, b);
+    key.push(c.len() as u8);
+    key.extend_from_slice(c);
+    key
+}
+fn keys(m: &Msg) -> Res<[Vec<u8>; 3]> {
+    let del = bank::account(m.b(1))?;
+    let src = operator(m.b(2))?;
+    let dst = operator(m.b(3))?;
+    Ok([
+        triple(0x34, &del, &src, &dst),
+        triple(0x35, &src, &del, &dst),
+        triple(0x36, &dst, &del, &src),
+    ])
+}
+fn val(op: &[u8]) -> Vec<u8> {
+    let mut k = vec![0x21, op.len() as u8];
+    k.extend_from_slice(op);
+    k
+}
+fn schedule(
+    cache: &mut Cache,
+    tree: &Tree,
+    msg: &Msg,
+    height: usize,
+    time: &[u8],
+    amount: u128,
+    shares: u128,
+    gas: &mut usize,
+) -> Res<Vec<u8>> {
+    let [k, src, dst] = keys(msg)?;
+    let mut addresses = message(1, msg.b(1));
+    bytes(&mut addresses, 2, msg.b(2));
+    bytes(&mut addresses, 3, msg.b(3));
+    let last = cache.read(tree, &[0x37]).unwrap_or(&[]);
+    *gas += read(1, last.len()) + write(1, 8) + write(9, k.len()) + write(9, 8);
+    let id = if last.is_empty() {
+        1
+    } else {
+        usize::from_be_bytes(last.try_into().map_err(|_| "bad staking ID")?)
+            .checked_add(1)
+            .ok_or("staking ID overflow")?
+    };
+    let mut entry = Vec::new();
+    integer(&mut entry, 1, height);
+    bytes(&mut entry, 2, time);
+    bytes(&mut entry, 3, amount.to_string().as_bytes());
+    bytes(&mut entry, 4, shares.to_string().as_bytes());
+    integer(&mut entry, 5, id);
+    let old = cache.read(tree, &k);
+    *gas += read(k.len(), old.unwrap_or(&[]).len());
+    let mut record = old.unwrap_or(&addresses).to_vec();
+    bytes(&mut record, 4, &entry);
+    *gas += write(k.len(), record.len()) + write(src.len(), 0) + write(dst.len(), 0);
+    cache.set(vec![0x37], Some(id.to_be_bytes().to_vec()));
+    cache.set(id_key(0x38, id), Some(k.clone()));
+    cache.set(id_key(0x39, id), Some(2usize.to_be_bytes().to_vec()));
+    cache.set(k, Some(record));
+    cache.set(src, Some(Vec::new()));
+    cache.set(dst, Some(Vec::new()));
+    let t = Msg::parse(time)?;
+    let mut q = vec![0x42];
+    q.extend_from_slice(&sortable_time(t.n(1) as i128, t.n(2))?);
+    let mut slice = cache.read(tree, &q).unwrap_or(&[]).to_vec();
+    *gas += read(q.len(), slice.len());
+    bytes(&mut slice, 1, &addresses);
+    *gas += write(q.len(), slice.len());
+    let mut stamp = q[1..20].to_vec();
+    stamp.push(90);
+    cache.set(q, Some(slice));
+    Ok(stamp)
+}
+
+pub fn mature(cache: &mut Cache, tree: &Tree, now: (usize, usize)) -> Res<()> {
+    let limit = sortable_time(now.0 as i128, now.1)?;
+    for q in cache.prefix_keys(tree, &[0x42]) {
+        if q[1..] > limit[..] {
+            break;
+        }
+        let raw = cache.read(tree, &q).ok_or("missing queue")?.to_vec();
+        cache.set(q, None);
+        for item in Msg::parse(&raw)?.many(1) {
+            let [k, src, dst] = keys(&Msg::parse(item)?)?;
+            let Some(old) = cache.read(tree, &k) else {
+                continue;
+            };
+            let mut record = item.to_vec();
+            let mut ids = Vec::new();
+            for raw in Msg::parse(old)?.many(4) {
+                let e = Msg::parse(raw)?;
+                let t = Msg::parse(e.b(2))?;
+                if (t.n(1), t.n(2)) <= now && e.n(6) == 0 {
+                    ids.push(e.n(5));
+                } else {
+                    bytes(&mut record, 4, raw);
+                }
+            }
+            for id in ids {
+                cache.set(id_key(0x38, id), None);
+            }
+            if record.len() == item.len() {
+                for key in [k, src, dst] {
+                    cache.set(key, None);
+                }
+            } else {
+                cache.set(k, Some(record));
+                cache.set(src, Some(Vec::new()));
+                cache.set(dst, Some(Vec::new()));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct Change {
+    pub from: bool,
+    pub to: bool,
+    pub paid: [bool; 2],
+    pub amount: u128,
+    pub time: Vec<u8>,
+    pub stamp: Vec<u8>,
+}
+
+pub fn begin(
+    set: &mut staking::Set,
+    stake: &mut Cache,
+    tree: &Tree,
+    rewards: &mut Cache,
+    dist: &Tree,
+    msg: &Msg,
+    height: usize,
+    gas: &mut usize,
+) -> Res<Option<Change>> {
+    let del = bank::account(msg.b(1))?;
+    let src = operator(msg.b(2))?;
+    let dst = operator(msg.b(3))?;
+    if src == dst {
+        return Err("self redelegation");
+    }
+    let params = stake.read(tree, &[0x51]).ok_or("missing params")?.to_vec();
+    let p = Msg::parse(&params)?;
+    let source = val(&src);
+    let dest = val(&dst);
+    let d = pair_key(0x31, &del, &src);
+    let cost = |k: &[u8]| read(k.len(), stake.read(tree, k).unwrap_or(&[]).len());
+    let check = 2 * cost(&source) + cost(&dest) + cost(&d) + read(1, params.len());
+    // Prefix iterator initialization costs one step even when empty.
+    *gas += 30;
+    let incoming = stake.prefix_keys(tree, &pair_key(0x36, &src, &del));
+    if let Some(k) = incoming.first() {
+        *gas += check + 3 * k.len();
+        return Ok(None);
+    }
+    let key = triple(0x34, &del, &src, &dst);
+    *gas += cost(&key);
+    if let Some(raw) = stake.read(tree, &key) {
+        *gas += read(1, params.len());
+        if Msg::parse(raw)?.many(4).len() >= p.n(3) {
+            return Err("redelegation entry limit");
+        }
+    }
+    let mut paid = [false; 2];
+    let mut bonded = [false; 2];
+    let mut n = 0u128;
+    let mut issued = 0;
+    for (i, op) in [&src, &dst].into_iter().enumerate() {
+        let mut body = message(1, msg.b(1));
+        bytes(&mut body, 2, msg.b(i + 2));
+        if i == 0 {
+            bytes(&mut body, 3, msg.b(4));
+        } else {
+            let mut coin = message(1, b"utia");
+            bytes(&mut coin, 2, n.to_string().as_bytes());
+            bytes(&mut body, 3, &coin);
+        }
+        let old = stake.clone();
+        let prev = rewards.clone();
+        paid[i] = crate::distribution::before(rewards, dist, stake, tree, &body, height)?;
+        let change = set.delegate(stake, tree, &body, i == 0, true)?;
+        if change.removed.is_some() || change.amount == 0 {
+            return Err("invalid redelegation source");
+        }
+        n = change.amount;
+        issued = change.shares;
+        bonded[i] = change.bonded;
+        crate::distribution::after(rewards, dist, stake, tree, &body, height)?;
+        *gas += crate::distribution::claim_cost(
+            &prev,
+            rewards,
+            dist,
+            &old,
+            tree,
+            op,
+            &del,
+            height,
+            false,
+            Some(stake),
+        )?;
+        if i == 0 {
+            *gas += staking::undelegate_cost(&old, stake, tree, op, &del, None, None)?;
+        } else {
+            *gas +=
+                staking::delegate_cost(&old, stake, tree, op, &del)? - 2 * read(1, params.len());
+        }
+    }
+    let raw = stake.read(tree, &source).ok_or("missing source")?;
+    *gas += read(source.len(), raw.len())
+        + (2 + usize::from(bonded[0] != bonded[1])) * read(1, params.len());
+    let v = Msg::parse(raw)?;
+    let mut time = Vec::new();
+    let stamp = if v.n(4) == 1 {
+        integer(&mut time, 1, (-62135596800i64) as usize);
+        b"0001-01-01T00:00:00Z".to_vec()
+    } else {
+        let h = if v.n(4) == 2 {
+            time = v.b(9).to_vec();
+            v.n(8)
+        } else {
+            let now = set.queue.now();
+            let delay = Msg::parse(p.b(1))?.n(1);
+            integer(
+                &mut time,
+                1,
+                now.0.checked_add(delay).ok_or("completion overflow")?,
+            );
+            integer(&mut time, 2, now.1);
+            height
+        };
+        schedule(stake, tree, msg, h, &time, n, issued, gas)?
+    };
+    Ok(Some(Change {
+        from: bonded[0],
+        to: bonded[1],
+        paid,
+        amount: n,
+        time,
+        stamp,
+    }))
+}
