@@ -7,6 +7,8 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.authz.v1beta1.MsgGrant",
+    b"/cosmos.authz.v1beta1.MsgRevoke",
     b"/cosmos.gov.v1beta1.MsgSubmitProposal",
     b"/cosmos.gov.v1.MsgCancelProposal",
     b"/cosmos.gov.v1.MsgSubmitProposal",
@@ -35,7 +37,7 @@ SUPPORTED = {
     b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 
 }
-STORES = {b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
+STORES = {b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
 
 
 def values(raw, tag):

@@ -1,0 +1,203 @@
+// Cosmos authorization grants. Expiration queues group grants by time
+// and account pair. Replacing a grant must remove its old queue entry.
+use crate::{
+    Res, auth, bank,
+    cache::Cache,
+    gas::{self, read, write},
+    proto::{Msg, bytes, integer, message},
+    state::Tree,
+};
+
+pub const GRANT: &[u8] = b"/cosmos.authz.v1beta1.MsgGrant";
+pub const REVOKE: &[u8] = b"/cosmos.authz.v1beta1.MsgRevoke";
+pub const EXEC: &[u8] = b"/cosmos.authz.v1beta1.MsgExec";
+const GENERIC: &[u8] = b"/cosmos.authz.v1beta1.GenericAuthorization";
+const SEND: &[u8] = b"/cosmos.bank.v1beta1.SendAuthorization";
+const STAKE: &[u8] = b"/cosmos.staking.v1beta1.StakeAuthorization";
+
+pub fn supports(url: &[u8]) -> bool {
+    url == GRANT || url == REVOKE || url == EXEC
+}
+fn key(from: &[u8], to: &[u8], url: &[u8]) -> Vec<u8> {
+    let mut k = crate::unbond::pair_key(1, from, to);
+    k.extend_from_slice(url);
+    k
+}
+fn queue(raw: &[u8], pair: &[u8]) -> Res<Vec<u8>> {
+    let t = Msg::parse(raw)?;
+    let mut k = vec![2];
+    k.extend_from_slice(&crate::unbond::sortable_time(
+        t.n(1) as i64 as i128,
+        t.n(2),
+    )?);
+    k.extend_from_slice(pair);
+    Ok(k)
+}
+pub fn prune(cache: &mut Cache, tree: &Tree, time: &[u8]) -> Res<()> {
+    let limit = queue(time, &[0])?;
+    for k in cache.prefix_keys(tree, &[2]).into_iter().take(200) {
+        if k >= limit {
+            break;
+        }
+        let row = cache
+            .read(tree, &k)
+            .ok_or("missing grant expiration")?
+            .to_vec();
+        let pair = k.get(30..).ok_or("invalid grant expiration")?;
+        for url in Msg::parse(&row)?.many(1) {
+            let mut primary = vec![1];
+            primary.extend_from_slice(pair);
+            primary.extend_from_slice(url);
+            cache.set(primary, None);
+        }
+        cache.set(k, None);
+    }
+    Ok(())
+}
+fn update_queue(
+    cache: &mut Cache,
+    tree: &Tree,
+    k: &[u8],
+    url: &[u8],
+    exp: &[u8],
+    add: bool,
+    gas: &mut usize,
+) -> Res<()> {
+    let q = queue(exp, &k[1..k.len() - url.len()])?;
+    let old = cache.read(tree, &q).unwrap_or(&[]);
+    *gas += read(q.len(), old.len());
+    let mut urls = Msg::parse(old)?.many(1);
+    if add {
+        urls.push(url);
+    } else {
+        let i = urls
+            .iter()
+            .position(|v| *v == url)
+            .ok_or("missing grant in queue")?;
+        *gas += 20 * (i + 1);
+        urls.swap_remove(i);
+    }
+    let mut out = Vec::new();
+    for item in urls {
+        bytes(&mut out, 1, item);
+    }
+    *gas += write(q.len(), out.len());
+    cache.set(q, Some(out));
+    Ok(())
+}
+fn target<'a>(any: &Msg<'a>) -> Res<&'a [u8]> {
+    let body = Msg::parse(any.b(2))?;
+    match any.b(1) {
+        GENERIC => Ok(body.b(1)),
+        SEND => Ok(bank::SEND),
+        STAKE => match body.n(4) {
+            1 => Ok(crate::staking::DELEGATE),
+            2 => Ok(crate::staking::UNDELEGATE),
+            3 => Ok(crate::redelegate::URL),
+            4 => Ok(crate::unbond::CANCEL),
+            _ => Err("unknown stake authorization"),
+        },
+        _ => Err("unknown authorization"),
+    }
+}
+
+pub fn change(
+    cache: &mut Cache,
+    tree: &Tree,
+    auth: &mut Cache,
+    accounts: &Tree,
+    any: &Msg,
+    now: &[u8],
+    gas: &mut usize,
+    result: &mut crate::events::Results,
+    fibre: bool,
+) -> Res<Option<crate::gov::Failure>> {
+    let m = Msg::parse(any.b(2))?;
+    let from = bank::account(m.b(1))?;
+    let to = bank::account(m.b(2))?;
+    if from == to {
+        return Err("grantee and granter must differ");
+    }
+    let add = any.b(1) == GRANT;
+    let mut exp = &b""[..];
+    let url = if add {
+        let grant = Msg::parse(m.b(3))?;
+        let authorization = Msg::parse(grant.b(1))?;
+        exp = grant.b(2);
+        if !grant.many(2).is_empty() && queue(exp, &[])? <= queue(now, &[])? {
+            return Err("grant expired");
+        }
+        let old = auth::signer_record(auth, accounts, &to).ok();
+        *gas += read(1 + to.len(), old.unwrap_or(&[]).len());
+        if old.is_none() {
+            if bank::blocked(&to) {
+                return Err("blocked grantee");
+            }
+            *gas += gas::receive(auth, accounts, &to)? - gas::HAS;
+        }
+        target(&authorization)?
+    } else {
+        m.b(3)
+    };
+    if url.is_empty()
+        || add
+            && (url == EXEC
+                || !url.starts_with(b"/")
+                || url
+                    .iter()
+                    .any(|c| !(c.is_ascii_alphanumeric() || b"/._".contains(c))))
+    {
+        return Err("invalid grant target");
+    }
+    if add && !routable(url, fibre) {
+        let mut reason = url.to_vec();
+        reason.extend_from_slice(b" doesn't exist.: invalid type");
+        return Ok(Some((29, b"sdk", reason)));
+    }
+    let k = key(&from, &to, url);
+    let old = cache.read(tree, &k);
+    *gas += read(k.len(), old.unwrap_or(&[]).len());
+    if !add && old.is_none() {
+        let mut log = b"failed to delete grant with key ".to_vec();
+        log.extend_from_slice(&k);
+        log.extend_from_slice(b": authorization not found");
+        return Ok(Some((2, b"authz", log)));
+    }
+    let previous = Msg::parse(old.unwrap_or(&[]))?.b(2).to_vec();
+    if previous != exp {
+        if !previous.is_empty() {
+            update_queue(cache, tree, &k, url, &previous, false, gas)?;
+        }
+        if !exp.is_empty() {
+            update_queue(cache, tree, &k, url, exp, true, gas)?;
+        }
+    }
+    if add {
+        *gas += write(k.len(), m.b(3).len());
+        cache.set(k, Some(m.b(3).to_vec()));
+    } else {
+        *gas += gas::DELETE;
+        cache.set(k, None);
+    }
+    result.grant(any.b(1), m.b(1), m.b(2), url);
+    Ok(None)
+}
+
+fn routable(url: &[u8], fibre: bool) -> bool {
+    crate::gov::supports(url)
+        || crate::distribution::supports(url)
+        || crate::vesting::supports(url)
+        || (fibre && (crate::fibre::supports(url) || url == crate::valaddr::SET))
+        || [
+            bank::SEND,
+            bank::MULTI,
+            crate::staking::DELEGATE,
+            crate::staking::UNDELEGATE,
+            crate::staking::EDIT,
+            crate::staking::CREATE,
+            crate::unbond::CANCEL,
+            crate::redelegate::URL,
+            crate::slashing::UNJAIL,
+        ]
+        .contains(&url)
+}
