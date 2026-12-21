@@ -22,6 +22,7 @@ pub fn signer(url: &[u8]) -> usize {
         OPEN => 5,
         ACK => 10,
         CHAN_INIT => 3,
+        SEND => 4,
         CHAN_ACK => 7,
         _ => 0,
     }
@@ -126,6 +127,10 @@ pub fn validate(m: &Msg) -> Res<&'static str> {
 
 pub struct Keeper<'a> {
     pub cache: &'a mut Cache,
+    pub bank: &'a mut Cache,
+    pub balances: &'a Tree,
+    pub auth: &'a mut Cache,
+    pub accounts: &'a Tree,
     pub caps: &'a mut Cache,
     pub cap_tree: &'a Tree,
     pub transfer: &'a mut Cache,
@@ -236,6 +241,7 @@ impl Keeper<'_> {
             OPEN => self.open(&m, out)?,
             ACK => self.ack(&m, out)?,
             CHAN_INIT => return self.chan_init(&m, out),
+            SEND => return self.send(&m, out),
             CHAN_ACK => self.chan_ack(&m, out)?,
             _ => return Err("unsupported IBC message"),
         }
@@ -794,7 +800,7 @@ fn channel_path(port: &[u8], id: &[u8]) -> Res<String> {
     Ok(format!("ports/{}/channels/{}", text(port)?, text(id)?))
 }
 impl Keeper<'_> {
-    fn owns(&mut self, name: &[u8]) -> Res<()> {
+    fn owns(&mut self, name: &[u8], direct: bool) -> Res<()> {
         for key in self.caps.prefix_keys(self.cap_tree, b"capability_index") {
             let v = self
                 .caps
@@ -810,10 +816,12 @@ impl Keeper<'_> {
                 }
             }
             if ibc && transfer {
-                // Two reverse lookups, persistent owners and forward authentication.
-                self.gas += 2 * gas::read(8 + name.len(), 8)
-                    + gas::read(key.len(), v.len())
-                    + gas::read(24, name.len());
+                self.gas += gas::read(24, name.len());
+                self.gas += if direct {
+                    gas::read(13 + name.len(), 8)
+                } else {
+                    2 * gas::read(8 + name.len(), 8) + gas::read(key.len(), v.len())
+                };
                 return Ok(());
             }
         }
@@ -883,7 +891,7 @@ impl Keeper<'_> {
         } else {
             return Err("inactive client");
         }
-        self.owns(b"ports/transfer")?;
+        self.owns(b"ports/transfer", false)?;
         let seq = self.next(b"nextChannelSequence")?;
         if seq > u32::MAX as usize {
             return Err("invalid channel sequence");
@@ -926,7 +934,7 @@ impl Keeper<'_> {
             return Err("unsupported transfer version");
         }
         let path = channel_path(m.b(1), m.b(2))?;
-        self.owns(format!("capabilities/{path}").as_bytes())?;
+        self.owns(format!("capabilities/{path}").as_bytes(), false)?;
         let key = format!("channelEnds/{path}");
         let raw = self.get(key.as_bytes())?;
         let ch = Msg::parse(&raw)?;
@@ -959,6 +967,304 @@ impl Keeper<'_> {
             ],
         );
         out.emit(b"message", &[(b"module", b"ibc_channel")]);
+        Ok(())
+    }
+}
+
+use crate::{address, amino::quote, auth, bank, mint::amount, sha256::hash};
+const SEND: &[u8] = b"/ibc.applications.transfer.v1.MsgTransfer";
+fn commitment(data: &[u8], height: &Msg, timeout: usize) -> Vec<u8> {
+    let mut input = timeout.to_be_bytes().to_vec();
+    input.extend_from_slice(&height.n(1).to_be_bytes());
+    input.extend_from_slice(&height.n(2).to_be_bytes());
+    input.extend_from_slice(&hash(data.to_vec()));
+    hash(input)
+}
+fn elapsed(height: &Msg, timeout: usize, latest: (usize, usize), ts: usize) -> bool {
+    (height.n(2) > 0 && (height.n(1), height.n(2)) <= latest) || (timeout != 0 && timeout <= ts)
+}
+fn packet_event(out: &mut Results, kind: &[u8], p: &Msg, conn: &[u8], ack: &[u8]) -> Res<()> {
+    let h = Msg::parse(p.b(7))?;
+    let height = format!("{}-{}", h.n(1), h.n(2));
+    let seq = p.n(1).to_string();
+    let time = p.n(8).to_string();
+    let data = crate::hyperlane::hex(p.b(6));
+    let encoded_ack = crate::hyperlane::hex(ack);
+    let mut attrs: Vec<(&[u8], &[u8])> = vec![];
+    if matches!(
+        kind,
+        b"send_packet" | b"recv_packet" | b"write_acknowledgement"
+    ) {
+        attrs.push((b"packet_data", p.b(6)));
+        attrs.push((b"packet_data_hex", &data[2..]));
+    }
+    if !ack.is_empty() {
+        attrs.push((b"packet_ack", ack));
+        attrs.push((b"packet_ack_hex", &encoded_ack[2..]));
+    }
+    attrs.push((b"packet_timeout_height", height.as_bytes()));
+    attrs.push((b"packet_timeout_timestamp", time.as_bytes()));
+    attrs.push((b"packet_sequence", seq.as_bytes()));
+    attrs.push((b"packet_src_port", p.b(2)));
+    attrs.push((b"packet_src_channel", p.b(3)));
+    attrs.push((b"packet_dst_port", p.b(4)));
+    attrs.push((b"packet_dst_channel", p.b(5)));
+    attrs.push((b"packet_channel_ordering", b"ORDER_UNORDERED"));
+    attrs.push((b"packet_connection", conn));
+    attrs.push((b"connection_id", conn));
+    out.emit(kind, &attrs);
+    out.emit(b"message", &[(b"module", b"ibc_channel")]);
+    Ok(())
+}
+fn escrow(id: &[u8]) -> Vec<u8> {
+    let mut seed = b"ics20-1\0transfer/".to_vec();
+    seed.extend_from_slice(id);
+    hash(seed)[..20].to_vec()
+}
+impl Keeper<'_> {
+    fn transfer_read(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        let v = self.transfer.read(self.transfer_tree, key);
+        self.gas += gas::read(key.len(), v.unwrap_or_default().len());
+        v.map(|v| v.to_vec())
+    }
+    fn transfer_set(&mut self, key: Vec<u8>, v: Vec<u8>) {
+        self.gas += gas::write(key.len(), v.len());
+        self.transfer.set(key, Some(v))
+    }
+    fn total_escrow(&mut self, denom: &[u8], n: u128, add: bool) -> Res<()> {
+        let mut k = b"totalEscrowForDenom/".to_vec();
+        k.extend_from_slice(denom);
+        let total = if let Some(v) = self.transfer_read(&k) {
+            amount(Msg::parse(&v)?.b(1))?
+        } else {
+            0
+        };
+        let next = if add {
+            total.checked_add(n)
+        } else {
+            total.checked_sub(n)
+        }
+        .ok_or("invalid escrow amount")?;
+        self.transfer_set(k, message(1, next.to_string().as_bytes()));
+        Ok(())
+    }
+    fn move_token(
+        &mut self,
+        from: &[u8],
+        to: &[u8],
+        d: &[u8],
+        n: u128,
+        out: &mut Results,
+    ) -> Res<()> {
+        let display = format!("{n}{}", text(d)?);
+        let payment = |addr: &[u8]| bank::Payment {
+            addr: addr.to_vec(),
+            coins: vec![(d, n)],
+            display: display.as_bytes().to_vec(),
+        };
+        let tx = bank::Transfer {
+            input: payment(from),
+            outputs: vec![payment(to)],
+        };
+        let record = auth::signer_record(self.auth, self.accounts, from).ok();
+        self.gas += self.bank.move_coins(
+            self.balances,
+            &tx,
+            &mut None,
+            record,
+            self.now / 1000000000,
+            0,
+        )?;
+        self.gas += gas::receive(self.auth, self.accounts, to)?;
+        out.move_coins(
+            &address::encode(from),
+            &address::encode(to),
+            display.as_bytes(),
+            true,
+        );
+        Ok(())
+    }
+    fn supply(&mut self, d: &[u8], n: u128, mint: bool, out: &mut Results) -> Res<()> {
+        self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+        let module = &hash(TRANSFER.to_vec())[..20];
+        let change = |old: u128| {
+            if mint {
+                old.checked_add(n)
+            } else {
+                old.checked_sub(n)
+            }
+            .ok_or("invalid voucher supply")
+        };
+        let k = bank::key(module, d);
+        let old = self.bank.read(self.balances, &k);
+        self.gas += gas::read(k.len(), old.unwrap_or_default().len());
+        let total = change(amount(old.unwrap_or(b"0"))?)?;
+        self.gas += gas::set_balance(k.len(), total);
+        self.bank.set_coin(module, d, total);
+        let mut key = vec![0];
+        key.extend_from_slice(d);
+        let old = self.bank.read(self.balances, &key);
+        self.gas += gas::read(key.len(), old.unwrap_or_default().len());
+        let supply = change(amount(old.unwrap_or(b"0"))?)?;
+        if supply > 0 {
+            let v = supply.to_string().into_bytes();
+            self.gas += gas::write(key.len(), v.len());
+            self.bank.set(key, Some(v))
+        } else {
+            self.gas += gas::DELETE;
+            self.bank.set(key, None)
+        }
+        let addr = address::encode(module);
+        let display = format!("{n}{}", text(d)?);
+        if mint {
+            out.emit(
+                b"coin_received",
+                &[(b"receiver", &addr), (b"amount", display.as_bytes())],
+            );
+            out.emit(
+                b"coinbase",
+                &[(b"minter", &addr), (b"amount", display.as_bytes())],
+            );
+        } else {
+            self.gas += gas::read(
+                21,
+                auth::signer_record(self.auth, self.accounts, module)?.len(),
+            );
+            out.emit(
+                b"coin_spent",
+                &[(b"spender", &addr), (b"amount", display.as_bytes())],
+            );
+            out.emit(
+                b"burn",
+                &[(b"burner", &addr), (b"amount", display.as_bytes())],
+            );
+        }
+        Ok(())
+    }
+    fn client_time(&mut self, id: &str, h: (usize, usize)) -> Res<usize> {
+        let raw = self.get(&client_path(id))?;
+        let any = Msg::parse(&raw)?;
+        if any.b(1) == SOLO_STATE {
+            return Ok(Msg::parse(Msg::parse(any.b(2))?.b(3))?.n(3));
+        }
+        let v = self.get(format!("clients/{id}/consensusStates/{}-{}", h.0, h.1).as_bytes())?;
+        usize::try_from(duration(Msg::parse(Msg::parse(&v)?.b(2))?.b(1))?)
+            .map_err(|_| "invalid timestamp")
+    }
+    fn send(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        let path = channel_path(m.b(1), m.b(2))?;
+        let params = self
+            .transfer_read(b"params")
+            .ok_or("missing transfer params")?;
+        if Msg::parse(&params)?.n(1) == 0
+            || m.b(1) != TRANSFER
+            || text(m.b(5))?.trim().is_empty()
+            || m.b(5).len() > 2048
+            || m.b(8).len() > 32768
+        {
+            return Err("invalid transfer");
+        }
+        let from = bank::account(m.b(4))?;
+        if bank::blocked(&from) {
+            return Err("blocked sender");
+        }
+        let coin = Msg::parse(m.b(3))?;
+        let d = bank::denom(coin.b(1))?;
+        let n = amount(coin.b(2))?;
+        let h = Msg::parse(m.b(6))?;
+        if n == 0 || n.to_string().as_bytes() != coin.b(2) || (h.n(2) == 0 && m.n(7) == 0) {
+            return Err("invalid packet");
+        }
+        let key = format!("channelEnds/{path}");
+        let raw = self.get(key.as_bytes())?;
+        let ch = Msg::parse(&raw)?;
+        let cp = Msg::parse(ch.b(3))?;
+        if ch.n(1) != 3 || ch.n(2) != 1 || ch.b(5) != VERSION {
+            return Err("transfer channel closed");
+        }
+        let name = format!("capabilities/{path}");
+        self.owns(name.as_bytes(), true)?;
+        self.gas += self.bank.send_enabled(self.balances, &[(d, n)])?;
+        let full = if let Some(s) = d.strip_prefix(b"ibc/") {
+            let mut key = vec![2];
+            key.extend_from_slice(&crate::wire::hex(text(s)?)?);
+            let trace = self.transfer_read(&key).ok_or("unknown voucher")?;
+            let t = Msg::parse(&trace)?;
+            format!("{}/{}", text(t.b(1))?, text(t.b(2))?)
+        } else {
+            text(d)?.to_string()
+        };
+        if full.starts_with(&format!("transfer/{}/", text(m.b(2))?)) {
+            self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+            self.move_token(&from, &hash(TRANSFER.to_vec())[..20], d, n, out)?;
+            self.supply(d, n, false, out)?;
+        } else {
+            self.move_token(&from, &escrow(m.b(2)), d, n, out)?;
+            self.total_escrow(d, n, true)?;
+        }
+        let memo = if m.b(8).is_empty() {
+            String::new()
+        } else {
+            format!(",\"memo\":{}", quote(m.b(8)))
+        };
+        let data = format!(
+            "{{\"amount\":\"{n}\",\"denom\":{}{memo},\"receiver\":{},\"sender\":{}}}",
+            quote(full.as_bytes()),
+            quote(m.b(5)),
+            quote(m.b(4))
+        );
+        self.get(key.as_bytes())?;
+        let seq = self.next(format!("nextSequenceSend/{path}").as_bytes())?;
+        let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let end = Msg::parse(&conn)?;
+        if end.n(3) != 3 {
+            return Err("connection closed");
+        }
+        let id = text(end.b(1))?;
+        let raw = self.get(&client_path(id))?;
+        let any = Msg::parse(&raw)?;
+        let c = Msg::parse(any.b(2))?;
+        let last = if any.b(1) == TM_STATE && c.b(6).is_empty() {
+            self.active(id, &c)?;
+            let height = Msg::parse(c.b(7))?;
+            (height.n(1), height.n(2))
+        } else if any.b(1) == SOLO_STATE && c.n(2) == 0 {
+            self.allowed(SOLO)?;
+            (0, c.n(1))
+        } else {
+            return Err("inactive client");
+        };
+        if elapsed(&h, m.n(7), last, self.client_time(id, last)?) {
+            return Err("packet timeout elapsed");
+        }
+        self.set(
+            format!("commitments/{path}/sequences/{seq}").as_bytes(),
+            &commitment(data.as_bytes(), &h, m.n(7)),
+        );
+        let mut packet = vec![];
+        integer(&mut packet, 1, seq);
+        bytes(&mut packet, 2, TRANSFER);
+        bytes(&mut packet, 3, m.b(2));
+        bytes(&mut packet, 4, cp.b(1));
+        bytes(&mut packet, 5, cp.b(2));
+        bytes(&mut packet, 6, data.as_bytes());
+        bytes(&mut packet, 7, m.b(6));
+        integer(&mut packet, 8, m.n(7));
+        packet_event(out, b"send_packet", &Msg::parse(&packet)?, ch.b(4), b"")?;
+        out.emit(
+            b"ibc_transfer",
+            &[
+                (b"sender", m.b(4)),
+                (b"receiver", m.b(5)),
+                (b"amount", coin.b(2)),
+                (b"denom", d),
+                (b"memo", m.b(8)),
+            ],
+        );
+        out.emit(b"message", &[(b"module", TRANSFER)]);
+        let mut response = vec![];
+        integer(&mut response, 1, seq);
+        out.response(SEND, &response);
         Ok(())
     }
 }
