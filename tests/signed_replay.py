@@ -7,6 +7,10 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.feegrant.v1beta1.MsgGrantAllowance",
+    b"/cosmos.feegrant.v1beta1.MsgRevokeAllowance",
+    b"/cosmos.feegrant.v1beta1.MsgPruneAllowances",
+    b"/cosmos.authz.v1beta1.MsgPruneExpiredGrants",
     b"/cosmos.authz.v1beta1.MsgExec",
     b"/cosmos.authz.v1beta1.MsgGrant",
     b"/cosmos.authz.v1beta1.MsgRevoke",
@@ -38,7 +42,7 @@ SUPPORTED = {
     b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 
 }
-STORES = {b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
+STORES = {b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
 
 
 def values(raw, tag):
@@ -58,9 +62,6 @@ def eligible(body):
                 return None
             signers = values(tx[2], 1)
             if len(signers) != 1 or dict(fields(signers[0])).get(2) != b"\x0a\x02\x08\x01":
-                return None
-            fee = dict(fields(tx[2]))[2]
-            if dict(fields(fee)).get(4):
                 return None
             count += 1
     except (ValueError, KeyError, StopIteration, RuntimeError):

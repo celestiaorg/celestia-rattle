@@ -79,6 +79,9 @@ pub struct App {
     auth: crate::cache::Cache,
     check: crate::cache::Cache,
     check_bank: crate::cache::Cache,
+    allowances: crate::cache::Cache,
+    check_allowances: crate::cache::Cache,
+    now_nanos: usize,
     bank: crate::bank::Bank,
     initialized: bool,
     genesis: Vec<u8>,
@@ -101,6 +104,9 @@ impl App {
             auth: crate::cache::Cache::new(),
             check: crate::cache::Cache::new(),
             check_bank: crate::cache::Cache::new(),
+            allowances: crate::cache::Cache::new(),
+            check_allowances: crate::cache::Cache::new(),
+            now_nanos: 0,
             bank: crate::bank::Bank::new(),
             initialized: false,
             genesis: Vec::new(),
@@ -168,6 +174,34 @@ impl App {
         let path = std::str::from_utf8(q.b(2)).map_err(|_| "invalid path")?;
         for (i, s) in self.stores.iter().enumerate() {
             let name = std::str::from_utf8(&s.name).map_err(|_| "bad store name")?;
+            if name == "authz" {
+                if let Some(method) = path.strip_prefix("/cosmos.authz.v1beta1.Query/") {
+                    if h == 0 || h > self.height || i >= self.history[h - 1].len() {
+                        return Err("unknown height");
+                    }
+                    let result =
+                        crate::authz::query(&s.tree, self.history[h - 1][i], method, q.b(1))?;
+                    if !result.is_empty() {
+                        bytes(&mut out, 7, &result);
+                    }
+                    integer(&mut out, 9, h);
+                    return Ok(out);
+                }
+            }
+            if name == "feegrant" {
+                if let Some(method) = path.strip_prefix("/cosmos.feegrant.v1beta1.Query/") {
+                    if h == 0 || h > self.height || i >= self.history[h - 1].len() {
+                        return Err("unknown height");
+                    }
+                    let result =
+                        crate::feegrant::query(&s.tree, self.history[h - 1][i], method, q.b(1))?;
+                    if !result.is_empty() {
+                        bytes(&mut out, 7, &result);
+                    }
+                    integer(&mut out, 9, h);
+                    return Ok(out);
+                }
+            }
             if name == "gov" {
                 if let Some(method) = path.strip_prefix("/cosmos.gov.v1.Query/") {
                     if h == 0 || h > self.height || i >= self.history[h - 1].len() {
@@ -387,6 +421,7 @@ impl App {
                         && url != crate::payment::URL
                         && !crate::gov::supports(url)
                         && !crate::authz::supports(url)
+                        && !crate::feegrant::supports(url)
                         && url != crate::valaddr::SET
                         && !crate::fibre::supports(url)
                         && url != crate::slashing::UNJAIL
@@ -580,15 +615,23 @@ impl App {
         finalizing: bool,
         failure: &mut Option<crate::bank::TxFailure>,
         now: usize,
-    ) -> Res<(Option<crate::payment::Payment>, usize, usize)> {
+        nanos: usize,
+    ) -> Res<(Option<crate::payment::Payment>, usize, usize, bool)> {
         let payment = crate::payment::classify(tx, finalizing)?;
         let inner = match &payment {
             Some(p) => p.inner.as_slice(),
             None => tx,
         };
         let mut used = 0;
+        let mut revoked = false;
         if self.has_auth() {
             let response = crate::auth::ante(
+                &mut self.allowances,
+                self.stores
+                    .iter()
+                    .find(|s| s.name == b"feegrant")
+                    .map(|s| &s.tree),
+                nanos,
                 &mut self.auth,
                 &self.stores[2].tree,
                 &mut self.bank,
@@ -613,25 +656,26 @@ impl App {
                 self.height + 1,
             )?;
             used = Msg::parse(&response)?.n(6);
+            revoked = Msg::parse(&response)?.n(18) != 0;
         }
-        Ok((payment, now, used))
+        Ok((payment, now, used, revoked))
     }
 
     fn deliver(
         &mut self,
         tx: &[u8],
-        prepared: (Option<crate::payment::Payment>, usize, usize),
+        prepared: (Option<crate::payment::Payment>, usize, usize, bool),
         stake: &mut crate::cache::Cache,
         rewards: &mut crate::cache::Cache,
         modules: &mut BlockModules,
     ) -> Res<Vec<u8>> {
-        let (payment, now, mut used) = prepared;
+        let (payment, now, mut used, revoked) = prepared;
         let ante = if crate::verifier().is_some() {
             let raw = match &payment {
                 Some(p) => p.inner.as_slice(),
                 None => tx,
             };
-            Some(crate::events::Ante::new(raw)?)
+            Some(crate::events::Ante::new(raw, revoked)?)
         } else {
             None
         };
@@ -661,6 +705,7 @@ impl App {
         let registry = modules.providers.mark();
         let votes = modules.gov.mark();
         let grants = modules.grants.mark();
+        let allowance_mark = self.allowances.mark();
         let mut detail = None;
         let result = self.messages(
             tx,
@@ -682,6 +727,7 @@ impl App {
             modules.providers.revert(registry);
             modules.gov.revert(votes);
             modules.grants.revert(grants);
+            self.allowances.revert(allowance_mark);
             self.validators = validators;
         }
         match ante {
@@ -856,6 +902,45 @@ impl App {
                     *detail=Some((18,b"sdk",format!("failed to execute message; message index: {index}: {reason}: invalid request").into_bytes()));
                     return Err("validator edit rejected");
                 }
+            } else if has_auth && crate::feegrant::supports(any.b(1)) {
+                let mut gas = 0;
+                let error = if any.b(1) == crate::feegrant::PRUNE_AUTH {
+                    let tree = &self
+                        .stores
+                        .iter()
+                        .find(|s| s.name == b"authz")
+                        .ok_or("missing authorization store")?
+                        .tree;
+                    gas += crate::authz::prune(&mut modules.grants, tree, &modules.fibre.time, 75)?;
+                    None
+                } else {
+                    let tree = &self
+                        .stores
+                        .iter()
+                        .find(|s| s.name == b"feegrant")
+                        .ok_or("missing feegrant store")?
+                        .tree;
+                    crate::feegrant::change(
+                        &mut self.allowances,
+                        tree,
+                        &mut self.auth,
+                        &self.stores[2].tree,
+                        &any,
+                        &modules.fibre.time,
+                        &mut gas,
+                    )?
+                };
+                if crate::verifier().is_some() {
+                    *used += gas;
+                    if *used > limit {
+                        return Err("out of gas");
+                    }
+                }
+                if let Some(reason) = error {
+                    *detail=Some((18,b"sdk",format!("failed to execute message; message index: {index}: {reason}: invalid request").into_bytes()));
+                    return Err("invalid allowance");
+                }
+                result.allowance(&any)?;
             } else if has_auth && crate::authz::supports(any.b(1)) {
                 let tree = &self
                     .stores
@@ -1629,7 +1714,7 @@ impl App {
         let txs = req.many(1);
         for tx in &txs {
             let mut failure = None;
-            let result = self.prepare_tx(tx, true, &mut failure, now);
+            let result = self.prepare_tx(tx, true, &mut failure, now, Msg::parse(req.b(6))?.n(2));
             let error = if let Some(f) = failure {
                 let raw = Msg::parse(tx)?;
                 let a = Msg::parse(raw.b(2))?;
@@ -1794,9 +1879,13 @@ impl App {
             evidence.flush(&mut store.tree, v)?;
         }
         if let Some(store) = self.stores.iter().find(|s| s.name == b"authz") {
-            crate::authz::prune(&mut modules.grants, &store.tree, req.b(6))?;
+            crate::authz::prune(&mut modules.grants, &store.tree, req.b(6), 200)?;
         }
         self.transactions(req, out, &mut stake, &mut rewards, &mut modules)?;
+        if let Some(store) = self.stores.iter_mut().find(|s| s.name == b"feegrant") {
+            crate::feegrant::prune(&mut self.allowances, &store.tree, req.b(6), 200)?;
+            self.allowances.flush(&mut store.tree, v)?;
+        }
         if let Some(store) = self.stores.iter_mut().find(|s| s.name == b"authz") {
             modules.grants.flush(&mut store.tree, v)?;
         }
@@ -1872,6 +1961,7 @@ impl App {
         let mut out = Vec::new();
         let mark = self.bank.mark();
         let auth_mark = self.auth.mark();
+        let fee_mark = self.allowances.mark();
         let validators = self.validators.clone();
         let result = if self.simulation {
             self.simulate(req, &mut out)
@@ -1889,6 +1979,7 @@ impl App {
         if let Err(err) = result {
             self.bank.revert(mark);
             self.auth.revert(auth_mark);
+            self.allowances.revert(fee_mark);
             self.validators = validators;
             self.stores.truncate(before.len());
             for (i, s) in self.stores.iter_mut().enumerate() {
@@ -1909,6 +2000,7 @@ impl App {
             }
         }
         self.now = Msg::parse(req.b(6))?.n(1);
+        self.now_nanos = Msg::parse(req.b(6))?.n(2);
         self.pending = app_hash(&mut self.stores);
         let cp = self.consensus(false);
         if !cp.is_empty() {
@@ -2067,6 +2159,12 @@ impl App {
                     return Err("unknown RequestCheckTx type");
                 }
                 out = execution_result(crate::auth::ante(
+                    &mut self.check_allowances,
+                    self.stores
+                        .iter()
+                        .find(|s| s.name == b"feegrant")
+                        .map(|s| &s.tree),
+                    self.now_nanos,
                     &mut self.check,
                     &self.stores[2].tree,
                     &mut self.check_bank,
@@ -2101,6 +2199,8 @@ impl App {
                 self.auth = crate::cache::Cache::new();
                 self.check = crate::cache::Cache::new();
                 self.check_bank = crate::cache::Cache::new();
+                self.allowances = crate::cache::Cache::new();
+                self.check_allowances = crate::cache::Cache::new();
                 self.times.push(self.now);
                 self.history
                     .push(self.stores.iter().map(|s| s.tree.root).collect());
@@ -2128,12 +2228,20 @@ impl App {
                 if self.simulation && self.initialized && self.pending.is_empty() {
                     let mark = self.bank.mark();
                     let auth_mark = self.auth.mark();
+                    let fee_mark = self.allowances.mark();
                     let mut accepted = Vec::new();
                     for tx in req.many(if id == 16 { 2 } else { 1 }) {
                         let before = self.bank.mark();
                         let auth_before = self.auth.mark();
+                        let fee_before = self.allowances.mark();
                         let valid = self
-                            .prepare_tx(tx, false, &mut None, Msg::parse(req.b(6))?.n(1))
+                            .prepare_tx(
+                                tx,
+                                false,
+                                &mut None,
+                                Msg::parse(req.b(6))?.n(1),
+                                Msg::parse(req.b(6))?.n(2),
+                            )
                             .and_then(|p| {
                                 // Authenticated proposals run ante only for ordinary messages.
                                 // In bank-only mode delivery is our sole validity check.
@@ -2154,9 +2262,11 @@ impl App {
                         if !valid || (id == 16 && accepted.len() + tx.len() > req.n(1)) {
                             self.bank.revert(before);
                             self.auth.revert(auth_before);
+                            self.allowances.revert(fee_before);
                             if id == 17 {
                                 self.bank.revert(mark);
                                 self.auth.revert(auth_mark);
+                                self.allowances.revert(fee_mark);
                                 return Ok(message(18, &[8, 2]));
                             }
                         } else {
@@ -2165,6 +2275,7 @@ impl App {
                     }
                     self.bank.revert(mark);
                     self.auth.revert(auth_mark);
+                    self.allowances.revert(fee_mark);
                     stream = accepted;
                 } else if !stream.is_empty() && effects.is_none() {
                     return Err("transaction admission unavailable");

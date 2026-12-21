@@ -463,8 +463,8 @@ custom Hyperlane state and network upgrades are outside its scope.
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
-cli, evidence, both governance networks, consensus, v9-exec and comet-queries. It checks 722
-commits and 238 transaction results against celestia-rs, including proposal
+cli, evidence, both governance networks, consensus, v9-exec, both authz-feegrant networks and comet-queries. It checks 907
+commits and 316 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -475,12 +475,12 @@ After building the Rust oracle and running `./build-signed.sh`, run
 The offline `abci-signed-replay` stream uses a single zero byte in place
 of a mutation batch to run the standalone state machine. It rejects any
 extra writes in that frame. Never accept this stream from peers. The
-harness selects whole blocks by message type, signature mode, fee shape
+harness selects whole blocks by message type, signature mode
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,433 empty blocks and 286 signed blocks run without
+pinned recordings, 1,437 empty blocks and 376 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 319 selected signed transaction results match byte for byte,
+effects. All 409 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -564,3 +564,10 @@ staking limits and validator lists. Nested MsgExec is disallowed. Executed
 messages share the transaction rollback boundary. Indexed nested events
 and empty response values are included in the signed comparisons.
 Fees can include additional sorted denominations alongside utia.
+
+Fee sponsorship supports basic, periodic and message-restricted utia
+allowances. CheckTx tracks its own reservations, proposal checks discard
+theirs, and a successful ante commits allowance use even if a message
+fails. Expiration queues are pruned at the module's block boundary.
+Run `python3 tests/signed_grants.py` for historical authorization and
+allowance queries compared against both celestia-rs networks.
