@@ -18,7 +18,9 @@ const SOLO_CONS: &[u8] = b"/ibc.lightclients.solomachine.v3.ConsensusState";
 
 pub fn signer(url: &[u8]) -> usize {
     match url {
-        CREATE => 3,
+        CREATE | UPDATE => 3,
+        OPEN => 5,
+        ACK => 10,
         _ => 0,
     }
 }
@@ -124,6 +126,7 @@ pub struct Keeper<'a> {
     pub cache: &'a mut Cache,
     pub tree: &'a Tree,
     pub gas: usize,
+    pub failure: Option<(usize, &'static [u8], String)>,
     pub now: usize,
     pub height: usize,
     pub chain: &'a [u8],
@@ -223,9 +226,533 @@ impl Keeper<'_> {
         );
         match url {
             CREATE => self.create(&m, out)?,
+            UPDATE => self.update(&m, out)?,
+            OPEN => self.open(&m, out)?,
+            ACK => self.ack(&m, out)?,
             _ => return Err("unsupported IBC message"),
         }
         out.response(url, &[]);
+        Ok(())
+    }
+}
+
+pub const UPDATE: &[u8] = b"/ibc.core.client.v1.MsgUpdateClient";
+const OPEN: &[u8] = b"/ibc.core.connection.v1.MsgConnectionOpenInit";
+
+fn client_path(id: &str) -> Vec<u8> {
+    format!("clients/{id}/clientState").into_bytes()
+}
+fn wrapped(url: &[u8], raw: &[u8]) -> Vec<u8> {
+    let mut v = message(1, url);
+    bytes(&mut v, 2, raw);
+    v
+}
+fn encode_client(c: &Msg, height: &[u8], freeze: bool) -> Vec<u8> {
+    let mut raw = vec![];
+    for i in 1..=5 {
+        bytes(&mut raw, i, c.b(i));
+    }
+    bytes(&mut raw, 6, if freeze { &[16, 1] } else { c.b(6) });
+    bytes(&mut raw, 7, height);
+    for i in [8, 9] {
+        for v in c.many(i) {
+            bytes(&mut raw, i, v);
+        }
+    }
+    for i in [10, 11] {
+        integer(&mut raw, i, c.n(i));
+    }
+    wrapped(TM_STATE, &raw)
+}
+
+impl Keeper<'_> {
+    fn adjacent_time(&mut self, id: &str, index: Option<&Vec<u8>>) -> Res<Option<i128>> {
+        self.gas += 30;
+        let Some(k) = index else {
+            return Ok(None);
+        };
+        let name = self
+            .cache
+            .read(self.tree, k)
+            .ok_or("invalid consensus index")?;
+        self.gas += 3 * (k.len() + name.len());
+        let path = format!("clients/{id}/{}", text(name)?);
+        let v = self.get(path.as_bytes())?;
+        Ok(Some(duration(Msg::parse(Msg::parse(&v)?.b(2))?.b(1))?))
+    }
+    fn update(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        let id = text(m.b(1))?;
+        let raw = self.get(&client_path(id))?;
+        let any = Msg::parse(&raw)?;
+        let c = Msg::parse(any.b(2))?;
+        let msg = Msg::parse(m.b(2))?;
+        if any.b(1) == SOLO_STATE {
+            return self.solo_update(id, &c, &msg, m.b(2), out);
+        }
+        if any.b(1) != TM_STATE || msg.b(1) != crate::light::HEADER || !c.b(6).is_empty() {
+            return Err("unsupported or frozen client");
+        }
+        self.active(id, &c)?;
+        let update = Msg::parse(msg.b(2))?;
+        let th = Msg::parse(update.b(3))?;
+        let prior =
+            self.get(format!("clients/{id}/consensusStates/{}-{}", th.n(1), th.n(2)).as_bytes())?;
+        let cons = Msg::parse(Msg::parse(&prior)?.b(2))?;
+        crate::light::verify(&c, &cons, &update, self.now as i128)?;
+        let h = Msg::parse(Msg::parse(update.b(1))?.b(1))?;
+        let mut next = message(1, h.b(4));
+        bytes(&mut next, 2, &message(1, h.b(11)));
+        bytes(&mut next, 3, h.b(9));
+        let v = wrapped(TM_CONS, &next);
+        let mut height = vec![];
+        integer(&mut height, 1, th.n(1));
+        integer(&mut height, 2, h.n(3));
+        let label = format!("{}-{}", th.n(1), h.n(3));
+        let path = format!("clients/{id}/consensusStates/{label}");
+        let prefix = format!("clients/{id}/iterateConsensusStates");
+        let keys = self.cache.prefix_keys(self.tree, prefix.as_bytes());
+        let mut current = prefix.into_bytes();
+        current.extend_from_slice(&th.n(1).to_be_bytes());
+        current.extend_from_slice(&h.n(3).to_be_bytes());
+        let conflict = if let Some(existing) = self.read(path.as_bytes()) {
+            existing != v
+        } else {
+            let n = keys.partition_point(|k| k < &current);
+            let time = duration(h.b(4))?;
+            let prev = self.adjacent_time(id, keys.get(n.wrapping_sub(1)))?;
+            let after = self.adjacent_time(id, keys.get(n))?;
+            prev.is_some_and(|t| t >= time) || after.is_some_and(|t| t <= time)
+        };
+        if conflict {
+            self.set(&client_path(id), &encode_client(&c, c.b(7), true));
+            out.emit(
+                b"client_misbehaviour",
+                &[(b"client_id", m.b(1)), (b"client_type", TM.as_bytes())],
+            );
+        } else {
+            if let Some(oldest) = keys.first() {
+                if self
+                    .adjacent_time(id, Some(oldest))?
+                    .ok_or("missing consensus state")?
+                    + duration(c.b(3))?
+                    <= self.now as i128
+                {
+                    let base = format!(
+                        "clients/{id}/{}",
+                        text(self.cache.read(self.tree, oldest).ok_or("missing index")?)?
+                    );
+                    for suffix in ["", "/processedHeight", "/processedTime"] {
+                        self.cache.set(format!("{base}{suffix}").into_bytes(), None);
+                    }
+                    self.cache.set(oldest.clone(), None);
+                    self.gas += 4 * gas::DELETE;
+                }
+            }
+            if self.read(path.as_bytes()).is_none() {
+                let latest = if h.n(3) > Msg::parse(c.b(7))?.n(2) {
+                    &height[..]
+                } else {
+                    c.b(7)
+                };
+                self.set(&client_path(id), &encode_client(&c, latest, false));
+                self.consensus(id, &Msg::parse(&height)?, &v)?;
+            }
+            out.emit(
+                b"update_client",
+                &[
+                    (b"client_id", m.b(1)),
+                    (b"client_type", TM.as_bytes()),
+                    (b"consensus_height", label.as_bytes()),
+                    (b"consensus_heights", label.as_bytes()),
+                    (b"header", &crate::hyperlane::hex(m.b(2))[2..]),
+                ],
+            );
+        }
+        out.emit(b"message", &[(b"module", b"ibc_client")]);
+        Ok(())
+    }
+    fn open(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        let id = text(m.b(1))?;
+        let raw = self.get(&client_path(id))?;
+        let any = Msg::parse(&raw)?;
+        let c = Msg::parse(any.b(2))?;
+        if any.b(1) == TM_STATE && c.b(6).is_empty() {
+            self.active(id, &c)?;
+        } else if any.b(1) == SOLO_STATE && c.n(2) == 0 {
+            self.allowed(SOLO)?;
+        } else {
+            return Err("inactive client");
+        }
+        let peer = Msg::parse(m.b(2))?;
+        if peer.b(1).is_empty() || !peer.b(2).is_empty() || Msg::parse(peer.b(3))?.b(1).is_empty() {
+            return Err("invalid counterparty");
+        }
+        let connection = format!("connection-{}", self.next(b"nextConnectionSequence")?);
+        self.get(&client_path(id))?;
+        let index = format!("clients/{id}/connections");
+        let mut paths = self.read(index.as_bytes()).unwrap_or_default();
+        bytes(&mut paths, 1, connection.as_bytes());
+        self.set(index.as_bytes(), &paths);
+        let mut version = message(1, b"1");
+        bytes(&mut version, 2, b"ORDER_ORDERED");
+        bytes(&mut version, 2, b"ORDER_UNORDERED");
+        if !m.b(3).is_empty() && m.b(3) != version {
+            return Err("unsupported connection version");
+        }
+        let mut end = message(1, m.b(1));
+        bytes(&mut end, 2, &version);
+        integer(&mut end, 3, 1);
+        bytes(&mut end, 4, m.b(2));
+        integer(&mut end, 5, m.n(4));
+        self.set(format!("connections/{connection}").as_bytes(), &end);
+        out.emit(
+            b"connection_open_init",
+            &[
+                (b"connection_id", connection.as_bytes()),
+                (b"client_id", m.b(1)),
+                (b"counterparty_client_id", peer.b(1)),
+            ],
+        );
+        out.emit(b"message", &[(b"module", b"ibc_connection")]);
+        Ok(())
+    }
+}
+
+const ACK: &[u8] = b"/ibc.core.connection.v1.MsgConnectionOpenAck";
+impl Keeper<'_> {
+    fn verify(
+        &mut self,
+        conn: &Msg,
+        height: &[u8],
+        proof: &[u8],
+        path: &[u8],
+        value: &[u8],
+        packet: bool,
+    ) -> Res<()> {
+        let id = text(conn.b(1))?;
+        let client = self.get(&client_path(id))?;
+        let any = Msg::parse(&client)?;
+        let c = Msg::parse(any.b(2))?;
+        if any.b(1) == SOLO_STATE {
+            self.allowed(SOLO)?;
+            let p = Msg::parse(proof)?;
+            return self.solo_advance(id, &c, p.n(2), p.b(1), path, value, None);
+        }
+        if any.b(1) != TM_STATE || !c.b(6).is_empty() {
+            return Err("unsupported verification client");
+        }
+        self.active(id, &c)?;
+        let h = Msg::parse(height)?;
+        let last = Msg::parse(c.b(7))?;
+        if h.n(1) != last.n(1) || h.n(2) > last.n(2) || h.n(2) == 0 {
+            return Err("invalid proof height");
+        }
+        let base = format!("clients/{id}/consensusStates/{}-{}", h.n(1), h.n(2));
+        if packet {
+            let params = self.get(b"connectionParams")?;
+            let block_time = Msg::parse(&params)?.n(1);
+            if conn.n(5) > 0 {
+                let time = self.get(format!("{base}/processedTime").as_bytes())?;
+                let at =
+                    usize::from_be_bytes(time.try_into().map_err(|_| "invalid processed time")?);
+                if self.now < at.saturating_add(conn.n(5)) {
+                    return Err("connection delay not elapsed");
+                }
+                if block_time > 0 {
+                    let raw = self.get(format!("{base}/processedHeight").as_bytes())?;
+                    let (rev, processed) = text(&raw)?
+                        .split_once('-')
+                        .ok_or("invalid processed height")?;
+                    if rev != revision(self.chain)?.to_string()
+                        || self.height
+                            < processed
+                                .parse::<usize>()
+                                .map_err(|_| "bad height")?
+                                .saturating_add(conn.n(5).div_ceil(block_time))
+                    {
+                        return Err("connection height delay not elapsed");
+                    }
+                }
+            }
+        }
+        let raw = self.get(base.as_bytes())?;
+        let state = Msg::parse(Msg::parse(&raw)?.b(2))?;
+        let root = Msg::parse(state.b(2))?.b(1);
+        let prefix = Msg::parse(Msg::parse(conn.b(4))?.b(3))?.b(1);
+        let proofs = Msg::parse(proof)?.many(1);
+        let specs = c.many(8);
+        if proofs.len() != 2 || specs.len() != 2 || prefix.is_empty() {
+            return Err("unsupported proof path");
+        }
+        let subroot = Msg::parse(Msg::parse(proofs[1])?.b(1))?.b(2);
+        if subroot.len() != 32
+            || !crate::verify_ics23(proofs[1], specs[1], root, prefix, subroot)
+            || !crate::verify_ics23(proofs[0], specs[0], subroot, path, value)
+        {
+            return Err("invalid ICS23 proof");
+        }
+        Ok(())
+    }
+    fn ack(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        let path = format!("connections/{}", text(m.b(1))?);
+        let raw = self.get(path.as_bytes())?;
+        let conn = Msg::parse(&raw)?;
+        if conn.n(3) != 1 || conn.b(2) != m.b(3) || m.b(2).is_empty() {
+            return Err("unexpected connection ack");
+        }
+        let cp = Msg::parse(conn.b(4))?;
+        let mut peer = message(1, conn.b(1));
+        bytes(&mut peer, 2, m.b(1));
+        bytes(&mut peer, 3, &message(1, b"ibc"));
+        let mut expected = message(1, cp.b(1));
+        bytes(&mut expected, 2, m.b(3));
+        integer(&mut expected, 3, 2);
+        bytes(&mut expected, 4, &peer);
+        integer(&mut expected, 5, conn.n(5));
+        self.verify(
+            &conn,
+            m.b(5),
+            m.b(6),
+            format!("connections/{}", text(m.b(2))?).as_bytes(),
+            &expected,
+            false,
+        )?;
+        let mut other = message(1, cp.b(1));
+        bytes(&mut other, 2, m.b(2));
+        bytes(&mut other, 3, cp.b(3));
+        let mut end = message(1, conn.b(1));
+        bytes(&mut end, 2, m.b(3));
+        integer(&mut end, 3, 3);
+        bytes(&mut end, 4, &other);
+        integer(&mut end, 5, conn.n(5));
+        self.set(path.as_bytes(), &end);
+        out.emit(
+            b"connection_open_ack",
+            &[
+                (b"connection_id", m.b(1)),
+                (b"client_id", conn.b(1)),
+                (b"counterparty_client_id", cp.b(1)),
+                (b"counterparty_connection_id", m.b(2)),
+            ],
+        );
+        out.emit(b"message", &[(b"module", b"ibc_connection")]);
+        Ok(())
+    }
+}
+
+pub const SOLO_HEADER: &[u8] = b"/ibc.lightclients.solomachine.v3.Header";
+pub const SOLO_EVIDENCE: &[u8] = b"/ibc.lightclients.solomachine.v3.Misbehaviour";
+fn optional(out: &mut Vec<u8>, field: usize, v: &[u8]) {
+    if !v.is_empty() {
+        bytes(out, field, v)
+    }
+}
+fn signature(key: &[u8], sig: &[u8], doc: &[u8], depth: usize) -> Res<()> {
+    if depth > 8 {
+        return Err("key depth");
+    }
+    let any = Msg::parse(key)?;
+    let pk = Msg::parse(any.b(2))?;
+    let data = Msg::parse(sig)?;
+    if any.b(1) == b"/cosmos.crypto.multisig.LegacyAminoPubKey" {
+        let multi = Msg::parse(data.b(2))?;
+        let bits = Msg::parse(multi.b(1))?;
+        let keys = pk.many(2);
+        let mask = bits.b(2);
+        if mask.len() != keys.len().div_ceil(8) || bits.n(1) != (keys.len() % 8) {
+            return Err("bit array size");
+        }
+        let mut signatures = multi.many(2).into_iter();
+        let mut count = 0;
+        for (i, sub) in keys.into_iter().enumerate() {
+            if mask[i / 8] & (128 >> (i % 8)) != 0 {
+                signature(
+                    sub,
+                    signatures.next().ok_or("missing signature")?,
+                    doc,
+                    depth + 1,
+                )?;
+                count += 1;
+            }
+        }
+        if pk.n(1) == 0 || count < pk.n(1) || signatures.next().is_some() {
+            return Err("invalid multisignature");
+        }
+        return Ok(());
+    }
+    let signature = Msg::parse(data.b(1))?.b(2);
+    let valid = match any.b(1) {
+        b"/cosmos.crypto.secp256k1.PubKey" => {
+            let mut address = [0u8; 20];
+            crate::cosmos_address(pk.b(1), &mut address)
+                && crate::verifier().ok_or("missing signature verifier")?(
+                    pk.b(1),
+                    &address,
+                    doc,
+                    signature,
+                )
+        }
+        b"/cosmos.crypto.ed25519.PubKey" => crate::validator_signature(pk.b(1), doc, signature),
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err("signature verification failed")
+    }
+}
+fn solo_check(
+    cons: &Msg,
+    seq: usize,
+    time: usize,
+    sig: &[u8],
+    path: &[u8],
+    data: &[u8],
+) -> Res<()> {
+    let mut doc = vec![];
+    integer(&mut doc, 1, seq);
+    integer(&mut doc, 2, time);
+    optional(&mut doc, 3, cons.b(2));
+    bytes(&mut doc, 4, path);
+    optional(&mut doc, 5, data);
+    signature(cons.b(1), sig, &doc, 0)
+}
+impl Keeper<'_> {
+    fn solo_advance(
+        &mut self,
+        id: &str,
+        c: &Msg,
+        time: usize,
+        sig: &[u8],
+        path: &[u8],
+        data: &[u8],
+        rotation: Option<&Msg>,
+    ) -> Res<()> {
+        let cons = Msg::parse(c.b(3))?;
+        if c.n(2) != 0 || time == 0 || time < cons.n(3) {
+            self.failure = Some((
+                12,
+                b"client",
+                format!(
+                    "header timestamp is less than to the consensus state timestamp ({time} < {}): invalid client header",
+                    cons.n(3)
+                ),
+            ));
+            return Err("inactive or stale client");
+        }
+        if let Err(e) = solo_check(&cons, c.n(1), time, sig, path, data) {
+            let reason = if e == "bit array size" {
+                let pk = Msg::parse(Msg::parse(cons.b(1))?.b(2))?;
+                format!(
+                    "bit array size is incorrect, expecting: {}",
+                    pk.many(2).len()
+                )
+            } else {
+                e.to_string()
+            };
+            self.failure = Some((2, b"06-solomachine", format!("{reason}: invalid header")));
+            return Err(e);
+        }
+        let (key, div) = if let Some(h) = rotation {
+            public_key(h.b(3), 0)?;
+            (h.b(3), h.b(4))
+        } else {
+            (cons.b(1), cons.b(2))
+        };
+        let mut next = message(1, key);
+        optional(&mut next, 2, div);
+        integer(&mut next, 3, time);
+        let mut raw = vec![];
+        integer(
+            &mut raw,
+            1,
+            c.n(1).checked_add(1).ok_or("client sequence overflow")?,
+        );
+        bytes(&mut raw, 3, &next);
+        self.set(&client_path(id), &wrapped(SOLO_STATE, &raw));
+        Ok(())
+    }
+    fn solo_update(
+        &mut self,
+        id: &str,
+        c: &Msg,
+        msg: &Msg,
+        raw: &[u8],
+        out: &mut Results,
+    ) -> Res<()> {
+        self.allowed(SOLO)?;
+        if c.n(2) != 0 {
+            self.failure = Some((
+                29,
+                b"client",
+                format!(
+                    "cannot update client ({id}) with status Frozen: client state is not active"
+                ),
+            ));
+            return Err("frozen client");
+        }
+        let h = Msg::parse(msg.b(2))?;
+        match msg.b(1) {
+            SOLO_HEADER => {
+                let mut data = message(1, h.b(3));
+                optional(&mut data, 2, h.b(4));
+                self.solo_advance(
+                    id,
+                    c,
+                    h.n(1),
+                    h.b(2),
+                    b"solomachine:header",
+                    &data,
+                    Some(&h),
+                )?;
+                let label = format!("0-{}", c.n(1) + 1);
+                out.emit(
+                    b"update_client",
+                    &[
+                        (b"client_id", id.as_bytes()),
+                        (b"client_type", SOLO.as_bytes()),
+                        (b"consensus_height", label.as_bytes()),
+                        (b"consensus_heights", label.as_bytes()),
+                        (b"header", &crate::hyperlane::hex(raw)[2..]),
+                    ],
+                );
+            }
+            SOLO_EVIDENCE => {
+                let a = Msg::parse(h.b(2))?;
+                let b = Msg::parse(h.b(3))?;
+                if h.n(1) == 0 || a.b(1) == b.b(1) || (a.b(2) == b.b(2) && a.b(3) == b.b(3)) {
+                    return Err("invalid solo evidence");
+                }
+                for sd in [a, b] {
+                    if sd.n(4) == 0 || sd.b(2).is_empty() || sd.b(3).is_empty() {
+                        return Err("missing evidence fields");
+                    }
+                    Msg::parse(sd.b(2))?;
+                    solo_check(
+                        &Msg::parse(c.b(3))?,
+                        h.n(1),
+                        sd.n(4),
+                        sd.b(1),
+                        sd.b(2),
+                        sd.b(3),
+                    )?;
+                }
+                let mut frozen = vec![];
+                integer(&mut frozen, 1, c.n(1));
+                integer(&mut frozen, 2, 1);
+                bytes(&mut frozen, 3, c.b(3));
+                self.set(&client_path(id), &wrapped(SOLO_STATE, &frozen));
+                out.emit(
+                    b"client_misbehaviour",
+                    &[
+                        (b"client_id", id.as_bytes()),
+                        (b"client_type", SOLO.as_bytes()),
+                    ],
+                );
+            }
+            _ => return Err("unsupported solo update"),
+        }
+        out.emit(b"message", &[(b"module", b"ibc_client")]);
         Ok(())
     }
 }

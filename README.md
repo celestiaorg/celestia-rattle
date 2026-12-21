@@ -610,3 +610,19 @@ Groth16 verifier under the MIT license in `verifier/LICENSE-celestia-rs`.
 The source revision and changes are recorded in `verifier/src/groth16.rs`.
 The Rust comparisons share this verifier, so they test integration and
 state transitions without independently checking the underlying library.
+
+### IBC in the signed runtime
+
+Fresh chains can create Tendermint and solo-machine clients, apply Ed25519
+Tendermint headers, rotate solo keys, freeze solo clients on signed conflicting
+messages and initiate and acknowledge connections. Rattle assembles signed
+messages and checks validator power and trusted state. The signed build uses
+the Rust ics23 library for IAVL and multistore proof steps. This is a subset
+of the client and handshake protocols. It does not support arbitrary proof
+specs, imported clients or a complete relayer workflow.
+
+Run `python tests/signed_replay.py ibc v9-ibc ibc-edge ibc-upgrades` after
+building the signed executable and Rust oracle. This compares selected
+blocks and uses reference writes elsewhere. The default Rust application
+rejects headers with 10,000 block parts in the edge recordings. Matching
+those errors does not exercise the successful interop path with raised limits.

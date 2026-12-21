@@ -170,3 +170,50 @@ pub unsafe extern "C" fn verify_sp1(
     }
     code
 }
+
+/// Check a single ICS23 existence or nonexistence proof. The caller
+/// checks the path and chains the store root to the trusted app hash.
+///
+/// # Safety
+/// Each input is a borrowed Rattle slice valid throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify_ics23(
+    proof: *const u8,
+    n: usize,
+    spec: *const u8,
+    s: usize,
+    root: *const u8,
+    r: usize,
+    key: *const u8,
+    k: usize,
+    value: *const u8,
+    v: usize,
+) -> bool {
+    use ics23::HostFunctionsManager as Host;
+    use prost::Message;
+    if n == 0 || s == 0 || r != 32 || k == 0 {
+        return false;
+    }
+    let (proof, spec, root, key) = unsafe {
+        (
+            std::slice::from_raw_parts(proof, n),
+            std::slice::from_raw_parts(spec, s),
+            std::slice::from_raw_parts(root, r).to_vec(),
+            std::slice::from_raw_parts(key, k),
+        )
+    };
+    let Ok(proof) = ics23::CommitmentProof::decode(proof) else {
+        return false;
+    };
+    let Ok(spec) = ics23::ProofSpec::decode(spec) else {
+        return false;
+    };
+    if spec != ics23::iavl_spec() && spec != ics23::tendermint_spec() {
+        return false;
+    }
+    if v == 0 {
+        return ics23::verify_non_membership::<Host>(&proof, &spec, &root, key);
+    }
+    let value = unsafe { std::slice::from_raw_parts(value, v) };
+    ics23::verify_membership::<Host>(&proof, &spec, &root, key, value)
+}
