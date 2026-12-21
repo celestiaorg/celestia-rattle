@@ -183,6 +183,20 @@ impl App {
                     return Ok(out);
                 }
             }
+            if name == "fibre" && path != "/celestia.fibre.v1.Query/Params" {
+                if let Some(method) = path.strip_prefix("/celestia.fibre.v1.Query/") {
+                    if h == 0 || h > self.height || i >= self.history[h - 1].len() {
+                        return Err("unknown height");
+                    }
+                    let result =
+                        crate::fibre::query(&s.tree, self.history[h - 1][i], method, q.b(1))?;
+                    if !result.is_empty() {
+                        bytes(&mut out, 7, &result);
+                    }
+                    integer(&mut out, 9, h);
+                    return Ok(out);
+                }
+            }
             if name == "slashing" {
                 if let Some(method) = path.strip_prefix("/cosmos.slashing.v1beta1.Query/") {
                     if h == 0 || h > self.height || i >= self.history[h - 1].len() {
@@ -301,6 +315,7 @@ impl App {
                     if url != crate::bank::MULTI
                         && url != crate::bank::SEND
                         && url != crate::payment::URL
+                        && !crate::fibre::supports(url)
                         && url != crate::slashing::UNJAIL
                         && url != crate::staking::DELEGATE
                         && url != crate::staking::UNDELEGATE
@@ -512,6 +527,7 @@ impl App {
                 failure,
                 self.validators.is_some(),
                 self.stores.iter().any(|s| s.name == b"distribution"),
+                self.stores.iter().any(|s| s.name == b"fibre"),
                 crate::params::minimum(&self.stores, false)?,
                 now,
                 &self.chain,
@@ -528,6 +544,7 @@ impl App {
         prepared: (Option<crate::payment::Payment>, usize, usize),
         stake: &mut crate::cache::Cache,
         rewards: &mut crate::cache::Cache,
+        fibre: &mut crate::fibre::Block,
     ) -> Res<Vec<u8>> {
         let (payment, now, mut used) = prepared;
         let ante = if crate::verifier().is_some() {
@@ -561,12 +578,14 @@ impl App {
         let initial = stake.mark();
         let validators = self.validators.clone();
         let checkpoint = rewards.mark();
+        let escrow = fibre.cache.mark();
         let mut detail = None;
         let result = self.messages(
             tx,
             now,
             stake,
             rewards,
+            fibre,
             has_auth,
             &mut used,
             &mut detail,
@@ -577,6 +596,7 @@ impl App {
             self.bank.revert(bank);
             stake.revert(initial);
             rewards.revert(checkpoint);
+            fibre.cache.revert(escrow);
             self.validators = validators;
         }
         match ante {
@@ -606,6 +626,7 @@ impl App {
         now: usize,
         stake: &mut crate::cache::Cache,
         rewards: &mut crate::cache::Cache,
+        fibre: &mut crate::fibre::Block,
         has_auth: bool,
         used: &mut usize,
         detail: &mut Option<(usize, &'static [u8], Vec<u8>)>,
@@ -625,7 +646,37 @@ impl App {
                     return Err("out of gas");
                 }
             }
-            if has_auth && any.b(1) == crate::slashing::UNJAIL {
+            if has_auth && crate::fibre::supports(any.b(1)) {
+                let tree = &self
+                    .stores
+                    .iter()
+                    .find(|s| s.name == b"fibre")
+                    .ok_or("missing Fibre store")?
+                    .tree;
+                let signer = Msg::parse(any.b(2))?.b(1);
+                let addr = crate::bank::account(signer)?;
+                let mut failure = None;
+                let change = fibre.execute(tree, &any, &mut failure);
+                if let Some(why) = failure {
+                    let log = format!("failed to execute message; message index: {index}: {why}");
+                    *detail = Some((5, b"sdk", log.into_bytes()));
+                }
+                let change = change?;
+                if any.b(1) == crate::fibre::DEPOSIT {
+                    crate::auth::module(&mut self.auth, &self.stores[2].tree, b"fibre")?;
+                    let account =
+                        crate::auth::signer_record(&self.auth, &self.stores[2].tree, &addr)?;
+                    let locked = crate::vesting::locked(account, now)?;
+                    self.bank.fibre_transfer(
+                        &self.stores[0].tree,
+                        &addr,
+                        change.amount,
+                        true,
+                        locked,
+                    )?;
+                }
+                result.escrow(any.b(1), signer, change);
+            } else if has_auth && any.b(1) == crate::slashing::UNJAIL {
                 let op = crate::distribution::sender(any.b(1), Msg::parse(any.b(2))?.b(1))?;
                 let set = self.validators.as_mut().ok_or("staking unavailable")?;
                 let tree = &self
@@ -813,6 +864,7 @@ impl App {
         out: &mut Vec<u8>,
         stake: &mut crate::cache::Cache,
         rewards: &mut crate::cache::Cache,
+        fibre: &mut crate::fibre::Block,
     ) -> Res<()> {
         // SDK v0.52.12 runs all ante handlers before executing any message.
         // App versions 1..9 deliver each transaction immediately instead.
@@ -856,12 +908,12 @@ impl App {
             if phased {
                 prepared.push((result, error));
             } else {
-                let response = result.and_then(|p| self.deliver(tx, p, stake, rewards));
+                let response = result.and_then(|p| self.deliver(tx, p, stake, rewards, fibre));
                 bytes(out, 2, &error.unwrap_or_else(|| execution_result(response)));
             }
         }
         for (i, (entry, error)) in prepared.into_iter().enumerate() {
-            let response = entry.and_then(|p| self.deliver(txs[i], p, stake, rewards));
+            let response = entry.and_then(|p| self.deliver(txs[i], p, stake, rewards, fibre));
             bytes(out, 2, &error.unwrap_or_else(|| execution_result(response)));
         }
         Ok(())
@@ -869,8 +921,12 @@ impl App {
 
     fn simulate(&mut self, req: &Msg, out: &mut Vec<u8>) -> Res<()> {
         let v = self.height + 1;
+        let mut fibre = crate::fibre::Block {
+            cache: crate::cache::Cache::new(),
+            time: req.b(6).to_vec(),
+        };
         if let Some(store) = self.stores.iter_mut().find(|s| s.name == b"fibre") {
-            crate::fibre::begin(&mut store.tree, req.b(6), v == 1)?.flush(&mut store.tree, v)?;
+            fibre.cache = crate::fibre::begin(&mut store.tree, req.b(6), v == 1)?;
         }
         // The first BeginBlock sees genesis balances before cachekv flush.
         if v == 1 {
@@ -958,7 +1014,13 @@ impl App {
             }
             set.history(&mut stake, tree, &self.chain, &self.committed, req, &[])?;
         }
-        self.transactions(req, out, &mut stake, &mut rewards)?;
+        if let Some(store) = self.stores.iter().find(|s| s.name == b"fibre") {
+            fibre.mature(&store.tree, &mut self.bank, &self.stores[0].tree)?;
+        }
+        self.transactions(req, out, &mut stake, &mut rewards, &mut fibre)?;
+        if let Some(store) = self.stores.iter_mut().find(|s| s.name == b"fibre") {
+            fibre.cache.flush(&mut store.tree, v)?;
+        }
         let now = Msg::parse(req.b(6))?.n(1);
         if let Some(set) = &mut self.validators {
             let tree = &mut self
@@ -1201,6 +1263,7 @@ impl App {
                     &mut None,
                     self.validators.is_some(),
                     self.stores.iter().any(|s| s.name == b"distribution"),
+                    self.stores.iter().any(|s| s.name == b"fibre"),
                     crate::params::minimum(&self.stores, true)?,
                     self.now,
                     &self.chain,
@@ -1261,6 +1324,10 @@ impl App {
                                         p,
                                         &mut crate::cache::Cache::new(),
                                         &mut crate::cache::Cache::new(),
+                                        &mut crate::fibre::Block {
+                                            cache: crate::cache::Cache::new(),
+                                            time: Vec::new(),
+                                        },
                                     )
                                     .map(|_| ())
                                 }

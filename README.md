@@ -455,10 +455,10 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,409 empty blocks and 123 signed blocks run without
+pinned recordings, 1,410 empty blocks and 132 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
 effects. All 99 signed bank and blob ExecTxResults match byte for byte,
-including errors. For 57 staking, slashing and distribution transactions
+including errors. For 66 staking, slashing, Fibre and distribution transactions
 the comparison excludes gas used.
 
 ### Fibre
@@ -466,5 +466,11 @@ the comparison excludes gas used.
 Rattle derives Fibre parameters from empty-account genesis and advances
 the promise freshness floor in BeginBlock using nanosecond precision.
 The floor cannot decrease when governance increases the withdrawal delay.
-Run `python3 tests/test_fibre.py` for 16 historical parameter and floor
-queries. The replay still supplies escrow and payment effects.
+Run `python3 tests/test_fibre.py` for 38 historical parameter, floor and escrow
+queries. The replay still supplies payment promise effects.
+
+The standalone router supports utia deposits and delayed withdrawal requests,
+including lazy module account creation, vesting locks, duplicate rejection
+and atomic rollback. BeginBlock releases matured withdrawals and prunes
+old processed payment records. Exported Fibre genesis records and payment
+promise transactions remain unsupported in the standalone runner.
