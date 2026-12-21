@@ -95,7 +95,10 @@ fn main() {
                 // The Rattle mint keeper derives the store from genesis and header time.
                 if name == "mint"
                     || (height == 1
-                        && matches!(name.as_str(), "blob" | "minfee" | "consensus" | "acc"))
+                        && matches!(
+                            name.as_str(),
+                            "blob" | "minfee" | "consensus" | "acc" | "bank"
+                        ))
                 {
                     fields.clear();
                 }

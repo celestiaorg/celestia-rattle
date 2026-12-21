@@ -240,8 +240,11 @@ and NetworkMinGasPrice queries against the reference.
 
 The replay harness discards the Rust mint store writes. Rattle recreates
 GenesisTime and Minter with the block timestamps, bank supply, 365.2425-day
-year, rounded LegacyDec disinflation and the inflation floor. The bank store
-still comes from the reference during replay, including fee distribution.
+year, rounded LegacyDec disinflation and the inflation floor. The first bank store is derived from genesis balances, denomination
+metadata, send settings, validator fees and self-delegations. The harness
+supplies subsequent bank writes including fee distribution. Run
+`python3 tests/test_denoms.py` to compare historical Balance, SupplyOf,
+Params and DenomMetadata responses against the Rust query service.
 The arithmetic accepts nonnegative values fitting in 128 bits after scaling.
 
 `mint GENESIS_NS BLOCK_NS` prints the inflation rate scaled by 10^18.
@@ -252,7 +255,7 @@ The tests cover the reference inflation and provision vectors.
 
 `abci-sim` is a trusted, in-memory module test runner. It uses ordinary
 ABCI frames and runs Rattle without the Rust oracle. InitChain expects JSON
-app state restricted to bank, mint and optional auth, blob, minfee and staking with genutil, utia balances, plain ASCII account
+app state restricted to bank, mint and optional auth, blob, minfee and staking with genutil, multi-denomination balances, plain ASCII account
 strings and default send settings. The tests in tests/test_bank.py show
 how to construct a complete session.
 
