@@ -20,7 +20,7 @@ def records(items):
 
 
 def case(v):
-    return (msg(1,b64decode(v["tx"]))+num(2,int(v["mode"]=="check"))+
+    return (msg(1,b64decode(v["tx"]))+num(2,{"check":1,"simulate":2}.get(v["mode"],0))+
             num(3,v["height"])+msg(4,v["chain_id"].encode())+msg(5,records(v["pre_delta"])))
 
 
@@ -60,3 +60,4 @@ def compare(name):
 if __name__=="__main__":
     compare("gas")
     compare("amino")
+    compare("keys")
