@@ -477,9 +477,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,410 empty blocks and 192 signed blocks run without
+pinned recordings, 1,410 empty blocks and 202 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 225 selected signed transaction results match byte for byte,
+effects. All 235 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -514,3 +514,10 @@ votes, fixed-point weights and metadata. The replay still supplies proposal
 submission, deposits, cancellation, activation, tallying and execution.
 The standalone runner cannot create a voting period yet.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
+
+### Validator edits
+
+MsgEditValidator applies byte-length limits and the SDK keep-field sentinel
+to validator descriptions. It accepts increases to minimum self-delegation
+within the validator token balance. Commission changes remain unsupported.
+The utf8 and v9-utf8 recordings cover invalid bytes and oversized fields.
