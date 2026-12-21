@@ -73,6 +73,25 @@ fn main() {
                         writes.insert(key.clone(), None);
                     }
                 }
+                // Treat ordinary mint + distribution blocks as native. Keep
+                // the full delta for transfers from hooks or other modules.
+                if name == "bank" && regular && height > 1 {
+                    let collector = x_auth::module_address("fee_collector");
+                    let distribution = x_auth::module_address("distribution");
+                    if writes.keys().all(|key| {
+                        if key == b"\x00utia" {
+                            return true;
+                        }
+                        let addr = match key.first() {
+                            Some(2) if key.len() > 22 => &key[2..22],
+                            Some(3) if key.len() > 22 => &key[key.len() - 20..],
+                            _ => return false,
+                        };
+                        addr == collector.as_slice() || addr == distribution.as_slice()
+                    }) {
+                        writes.clear();
+                    }
+                }
                 delta.extend(encode_frame(name.as_bytes()));
                 let mut fields = Vec::new();
                 for (key, value) in writes {

@@ -7,6 +7,7 @@ from test import cli
 
 def run(path):
     records = oracle(path.read_bytes(),True)
+    omitted=0
     pending = None
     inputs = []
     expected = []
@@ -24,6 +25,9 @@ def run(path):
             pending = len(inputs)
         if kind == 11:
             assert pending is not None and delta
+            parts=frames(delta)
+            effects=dict(zip(parts,parts))
+            omitted+=effects.get(b"bank")==b""
             inputs[pending] = (inputs[pending][0], delta)
             pending = None
         inputs.append((req,b""))
@@ -47,7 +51,7 @@ def run(path):
         if kind==11:
             height+=1
     assert height==json.loads(path.with_name("meta.json").read_text())["committed_heights"],height
-    print(f"{path.parent.name}: matched {height} commits")
+    print(f"{path.parent.name}: matched {height} commits ({omitted} without bank writes)")
 
 
 if __name__ == "__main__":

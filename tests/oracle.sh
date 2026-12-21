@@ -14,12 +14,12 @@ for line in open('target/artifacts.jsonl'):
             if f.endswith('.rlib'):
                 libs[artifact['target']['name']] = f
 args = ['rustc','--edition=2024','tests/oracle.rs','-o','target/oracle']
-for name in ['app','abci_server','celestia_core_proto','prost','celestia_proto']:
+for name in ['app','abci_server','celestia_core_proto','prost','celestia_proto','x_auth']:
     args.extend(['--extern', name+'='+libs[name], '-L', 'dependency='+libs[name].rsplit('/',1)[0]])
 subprocess.run(args,check=True)
 args[2] = "tests/bank_oracle.rs"
 args[4] = "target/bank_oracle"
-for name in ["sdk","kvstore","x_blob","x_minfee","x_ante","x_staking","x_distribution","x_slashing","x_auth","x_bank","x_mint","multistore","serde_json"]:
+for name in ["sdk","kvstore","x_blob","x_minfee","x_ante","x_staking","x_distribution","x_slashing","x_bank","x_mint","multistore","serde_json"]:
     args.extend(["--extern",name+"="+libs[name]])
 subprocess.run(args,check=True)
 args[2]="tests/pfb_oracle.rs"

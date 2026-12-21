@@ -269,7 +269,11 @@ The replay harness discards the Rust mint store writes. Rattle recreates
 GenesisTime and Minter with the block timestamps, bank supply, 365.2425-day
 year, rounded LegacyDec disinflation and the inflation floor. The first bank store is derived from genesis balances, denomination
 metadata, send settings, validator fees and self-delegations. The harness
-supplies subsequent bank writes including fee distribution. Run
+omits subsequent bank writes for blocks without transactions or evidence
+when only supply, the fee collector and distribution balances change.
+Rattle applies mint and fee distribution before merging remaining writes.
+The replay runner reports the number of heights with no bank writes in
+the input. On the reference devnets this is 1,456 of 2,295 heights. Run
 `python3 tests/test_denoms.py` to compare historical Balance, SupplyOf,
 Params and DenomMetadata responses against the Rust query service.
 The arithmetic accepts nonnegative values fitting in 128 bits after scaling.
