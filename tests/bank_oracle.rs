@@ -11,6 +11,7 @@ use sdk::{Context, ExecMode, Header, Kind, MultiStore};
 use std::io::{Read, Write};
 
 fn main() {
+    let signed = std::env::args().any(|s| s == "--signed");
     let emit = std::env::args().any(|s| s == "--events");
     let mut auth = false;
     let mut staking = false;
@@ -20,7 +21,9 @@ fn main() {
         228, 100, 155, 147, 76, 164, 149, 153, 27, 120, 82, 184, 85,
     ];
     let mut ms = MultiStore::new();
-    for name in ["acc", "bank", "mint", "staking", "circuit"] {
+    for name in [
+        "acc", "bank", "mint", "staking", "circuit", "minfee", "blob",
+    ] {
         ms.mount(name, Kind::Iavl).unwrap();
     }
     let mut input = Vec::new();
@@ -49,6 +52,10 @@ fn main() {
                 if staking {
                     x_staking::init_genesis(&mut ctx, &gs["staking"]).unwrap();
                 }
+                if signed {
+                    x_minfee::init_genesis_json(&mut ctx, &gs["minfee"]).unwrap();
+                    x_blob::init_genesis_json(&mut ctx, &gs["blob"]).unwrap();
+                }
                 x_mint::init_genesis_json(&mut ctx, &gs["mint"]).unwrap();
             }
             Value::FinalizeBlock(req) => {
@@ -71,6 +78,23 @@ fn main() {
                 }
                 let mut prepared = Vec::new();
                 for raw_tx in req.txs {
+                    if signed {
+                        let tx = app::txpipe::decode_tx(&raw_tx).unwrap();
+                        ctx.tx_bytes = raw_tx.clone();
+                        ctx.events.take();
+                        match x_ante::ante_handle(
+                            &mut ctx,
+                            &tx,
+                            false,
+                            &x_ante::StoreDeps::new(None),
+                        ) {
+                            Ok(outcome) => {
+                                prepared.push((raw_tx, ctx.events.take(), outcome.gas_wanted))
+                            }
+                            Err(e) => eprintln!("ante rejected: {:?}", e.error),
+                        }
+                        continue;
+                    }
                     let tx = TxRaw::decode(raw_tx.as_slice()).unwrap();
                     let body = TxBody::decode(tx.body_bytes.as_slice()).unwrap();
                     if auth {
@@ -115,19 +139,21 @@ fn main() {
                         account.base_mut().sequence += 1;
                         x_auth::set_account(&mut ctx, &account).unwrap();
                     }
-                    prepared.push(raw_tx);
+                    prepared.push((raw_tx, Vec::new(), 0));
                 }
-                for raw_tx in prepared {
+                for (raw_tx, ante_events, gas_wanted) in prepared {
                     let mut tx = app::tx::Prepared {
                         tx: Some(app::txpipe::decode_tx(&raw_tx).unwrap()),
                         tx_bytes: raw_tx,
                         gas: kvstore::GasMeter::infinite(),
-                        gas_wanted: 0,
-                        ante_events: Vec::new(),
+                        gas_wanted,
+                        ante_events,
                     };
                     let result = app::tx::run_msgs(&mut ctx, &mut tx, true);
                     if emit {
                         let mut res = celestia_core_proto::abci::ExecTxResult::default();
+                        res.gas_wanted = gas_wanted as i64;
+                        res.events = tx.ante_events;
                         if let Ok(r) = result {
                             res.events = r.events;
                             res.data = r.data;
@@ -141,8 +167,9 @@ fn main() {
                     x_staking::end_block(&mut ctx).unwrap();
                 }
                 ms.flush().unwrap();
-                let infos: Vec<_> = ["bank", "mint", "acc", "staking"]
+                let infos: Vec<_> = ["bank", "mint", "acc", "staking", "minfee", "blob"]
                     .into_iter()
+                    .filter(|name| signed || !matches!(*name, "minfee" | "blob"))
                     .filter(|name| staking || *name != "staking")
                     .filter(|name| auth || *name != "acc")
                     .map(|name| StoreInfo {

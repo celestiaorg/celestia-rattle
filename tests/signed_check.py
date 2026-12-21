@@ -36,6 +36,8 @@ def address(key):
 def start(sender):
     data=dict(fields(dict(fields(initial()))[5]))
     app=json.loads(data[5])
+    app["blob"]={"params":{"gov_max_square_size":"128","gas_per_blob_byte":8}}
+    app["minfee"]={"params":{"network_min_gas_price":"0.000001"}}
     app["auth"]["accounts"][0].update(address=sender.decode(),account_number="12")
     app["bank"]["balances"][0]["address"]=sender.decode()
     return msg(5,msg(1,data[1])+msg(2,data[2])+msg(5,json.dumps(app).encode())+num(6,1))
@@ -89,4 +91,18 @@ if __name__=="__main__":
         assert [dict(fields(v)).get(1,0) for k,v in fields(again[0][1]) if k==2]==[32,30,0]
         assert balance(again[-1][1])==74
         cli("abci-sim",path,data=frame(msg(3)),invalid=True)
+    items=[start(sender)]
+    for h in range(1,26):
+        t=sign(key,sender,6+h)
+        items.extend([block(h,t),msg(11)])
+    rust=subprocess.check_output([TARGET/"bank_oracle","--signed"],input=b"".join(map(frame,items)))
+    replies=execute(items)
+    roots=[dict(fields(v))[5] for k,v in replies if k==21]
+    events=subprocess.check_output([TARGET/"bank_oracle","--signed","--events"],input=b"".join(map(frame,items)))
+    actual=[result for k,v in replies if k==21 for i,result in fields(v) if i==2]
+    assert len(actual)==25 and list(frames(events))==actual
+    assert len(roots)==25 and len(rust)==800
+    for i,root in enumerate(roots):
+        assert root==rust[i*32:i*32+32],(i+1,root.hex(),rust[i*32:i*32+32].hex())
+    print("Matched 25 commitments using live x_ante and the Rust router")
     print("Matched Rust direct signatures and checked authorization, fees, sequence, timeout and journal replay")

@@ -53,6 +53,12 @@ python3 tests/signed_check.py
 target/celestia-signed abci-signed [journal]
 ```
 
+The signed comparison runs 25 transfers through the Rust ante handler and
+router and compares commitments across auth, bank, mint, minfee and blob.
+It checks gas wanted, message data, fee transfers, signer events and
+handler events. It excludes gas consumed and does not compare the gas
+meter used by the Rust router.
+
 Signed journals have a distinct format. Only use trusted genesis and
 isolated test inputs. This experiment lacks the full Cosmos ante chain,
 gas metering, multisig, other signing modes and complete transaction
