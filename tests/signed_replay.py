@@ -7,6 +7,7 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/ibc.core.client.v1.MsgCreateClient",
     b"/celestia.zkism.v1.MsgCreateInterchainSecurityModule",
     b"/celestia.zkism.v1.MsgUpdateInterchainSecurityModule",
     b"/celestia.zkism.v1.MsgSubmitMessages",
@@ -63,7 +64,7 @@ SUPPORTED = {
     b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 
 }
-STORES = {b"zkism",b"hyperlane", b"warp", b"signal", b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
+STORES = {b"ibc",b"zkism",b"hyperlane", b"warp", b"signal", b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
 
 
 def values(raw, tag):

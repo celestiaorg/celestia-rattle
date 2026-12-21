@@ -1,0 +1,231 @@
+// IBC client keeper. All client paths share the same transactional store.
+use crate::{
+    Res,
+    cache::Cache,
+    events::Results,
+    gas,
+    promise::timestamp,
+    proto::{Msg, bytes, integer, message},
+    state::Tree,
+};
+pub const CREATE: &[u8] = b"/ibc.core.client.v1.MsgCreateClient";
+const TM: &str = "07-tendermint";
+const SOLO: &str = "06-solomachine";
+const TM_STATE: &[u8] = b"/ibc.lightclients.tendermint.v1.ClientState";
+const TM_CONS: &[u8] = b"/ibc.lightclients.tendermint.v1.ConsensusState";
+const SOLO_STATE: &[u8] = b"/ibc.lightclients.solomachine.v3.ClientState";
+const SOLO_CONS: &[u8] = b"/ibc.lightclients.solomachine.v3.ConsensusState";
+
+pub fn signer(url: &[u8]) -> usize {
+    match url {
+        CREATE => 3,
+        _ => 0,
+    }
+}
+fn text(v: &[u8]) -> Res<&str> {
+    std::str::from_utf8(v).map_err(|_| "invalid IBC text")
+}
+fn revision(chain: &[u8]) -> Res<usize> {
+    let Some((head, tail)) = text(chain)?.rsplit_once('-') else {
+        return Ok(0);
+    };
+    if head.is_empty()
+        || head.ends_with('-')
+        || head.contains('\n')
+        || tail.is_empty()
+        || tail.starts_with('0')
+        || !tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Ok(0);
+    }
+    tail.parse().map_err(|_| "chain revision overflow")
+}
+fn latest(c: &Msg) -> Res<String> {
+    let h = Msg::parse(c.b(7))?;
+    Ok(format!("{}-{}", h.n(1), h.n(2)))
+}
+fn duration(raw: &[u8]) -> Res<i128> {
+    timestamp(&Msg::parse(raw)?)
+}
+
+fn public_key(raw: &[u8], depth: usize) -> Res<()> {
+    if depth > 8 {
+        return Err("excessive key nesting");
+    }
+    let pk = Msg::parse(raw)?;
+    let key = Msg::parse(pk.b(2))?;
+    match pk.b(1) {
+        b"/cosmos.crypto.secp256k1.PubKey" if key.b(1).len() == 33 => Ok(()),
+        b"/cosmos.crypto.ed25519.PubKey" if key.b(1).len() == 32 => Ok(()),
+        b"/cosmos.crypto.multisig.LegacyAminoPubKey" => {
+            let keys = key.many(2);
+            if key.n(1) == 0 || key.n(1) > keys.len() {
+                return Err("invalid multisig threshold");
+            }
+            for nested in keys {
+                public_key(nested, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Err("invalid client public key"),
+    }
+}
+pub fn validate(m: &Msg) -> Res<&'static str> {
+    let state = Msg::parse(m.b(1))?;
+    let cons = Msg::parse(m.b(2))?;
+    let c = Msg::parse(state.b(2))?;
+    let v = Msg::parse(cons.b(2))?;
+    if state.b(1) == SOLO_STATE && cons.b(1) == SOLO_CONS {
+        public_key(v.b(1), 0)?;
+        if c.n(1) == 0
+            || c.n(2) != 0
+            || c.b(3) != cons.b(2)
+            || v.n(3) == 0
+            || (!v.b(2).is_empty() && text(v.b(2))?.trim().is_empty())
+        {
+            return Err("invalid solo machine client");
+        }
+        return Ok(SOLO);
+    }
+    if state.b(1) != TM_STATE || cons.b(1) != TM_CONS {
+        return Err("unsupported client type");
+    }
+    let trust = Msg::parse(c.b(2))?;
+    let height = Msg::parse(c.b(7))?;
+    let frozen = Msg::parse(c.b(6))?;
+    if text(c.b(1))?.trim().is_empty()
+        || c.b(1).len() > 50
+        || trust.n(2) == 0
+        || trust.n(1) > trust.n(2)
+        || trust.n(1).wrapping_mul(3) < trust.n(2)
+        || duration(c.b(3))? <= 0
+        || duration(c.b(3))? >= duration(c.b(4))?
+        || duration(c.b(5))? <= 0
+        || frozen.n(1) != 0
+        || frozen.n(2) != 0
+        || height.n(1) != revision(c.b(1))?
+        || height.n(2) == 0
+        || c.many(8).is_empty()
+        || Msg::parse(v.b(2))?.b(1).is_empty()
+        || !matches!(v.b(3).len(), 0 | 32)
+        || duration(v.b(1))? < 1000000000
+    {
+        return Err("invalid Tendermint client");
+    }
+    for part in c.many(9) {
+        if text(part)?.trim().is_empty() {
+            return Err("empty upgrade path");
+        }
+    }
+    Ok(TM)
+}
+
+pub struct Keeper<'a> {
+    pub cache: &'a mut Cache,
+    pub tree: &'a Tree,
+    pub gas: usize,
+    pub now: usize,
+    pub height: usize,
+    pub chain: &'a [u8],
+}
+impl Keeper<'_> {
+    fn read(&mut self, k: &[u8]) -> Option<Vec<u8>> {
+        let raw = self.cache.read(self.tree, k);
+        self.gas += gas::read(k.len(), raw.unwrap_or_default().len());
+        raw.map(|v| v.to_vec())
+    }
+    fn get(&mut self, k: &[u8]) -> Res<Vec<u8>> {
+        self.read(k).ok_or("missing IBC record")
+    }
+    fn set(&mut self, k: &[u8], v: &[u8]) {
+        self.gas += gas::write(k.len(), v.len());
+        self.cache.set(k.to_vec(), Some(v.to_vec()));
+    }
+    fn next(&mut self, k: &[u8]) -> Res<usize> {
+        let n = usize::from_be_bytes(
+            self.get(k)?
+                .try_into()
+                .map_err(|_| "invalid IBC sequence")?,
+        );
+        self.set(
+            k,
+            &n.checked_add(1).ok_or("sequence overflow")?.to_be_bytes(),
+        );
+        Ok(n)
+    }
+    fn allowed(&mut self, kind: &str) -> Res<()> {
+        let raw = self.get(b"clientParams")?;
+        let types = Msg::parse(&raw)?.many(1);
+        if types.contains(&kind.as_bytes()) || types == [b"*"] {
+            Ok(())
+        } else {
+            Err("unauthorized IBC client")
+        }
+    }
+    fn consensus(&mut self, id: &str, h: &Msg, value: &[u8]) -> Res<()> {
+        let path = format!("consensusStates/{}-{}", h.n(1), h.n(2));
+        let base = format!("clients/{id}/{path}");
+        self.set(base.as_bytes(), value);
+        self.set(
+            format!("{base}/processedTime").as_bytes(),
+            &self.now.to_be_bytes(),
+        );
+        self.set(
+            format!("{base}/processedHeight").as_bytes(),
+            format!("{}-{}", revision(self.chain)?, self.height).as_bytes(),
+        );
+        let mut index = format!("clients/{id}/iterateConsensusStates").into_bytes();
+        index.extend_from_slice(&h.n(1).to_be_bytes());
+        index.extend_from_slice(&h.n(2).to_be_bytes());
+        self.set(&index, path.as_bytes());
+        Ok(())
+    }
+    fn active(&mut self, id: &str, c: &Msg) -> Res<()> {
+        self.allowed(TM)?;
+        let v = self.get(format!("clients/{id}/consensusStates/{}", latest(c)?).as_bytes())?;
+        let state = Msg::parse(Msg::parse(&v)?.b(2))?;
+        if duration(state.b(1))? + duration(c.b(3))? <= self.now as i128 {
+            return Err("expired IBC client");
+        }
+        Ok(())
+    }
+    fn create(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        let kind = validate(m)?;
+        self.allowed(kind)?;
+        let id = format!("{kind}-{}", self.next(b"nextClientSequence")?);
+        let client = Msg::parse(Msg::parse(m.b(1))?.b(2))?;
+        self.set(format!("clients/{id}/clientState").as_bytes(), m.b(1));
+        let h = if kind == TM {
+            self.consensus(&id, &Msg::parse(client.b(7))?, m.b(2))?;
+            self.active(&id, &client)?;
+            latest(&client)?
+        } else {
+            self.allowed(kind)?;
+            format!("0-{}", client.n(1))
+        };
+        out.emit(
+            b"create_client",
+            &[
+                (b"client_id", id.as_bytes()),
+                (b"client_type", kind.as_bytes()),
+                (b"consensus_height", h.as_bytes()),
+            ],
+        );
+        out.emit(b"message", &[(b"module", b"ibc_client")]);
+        Ok(())
+    }
+    pub fn execute(&mut self, any: &Msg, out: &mut Results) -> Res<()> {
+        let url = any.b(1);
+        let m = Msg::parse(any.b(2))?;
+        out.emit(
+            b"message",
+            &[(b"action", url), (b"sender", m.b(signer(url)))],
+        );
+        match url {
+            CREATE => self.create(&m, out)?,
+            _ => return Err("unsupported IBC message"),
+        }
+        out.response(url, &[]);
+        Ok(())
+    }
+}
