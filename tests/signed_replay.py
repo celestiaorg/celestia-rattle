@@ -7,6 +7,7 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.gov.v1beta1.MsgSubmitProposal",
     b"/cosmos.gov.v1.MsgCancelProposal",
     b"/cosmos.gov.v1.MsgSubmitProposal",
     b"/cosmos.gov.v1.MsgDeposit",
@@ -98,7 +99,7 @@ def run(net):
             pending = (req, answer, eligible(body))
         elif k == 11:
             raw, response, count = pending
-            if unrelated_writes(delta, raw):
+            if unrelated_writes(delta, raw) and net not in ("gov","v9-gov"):
                 count = None
             expected.append((len(requests), response, count))
             requests.extend([(raw, b"\0" if count is not None else delta), (req, b"")])

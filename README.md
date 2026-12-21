@@ -463,8 +463,8 @@ custom Hyperlane state and network upgrades are outside its scope.
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
-cli, evidence and comet-queries. It checks 484
-commits and 162 transaction results against celestia-rs, including proposal
+cli, evidence, both governance networks and comet-queries. It checks 671
+commits and 230 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -516,9 +516,15 @@ updates proposal totals, and starts voting when the threshold is reached.
 MsgSubmitProposal verifies authority for known proposal message types, assigns
 proposal IDs, queues deadlines and applies initial utia deposits. Embedded
 message validation is partial. Escaped metadata strings, empty deposits
-and arbitrary proposal payloads are unsupported. MsgCancelProposal checks the proposer, refunds deposits and burns cancellation
-fees for the default empty destination. Replay supplies
-tallying and execution.
+and arbitrary proposal payloads are unsupported. MsgCancelProposal checks
+the proposer, refunds deposits and burns cancellation fees for the default
+empty destination.
+
+EndBlock tallies bonded validator power with delegator overrides, weighted
+options, abstentions, quorum and veto checks. It settles deposits, converts
+unsuccessful expedited proposals to regular voting, and processes blob,
+Fibre and governance parameter changes. Unsupported passed messages can halt
+the application. Block-level events and arbitrary SDK routing remain incomplete.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 
 ### Validator registration and edits

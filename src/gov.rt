@@ -11,7 +11,12 @@ use crate::{
 pub const VOTE: &[u8] = b"/cosmos.gov.v1.MsgVote";
 pub const WEIGHTED: &[u8] = b"/cosmos.gov.v1.MsgVoteWeighted";
 pub fn supports(url: &[u8]) -> bool {
-    url == VOTE || url == WEIGHTED || url == DEPOSIT || url == SUBMIT || url == CANCEL
+    url == VOTE
+        || url == WEIGHTED
+        || url == DEPOSIT
+        || url == SUBMIT
+        || url == LEGACY
+        || url == CANCEL
 }
 const ONE: u128 = 1_000_000_000_000_000_000;
 
@@ -443,6 +448,7 @@ pub fn deposit(
 }
 
 pub const SUBMIT: &[u8] = b"/cosmos.gov.v1.MsgSubmitProposal";
+pub const LEGACY: &[u8] = b"/cosmos.gov.v1beta1.MsgSubmitProposal";
 pub type Failure = (usize, &'static [u8], Vec<u8>);
 
 fn invalid_metadata(m: &Msg) -> Res<Option<Vec<u8>>> {
@@ -605,6 +611,7 @@ pub fn submit(
             return Err("invalid proposal authority");
         }
         if url == b"/cosmos.gov.v1.MsgExecLegacyContent" {
+            *gas += gas::ROUTER + gas::module_account(auth, accounts, b"gov")?;
             *failure = Some((
                 9,
                 b"gov",
@@ -822,4 +829,335 @@ pub fn cancel(
     *cost += gas::read(9, raw.len());
     remove(cache, &p, cost)?;
     Ok(Some(result))
+}
+
+// A delegator's own vote overrides its share of the validator's vote.
+struct Voter {
+    op: Vec<u8>,
+    tokens: u128,
+    shares: u128,
+    remaining: u128,
+    vote: Vec<u8>,
+}
+struct Tally {
+    counts: Vec<u8>,
+    passed: bool,
+    burn: bool,
+}
+fn quotient(scale: u128, n: u128, d: u128) -> Res<u128> {
+    let (q, r) = crate::staking::mul_div(scale, n, d)?;
+    if r > d - r || (r == d - r && q % 2 != 0) {
+        q.checked_add(1).ok_or("vote overflow")
+    } else {
+        Ok(q)
+    }
+}
+fn weighted(counts: &mut [u128; 5], vote: &Msg, power: u128) -> Res<()> {
+    for item in vote.many(4) {
+        let option = Msg::parse(item)?;
+        let i = option.n(1);
+        if !(1..=4).contains(&i) {
+            return Err("invalid ballot");
+        }
+        let weight = amount(&params::decimal(option.b(2))?)?;
+        let value = crate::mint::mul(power, weight)?;
+        counts[i] = counts[i].checked_add(value).ok_or("tally overflow")?;
+    }
+    counts[0] = counts[0]
+        .checked_add(power)
+        .ok_or("voting power overflow")?;
+    Ok(())
+}
+
+fn tally(
+    p: &Msg,
+    cp: &Msg,
+    votes: Vec<Vec<u8>>,
+    stake: &Cache,
+    tree: &Tree,
+    bonded: u128,
+) -> Res<Tally> {
+    let mut validators = Vec::new();
+    let mut counts = [0u128; 5];
+    for k in stake.prefix_keys(tree, &[0x21]) {
+        let v = Msg::parse(stake.read(tree, &k).ok_or("missing validator")?)?;
+        if v.n(4) != 3 || v.n(3) != 0 {
+            continue;
+        }
+        let shares = amount(v.b(6))?;
+        validators.push(Voter {
+            op: k[2..].to_vec(),
+            tokens: amount(v.b(5))?.checked_mul(ONE).ok_or("bond overflow")?,
+            shares,
+            remaining: shares,
+            vote: Vec::new(),
+        });
+    }
+    for raw in votes {
+        let vote = Msg::parse(&raw)?;
+        let voter = bank::account(vote.b(2))?;
+        if let Some(v) = validators.iter_mut().find(|v| v.op == voter) {
+            v.vote = raw.clone();
+        }
+        let mut prefix = vec![0x31, voter.len() as u8];
+        prefix.extend_from_slice(&voter);
+        for k in stake.prefix_keys(tree, &prefix) {
+            let d = Msg::parse(stake.read(tree, &k).ok_or("missing delegation")?)?;
+            let op = crate::staking::operator(d.b(2))?;
+            if let Some(v) = validators.iter_mut().find(|v| v.op == op) {
+                let shares = amount(d.b(3))?;
+                v.remaining = v
+                    .remaining
+                    .checked_sub(shares)
+                    .ok_or("invalid delegated shares")?;
+                weighted(&mut counts, &vote, quotient(v.tokens, shares, v.shares)?)?;
+            }
+        }
+    }
+    for v in validators {
+        if !v.vote.is_empty() {
+            weighted(
+                &mut counts,
+                &Msg::parse(&v.vote)?,
+                quotient(v.tokens, v.remaining, v.shares)?,
+            )?;
+        }
+    }
+    let mut result = Vec::new();
+    for i in 1..=4 {
+        bytes(&mut result, i, (counts[i] / ONE).to_string().as_bytes());
+    }
+    let total = counts[0];
+    let non_abstain = total
+        .checked_sub(counts[2])
+        .ok_or("invalid abstain votes")?;
+    let threshold = |tag| -> Res<u128> { amount(&params::decimal(cp.b(tag))?) };
+    let (passed, burn) = if bonded == 0 {
+        (false, false)
+    } else if crate::mint::round(total, bonded) < threshold(4)? {
+        (false, cp.n(13) != 0)
+    } else if non_abstain == 0 {
+        (false, false)
+    } else if quotient(ONE, counts[4], total)? > threshold(6)? {
+        (false, cp.n(15) != 0)
+    } else {
+        (
+            quotient(ONE, counts[1].min(non_abstain), non_abstain)?
+                > threshold(if p.n(14) != 0 { 11 } else { 5 })?,
+            false,
+        )
+    };
+    Ok(Tally {
+        counts: result,
+        passed,
+        burn,
+    })
+}
+
+fn final_record(
+    p: &Msg,
+    status: usize,
+    tally: &[u8],
+    reason: &[u8],
+    end: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    integer(&mut out, 1, p.n(1));
+    for item in p.many(2) {
+        bytes(&mut out, 2, item);
+    }
+    integer(&mut out, 3, status);
+    bytes(&mut out, 4, tally);
+    for i in 5..=8 {
+        for item in p.many(i) {
+            bytes(&mut out, i, item);
+        }
+    }
+    bytes(&mut out, 9, end.unwrap_or(p.b(9)));
+    for i in 10..=13 {
+        if !p.b(i).is_empty() {
+            bytes(&mut out, i, p.b(i));
+        }
+    }
+    if end.is_none() {
+        integer(&mut out, 14, p.n(14));
+    }
+    if !reason.is_empty() {
+        bytes(&mut out, 15, reason);
+    }
+    out
+}
+
+fn store<'a>(stores: &'a [crate::state::Store], name: &[u8]) -> Res<&'a Tree> {
+    Ok(&stores
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or("missing proposal target")?
+        .tree)
+}
+
+// Stage each proposal's writes separately so a later message failure
+// discards its earlier changes while leaving the vote outcome committed.
+fn execute(
+    p: &Msg,
+    stores: &[crate::state::Store],
+    updates: &mut Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+) -> Res<Option<Vec<u8>>> {
+    let mut pending = Vec::new();
+    for item in p.many(2) {
+        let any = Msg::parse(item)?;
+        let url = any.b(1);
+        let m = Msg::parse(any.b(2))?;
+        let mut disabled = vec![2];
+        disabled.extend_from_slice(url);
+        if let Ok(tree) = store(stores, b"circuit") {
+            if tree.at(tree.root, &disabled).is_some() {
+                let mut reason = b"circuit breaker disables execution of this message: ".to_vec();
+                reason.extend_from_slice(url);
+                return Ok(Some(reason));
+            }
+        }
+        let target: &[u8] = match url {
+            b"/celestia.blob.v1.MsgUpdateBlobParams" => {
+                let params = Msg::parse(m.b(2))?;
+                if params.n(1) == 0 || !params.n(2).is_power_of_two() || params.n(2) > 512 {
+                    return Err("invalid blob proposal");
+                }
+                b"blob"
+            }
+            b"/cosmos.gov.v1.MsgUpdateParams" => b"gov",
+            b"/celestia.fibre.v1.MsgUpdateFibreParams" => b"fibre",
+            _ => return Err("unsupported passed proposal"),
+        };
+        let k = if target == b"gov" {
+            vec![0x30]
+        } else {
+            b"params".to_vec()
+        };
+        pending.push((target.to_vec(), k, m.b(2).to_vec()));
+    }
+    updates.extend(pending);
+    Ok(None)
+}
+
+pub fn finish(
+    cache: &mut Cache,
+    stores: &mut [crate::state::Store],
+    auth: &Cache,
+    bank: &mut Cache,
+    stake: &Cache,
+    time: &[u8],
+    height: usize,
+) -> Res<()> {
+    let Ok(tree) = store(stores, b"gov") else {
+        return Ok(());
+    };
+    let mut updates = Vec::new();
+    let mut cost = 0;
+    for prefix in [2, 1] {
+        let limit = queue(prefix, time, usize::MAX)?;
+        for key in cache.prefix_keys(tree, &[prefix]) {
+            if key > limit {
+                break;
+            }
+            let id = usize::from_be_bytes(
+                cache
+                    .read(tree, &key)
+                    .ok_or("missing queue ID")?
+                    .try_into()
+                    .map_err(|_| "bad queue ID")?,
+            );
+            let raw = cache
+                .read(tree, &id_key(0, id))
+                .ok_or("missing queued proposal")?
+                .to_vec();
+            let p = Msg::parse(&raw)?;
+            let params = cache
+                .read(tree, &[0x30])
+                .ok_or("missing governance params")?
+                .to_vec();
+            let cp = Msg::parse(&params)?;
+            let accounts = store(stores, b"acc")?;
+            let funds = store(stores, b"bank")?;
+            if prefix == 2 {
+                remove(cache, &p, &mut cost)?;
+                settle(
+                    cache,
+                    tree,
+                    id,
+                    if cp.n(14) != 0 { ONE } else { 0 },
+                    auth,
+                    accounts,
+                    bank,
+                    funds,
+                    &mut cost,
+                )?;
+                continue;
+            }
+            let votes = drain(cache, tree, 0x20, id, &mut cost)?;
+            let pool = crate::sha256::hash(b"bonded_tokens_pool".to_vec());
+            let t = tally(
+                &p,
+                &cp,
+                votes,
+                stake,
+                store(stores, b"staking")?,
+                bank.balance(funds, &pool[..20])?,
+            )?;
+            if p.n(14) == 0 || t.passed {
+                settle(
+                    cache,
+                    tree,
+                    id,
+                    if t.burn { ONE } else { 0 },
+                    auth,
+                    accounts,
+                    bank,
+                    funds,
+                    &mut cost,
+                )?;
+            }
+            cache.set(key, None);
+            let record = if t.passed {
+                let count = updates.len();
+                let reason = execute(&p, stores, &mut updates)?;
+                for (target, k, value) in &updates[count..] {
+                    if target == b"gov" {
+                        cache.set(k.clone(), Some(value.clone()));
+                    }
+                }
+                final_record(
+                    &p,
+                    if reason.is_some() { 5 } else { 3 },
+                    &t.counts,
+                    reason.as_deref().unwrap_or(&[]),
+                    None,
+                )
+            } else if p.n(14) != 0 {
+                let end = deadline(p.b(8), cp.b(3))?;
+                cache.set(queue(1, &end, id)?, Some(id.to_be_bytes().to_vec()));
+                final_record(&p, 2, &t.counts, &[], Some(&end))
+            } else {
+                final_record(
+                    &p,
+                    4,
+                    &t.counts,
+                    b"proposal did not get enough votes to pass",
+                    None,
+                )
+            };
+            proposal(cache, id, !t.passed && p.n(14) != 0, record, &mut cost);
+        }
+    }
+    for (target, k, value) in updates {
+        if target != b"gov" {
+            stores
+                .iter_mut()
+                .find(|s| s.name == target)
+                .ok_or("missing proposal target")?
+                .tree
+                .write(&k, Some(&value), height)?;
+        }
+    }
+    Ok(())
 }
