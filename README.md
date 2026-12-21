@@ -463,8 +463,8 @@ custom Hyperlane state and network upgrades are outside its scope.
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
-cli and comet-queries. It checks 444
-commits and 149 transaction results against celestia-rs, including proposal
+cli, evidence and comet-queries. It checks 484
+commits and 162 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -478,7 +478,7 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,410 empty blocks and 219 signed blocks run without
+pinned recordings, 1,412 empty blocks and 219 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
 effects. All 252 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
@@ -534,3 +534,13 @@ MsgBeginRedelegate moves stake between validators, closes both reward
 periods and queues pending entries under both validator indexes. It checks
 for transitive redelegations. Slashing stake that has moved to a different
 validator during the evidence window is still unsupported.
+
+### Equivocation
+
+The signed application processes CometBFT duplicate votes and light client
+attacks for bonded validators. It checks age, slashes stake, tombstones the
+signing record and stores the equivocation by hash. It skips repeat reports
+and ignores missing validators on v10. Handling evidence against unbonding
+validators or slashable redelegations is incomplete. Run
+`python3 tests/signed_evidence.py` to compare 13 historical queries,
+including uppercase and lowercase hashes and reverse pagination.

@@ -31,7 +31,7 @@ SUPPORTED = {
     b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 
 }
-STORES = {b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
+STORES = {b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
 
 
 def values(raw, tag):
@@ -40,7 +40,7 @@ def values(raw, tag):
 
 def eligible(body):
     """Return the number of supported transactions, or None for reference blocks."""
-    if dict(fields(body))[5] <= 1 or values(body, 3):
+    if dict(fields(body))[5] <= 1:
         return None
     count = 0
     try:
