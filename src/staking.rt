@@ -37,6 +37,7 @@ fn validator(op: Vec<u8>, key: &[u8], tokens: &[u8]) -> Res<Validator> {
 #[derive(Clone)]
 pub struct Set {
     max: usize,
+    initial: Cache,
     params: Vec<u8>,
     candidates: Vec<Validator>,
     active: Vec<Validator>,
@@ -55,7 +56,7 @@ fn power_key(op: &[u8]) -> Vec<u8> {
 }
 
 impl Set {
-    pub fn genesis(app: &[u8], out: &mut Vec<u8>) -> Res<Option<Self>> {
+    pub fn genesis(app: &[u8], time: &[u8], out: &mut Vec<u8>) -> Res<Option<Self>> {
         let Ok(staking) = json::get(app, b"staking") else {
             return Ok(None);
         };
@@ -66,13 +67,15 @@ impl Set {
         }
         let mut set = Set {
             max,
+            initial: Cache::new(),
             params: encode_params(params)?,
             candidates: Vec::new(),
             active: Vec::new(),
         };
+        let mut creates = Vec::new();
         for record in json::array(json::get(staking, b"validators")?)? {
             if json::get(record, b"jailed").unwrap_or(b"false") == b"true" {
-                continue;
+                return Err("jailed genesis validator unsupported");
             }
             let op = address::decode(json::text(json::get(record, b"operator_address")?)?)?;
             let pk = auth::public_key(json::get(record, b"consensus_pubkey")?)?;
@@ -80,6 +83,7 @@ impl Set {
             if set.candidates.iter().any(|v| v.operator == op) {
                 return Err("duplicate genesis validator");
             }
+            creates.push((record, op.clone(), pk.clone(), false));
             set.candidates.push(validator(op, &pk, tokens)?);
         }
         for tx in json::array(json::get(json::get(app, b"genutil")?, b"gen_txs")?)? {
@@ -98,6 +102,7 @@ impl Set {
                 if set.candidates.iter().any(|v| v.operator == op) {
                     return Err("duplicate genesis validator");
                 }
+                creates.push((msg, op.clone(), pk.clone(), true));
                 set.candidates.push(validator(
                     op,
                     &pk,
@@ -106,6 +111,23 @@ impl Set {
             }
         }
         set.active = set.select();
+        for (msg, op, pk, gentx) in creates {
+            let bonded = set.active.iter().any(|v| v.operator == op);
+            create(
+                &mut set.initial,
+                msg,
+                &op,
+                &pk,
+                if gentx { Some(time) } else { None },
+                bonded,
+            )?;
+        }
+        for d in json::array(json::get(staking, b"delegations").unwrap_or(b"[]"))? {
+            let delegator = crate::bank::account(json::text(json::get(d, b"delegator_address")?)?)?;
+            let operator = json::text(json::get(d, b"validator_address")?)?;
+            let shares = crate::params::decimal(json::text(json::get(d, b"shares")?)?)?;
+            delegation(&mut set.initial, &delegator, operator, &shares)?;
+        }
         for v in &set.active {
             bytes(out, 2, &update(v, v.power));
         }
@@ -122,6 +144,10 @@ impl Set {
         active.sort_by(|a, b| b.power.cmp(&a.power).then(a.operator.cmp(&b.operator)));
         active.truncate(self.max);
         active
+    }
+
+    pub fn initial(&self) -> Cache {
+        self.initial.clone()
     }
 
     pub fn observe(&mut self, key: &[u8], value: Option<&[u8]>) -> Res<()> {
@@ -367,6 +393,18 @@ pub fn indexes(
     key: &[u8],
     value: Option<&[u8]>,
 ) -> Res<()> {
+    if key.first() == Some(&0x31) {
+        let split = 2 + *key.get(1).ok_or("missing delegator")? as usize;
+        let len = *key.get(split).ok_or("missing operator")? as usize;
+        if split + 1 + len != key.len() {
+            return Err("malformed delegation key");
+        }
+        let mut index = vec![0x71];
+        index.extend_from_slice(&key[split..]);
+        index.extend_from_slice(&key[2..split]);
+        cache.set(index, value.map(|_| Vec::new()));
+        return Ok(());
+    }
     if key.first() != Some(&0x21) {
         return Ok(());
     }
@@ -399,5 +437,111 @@ pub fn indexes(
             cache.set(rank_key(&b, op)?, Some(op.to_vec()));
         }
     }
+    Ok(())
+}
+
+// Build the final staking records for a genesis self-delegation. The bank
+// pool transfer and the distribution hooks are separate keeper effects.
+fn create(
+    cache: &mut Cache,
+    msg: &[u8],
+    op: &[u8],
+    pk: &[u8],
+    time: Option<&[u8]>,
+    bonded: bool,
+) -> Res<()> {
+    let operator = if time.is_some() {
+        json::text(json::get(msg, b"validator_address")?)?
+    } else {
+        json::text(json::get(msg, b"operator_address")?)?
+    };
+    if !operator.starts_with(b"celestiavaloper1") || op.len() != 20 {
+        return Err("bad validator address");
+    }
+    let (tokens, shares) = if time.is_some() {
+        let value = json::text(json::get(json::get(msg, b"value")?, b"amount")?)?;
+        (value, crate::params::decimal(value)?)
+    } else {
+        let epoch = b"1970-01-01T00:00:00Z";
+        if json::text(json::get(msg, b"unbonding_time")?)? != epoch
+            || json::text(json::get(json::get(msg, b"commission")?, b"update_time")?)? != epoch
+            || json::text(json::get(msg, b"unbonding_height")?)? != b"0"
+        {
+            return Err("noninitial staking record");
+        }
+        (
+            json::text(json::get(msg, b"tokens")?)?,
+            crate::params::decimal(json::text(json::get(msg, b"delegator_shares")?)?)?,
+        )
+    };
+    let min = json::text(json::get(msg, b"min_self_delegation")?)?;
+    if (time.is_some() && amount(min)? == 0) || amount(min)? > amount(tokens)? {
+        return Err("invalid self delegation");
+    }
+    let desc = json::get(msg, b"description")?;
+    let mut description = Vec::new();
+    for (i, k) in [
+        "moniker",
+        "identity",
+        "website",
+        "security_contact",
+        "details",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if let Ok(raw) = json::get(desc, k.as_bytes()) {
+            let value = json::text(raw)?;
+            if !value.is_empty() {
+                bytes(&mut description, i + 1, value);
+            }
+        }
+    }
+    let commission = json::get(msg, b"commission")?;
+    let commission = if time.is_some() {
+        commission
+    } else {
+        json::get(commission, b"commission_rates")?
+    };
+    let mut rates = Vec::new();
+    for (i, k) in ["rate", "max_rate", "max_change_rate"].iter().enumerate() {
+        let v = json::text(json::get(commission, k.as_bytes())?)?;
+        bytes(&mut rates, i + 1, &crate::params::decimal(v)?);
+    }
+    let mut comm = message(1, &rates);
+    bytes(&mut comm, 2, time.unwrap_or(&[]));
+    let mut record = message(1, operator);
+    bytes(&mut record, 2, pk);
+    integer(&mut record, 4, if bonded { 3 } else { 1 });
+    bytes(&mut record, 5, tokens);
+    bytes(&mut record, 6, &shares);
+    bytes(&mut record, 7, &description);
+    bytes(&mut record, 9, &[]);
+    bytes(&mut record, 10, &comm);
+    bytes(&mut record, 11, min);
+    let mut key = vec![0x21, op.len() as u8];
+    key.extend_from_slice(op);
+    let tree = crate::state::Tree::new();
+    indexes(cache, &tree, &key, Some(&record))?;
+    cache.set(key, Some(record));
+
+    if time.is_some() {
+        delegation(cache, op, operator, &shares)?;
+    }
+    Ok(())
+}
+
+fn delegation(cache: &mut Cache, delegator: &[u8], operator: &[u8], shares: &[u8]) -> Res<()> {
+    let op = address::decode(operator)?;
+    let mut d = message(1, &address::encode(delegator));
+    bytes(&mut d, 2, operator);
+    bytes(&mut d, 3, shares);
+    let mut index = vec![0x31];
+    for addr in [delegator, op.as_slice()] {
+        index.push(addr.len() as u8);
+        index.extend_from_slice(addr);
+    }
+    indexes(cache, &crate::state::Tree::new(), &index, Some(&d))?;
+    cache.set(index, Some(d));
     Ok(())
 }

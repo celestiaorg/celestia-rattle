@@ -163,7 +163,11 @@ python3 tests/replay.py "$CELESTIA_RS"/conformance/fixtures/devnet/*/abci.rec
 ```
 
 For non-exported devnet genesis, the staking keeper selects validators
-from genesis records and MsgCreateValidator entries. EndBlock consumes
+from genesis records and MsgCreateValidator entries. It builds validator
+and delegation records, self-delegation shares, commissions and the
+reverse delegation index. Preloaded records must have initial unbonding
+and commission timestamps. The reference supplies subsequent validator
+and delegation mutations. EndBlock consumes
 changed validator records from the reference, ranks unjailed operators
 by whole TIA, and computes promotions, power changes and removals.
 Rattle encodes genesis staking parameters with whole-second durations.
