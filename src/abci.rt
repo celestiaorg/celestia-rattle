@@ -28,10 +28,29 @@ fn timeouts() -> Vec<u8> {
     out
 }
 
+fn execution_result(response: Res<Vec<u8>>) -> Vec<u8> {
+    match response {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let mut out = Vec::new();
+            let code = match err {
+                "insufficient funds" => 5,
+                "account sequence mismatch" => 32,
+                "unknown signer" => 9,
+                _ => 2,
+            };
+            integer(&mut out, 1, code);
+            bytes(&mut out, 3, err.as_bytes());
+            bytes(&mut out, 8, b"sdk");
+            out
+        }
+    }
+}
 pub struct App {
     simulation: bool,
     auth: crate::cache::Cache,
     check: crate::cache::Cache,
+    check_bank: crate::cache::Cache,
     bank: crate::bank::Bank,
     initialized: bool,
     genesis: Vec<u8>,
@@ -49,6 +68,7 @@ impl App {
             simulation: false,
             auth: crate::cache::Cache::new(),
             check: crate::cache::Cache::new(),
+            check_bank: crate::cache::Cache::new(),
             bank: crate::bank::Bank::new(),
             initialized: false,
             genesis: Vec::new(),
@@ -184,16 +204,27 @@ impl App {
         Ok(())
     }
 
-    fn apply_tx(&mut self, tx: &[u8], finalizing: bool) -> Res<Vec<u8>> {
+    fn prepare_tx(&mut self, tx: &[u8], finalizing: bool) -> Res<Option<crate::payment::Payment>> {
         let payment = crate::payment::classify(tx, finalizing)?;
-        let tx = match &payment {
+        let inner = match &payment {
             Some(p) => p.inner.as_slice(),
             None => tx,
         };
-        let has_auth = self.stores.len() == 3;
-        if has_auth {
-            crate::auth::ante(&mut self.auth, &self.stores[2].tree, tx, payment.is_some())?;
+        if self.stores.len() == 3 {
+            crate::auth::ante(
+                &mut self.auth,
+                &self.stores[2].tree,
+                &mut self.bank,
+                &self.stores[0].tree,
+                inner,
+                payment.is_some(),
+            )?;
         }
+        Ok(payment)
+    }
+
+    fn deliver(&mut self, tx: &[u8], payment: Option<crate::payment::Payment>) -> Res<Vec<u8>> {
+        let has_auth = self.stores.len() == 3;
         if let Some(p) = payment {
             let mut result = Vec::new();
             integer(&mut result, 6, p.gas);
@@ -230,21 +261,24 @@ impl App {
             tree.root = 0;
         }
         self.bank.issue(tree, minted)?;
-        for tx in req.many(1) {
-            let mut result = Vec::new();
-            match self.apply_tx(tx, true) {
-                Ok(success) => result = success,
-                Err(err) => {
-                    integer(
-                        &mut result,
-                        1,
-                        if err == "insufficient funds" { 5 } else { 2 },
-                    );
-                    bytes(&mut result, 3, err.as_bytes());
-                    bytes(&mut result, 8, b"sdk");
-                }
+        // SDK v0.52.12 runs all ante handlers before executing any message.
+        // App versions 1..9 deliver each transaction immediately instead.
+        let version = Msg::parse(Msg::parse(&self.params)?.b(4))?.n(1);
+        let phased = version == 0 || version >= 10;
+        let mut prepared = Vec::new();
+        let txs = req.many(1);
+        for tx in &txs {
+            let result = self.prepare_tx(tx, true);
+            if phased {
+                prepared.push(result);
+            } else {
+                let response = result.and_then(|p| self.deliver(tx, p));
+                bytes(out, 2, &execution_result(response));
             }
-            bytes(out, 2, &result);
+        }
+        for (i, entry) in prepared.into_iter().enumerate() {
+            let response = entry.and_then(|p| self.deliver(txs[i], p));
+            bytes(out, 2, &execution_result(response));
         }
         if self.stores.len() == 3 {
             self.auth.flush(&mut self.stores[2].tree, v)?;
@@ -317,6 +351,7 @@ impl App {
                             tree,
                         });
                     }
+                    self.check_bank = bank.clone();
                     self.bank = bank;
                     self.stores = stores;
                 } else if effects.is_none() {
@@ -344,13 +379,17 @@ impl App {
                 if let Err(err) = crate::auth::ante(
                     &mut self.check,
                     &self.stores[2].tree,
+                    &mut self.check_bank,
+                    &self.stores[0].tree,
                     inner,
                     payment.is_some(),
                 ) {
                     integer(
                         &mut out,
                         1,
-                        if err == "account sequence mismatch" {
+                        if err == "insufficient funds" {
+                            5
+                        } else if err == "account sequence mismatch" {
                             32
                         } else {
                             2
@@ -369,6 +408,7 @@ impl App {
                 self.bank = crate::bank::Bank::new();
                 self.auth = crate::cache::Cache::new();
                 self.check = crate::cache::Cache::new();
+                self.check_bank = crate::cache::Cache::new();
                 self.history
                     .push(self.stores.iter().map(|s| s.tree.root).collect());
             }
@@ -399,7 +439,18 @@ impl App {
                     for tx in req.many(if id == 16 { 2 } else { 1 }) {
                         let before = self.bank.mark();
                         let auth_before = self.auth.mark();
-                        let valid = self.apply_tx(tx, false).is_ok();
+                        let valid = self
+                            .prepare_tx(tx, false)
+                            .and_then(|p| {
+                                // Authenticated proposals run ante only for ordinary messages.
+                                // In bank-only mode delivery is our sole validity check.
+                                if self.stores.len() == 3 {
+                                    Ok(())
+                                } else {
+                                    self.deliver(tx, p).map(|_| ())
+                                }
+                            })
+                            .is_ok();
                         if !valid || (id == 16 && accepted.len() + tx.len() > req.n(1)) {
                             self.bank.revert(before);
                             self.auth.revert(auth_before);

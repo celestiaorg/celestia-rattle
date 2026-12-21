@@ -50,6 +50,7 @@ fn main() {
                     ExecMode::Finalize,
                 );
                 x_mint::begin_block(&mut ctx).unwrap();
+                let mut prepared = Vec::new();
                 for tx in req.txs {
                     let tx = TxRaw::decode(tx.as_slice()).unwrap();
                     let body = TxBody::decode(tx.body_bytes.as_slice()).unwrap();
@@ -58,13 +59,33 @@ fn main() {
                         let info = AuthInfo::decode(tx.auth_info_bytes.as_slice()).unwrap();
                         let first = MsgSend::decode(body.messages[0].value.as_slice()).unwrap();
                         let addr = x_auth::parse_bech32(&first.from_address).unwrap();
-                        let mut account = x_auth::get_account(&mut ctx, &addr).unwrap().unwrap();
+                        let Some(mut account) = x_auth::get_account(&mut ctx, &addr).unwrap()
+                        else {
+                            continue;
+                        };
                         if account.sequence() != info.signer_infos[0].sequence {
                             continue;
+                        }
+                        if let Some(fee) = info.fee {
+                            let coins = sdk::coins::Coins::from_proto(&fee.amount).unwrap();
+                            if !coins.is_empty()
+                                && x_bank::send_from_account_to_module(
+                                    &mut ctx,
+                                    &addr,
+                                    x_auth::FEE_COLLECTOR,
+                                    &coins,
+                                )
+                                .is_err()
+                            {
+                                continue;
+                            }
                         }
                         account.base_mut().sequence += 1;
                         x_auth::set_account(&mut ctx, &account).unwrap();
                     }
+                    prepared.push(body);
+                }
+                for body in prepared {
                     let cp = ctx.branch();
                     let mut ok = true;
                     for any in body.messages {

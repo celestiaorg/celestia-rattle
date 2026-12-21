@@ -186,7 +186,7 @@ FinalizeBlock runs mint, credits the fee collector, and applies Cosmos TxRaw
 bodies containing MsgSend. It discards the entire message batch on failure.
 Commit publishes the new roots. Queries support versioned store keys,
 Balance and SupplyOf. Proposal checks run on a discarded branch.
-This mode **does not authenticate transactions** or charge fees. Keep it
+This mode **does not authenticate transactions**. Keep it
 isolated from networks. Only the simulated stores contribute to its root.
 
 Run `python3 tests/test_bank.py` after tests/oracle.sh to compare the
@@ -195,8 +195,13 @@ bank and mint root at every height against live celestia-rs SDK keepers.
 With auth genesis present, the simulation expects BaseAccount entries with
 no public keys and one SignerInfo per transaction. It checks sequence numbers,
 creates recipient accounts, and maintains account-number indexes. CheckTx
-updates a separate speculative sequence cache. A failed bank message keeps
-the accepted ante sequence increment. Commit resets check state. This tests
+reserves declared utia fees and sequences in a separate cache. The signer
+must pay directly. Fee grants, minimum price enforcement and gas metering
+are unsupported. Failed fees roll back the sequence. Failed messages keep
+the fee and sequence increment. Commit resets check state. Version 10
+(the default) checks all signers and deducts fees before running messages.
+Version 9 interleaves the two phases. Proposals with auth run only the
+preliminary checks for transfers. Start a new journal for format 2. This tests
 state transitions for preauthenticated inputs only.
 
 Run `python3 tests/test_auth.py` for the corresponding three-store
@@ -234,7 +239,7 @@ sizes, v1 signer equality and share commitments. During proposal processing
 the simulation requires the full wrapper. FinalizeBlock can also execute the
 stripped inner SDK transaction, as sent by celestia-core. That path can only
 validate declarations, so prior proposal validation is essential. The
-simulation reports the x/blob gas and typed event without charging SDK fees.
+simulation reports the x/blob gas and typed event without computing an SDK gas bill.
 
 Run `python3 tests/test_payment.py` after tests/oracle.sh for recorded
 v9/v10 payments, altered attachments, gas and typed event bytes.
