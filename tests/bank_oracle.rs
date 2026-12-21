@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 fn main() {
     let metered = std::env::args().any(|s| s == "--gas");
     let signed = std::env::args().any(|s| s == "--signed");
+    let full = std::env::args().any(|s| s == "--full-result");
     let emit = std::env::args().any(|s| s == "--events");
     let mut auth = false;
     let mut fibre = false;
@@ -238,10 +239,16 @@ fn main() {
                                 }
                             }
                         }
-                        res.events = tx.ante_events;
-                        if let Ok(r) = result {
-                            res.events = r.events;
-                            res.data = r.data;
+                        if full {
+                            let signers = res.signers;
+                            res = app::tx::exec_result(&tx, result);
+                            res.signers = signers;
+                        } else {
+                            res.events = tx.ante_events;
+                            if let Ok(r) = result {
+                                res.events = r.events;
+                                res.data = r.data;
+                            }
                         }
                         std::io::stdout()
                             .write_all(&res.encode_length_delimited_to_vec())

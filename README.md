@@ -557,7 +557,9 @@ Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 
 MsgEditValidator applies byte-length limits and the SDK keep-field sentinel
 to validator descriptions. It accepts increases to minimum self-delegation
-within the validator token balance. Commission changes remain unsupported.
+within the validator token balance. Commission edits enforce the 24-hour
+interval, governance floor, Celestia ceiling and validator limits. Run
+`python3 tests/signed_edit.py` to check the signed replies and state roots.
 The utf8 and v9-utf8 recordings cover invalid bytes and oversized fields.
 
 MsgCreateValidator supports Ed25519 registration, self-delegation, initial
