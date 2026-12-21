@@ -1,0 +1,82 @@
+# celestia-rattle
+
+An experimental port of the data availability path from
+[celestia-rs](https://github.com/celestiaorg/celestia-rs/tree/2da1bf7cc88a1afbe84f2c0ef04cfda11a3fc2d8)
+to Anthropic's [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
+The executable uses Rattle's Rust dialect. The build skips proofs. Use trusted
+inputs only. The compiler is a research preview and the code is unaudited.
+
+The CLI can turn an ordinary transaction stream into a Celestia data hash.
+It also encodes individual blobs and calculates their share commitments.
+It does not implement ABCI, consensus, application state, networking, validator
+signing, mixed blob transaction square assembly, or missing-share recovery.
+
+## Build
+
+Use x86-64 Linux with AVX2. Follow the pinned Rattle repository's
+[bootstrap guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md).
+Set RATTLE_HOME to the rattle subdirectory containing build/rattle.
+
+```sh
+(cd "$RATTLE_HOME" && bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std})
+export RATTLE_HOME
+./build.sh
+python3 tests/test.py -v
+```
+
+Alternatively, with RATTLE_HOME unset, build.sh uses a compatible rattlec
+driver on PATH. The tested driver was the unofficial
+[dvelkow preview](https://github.com/dvelkow/rattle-prebuilt) for 3237c149.
+No compiler or binary is vendored.
+
+## Binary interface
+
+Commands read stdin to EOF and write binary stdout except for layout.
+Diagnostics go to stderr. Invalid requests exit with status 2.
+
+```sh
+# One length-delimited transaction containing the five bytes "alpha"
+printf '\005alpha' | ./celestia square > square.bin
+./celestia hash < square.bin | od -An -tx1
+./celestia dah < square.bin > header.pb
+
+ns=00000000000000000000000000000000000000000000000000000a0b0c
+printf 'blob-data' | ./celestia blob "$ns" 0 '' > shares.bin
+./celestia commit 64 < shares.bin | od -An -tx1
+./celestia unblob < shares.bin
+./celestia layout 3 4 2 11 1 </dev/null  # 3 8 19 20
+```
+
+| Command | Input and output |
+| --- | --- |
+| blob NS VERSION SIGNER | Raw payload to 512-byte sparse shares. NS is 29 bytes in hex. Use an empty signer for v0 and 20 hex-encoded bytes for v1 and v2. Fibre v2 requires a 36-byte payload. |
+| unblob | One canonical sparse sequence to its payload. |
+| compact ID | Nonempty transactions framed with unsigned varint lengths to shares. Choose 1 for ordinary transactions, 4 for PayForBlob or 5 for PayForFibre. |
+| uncompact | One canonical compact sequence to framed transactions. |
+| commit THRESHOLD | One sparse sequence to the 32-byte commitment. The usual threshold is 64. |
+| layout CURSOR THRESHOLD [COUNTS...] | Blob lengths in shares to aligned starts followed by the exclusive end. |
+| square | Ordinary framed transactions to a row-major, tail-padded original data square (ODS). Empty input gives the minimum square. |
+| extend | ODS to a row-major extended square via GF(256) Reed-Solomon encoding. Supported ODS widths are powers of two from 1 through 128. |
+| dah / hash | ODS to a protobuf data availability header or the 32-byte Tendermint Merkle root over its row and column roots. |
+
+This is a low-level codec. It accepts structurally valid reserved namespaces
+for fixture compatibility and does not enforce transaction admission rules.
+Decoding checks canonical encoding by rebuilding one complete sequence.
+Inputs and outputs are buffered in memory. The direct interpolation encoder
+prioritizes clarity over speed on large squares.
+
+## Tests and provenance
+
+The MIT-licensed reference project's Go-generated share and square vectors
+are in tests/fixtures. Tests compare bytes, exercise invalid encodings, and
+check signed commitments independently with Python hashlib. The older
+go-square v1 commitment for namespace 05 predates PayForFibre. That case
+uses an independent calculation with the current four reserved bytes.
+
+For differential testing, check out the linked celestia-rs revision and use
+Rust 1.98 with Python 3.9 or newer. The harness links the reference Leopard
+crate directly and compares every extended byte at each supported width.
+
+```sh
+CELESTIA_RS=../celestia-rs tests/differential.sh
+```

@@ -1,0 +1,164 @@
+use crate::Res;
+use crate::sha256::hash;
+use crate::shares::{NS, SIZE};
+
+// All counts are bounded by the 32-bit Celestia share index space.
+fn dimensions(n: usize, threshold: usize) -> Res<(usize, usize)> {
+    if n == 0 || n > 0xffffffff || threshold == 0 {
+        return Err("invalid share count or threshold");
+    }
+    let mut side = 1;
+    while side * side < n {
+        side *= 2;
+    }
+    let mut width = 1;
+    let required = 1 + (n - 1) / threshold;
+    while width < required && width < side {
+        width *= 2;
+    }
+    Ok((side, width))
+}
+
+// ADR-013. The output records the start of each blob, then the exclusive end.
+pub fn layout(args: &[String]) -> Res<Vec<u8>> {
+    let mut cursor = args[0].parse::<u32>().map_err(|_| "bad cursor")? as usize;
+    let threshold = args[1].parse::<usize>().map_err(|_| "bad threshold")?;
+    if threshold == 0 {
+        return Err("zero threshold");
+    }
+    let mut out = String::new();
+    for arg in &args[2..] {
+        let n = arg.parse::<usize>().map_err(|_| "bad count")?;
+        let (_, width) = dimensions(n, threshold)?;
+        cursor = ((cursor + width - 1) / width) * width;
+        out.push_str(&format!("{cursor} "));
+        cursor += n;
+        if cursor > 0x100000000 {
+            return Err("share index overflow");
+        }
+    }
+    out.push_str(&format!("{cursor}\n"));
+    Ok(out.into_bytes())
+}
+
+fn digest(prefix: u8, left: &[u8], right: &[u8]) -> Vec<u8> {
+    let mut message = vec![prefix];
+    message.extend_from_slice(left);
+    message.extend_from_slice(right);
+    hash(message)
+}
+
+// Every leaf of a blob belongs to the same namespace, so min == max.
+// NMT leaves commit to the namespace followed by the entire encoded share.
+fn subtree(raw: &[u8]) -> Vec<u8> {
+    let ns = &raw[..NS];
+    let d = if raw.len() == SIZE {
+        digest(0, ns, raw)
+    } else {
+        let mid = raw.len() / 2;
+        digest(1, &subtree(&raw[..mid]), &subtree(&raw[mid..]))
+    };
+    let mut node = ns.to_vec();
+    node.extend_from_slice(ns);
+    node.extend_from_slice(&d);
+    node
+}
+
+// Tendermint simple Merkle tree splits at the largest power of two below n.
+fn merkle(roots: &[Vec<u8>]) -> Vec<u8> {
+    if roots.len() == 1 {
+        return digest(0, &roots[0], &[]);
+    }
+    let mut mid = 1;
+    while mid * 2 < roots.len() {
+        mid *= 2;
+    }
+    digest(1, &merkle(&roots[..mid]), &merkle(&roots[mid..]))
+}
+
+pub fn commitment(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
+    crate::shares::decode(raw, false)?;
+    let (_, mut width) = dimensions(raw.len() / SIZE, threshold)?;
+    let mut roots = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        while width * SIZE > raw.len() - pos {
+            width /= 2;
+        }
+        let end = pos + width * SIZE;
+        roots.push(subtree(&raw[pos..end]));
+        pos = end;
+    }
+    Ok(merkle(&roots))
+}
+
+pub fn ordinary(data: &[u8]) -> Res<Vec<u8>> {
+    let mut out = crate::shares::compact(1, data)?;
+    let (side, _) = dimensions((out.len() / SIZE).max(1), 64)?;
+    if side > 128 {
+        return Err("square too large");
+    }
+    let mut tail = [0u8; SIZE];
+    tail[..28].fill(255);
+    tail[28] = 254;
+    tail[29] = 1;
+    while out.len() < side * side * SIZE {
+        out.extend_from_slice(&tail);
+    }
+    Ok(out)
+}
+
+// EDS parity cells use a synthetic all-ones namespace. Exclude parity from
+// the upper bound whenever the left child contains original shares.
+fn axis_root(eds: &[u8], base: usize, step: usize, count: usize, width: usize) -> Res<Vec<u8>> {
+    let parity = [255u8; NS];
+    if count == 1 {
+        let share = &eds[base * SIZE..(base + 1) * SIZE];
+        let ns = if base / width < width / 2 && base % width < width / 2 {
+            &share[..NS]
+        } else {
+            &parity[..]
+        };
+        let mut node = ns.to_vec();
+        node.extend_from_slice(ns);
+        node.extend_from_slice(&digest(0, ns, share));
+        return Ok(node);
+    }
+    let half = count / 2;
+    let left = axis_root(eds, base, step, half, width)?;
+    let right = axis_root(eds, base + half * step, step, half, width)?;
+    if left[NS..2 * NS] > right[..NS] {
+        return Err("unsorted namespaces");
+    }
+    let upper = if right[..NS] == parity[..] {
+        &left
+    } else {
+        &right
+    };
+    let mut node = left[..NS].to_vec();
+    node.extend_from_slice(&upper[NS..2 * NS]);
+    node.extend_from_slice(&digest(1, &left, &right));
+    Ok(node)
+}
+
+pub fn header(ods: &[u8], hash_only: bool) -> Res<Vec<u8>> {
+    let eds = crate::erasure::extend(ods)?;
+    let (width, _) = dimensions(eds.len() / SIZE, 64)?;
+    let mut roots = Vec::new();
+    for i in 0..width {
+        roots.push(axis_root(&eds, i * width, 1, width, width)?);
+    }
+    for i in 0..width {
+        roots.push(axis_root(&eds, i, width, width, width)?);
+    }
+    if hash_only {
+        return Ok(merkle(&roots));
+    }
+    let mut proto = Vec::new();
+    for (i, root) in roots.iter().enumerate() {
+        proto.push(if i < width { 10 } else { 18 });
+        proto.push(root.len() as u8);
+        proto.extend_from_slice(root);
+    }
+    Ok(proto)
+}
