@@ -298,6 +298,7 @@ impl App {
                     if url != crate::bank::MULTI
                         && url != crate::bank::SEND
                         && url != crate::payment::URL
+                        && url != crate::slashing::UNJAIL
                         && url != crate::staking::DELEGATE
                         && url != crate::staking::UNDELEGATE
                         && !crate::distribution::supports(url)
@@ -587,11 +588,11 @@ impl App {
         match ante {
             Some(a) => {
                 let failed = result.is_err();
-                let mut response = if let Some((code, log)) = detail {
+                let mut response = if let Some((code, space, log)) = detail {
                     let mut error = Vec::new();
                     integer(&mut error, 1, code);
                     bytes(&mut error, 3, &log);
-                    bytes(&mut error, 8, if code == 3 { b"staking" } else { b"sdk" });
+                    bytes(&mut error, 8, space);
                     error
                 } else {
                     execution_result(result)
@@ -613,7 +614,7 @@ impl App {
         rewards: &mut crate::cache::Cache,
         has_auth: bool,
         used: &mut usize,
-        detail: &mut Option<(usize, Vec<u8>)>,
+        detail: &mut Option<(usize, &'static [u8], Vec<u8>)>,
         limit: usize,
     ) -> Res<Vec<u8>> {
         let body = Msg::parse(Msg::parse(tx)?.b(1))?;
@@ -630,7 +631,29 @@ impl App {
                     return Err("out of gas");
                 }
             }
-            if (any.b(1) == crate::staking::DELEGATE || any.b(1) == crate::staking::UNDELEGATE)
+            if has_auth && any.b(1) == crate::slashing::UNJAIL {
+                let op = crate::distribution::sender(any.b(1), Msg::parse(any.b(2))?.b(1))?;
+                let set = self.validators.as_mut().ok_or("staking unavailable")?;
+                let tree = &self
+                    .stores
+                    .iter()
+                    .find(|s| s.name == b"staking")
+                    .ok_or("missing staking store")?
+                    .tree;
+                let slash = &self
+                    .stores
+                    .iter()
+                    .find(|s| s.name == b"slashing")
+                    .ok_or("missing slashing store")?
+                    .tree;
+                if let Some((code, why)) = set.unjail(stake, tree, slash, &op)? {
+                    let log = format!("failed to execute message; message index: {index}: {why}");
+                    *detail = Some((code, b"slashing", log.into_bytes()));
+                    return Err("cannot unjail validator");
+                }
+                result.unjail(any.b(1), &op);
+            } else if (any.b(1) == crate::staking::DELEGATE
+                || any.b(1) == crate::staking::UNDELEGATE)
                 && has_auth
             {
                 let set = self.validators.as_mut().ok_or("staking unavailable")?;
@@ -645,7 +668,7 @@ impl App {
                 let mut k = vec![0x21, op.len() as u8];
                 k.extend_from_slice(&op);
                 if stake.read(tree, &k).is_none() {
-                    *detail=Some((3,format!("failed to execute message; message index: {index}: validator does not exist").into_bytes()));
+                    *detail=Some((3,b"staking",format!("failed to execute message; message index: {index}: validator does not exist").into_bytes()));
                     return Err("unknown validator");
                 }
                 let paid = if let Some(store) = dist {
@@ -710,7 +733,7 @@ impl App {
                     let mut log=format!("failed to execute message; message index: {index}: cannot set withdraw address for vesting account ").into_bytes();
                     log.extend_from_slice(&del);
                     log.extend_from_slice(b": invalid request");
-                    *detail = Some((18, log));
+                    *detail = Some((18, b"sdk", log));
                     return Err("vesting withdrawal address");
                 }
                 let (to, paid) = crate::distribution::execute(
@@ -758,6 +781,7 @@ impl App {
                     }
                     *detail = Some((
                         5,
+                        b"sdk",
                         format!(
                             "failed to execute message; message index: {index}: {}",
                             f.reason
@@ -861,7 +885,7 @@ impl App {
             tree.root = 0;
         }
         self.bank.issue(tree, minted)?;
-        let mut signing = crate::cache::Cache::new();
+
         let mut stake = crate::cache::Cache::new();
 
         let mut rewards = crate::cache::Cache::new();
@@ -908,7 +932,7 @@ impl App {
                     crate::cache::Cache::new()
                 };
                 penalties = crate::slashing::begin(&mut cache, &self.stores[i].tree, req, prior)?;
-                signing = cache;
+                set.signing = cache;
             }
             set.queue.begin(v, req.b(6))?;
             let tree = &self
@@ -940,18 +964,13 @@ impl App {
         self.transactions(req, out, &mut stake, &mut rewards)?;
         let now = Msg::parse(req.b(6))?.n(1);
         if let Some(set) = &mut self.validators {
-            for k in set.removed_keys.drain(..) {
-                signing.set(k, None);
-            }
-            if let Some(store) = self.stores.iter_mut().find(|s| s.name == b"slashing") {
-                signing.flush(&mut store.tree, v)?;
-            }
             let tree = &mut self
                 .stores
                 .iter_mut()
                 .find(|s| s.name == b"staking")
                 .ok_or("missing staking store")?
                 .tree;
+            let (bond, keys) = set.promotions(&mut stake, tree)?;
             let mut departures = set.departures();
             set.end(&mut stake, v == 1, out)?;
             departures.sort_by(|a, b| a[2..].cmp(&b[2..]));
@@ -964,7 +983,19 @@ impl App {
             set.queue.mature_validators(&mut stake, tree)?;
             let payouts = set.queue.finish(&mut stake, tree)?;
             stake.flush(tree, v)?;
-            self.bank.release(&self.stores[0].tree, None, release)?;
+            if let Some(store) = self.stores.iter_mut().find(|s| s.name == b"slashing") {
+                for k in keys {
+                    crate::slashing::bonded(&mut set.signing, &store.tree, &k[2..], v)?;
+                }
+                set.signing.flush(&mut store.tree, v)?;
+            }
+            set.signing = crate::cache::Cache::new();
+            if bond > release {
+                self.bank.rebond(&self.stores[0].tree, bond - release)?;
+            } else {
+                self.bank
+                    .release(&self.stores[0].tree, None, release - bond)?;
+            }
             for (addr, n) in payouts {
                 self.bank.release(&self.stores[0].tree, Some(&addr), n)?;
                 crate::auth::track(&mut self.auth, &self.stores[2].tree, &addr, now, n, true)?;

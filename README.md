@@ -370,6 +370,12 @@ jailing and both queue completions. Run
 SigningInfo and exercise missed votes with a four-block window, a 2%
 penalty and validator unbonding.
 
+MsgUnjail checks minimum self-delegation, jail expiry and tombstone status.
+Rebonding removes the validator from its old queue, resets its signing
+start height and transfers the net stake between pools. Run
+`python3 tests/test_unjail.py` to compare repeated jailing and unjailing
+before and after the original queue matures.
+
 Base and vesting accounts can combine MsgDelegate to an active validator with MsgSend
 in a single transaction. The message branch covers bank, auth and staking
 writes and the validator set. A failing message rolls back that branch.
@@ -450,5 +456,5 @@ mode and fee shape before checking any response. It discards all supplied auth, 
 writes for those blocks and runs the standalone state machine. The pinned fixtures contain
 99 signed bank and blob transactions across 66 selected blocks. The test
 compares every byte of their ExecTxResults, including errors. It also checks
-52 staking and distribution transactions in 52 more blocks, excluding gas
+57 staking, slashing and distribution transactions in 57 more blocks, excluding gas
 used for those handlers. It verifies all 2,295 committed app hashes. Other blocks still use reference effects.

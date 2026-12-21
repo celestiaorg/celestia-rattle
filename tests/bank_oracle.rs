@@ -62,12 +62,19 @@ fn main() {
                 x_bank::init_genesis(&mut ctx, &gs["bank"]).unwrap();
                 if staking {
                     distribution = gs.get("distribution").is_some();
+                    slashing = gs.get("slashing").is_some();
+                    let mut hooks: Vec<Box<dyn x_staking::StakingHooks>> = Vec::new();
                     if distribution {
-                        x_staking::set_hooks(std::sync::Arc::new(x_distribution::Hooks));
+                        hooks.push(Box::new(x_distribution::Hooks));
+                    }
+                    if slashing {
+                        hooks.push(Box::new(x_slashing::Hooks));
+                    }
+                    x_staking::set_hooks(std::sync::Arc::new(x_staking::MultiStakingHooks(hooks)));
+                    if distribution {
                         x_distribution::init_genesis(&mut ctx, &gs["distribution"]).unwrap();
                     }
                     x_staking::init_genesis(&mut ctx, &gs["staking"]).unwrap();
-                    slashing = gs.get("slashing").is_some();
                     if slashing {
                         x_slashing::init_genesis(&mut ctx, &gs["slashing"]).unwrap();
                     }
@@ -164,6 +171,7 @@ fn main() {
                         };
                         let addr = if first.type_url
                             == "/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission"
+                            || first.type_url == "/cosmos.slashing.v1beta1.MsgUnjail"
                         {
                             x_staking::addr::val_from_string(&sender).unwrap()
                         } else {

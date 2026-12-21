@@ -9,7 +9,7 @@ PAYMENTS={b"/cosmos.bank.v1beta1.MsgSend",b"/cosmos.bank.v1beta1.MsgMultiSend",
           b"/celestia.blob.v1.MsgPayForBlobs"}
 
 
-STAKING={b"/cosmos.staking.v1beta1.MsgDelegate", b"/cosmos.staking.v1beta1.MsgUndelegate",
+STAKING={b"/cosmos.slashing.v1beta1.MsgUnjail",b"/cosmos.staking.v1beta1.MsgDelegate", b"/cosmos.staking.v1beta1.MsgUndelegate",
          b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
          b"/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
          b"/cosmos.distribution.v1beta1.MsgSetWithdrawAddress"}
@@ -100,4 +100,4 @@ if __name__=="__main__":
         networks=sorted(path.parent.name for path in root.glob("*/abci.rec"))
     count=sum(run(n) for n in networks)
     if all_nets:
-        assert count>=151, count
+        assert count>=156, count

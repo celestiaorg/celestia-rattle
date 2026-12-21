@@ -29,10 +29,10 @@ def start():
     return msg(5,msg(1,data[1])+msg(2,data[2])+msg(5,json.dumps(app).encode())+num(6,1))
 
 
-def scenario():
+def scenario(undelegate=True):
     items = [start()]
     for h in range(1,10):
-        txs = [batch(7,withdraw(A,100000),withdraw(A,150000))] if h==4 else []
+        txs = [batch(7,withdraw(A,100000),withdraw(A,150000))] if h==4 and undelegate else []
         body = dict(fields(block(h,*txs)))[20]
         if 1<h<=6:
             vote = msg(1,msg(1,ADDR)+num(3,5))+num(3,1 if h==3 else 2)
