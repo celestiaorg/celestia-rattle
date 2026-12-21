@@ -294,7 +294,13 @@ FinalizeBlock runs mint, credits the fee collector, and applies Cosmos TxRaw
 bodies containing MsgSend with sorted, unique denominations. Vesting locks
 apply separately to each denomination. It discards the entire message batch on failure.
 Commit publishes the new roots. Queries support versioned store keys,
-Balance, SupplyOf, Params and DenomMetadata. Proposal checks run on a discarded branch.
+Balance, SupplyOf, Params and DenomMetadata. Additional queries include
+AllBalances, SpendableBalances, SpendableBalanceByDenom, TotalSupply,
+DenomOwners and DenomsMetadata. The bank, auth, slashing and staking
+query services support offset, cursor and reverse pagination for lists.
+`python3 tests/test_pages.py` compares 436 historical responses against
+celestia-rs. Pagination currently collects the matching IAVL prefix in
+memory before slicing a page. Proposal checks run on a discarded branch.
 This mode **does not authenticate transactions**. Keep it
 isolated from networks. Only the simulated stores contribute to its root.
 
