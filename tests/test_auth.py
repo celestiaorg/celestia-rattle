@@ -18,10 +18,10 @@ def initial():
     return msg(5,msg(1,data[1])+msg(2,data[2])+msg(5,json.dumps(app).encode())+num(6,1))
 
 
-def payment(a,b,n,sequence,fee=0):
+def payment(a,b,n,sequence,fee=0,gas=200000):
     info = msg(1,num(3,sequence))
-    if fee:
-        info += msg(2,msg(1,msg(1,b"utia")+msg(2,str(fee).encode()))+num(2,200000))
+    amount=msg(1,msg(1,b"utia")+msg(2,str(fee).encode())) if fee else b""
+    info += msg(2,amount+num(2,gas))
     return tx(send(a,b,n))+msg(2,info)
 
 
@@ -43,16 +43,16 @@ class Account(unittest.TestCase):
 
     def test_fee_rollback(self):
         bad=payment(A,B,1,7,10**13)
-        good=payment(A,B,10**12,7,10)
+        good=payment(A,B,10**12,7,800)
         replies=run([initial(),msg(8,msg(1,bad)),msg(8,msg(1,good)),
                      block(1,bad,good,payment(A,B,1,8,4)),msg(11),query(A),query(B)])
         self.assertEqual([dict(fields(v)).get(1,0) for k,v in replies if k==9],[5,0])
-        self.assertEqual([balance(v) for k,v in replies if k==7],[10**12-15,1])
+        self.assertEqual([balance(v) for k,v in replies if k==7],[10**12-805,1])
 
     def test_check_state(self):
         addr=bytes.fromhex("84ebd1bdf6aae651dcea9ccc60487daae83e87cd")
         seq=msg(21,msg(1,addr))
-        first=payment(A,B,10,7)
+        first=payment(A,B,10,7,800)
         check=msg(8,msg(1,first))
         replies=run([initial(),seq,check,seq,check,block(1,first),msg(11),seq,
                      block(2,payment(A,B,10**15,8)),msg(11),seq,query(B)])

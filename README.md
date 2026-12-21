@@ -203,12 +203,15 @@ With auth genesis present, the simulation expects BaseAccount entries with
 no public keys and one SignerInfo per transaction. It checks sequence numbers,
 creates recipient accounts, and maintains account-number indexes. CheckTx
 reserves declared utia fees and sequences in a separate cache. The signer
-must pay directly. Fee grants, minimum price enforcement and gas metering
-are unsupported. Failed fees roll back the sequence. Failed messages keep
+must pay directly and specify positive gas. The network minimum applies
+to declared gas. CheckTx also applies a 0.004 utia per gas node minimum,
+reports fee priority and takes the address from the message sender.
+Fee grants and full gas metering are unsupported. Run
+`python3 tests/test_fee.py` to compare rounding and priority with the SDK. Failed fees roll back the sequence. Failed messages keep
 the fee and sequence increment. Commit resets check state. Version 10
 (the default) checks all signers and deducts fees before running messages.
 Version 9 interleaves the two phases. Proposals with auth run only the
-preliminary checks for transfers. Start a new journal for format 2. This tests
+preliminary checks for transfers. Start a new journal for format 3. This tests
 state transitions for preauthenticated inputs only.
 
 Run `python3 tests/test_auth.py` for the corresponding three-store
