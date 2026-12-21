@@ -214,3 +214,14 @@ in memory. No proof is produced for a completely empty tree.
 After building the oracle, run `python3 tests/test_proof.py`. It requests
 proofs from the Rust app immediately at each commit and compares the complete
 proof operations with historical reads after Rattle has advanced to height 20.
+
+### Restarting a simulation
+
+Use `./celestia abci-sim PATH` to keep a local journal. The process holds
+an exclusive file lock, syncs genesis and committed blocks before replying,
+and verifies the checksum chain and recomputed app hashes at startup.
+Uncommitted FinalizeBlock calls and speculative CheckTx entries disappear
+after restart. Startup reexecutes the whole history. Back up the journal
+before changing versions. Truncated or corrupted records cause an error,
+and this format has no automatic repair or pruning. Protect the file as
+trusted input. Checksums do not authenticate a writer.

@@ -1,0 +1,104 @@
+// Append only acknowledged state transitions. A record contains a framed
+// request, its resulting commitment, and a checksum chained to its predecessor.
+use crate::{
+    Res,
+    abci::{App, receive},
+    proto::{Msg, message},
+    sha256::hash,
+    wire::{self, Reader},
+};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+
+const MAGIC: &[u8] = b"celestia-rattle/sim/1\n";
+pub struct Journal {
+    file: File,
+    previous: Vec<u8>,
+    finalized: Vec<u8>,
+}
+
+impl Journal {
+    pub fn open(path: &str, app: &mut App) -> Res<Self> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)
+            .map_err(|_| "cannot open journal")?;
+        file.try_lock().map_err(|_| "journal already locked")?;
+        if file.metadata().map_err(|_| "journal metadata")?.len() == 0 {
+            file.write_all(MAGIC).map_err(|_| "journal header")?;
+            file.sync_all().map_err(|_| "journal sync")?;
+        } else {
+            let mut header = vec![0u8; MAGIC.len()];
+            file.read_exact(&mut header)
+                .map_err(|_| "truncated journal header")?;
+            if header.as_slice() != MAGIC {
+                return Err("unrecognized journal");
+            }
+        }
+        let mut previous = hash(MAGIC.to_vec());
+        while let Some(packet) = receive(&mut file)? {
+            let mut reader = Reader { rest: &packet };
+            let request = reader.bytes()?;
+            let expected = reader.take(32)?;
+            let checksum = reader.take(32)?;
+            if !reader.rest.is_empty() {
+                return Err("trailing journal bytes");
+            }
+            previous.extend_from_slice(&packet[..packet.len() - 32]);
+            previous = hash(previous);
+            if checksum != previous.as_slice() {
+                return Err("journal checksum mismatch");
+            }
+            let (kind, _) = Msg::parse(request)?.variant()?;
+            if kind != 5 && kind != 20 {
+                return Err("invalid journal transition");
+            }
+            app.handle(request, None)?;
+            if kind == 20 {
+                app.handle(&message(11, &[]), None)?;
+            }
+            if app.committed.as_slice() != expected {
+                return Err("journal app hash mismatch");
+            }
+        }
+        Ok(Self {
+            file,
+            previous,
+            finalized: Vec::new(),
+        })
+    }
+
+    pub fn record(&mut self, request: &[u8], commitment: &[u8]) -> Res<()> {
+        let (kind, _) = Msg::parse(request)?.variant()?;
+        let mut packet = Vec::new();
+        match kind {
+            5 => wire::frame(&mut packet, request),
+            20 => {
+                self.finalized = request.to_vec();
+                return Ok(());
+            }
+            11 => {
+                if self.finalized.is_empty() {
+                    return Err("missing finalized request");
+                }
+                wire::frame(&mut packet, &self.finalized);
+                self.finalized.clear();
+            }
+            _ => return Ok(()),
+        }
+        packet.extend_from_slice(commitment);
+        self.previous.extend_from_slice(&packet);
+        self.previous = hash(std::mem::take(&mut self.previous));
+        packet.extend_from_slice(&self.previous);
+        if packet.len() > 128 * 1024 * 1024 {
+            return Err("oversized journal record");
+        }
+        let mut length = Vec::new();
+        wire::number(&mut length, packet.len());
+        self.file.write_all(&length).map_err(|_| "journal write")?;
+        self.file.write_all(&packet).map_err(|_| "journal write")?;
+        self.file.sync_all().map_err(|_| "journal sync")
+    }
+}
