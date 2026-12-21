@@ -18,11 +18,11 @@ def run(net):
     requests, expected = [], []
     for req, answer, _ in oracle(path.read_bytes(), True):
         kind, _ = next(fields(req))
-        if kind in (2, 3, 5, 11, 16, 17, 20):
+        if kind in (2, 3, 5, 6, 11, 16, 17, 20):
             requests.append(req)
             expected.append((kind + 1, next(fields(answer))))
     commits = transactions = 0
-    for (kind, (result, want)), (tag, got) in zip(expected, execute(requests), strict=True):
+    for (kind, (result, want)), (tag, got) in zip(expected, execute(requests,latest_proofs=True), strict=True):
         context = net, commits + 1, kind
         if result == 1 and kind == 21:
             assert tag == 1 and got == want, (context, tag, got[:100], want[:100])

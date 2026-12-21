@@ -475,7 +475,7 @@ Rust oracle. All 32 pinned devnets start from InitChain with no reference
 state or per-block writes supplied to the signed executable. The comparison
 covers 2,295 commits and 841 transaction results, including proposal
 responses, validator updates, app hashes, transaction events and all 29,299
-block-level module events. It skips Query and CheckTx requests.
+block-level module events. It also compares 2,044 Query responses and skips CheckTx.
 
 ### Signed ABCI recordings
 
@@ -638,3 +638,14 @@ execution. The routes in `ANTE_ONLY` in `tests/signed_replay.py` recognize
 signers and check rejections. They reject otherwise valid requests before
 fee or sequence changes. Successful execution of those routes remains
 outside this port.
+
+### Proof retention and query simulation
+
+The default signed server retains proof access at historical heights.
+The test harness uses `abci-signed-latest` to match the Rust in-memory
+store's latest-height proof behavior. This option limits proof requests
+without reclaiming IAVL nodes. Queries include IBC relayer lists, packet
+sequences, signal tallies, upgrade plans, and missing account and proposal
+responses. The transaction simulation service accepts a limited set of
+single-signer bank, staking and distribution messages at the latest
+committed height. It discards simulated writes and does not verify signatures.

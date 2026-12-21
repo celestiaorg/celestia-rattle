@@ -14,9 +14,9 @@ from test import cli
 TARGET=HERE.parent/"target"
 
 
-def execute(requests,*args):
+def execute(requests,*args,latest_proofs=False):
     data=b"".join(map(frame,requests))
-    raw=subprocess.check_output([TARGET/"celestia-signed","abci-signed",*args],input=data)
+    raw=subprocess.check_output([TARGET/"celestia-signed","abci-signed-latest" if latest_proofs else "abci-signed",*args],input=data)
     results=[next(fields(x)) for x in frames(raw)]
     assert len(results)==len(requests)
     return results

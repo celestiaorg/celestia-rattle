@@ -86,6 +86,7 @@ impl BlockModules {
 }
 
 pub struct App {
+    latest_proofs: bool,
     simulation: bool,
     validators: Option<crate::staking::Set>,
     auth: crate::cache::Cache,
@@ -112,6 +113,7 @@ impl App {
     fn new() -> Self {
         Self {
             simulation: false,
+            latest_proofs: false,
             validators: None,
             auth: crate::cache::Cache::new(),
             check: crate::cache::Cache::new(),
@@ -169,7 +171,7 @@ impl App {
         Ok(out)
     }
 
-    fn query(&self, q: &Msg) -> Res<Vec<u8>> {
+    fn query(&mut self, q: &Msg) -> Res<Vec<u8>> {
         let h = if q.n(3) == 0 { self.height } else { q.n(3) };
         let mut out = Vec::new();
         if q.b(2) == b"/app/version" {
@@ -184,6 +186,155 @@ impl App {
             return Ok(out);
         }
         let path = std::str::from_utf8(q.b(2)).map_err(|_| "invalid path")?;
+        let path = path
+            .strip_prefix("store/")
+            .map(|_| format!("/{path}"))
+            .unwrap_or_else(|| path.to_string());
+        let path = path.as_str();
+        if path == "/cosmos.tx.v1beta1.Service/Simulate" {
+            if h != self.height
+                || h == 0
+                || !self.pending.is_empty()
+                || !self.has_auth()
+                || crate::verifier().is_none()
+            {
+                return Err("simulation requires committed state");
+            }
+            let tx = Msg::parse(q.b(1))?.b(2);
+            // A query owns no committed writes. Discard changes even on errors.
+            let bank = self.bank.mark();
+            let auth = self.auth.mark();
+            let allowances = self.allowances.mark();
+            let validators = self.validators.clone();
+            let simulated = self.estimate(tx);
+            self.bank.revert(bank);
+            self.auth.revert(auth);
+            self.allowances.revert(allowances);
+            self.validators = validators;
+            bytes(&mut out, 7, &simulated?);
+            integer(&mut out, 9, h);
+            return Ok(out);
+        }
+        let error = |code: usize, reason: String| {
+            let mut v = vec![];
+            integer(&mut v, 1, code);
+            bytes(&mut v, 3, reason.as_bytes());
+            integer(&mut v, 9, h);
+            bytes(&mut v, 10, b"sdk");
+            v
+        };
+        if path == "/cosmos.params.v1beta1.Query/Params" {
+            let space =
+                std::str::from_utf8(Msg::parse(q.b(1))?.b(1)).map_err(|_| "invalid subspace")?;
+            if matches!(
+                space,
+                "auth"
+                    | "bank"
+                    | "staking"
+                    | "mint"
+                    | "distribution"
+                    | "slashing"
+                    | "gov"
+                    | "transfer"
+                    | "ibc"
+                    | "icahost"
+                    | "blob"
+                    | "minfee"
+                    | "packetfowardmiddleware"
+            ) {
+                let key = Msg::parse(q.b(1))?.b(2);
+                if key.is_empty() {
+                    return Err("missing parameter key");
+                }
+                let mut param = message(1, space.as_bytes());
+                bytes(&mut param, 2, key);
+                if h > 0 && h <= self.height {
+                    if let Some(i) = self.stores.iter().position(|s| s.name == b"params") {
+                        if let Some(root) = self.history[h - 1].get(i) {
+                            let mut k = format!("{space}/").into_bytes();
+                            k.extend_from_slice(key);
+                            if let Some(v) = self.stores[i].tree.at(*root, &k) {
+                                if !v.is_empty() {
+                                    bytes(&mut param, 3, v)
+                                }
+                            }
+                        }
+                    }
+                }
+                bytes(&mut out, 7, &message(1, &param));
+                integer(&mut out, 9, h);
+                return Ok(out);
+            }
+            return Ok(error(
+                6,
+                format!("{space}: unknown subspace: unknown request"),
+            ));
+        }
+        if (h > self.height || (self.latest_proofs && h != self.height))
+            && q.n(4) != 0
+            && path.starts_with("/store/")
+        {
+            integer(&mut out, 1, 7);
+            bytes(
+                &mut out,
+                3,
+                b"proof is unexpectedly empty; ensure height has not been pruned: invalid request",
+            );
+            bytes(&mut out, 10, b"store");
+            return Ok(out);
+        }
+        if h > 0 && h <= self.height {
+            let roots = &self.history[h - 1];
+            let store = |name: &[u8]| -> Res<(&Tree, usize)> {
+                let i = self
+                    .stores
+                    .iter()
+                    .position(|s| s.name == name)
+                    .ok_or("missing query store")?;
+                Ok((&self.stores[i].tree, *roots.get(i).ok_or("unknown height")?))
+            };
+            let value = if let Some(method) = path.strip_prefix("/ibc.core.") {
+                let (t, r) = store(b"ibc")?;
+                Some(crate::ibc::query(t, r, &self.chain, h, method, q.b(1))?)
+            } else if path == "/celestia.signal.v1.Query/VersionTally" {
+                let (t, r) = store(b"signal")?;
+                let (stake, prior) = store(b"staking")?;
+                Some(crate::signal::version_tally(
+                    t,
+                    r,
+                    stake,
+                    prior,
+                    Msg::parse(q.b(1))?.n(1),
+                )?)
+            } else if path == "/cosmos.upgrade.v1beta1.Query/CurrentPlan" {
+                let (t, r) = store(b"upgrade")?;
+                Some(t.at(r, &[0]).map(|v| message(1, v)).unwrap_or_default())
+            } else if path == "/cosmos.upgrade.v1beta1.Query/AppliedPlan" {
+                let (t, r) = store(b"upgrade")?;
+                let plan = Msg::parse(q.b(1))?.b(1);
+                let mut result = vec![];
+                for (k, _) in t.prefix(r, &[1]) {
+                    if k.len() >= 9 && &k[9..] == plan {
+                        integer(
+                            &mut result,
+                            1,
+                            usize::from_be_bytes(k[1..9].try_into().unwrap()),
+                        );
+                        break;
+                    }
+                }
+                Some(result)
+            } else {
+                None
+            };
+            if let Some(raw) = value {
+                if !raw.is_empty() {
+                    bytes(&mut out, 7, &raw)
+                }
+                integer(&mut out, 9, h);
+                return Ok(out);
+            }
+        }
         for (i, s) in self.stores.iter().enumerate() {
             let name = std::str::from_utf8(&s.name).map_err(|_| "bad store name")?;
             if name == "authz" {
@@ -219,8 +370,23 @@ impl App {
                     if h == 0 || h > self.height || i >= self.history[h - 1].len() {
                         return Err("unknown height");
                     }
-                    let result =
-                        crate::gov::query(&s.tree, self.history[h - 1][i], method, q.b(1))?;
+                    let result = match crate::gov::query(
+                        &s.tree,
+                        self.history[h - 1][i],
+                        method,
+                        q.b(1),
+                    ) {
+                        Err("missing governance record") if method == "Proposal" => {
+                            return Ok(error(
+                                22,
+                                format!(
+                                    "rpc error: code = NotFound desc = proposal {} doesn't exist: key not found",
+                                    Msg::parse(q.b(1))?.n(1)
+                                ),
+                            ));
+                        }
+                        other => other?,
+                    };
                     if !result.is_empty() {
                         bytes(&mut out, 7, &result);
                     }
@@ -329,8 +495,24 @@ impl App {
                     if h == 0 || h > self.height || i >= self.history[h - 1].len() {
                         return Err("unknown height");
                     }
-                    let result =
-                        crate::auth::query(&s.tree, self.history[h - 1][i], method, q.b(1))?;
+                    let result = match crate::auth::query(
+                        &s.tree,
+                        self.history[h - 1][i],
+                        method,
+                        q.b(1),
+                    ) {
+                        Err("unknown account") if method == "Account" => {
+                            let addr = std::str::from_utf8(Msg::parse(q.b(1))?.b(1))
+                                .map_err(|_| "invalid account")?;
+                            return Ok(error(
+                                22,
+                                format!(
+                                    "rpc error: code = NotFound desc = account {addr} not found: key not found"
+                                ),
+                            ));
+                        }
+                        other => other?,
+                    };
                     bytes(&mut out, 7, &result);
                     integer(&mut out, 9, h);
                     return Ok(out);
@@ -2699,7 +2881,16 @@ impl Session {
 }
 
 pub fn serve(replay: bool, simulation: bool, path: Option<&str>) -> Res<()> {
+    serve_with_proofs(replay, simulation, path, false)
+}
+pub fn serve_with_proofs(
+    replay: bool,
+    simulation: bool,
+    path: Option<&str>,
+    latest: bool,
+) -> Res<()> {
     let mut session = Session::open(simulation, path)?;
+    session.app.latest_proofs = latest;
     let mut input = std::io::stdin();
     let mut output = std::io::stdout();
     while let Some(raw) = receive(&mut input)? {
@@ -2753,5 +2944,106 @@ pub fn local(port: &str, path: Option<&str>) -> Res<()> {
                 }
             }
         });
+    }
+}
+
+impl App {
+    // Cosmos tx service simulation. No signatures are required for a read-only
+    // gas estimate. This path is separate from CheckTx and block execution.
+    fn estimate(&mut self, tx: &[u8]) -> Res<Vec<u8>> {
+        let raw = Msg::parse(tx)?;
+        let body = Msg::parse(raw.b(1))?;
+        let auth = Msg::parse(raw.b(2))?;
+        let fee = Msg::parse(auth.b(2))?;
+        let signer = Msg::parse(auth.b(1))?;
+        if auth.many(1).len() != 1
+            || fee.many(1).len() > 1
+            || !fee.b(3).is_empty()
+            || !fee.b(4).is_empty()
+        {
+            return Err("unsupported simulation signer");
+        }
+        let addr = crate::auth::message_sender(&Msg::parse(body.b(1))?)?;
+        for item in body.many(1) {
+            let any = Msg::parse(item)?;
+            if !matches!(
+                any.b(1),
+                crate::bank::SEND
+                    | crate::bank::MULTI
+                    | crate::staking::CREATE
+                    | crate::staking::DELEGATE
+                    | crate::staking::UNDELEGATE
+            ) && !crate::distribution::supports(any.b(1))
+                || crate::auth::message_sender(&any)? != addr
+            {
+                return Err("unsupported simulation message");
+            }
+        }
+        let accounts = &self.stores[2].tree;
+        let funds = &self.stores[0].tree;
+        let old = crate::auth::signer_record(&self.auth, accounts, &addr)?;
+        let base = Msg::parse(crate::vesting::base(old)?)?;
+        let pk = if signer.b(1).is_empty() {
+            base.b(2)
+        } else {
+            signer.b(1)
+        };
+        if Msg::parse(pk)?.b(1) != b"/cosmos.crypto.secp256k1.PubKey" {
+            return Err("unsupported simulation key");
+        }
+        let seq = base.n(4).checked_add(1).ok_or("sequence overflow")?;
+        let mut gas = crate::gas::ante(
+            &self.auth, accounts, &self.bank, funds, tx, &addr, old, 0, &addr, old, pk, seq, 0, 0,
+            true, self.now, &mut None,
+        )?;
+        if !fee.b(1).is_empty() && Msg::parse(fee.b(1))?.b(2) != b"0" {
+            let mut normalized = message(1, fee.b(1));
+            integer(&mut normalized, 2, usize::MAX);
+            self.bank
+                .fee(funds, &addr, &normalized, 0, Some(old), self.now)?;
+        }
+        let pk = pk.to_vec();
+        crate::auth::advance(&mut self.auth, accounts, &addr, seq, &pk)?;
+        gas += crate::params::blob_read(&self.stores);
+        let mut time = vec![];
+        integer(&mut time, 1, self.now);
+        integer(&mut time, 2, self.now_nanos);
+        let mut modules = BlockModules::new(&time);
+        let result = self.messages(
+            tx,
+            self.now,
+            &mut crate::cache::Cache::new(),
+            &mut crate::cache::Cache::new(),
+            &mut modules,
+            true,
+            &mut gas,
+            &mut None,
+            usize::MAX,
+        )?;
+        let raw = crate::events::Ante::new(tx, false)?.combine(&result)?;
+        let response = Msg::parse(&raw)?;
+        let mut info = vec![];
+        integer(&mut info, 1, usize::MAX);
+        integer(&mut info, 2, response.n(6));
+        let mut value = message(1, response.b(2));
+        for event in response.many(7) {
+            let e = Msg::parse(event)?;
+            let mut v = message(1, e.b(1));
+            for field in e.many(2) {
+                let pair = Msg::parse(field)?;
+                let mut a = message(1, pair.b(1));
+                if !pair.b(2).is_empty() {
+                    bytes(&mut a, 2, pair.b(2))
+                }
+                bytes(&mut v, 2, &a);
+            }
+            bytes(&mut value, 3, &v);
+        }
+        for any in Msg::parse(response.b(2))?.many(2) {
+            bytes(&mut value, 4, any)
+        }
+        let mut out = message(1, &info);
+        bytes(&mut out, 2, &value);
+        Ok(out)
     }
 }

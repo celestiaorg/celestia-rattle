@@ -1833,3 +1833,154 @@ impl Keeper<'_> {
         Ok(vec![])
     }
 }
+
+// Queries use one historical IAVL root throughout, including cross-record
+// channel -> connection -> client lookups.
+pub fn query(
+    tree: &Tree,
+    root: usize,
+    chain: &[u8],
+    at: usize,
+    path: &str,
+    raw: &[u8],
+) -> Res<Vec<u8>> {
+    let q = Msg::parse(raw)?;
+    let mut result = vec![];
+    let mut height = vec![];
+    integer(&mut height, 1, revision(chain)?);
+    integer(&mut height, 2, at);
+    let mut height_tag = 3;
+    let get = |key: &[u8]| tree.at(root, key).ok_or("missing IBC query record");
+    match path {
+        "client.v1.Query/ClientStates" => {
+            let (rows, page) =
+                crate::state::keyed_page(tree, root, b"clients/", q.b(1), false, |k, _| {
+                    Ok(k.ends_with(b"/clientState"))
+                })?;
+            for (k, v) in rows {
+                let mut row = message(1, &k[..k.len() - 12]);
+                bytes(&mut row, 2, v);
+                bytes(&mut result, 1, &row);
+            }
+            bytes(&mut result, 2, &page);
+            return Ok(result);
+        }
+        "client.v1.Query/ConsensusState" => {
+            let id = text(q.b(1))?;
+            let pos = if q.n(4) != 0 {
+                let any = Msg::parse(get(&client_path(id))?)?;
+                if any.b(1) != TM_STATE {
+                    return Err("unsupported consensus state");
+                }
+                latest(&Msg::parse(any.b(2))?)?
+            } else {
+                format!("{}-{}", q.n(2), q.n(3))
+            };
+            bytes(
+                &mut result,
+                1,
+                get(format!("clients/{id}/consensusStates/{pos}").as_bytes())?,
+            );
+        }
+        "connection.v1.Query/Connections" => {
+            let (rows, page) = crate::state::page(tree, root, b"connections/", q.b(1), false)?;
+            for (id, v) in rows {
+                let c = Msg::parse(v)?;
+                let mut row = message(1, id);
+                bytes(&mut row, 2, c.b(1));
+                for version in c.many(2) {
+                    bytes(&mut row, 3, version)
+                }
+                integer(&mut row, 4, c.n(3));
+                bytes(&mut row, 5, c.b(4));
+                integer(&mut row, 6, c.n(5));
+                bytes(&mut result, 1, &row);
+            }
+            bytes(&mut result, 2, &page);
+        }
+        "channel.v1.Query/Channels" | "channel.v1.Query/ConnectionChannels" => {
+            let all = path.ends_with("/Channels");
+            let page = if all { q.b(1) } else { q.b(2) };
+            let (rows, next) =
+                crate::state::keyed_page(tree, root, b"channelEnds/", page, false, |_, v| {
+                    Ok(all || Msg::parse(v)?.b(4) == q.b(1))
+                })?;
+            for (key, v) in rows {
+                let (port, channel) = text(key)?
+                    .strip_prefix("ports/")
+                    .and_then(|s| s.split_once("/channels/"))
+                    .ok_or("bad channel key")?;
+                let c = Msg::parse(v)?;
+                let mut row = vec![];
+                integer(&mut row, 1, c.n(1));
+                integer(&mut row, 2, c.n(2));
+                bytes(&mut row, 3, c.b(3));
+                for hop in c.many(4) {
+                    bytes(&mut row, 4, hop)
+                }
+                optional(&mut row, 5, c.b(5));
+                bytes(&mut row, 6, port.as_bytes());
+                bytes(&mut row, 7, channel.as_bytes());
+                integer(&mut row, 8, c.n(6));
+                bytes(&mut result, 1, &row);
+            }
+            bytes(&mut result, 2, &next);
+        }
+        "channel.v1.Query/ChannelClientState" => {
+            let path = channel_path(q.b(1), q.b(2))?;
+            let ch = Msg::parse(get(format!("channelEnds/{path}").as_bytes())?)?;
+            let conn = Msg::parse(get(format!("connections/{}", text(ch.b(4))?).as_bytes())?)?;
+            let mut row = message(1, conn.b(1));
+            bytes(&mut row, 2, get(&client_path(text(conn.b(1))?))?);
+            bytes(&mut result, 1, &row);
+        }
+        "channel.v1.Query/PacketCommitments" | "channel.v1.Query/PacketAcknowledgements" => {
+            let ack = path.ends_with("Acknowledgements");
+            let group = if ack { "acks" } else { "commitments" };
+            let path = channel_path(q.b(1), q.b(2))?;
+            let prefix = format!("{group}/{path}/sequences/");
+            let filter = q.numbers(4)?;
+            let mut packet = |seq: usize, value: &[u8]| {
+                let mut row = message(1, q.b(1));
+                bytes(&mut row, 2, q.b(2));
+                integer(&mut row, 3, seq);
+                bytes(&mut row, 4, value);
+                bytes(&mut result, 1, &row);
+            };
+            if ack && !filter.is_empty() {
+                for seq in filter {
+                    if let Some(v) = tree.at(root, format!("{prefix}{seq}").as_bytes()) {
+                        packet(seq, v);
+                    }
+                }
+            } else {
+                let (rows, page) =
+                    crate::state::page(tree, root, prefix.as_bytes(), q.b(3), false)?;
+                for (k, v) in rows {
+                    packet(text(k)?.parse().map_err(|_| "invalid packet sequence")?, v);
+                }
+                bytes(&mut result, 2, &page);
+            }
+        }
+        "channel.v1.Query/UnreceivedPackets" | "channel.v1.Query/UnreceivedAcks" => {
+            let ack = path.ends_with("Acks");
+            let path = channel_path(q.b(1), q.b(2))?;
+            let group = if ack { "commitments" } else { "receipts" };
+            let mut packed = vec![];
+            for seq in q.numbers(3)? {
+                if tree
+                    .at(root, format!("{group}/{path}/sequences/{seq}").as_bytes())
+                    .is_some()
+                    == ack
+                {
+                    crate::wire::number(&mut packed, seq);
+                }
+            }
+            optional(&mut result, 1, &packed);
+            height_tag = 2;
+        }
+        _ => return Err("unsupported IBC query"),
+    }
+    bytes(&mut result, height_tag, &height);
+    Ok(result)
+}
