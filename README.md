@@ -463,8 +463,8 @@ custom Hyperlane state and network upgrades are outside its scope.
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
-cli, evidence, both governance networks and comet-queries. It checks 671
-commits and 230 transaction results against celestia-rs, including proposal
+cli, evidence, both governance networks, consensus and comet-queries. It checks 692
+commits and 232 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -478,9 +478,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,412 empty blocks and 223 signed blocks run without
+pinned recordings, 1,433 empty blocks and 286 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 256 selected signed transaction results match byte for byte,
+effects. All 319 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -523,7 +523,7 @@ empty destination.
 EndBlock tallies bonded validator power with delegator overrides, weighted
 options, abstentions, quorum and veto checks. It settles deposits, converts
 unsuccessful expedited proposals to regular voting, and processes blob,
-Fibre and governance parameter changes. Unsupported passed messages can halt
+Fibre, consensus and governance parameter changes. Unsupported passed messages can halt
 the application. Block-level events and arbitrary SDK routing remain incomplete.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 

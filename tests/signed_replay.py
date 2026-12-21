@@ -99,7 +99,7 @@ def run(net):
             pending = (req, answer, eligible(body))
         elif k == 11:
             raw, response, count = pending
-            if unrelated_writes(delta, raw) and net not in ("gov","v9-gov"):
+            if unrelated_writes(delta, raw) and net not in ("gov","v9-gov","consensus"):
                 count = None
             expected.append((len(requests), response, count))
             requests.extend([(raw, b"\0" if count is not None else delta), (req, b"")])
