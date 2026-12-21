@@ -1,0 +1,93 @@
+// Run celestia-rs in-process. Export writes, never hashes, to the Rattle
+// replay input. Keep expected responses on a separate comparison path.
+use abci_server::{Application, codec::encode_frame, record};
+use celestia_core_proto::abci::{Request, Response, ResponseFlush, request, response};
+use prost::Message;
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+};
+
+fn emit(data: &[u8]) {
+    std::io::stdout().write_all(&encode_frame(data)).unwrap();
+}
+
+fn main() {
+    let app = app::AbciApp::new(app::App::new());
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    let recording = std::env::args().any(|a| a == "--recording");
+    let mut requests = Vec::new();
+    if recording {
+        for entry in record::parse(&input).unwrap() {
+            if entry.dir == record::Direction::Request {
+                requests.push(Request::decode(entry.bytes.as_slice()).unwrap());
+            }
+        }
+    } else {
+        let mut buf = input.as_slice();
+        while !buf.is_empty() {
+            requests.push(Request::decode_length_delimited(&mut buf).unwrap());
+        }
+    }
+    let mut keys = BTreeMap::new();
+    for req in requests {
+        let Some(value) = req.value.clone() else {
+            continue;
+        };
+        let response = match value {
+            request::Value::Flush(_) => response::Value::Flush(ResponseFlush {}),
+            v => app.handle(v),
+        };
+        let mut delta = Vec::new();
+        if matches!(response, response::Value::Commit(_)) {
+            let shared = app.shared();
+            let guard = shared.lock().unwrap();
+            let height = guard.info().last_block_height;
+            let root = guard.multistore().root();
+            for name in root.store_names() {
+                let tree = root.get_store(name).unwrap().tree();
+                // Upgrade stores are mounted after Commit for the next height.
+                if !tree.version_exists(height) {
+                    continue;
+                }
+                let iter = tree.export(height).unwrap();
+                let name = name.to_owned();
+                let mut current = std::collections::BTreeSet::new();
+                let mut writes = BTreeMap::new();
+                for node in iter {
+                    let n = node.unwrap();
+                    if n.height == 0 {
+                        current.insert(n.key.clone());
+                        if n.version == height {
+                            writes.insert(n.key, Some(n.value));
+                        }
+                    }
+                }
+                if let Some(old) = keys.insert(name.clone(), current.clone()) {
+                    for key in old.difference(&current) {
+                        writes.insert(key.clone(), None);
+                    }
+                }
+                delta.extend(encode_frame(name.as_bytes()));
+                let mut fields = Vec::new();
+                for (key, value) in writes {
+                    fields.extend(encode_frame(&key));
+                    fields.push(u8::from(value.is_some()));
+                    if let Some(v) = value {
+                        fields.extend(encode_frame(&v));
+                    }
+                }
+                delta.extend(encode_frame(&fields));
+            }
+        }
+        emit(&req.encode_to_vec());
+        emit(
+            &Response {
+                value: Some(response),
+            }
+            .encode_to_vec(),
+        );
+        emit(&delta);
+    }
+}

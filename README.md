@@ -1,6 +1,6 @@
 # celestia-rattle
 
-An experimental port of the data availability path from
+An experimental port of data availability, ABCI++ and state storage from
 [celestia-rs](https://github.com/celestiaorg/celestia-rs/tree/2da1bf7cc88a1afbe84f2c0ef04cfda11a3fc2d8)
 to Anthropic's [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
 The executable uses Rattle's Rust dialect. The build skips proofs. Use trusted
@@ -8,8 +8,8 @@ inputs only. The compiler is a research preview and the code is unaudited.
 
 The CLI can turn a mixed transaction stream into a Celestia data hash.
 It also encodes individual blobs and calculates their share commitments.
-It does not implement ABCI, consensus, application state, networking, validator
-signing, SDK message validation, or missing-share recovery.
+The port is incomplete. Consensus, P2P, validator signing, full SDK module
+execution and missing-share recovery remain outside this implementation.
 
 ## Build
 
@@ -31,7 +31,7 @@ No compiler or binary is vendored.
 
 ## Binary interface
 
-Commands read stdin to EOF and write binary stdout except for layout.
+Except for streaming ABCI, commands read stdin to EOF and write binary stdout except for layout.
 Diagnostics go to stderr. Invalid requests exit with status 2.
 
 ```sh
@@ -83,7 +83,8 @@ before sorting blobs stably by namespace and aligning them to subtree widths.
 It counts actual encoded shares including signer overhead. The reverse path
 uses share sequence lengths and returns canonical protobuf wrappers. It cannot
 preserve unknown fields or field ordering and does not cross-check declared
-SDK payment sizes. PayForFibre transactions have no separate mixed-block lane.
+SDK payment sizes. PayForFibre transactions occupy namespace 5 and generate signed system blobs.
+The builder checks their encoding but does not settle escrow.
 
 This is a low-level codec. It accepts structurally valid reserved namespaces
 for fixture compatibility and does not enforce transaction admission rules.
@@ -125,4 +126,38 @@ run the following. This checks the storage layer independently of execution.
 
 ```sh
 python3 tests/test_state.py ../celestia-rs/conformance/fixtures/devnet
+```
+
+## ABCI++ and replay
+
+`abci` reads uvarint-framed celestia-core requests on stdin and flushes a
+framed reply after each request. It accepts frames up to 128 MiB. The current
+standalone endpoint supports handshake, basic queries, empty proposals and
+snapshot refusal. Calls requiring unavailable SDK execution return exceptions.
+It is unsuitable for a validator.
+
+`abci-replay` is a separate trusted test interface. Each request is followed
+by a second frame, empty except at FinalizeBlock. Its payload is a sorted
+series of length-prefixed store names and length-prefixed mutation batches.
+Each mutation is a framed key and the operation/value from the storage
+format above. Never expose this interface to peers.
+
+The reference harness runs the Rust App on the original ABCI recordings,
+exports written leaves and deletions at each commit, and provides those
+writes to Rattle at FinalizeBlock. Rattle independently rebuilds the trees
+and app hashes, stages updates until Commit, and serves historical reads.
+It computes proposal squares and data roots from the supplied transactions.
+The comparison covers Info, Flush, PrepareProposal, ProcessProposal, Commit,
+the InitChain hash and timeouts, and FinalizeBlock consensus parameters,
+hash and timeouts. It excludes module events, tx results, validator updates
+and other requests. A reference upgrade halt ends comparison at the last
+committed height.
+
+With the pinned celestia-rs checkout and its Rust toolchain installed, run
+
+```sh
+export CELESTIA_RS=../celestia-rs
+tests/oracle.sh
+python3 tests/test_abci.py
+python3 tests/replay.py "$CELESTIA_RS"/conformance/fixtures/devnet/*/abci.rec
 ```

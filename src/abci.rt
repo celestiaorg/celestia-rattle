@@ -1,0 +1,321 @@
+// Celestia-core ABCI++ request/response stream. Replay has a separate
+// frame for SDK module writes. Never interpret peer requests as writes.
+use crate::{
+    Res, builder,
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    square,
+    state::{Store, Tree, app_hash},
+    wire::{self, Reader},
+};
+use std::io::{Read, Write};
+
+fn timeouts() -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 1..=8 {
+        let mut duration = Vec::new();
+        match i {
+            1 | 5 => integer(&mut duration, 1, 3),
+            3 => integer(&mut duration, 1, 2),
+            8 => {
+                integer(&mut duration, 1, 2);
+                integer(&mut duration, 2, 100000000);
+            }
+            _ => integer(&mut duration, 2, 500000000),
+        }
+        bytes(&mut out, i, &duration);
+    }
+    out
+}
+
+struct App {
+    initialized: bool,
+    height: usize,
+    committed: Vec<u8>,
+    pending: Vec<u8>,
+    params: Vec<u8>,
+    stores: Vec<Store>,
+    history: Vec<Vec<usize>>,
+}
+
+impl App {
+    fn new() -> Self {
+        Self {
+            initialized: false,
+            height: 0,
+            committed: hash(Vec::new()),
+            pending: Vec::new(),
+            params: Vec::new(),
+            stores: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    fn consensus(&self, committed: bool) -> &[u8] {
+        for (i, s) in self.stores.iter().enumerate() {
+            if s.name.as_slice() == b"consensus" {
+                let root = if committed {
+                    if self.height == 0 || i >= self.history[self.height - 1].len() {
+                        return &self.params;
+                    }
+                    self.history[self.height - 1][i]
+                } else {
+                    s.tree.root
+                };
+                if let Some(cp) = s.tree.at(root, b"Consensus") {
+                    return cp;
+                }
+            }
+        }
+        &self.params
+    }
+
+    fn info(&self) -> Res<Vec<u8>> {
+        let mut out = message(1, b"celestia-app");
+        if self.height > 0 {
+            let cp = Msg::parse(self.consensus(true))?;
+            integer(&mut out, 3, Msg::parse(cp.b(4))?.n(1));
+        }
+        integer(&mut out, 4, self.height);
+        bytes(&mut out, 5, &self.committed);
+        bytes(&mut out, 6, &timeouts());
+        Ok(out)
+    }
+
+    fn query(&self, q: &Msg) -> Res<Vec<u8>> {
+        let h = if q.n(3) == 0 { self.height } else { q.n(3) };
+        let mut out = Vec::new();
+        if q.b(2) == b"/app/version" {
+            integer(&mut out, 9, h);
+            bytes(&mut out, 10, b"sdk");
+            return Ok(out);
+        }
+        if q.n(4) != 0 {
+            return Err("query proofs unavailable");
+        }
+        let path = std::str::from_utf8(q.b(2)).map_err(|_| "invalid path")?;
+        for (i, s) in self.stores.iter().enumerate() {
+            let name = std::str::from_utf8(&s.name).map_err(|_| "bad store name")?;
+            if path == format!("/store/{name}/key") {
+                if h == 0 || h > self.height || i >= self.history[h - 1].len() {
+                    bytes(&mut out, 3, b"version does not exist");
+                }
+                wire::field(&mut out, 50, q.b(1));
+                if h > 0 && h <= self.height && i < self.history[h - 1].len() {
+                    if let Some(value) = s.tree.at(self.history[h - 1][i], q.b(1)) {
+                        wire::field(&mut out, 58, value);
+                    }
+                }
+                integer(&mut out, 9, h);
+                return Ok(out);
+            }
+        }
+        Err("unsupported query")
+    }
+
+    fn staged(&mut self, delta: &[u8]) -> Res<()> {
+        let mut r = Reader { rest: delta };
+        let mut last = Vec::new();
+        while !r.rest.is_empty() {
+            let name = r.bytes()?;
+            if name <= last.as_slice() {
+                return Err("store order");
+            }
+            last = name.to_vec();
+            let id = match self.stores.iter().position(|s| s.name.as_slice() == name) {
+                Some(i) => i,
+                None => {
+                    self.stores.push(Store {
+                        name: name.to_vec(),
+                        tree: Tree::new(),
+                    });
+                    self.stores.len() - 1
+                }
+            };
+            let mut writes = Reader { rest: r.bytes()? };
+            while !writes.rest.is_empty() {
+                let key = writes.bytes()?;
+                let value = match writes.number()? {
+                    0 => None,
+                    1 => Some(writes.bytes()?),
+                    _ => return Err("bad write"),
+                };
+                self.stores[id].tree.write(key, value, self.height + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(&mut self, req: &Msg, delta: &[u8]) -> Res<Vec<u8>> {
+        if !self.initialized || !self.pending.is_empty() || req.n(5) != self.height + 1 {
+            return Err("unexpected FinalizeBlock");
+        }
+        let before: Vec<usize> = self.stores.iter().map(|s| s.tree.root).collect();
+        if let Err(err) = self.staged(delta) {
+            self.stores.truncate(before.len());
+            for (i, s) in self.stores.iter_mut().enumerate() {
+                s.tree.root = before[i];
+            }
+            return Err(err);
+        }
+        self.pending = app_hash(&mut self.stores);
+        let mut out = Vec::new();
+        let cp = self.consensus(false);
+        if !cp.is_empty() {
+            bytes(&mut out, 4, cp);
+        }
+        bytes(&mut out, 5, &self.pending);
+        bytes(&mut out, 6, &timeouts());
+        Ok(out)
+    }
+
+    fn handle(&mut self, raw: &[u8], effects: Option<&[u8]>) -> Res<Vec<u8>> {
+        let (id, body) = Msg::parse(raw)?.variant()?;
+        let req = Msg::parse(body)?;
+        let mut out = Vec::new();
+        match id {
+            1 => wire::field(&mut out, 10, req.b(1)),
+            2 | 12 | 14 => {}
+            3 => out = self.info()?,
+            5 => {
+                if req.n(6) > 1 {
+                    return Err("initial_height > 1: feature not supported");
+                }
+                if self.initialized {
+                    return Err("chain already initialized");
+                }
+                Msg::parse(req.b(3))?;
+                if effects.is_none() {
+                    return Err("SDK genesis needs module execution");
+                }
+                self.params = req.b(3).to_vec();
+                self.initialized = true;
+                bytes(&mut out, 3, &self.committed);
+                bytes(&mut out, 4, &timeouts());
+            }
+            6 => out = self.query(&req)?,
+            8 => {
+                if req.b(1).is_empty() {
+                    return Err("tx bytes are empty");
+                }
+                return Err("SDK ante handler unavailable");
+            }
+            11 => {
+                if self.pending.is_empty() {
+                    return Err("commit without finalized block: internal logic error");
+                }
+                self.committed = std::mem::take(&mut self.pending);
+                self.height += 1;
+                self.history
+                    .push(self.stores.iter().map(|s| s.tree.root).collect());
+            }
+            13 | 15 => integer(&mut out, 1, 2),
+            16 | 17 => {
+                if req.n(5) == 0 || req.n(5) > 0x7fffffffffffffff {
+                    return Err(if id == 16 {
+                        "PrepareProposal called with invalid height: invalid request"
+                    } else {
+                        "ProcessProposal called with invalid height: invalid request"
+                    });
+                }
+                let mut stream = Vec::new();
+                for tx in req.many(if id == 16 { 2 } else { 1 }) {
+                    wire::frame(&mut stream, tx);
+                }
+                if !stream.is_empty() && effects.is_none() {
+                    return Err("transaction admission unavailable");
+                }
+                if id == 16 {
+                    let selected = builder::build(&stream, 128, 64, "included")?;
+                    let mut txs = Reader { rest: &selected };
+                    while !txs.rest.is_empty() {
+                        bytes(&mut out, 1, txs.bytes()?);
+                    }
+                    let ods = builder::build(&selected, 128, 64, "construct")?;
+                    integer(&mut out, 2, square::dimensions(ods.len() / 512, 64)?.0);
+                    bytes(&mut out, 3, &square::header(&ods, true)?);
+                } else {
+                    let ok = match builder::build(&stream, 128, 64, "construct") {
+                        Ok(ods) => {
+                            req.n(9) == square::dimensions(ods.len() / 512, 64)?.0
+                                && req.b(10) == square::header(&ods, true)?.as_slice()
+                        }
+                        Err(_) => false,
+                    };
+                    integer(&mut out, 1, if ok { 1 } else { 2 });
+                }
+            }
+            20 => out = self.finalize(&req, effects.ok_or("missing module effects")?)?,
+            21 => {
+                let mut key = vec![1u8];
+                key.extend_from_slice(req.b(1));
+                for (i, s) in self.stores.iter().enumerate() {
+                    if s.name.as_slice() == b"acc"
+                        && self.height > 0
+                        && i < self.history[self.height - 1].len()
+                    {
+                        if let Some(value) = s.tree.at(self.history[self.height - 1][i], &key) {
+                            let any = Msg::parse(value)?;
+                            if any.b(1) == b"/cosmos.auth.v1beta1.BaseAccount" {
+                                integer(&mut out, 1, Msg::parse(any.b(2))?.n(4));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Err("unsupported request"),
+        }
+        Ok(message(id + 1, &out))
+    }
+}
+
+fn receive(input: &mut impl Read) -> Res<Option<Vec<u8>>> {
+    let mut prefix = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        if input.read(&mut b).map_err(|_| "read error")? == 0 {
+            if prefix.is_empty() {
+                return Ok(None);
+            }
+            return Err("truncated length");
+        }
+        prefix.push(b[0]);
+        if b[0] < 128 {
+            break;
+        }
+        if prefix.len() == 10 {
+            return Err("length overflow");
+        }
+    }
+    let n = Reader { rest: &prefix }.number()?;
+    if n > 128 * 1024 * 1024 {
+        return Err("oversized frame");
+    }
+    let mut frame = vec![0u8; n];
+    input
+        .read_exact(&mut frame)
+        .map_err(|_| "truncated frame")?;
+    Ok(Some(frame))
+}
+
+pub fn serve(replay: bool) -> Res<()> {
+    let mut app = App::new();
+    let mut input = std::io::stdin();
+    let mut output = std::io::stdout();
+    while let Some(raw) = receive(&mut input)? {
+        let extra = if replay {
+            Some(receive(&mut input)?.ok_or("missing replay frame")?)
+        } else {
+            None
+        };
+        let reply = match app.handle(&raw, extra.as_deref()) {
+            Ok(answer) => answer,
+            Err(err) => message(1, &message(1, err.as_bytes())),
+        };
+        let mut frame = Vec::new();
+        wire::frame(&mut frame, &reply);
+        output.write_all(&frame).map_err(|_| "write error")?;
+        output.flush().map_err(|_| "flush error")?;
+    }
+    Ok(())
+}

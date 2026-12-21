@@ -3,7 +3,8 @@ use crate::{Res, shares, square, wire};
 
 struct Entry {
     shares: Vec<u8>,
-    owner: usize,
+    owner: Option<usize>,
+    start: usize,
     slot: usize,
     width: usize,
 }
@@ -36,6 +37,36 @@ fn pad(out: &mut Vec<u8>, target: usize, ns: &[u8], info: u8) -> Res<()> {
     Ok(())
 }
 
+fn fibre(tx: &[u8]) -> Res<Option<Vec<u8>>> {
+    use crate::proto::Msg;
+    let Ok(raw) = Msg::parse(tx) else {
+        return Ok(None);
+    };
+    let Ok(body) = Msg::parse(raw.b(1)) else {
+        return Ok(None);
+    };
+    let msgs = body.many(1);
+    if msgs.len() != 1 {
+        return Ok(None);
+    }
+    let Ok(any) = Msg::parse(msgs[0]) else {
+        return Ok(None);
+    };
+    if any.b(1) != b"/celestia.fibre.v1.MsgPayForFibre" {
+        return Ok(None);
+    }
+    let msg = Msg::parse(any.b(2))?;
+    let signer = crate::address::decode(msg.b(1))?;
+    let promise = Msg::parse(msg.b(2))?;
+    let ns = promise.b(3);
+    if ns.len() != NS || ns[0] != 0 || promise.n(5) > 0xffffffff {
+        return Err("invalid fibre promise");
+    }
+    let mut data = (promise.n(5) as u32).to_be_bytes().to_vec();
+    data.extend_from_slice(promise.b(6));
+    Ok(Some(shares::sparse(ns, 2, &signer, &data)?))
+}
+
 pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec<u8>> {
     if limit == 0 || limit > 128 || limit & (limit - 1) != 0 || threshold == 0 {
         return Err("invalid maximum width or threshold");
@@ -43,6 +74,7 @@ pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec
     let exact = mode == "construct";
     let mut ordinary = Vec::new();
     let mut accepted = Vec::new();
+    let mut pff = Vec::new();
     let mut payments = Vec::new();
     let mut entries = Vec::new();
     let mut reserved = 0;
@@ -56,12 +88,36 @@ pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec
         let parsed = match wire::wrapper(tx) {
             Ok(w) if w.marker.as_slice() == b"BLOB" && !w.items.is_empty() => w,
             _ => {
-                if exact && !payments.is_empty() {
+                if let Some(shares) = fibre(tx)? {
+                    let old = pff.len();
+                    wire::frame(&mut pff, tx);
+                    if count(ordinary.len()) + count(reserved) + count(pff.len()) + payload + 1
+                        > limit * limit
+                    {
+                        if exact {
+                            return Err("square full");
+                        }
+                        pff.truncate(old);
+                    } else {
+                        entries.push(Entry {
+                            shares,
+                            owner: None,
+                            start: 0,
+                            slot: 0,
+                            width: 1,
+                        });
+                        payload += 1;
+                    }
+                    continue;
+                }
+                if exact && (!payments.is_empty() || !pff.is_empty()) {
                     return Err("ordinary transaction after blob");
                 }
                 let old = ordinary.len();
                 wire::frame(&mut ordinary, tx);
-                if count(ordinary.len()) + count(reserved) + payload > limit * limit {
+                if count(ordinary.len()) + count(reserved) + count(pff.len()) + payload
+                    > limit * limit
+                {
                     if exact {
                         return Err("square full");
                     }
@@ -70,6 +126,9 @@ pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec
                 continue;
             }
         };
+        if exact && !pff.is_empty() {
+            return Err("blob after fibre");
+        }
         // Reserve three varint bytes per index before actual positions are known.
         let indexes = vec![16384usize; parsed.items.len()];
         let mut worst = Vec::new();
@@ -83,12 +142,15 @@ pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec
             required += n + width - 1;
             candidate.push(Entry {
                 shares,
-                owner: payments.len(),
+                owner: Some(payments.len()),
+                start: 0,
                 slot,
                 width,
             });
         }
-        if count(ordinary.len()) + count(reserved + worst.len()) + required > limit * limit {
+        if count(ordinary.len()) + count(reserved + worst.len()) + count(pff.len()) + required
+            > limit * limit
+        {
             if exact {
                 return Err("square full");
             }
@@ -105,16 +167,20 @@ pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec
     }
     if mode == "included" {
         ordinary.extend_from_slice(&accepted);
+        ordinary.extend_from_slice(&pff);
         return Ok(ordinary);
     }
     // Stable namespace order preserves transaction order for equal namespaces.
     entries.sort_by(|a, b| a.shares[..NS].cmp(&b.shares[..NS]));
     let mut out = shares::compact(1, &ordinary)?;
-    let mut cursor = out.len() / SIZE + count(reserved);
+    let mut cursor = out.len() / SIZE + count(reserved) + count(pff.len());
     let (side, _) = square::dimensions((cursor + payload).max(1), threshold)?;
-    for e in &entries {
+    for e in &mut entries {
         cursor = ((cursor + e.width - 1) / e.width) * e.width;
-        payments[e.owner].indexes[e.slot] = cursor;
+        e.start = cursor;
+        if let Some(owner) = e.owner {
+            payments[owner].indexes[e.slot] = cursor;
+        }
         cursor += e.shares.len() / SIZE;
     }
     let mut pfb = Vec::new();
@@ -122,11 +188,12 @@ pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec
         wire::frame(&mut pfb, &wire::indexed(&p.tx, &p.indexes));
     }
     out.extend_from_slice(&shares::compact(4, &pfb)?);
+    out.extend_from_slice(&shares::compact(5, &pff)?);
     let mut previous = [0u8; NS];
     previous[28] = 255;
     let mut info = 1;
     for e in &entries {
-        pad(&mut out, payments[e.owner].indexes[e.slot], &previous, info)?;
+        pad(&mut out, e.start, &previous, info)?;
         out.extend_from_slice(&e.shares);
         previous.copy_from_slice(&e.shares[..NS]);
         info = e.shares[29];
@@ -193,6 +260,7 @@ pub fn deconstruct(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
     let mut pos = 0;
     let mut out = read_compact(raw, &mut pos, 1)?;
     let payments = read_compact(raw, &mut pos, 4)?;
+    let pff = read_compact(raw, &mut pos, 5)?;
     let mut r = wire::Reader { rest: &payments };
     let mut used = vec![false; side * side];
     while !r.rest.is_empty() {
@@ -214,6 +282,7 @@ pub fn deconstruct(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
         wire::field(&mut tx, 26, b"BLOB");
         wire::frame(&mut out, &tx);
     }
+    out.extend_from_slice(&pff);
     if build(&out, side, threshold, "construct")?.as_slice() != raw {
         return Err("noncanonical square");
     }
