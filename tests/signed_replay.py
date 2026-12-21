@@ -1,4 +1,4 @@
-"""Replay signed transactions without reference mutations for six SDK modules."""
+"""Replay supported signed and empty blocks without any reference mutations."""
 import os
 from pathlib import Path
 import subprocess
@@ -18,7 +18,7 @@ STAKING={b"/cosmos.slashing.v1beta1.MsgUnjail",b"/cosmos.staking.v1beta1.MsgDele
 def eligible(body):
     full=True
     txs=[tx for tag,tx in fields(body) if tag==1]
-    if not txs or any(k==3 for k,_ in fields(body)):
+    if dict(fields(body))[5]<=1 or any(k==3 for k,_ in fields(body)):
         return False
     try:
         for raw in txs:
@@ -38,17 +38,15 @@ def eligible(body):
                 return False
     except (ValueError,KeyError,StopIteration,RuntimeError):
         return False
-    return 1 if full else 2
+    return 3 if not txs else (1 if full else 2)
 
 
-def strip(delta):
-    result=b"\x00"
+def unrelated_writes(delta):
     it=frames(delta)
     for store,writes in zip(it,it):
-        if store in (b"acc",b"bank",b"distribution",b"staking",b"slashing",b"mint"):
-            writes=b""
-        result+=frame(store)+frame(writes)
-    return result
+        if writes and store not in (b"acc",b"bank",b"distribution",b"staking",b"slashing",b"mint"):
+            return True
+    return False
 
 
 def run(net):
@@ -63,19 +61,22 @@ def run(net):
             pending=(req,answer,eligible(body))
         elif k==11:
             raw,response,selected=pending
+            if selected and unrelated_writes(delta):
+                selected=False
             expected.append((len(requests),response,selected))
-            requests.extend([(raw,strip(delta) if selected else delta),(req,b"")])
+            requests.extend([(raw,b"\0" if selected else delta),(req,b"")])
     stream=b"".join(frame(req)+frame(d) for req,d in requests)
     results=list(frames(subprocess.check_output([HERE.parent/"target/celestia-signed",
                                                  "abci-signed-replay"],input=stream)))
     assert len(results)==len(requests)
-    blocks=transactions=0
+    empty=blocks=transactions=0
     for h,(index,answer,selected) in enumerate(expected,1):
         k,v=next(fields(results[index]))
         assert k==21,(net,h,v[:100])
         want=dict(fields(answer))[21]
         if selected:
-            blocks+=1
+            empty+=int(selected==3)
+            blocks+=int(selected!=3)
             ours=[r for tag,r in fields(v) if tag==2]
             theirs=[r for tag,r in fields(want) if tag==2]
             assert len(ours)==len(theirs)
@@ -87,9 +88,10 @@ def run(net):
                     assert [(k,v) for k,v in fields(a) if k!=6]==[(k,v) for k,v in fields(b) if k!=6],(net,h,len(a),len(b))
                     continue
                 assert a==b,(net,h,[(x,aa.get(x),bb.get(x)) for x in (5,6)],len(a),len(b))
-        assert dict(fields(v))[5]==dict(fields(want))[5],(net,h,selected)
-    print(net,len(expected),"commits,",transactions,"signed transactions in",blocks,"blocks")
-    return transactions
+        for tag in (3, 4, 5, 6):
+            assert [x for k,x in fields(v) if k==tag]==[x for k,x in fields(want) if k==tag],(net,h,selected,tag)
+    print(net,len(expected),"commits,",transactions,"signed transactions in",blocks,"blocks and",empty,"empty")
+    return transactions,blocks,empty
 
 
 if __name__=="__main__":
@@ -98,6 +100,7 @@ if __name__=="__main__":
     if all_nets:
         root=Path(os.getenv("CELESTIA_RS","../celestia-rs"))/"conformance/fixtures/devnet"
         networks=sorted(path.parent.name for path in root.glob("*/abci.rec"))
-    count=sum(run(n) for n in networks)
+    counts=tuple(map(sum, zip(*(run(n) for n in networks))))
+    print("Transactions, signed blocks, empty blocks:", counts)
     if all_nets:
-        assert count>=156, count
+        assert all(n >= minimum for n, minimum in zip(counts, (156, 123, 1409))), counts

@@ -449,12 +449,22 @@ commit visibility across connections, partial frames and reconnects.
 
 After building the Rust oracle and running `./build-signed.sh`, run
 `python3 tests/signed_replay.py --all` or pass individual devnet names.
-The offline `abci-signed-replay` stream reserves a leading zero in the
-mutation batch for native transaction execution. Never accept this stream
-from peers. The harness selects whole blocks by message type, signature
-mode and fee shape before checking any response. It discards all supplied auth, bank, mint, staking, slashing and distribution
-writes for those blocks and runs the standalone state machine. The pinned fixtures contain
-99 signed bank and blob transactions across 66 selected blocks. The test
-compares every byte of their ExecTxResults, including errors. It also checks
-57 staking, slashing and distribution transactions in 57 more blocks, excluding gas
-used for those handlers. It verifies all 2,295 committed app hashes. Other blocks still use reference effects.
+The offline `abci-signed-replay` stream uses a single zero byte in place
+of a mutation batch to run the standalone state machine. It rejects any
+extra writes in that frame. Never accept this stream from peers. The
+harness selects whole blocks by message type, signature mode, fee shape
+and the absence of changes in other modules. It compares all 2,295 app
+hashes, validator updates, consensus parameters and timeouts. In the
+pinned recordings, 1,409 empty blocks and 123 signed blocks run without
+any supplied mutations. State at earlier heights can include reference
+effects. All 99 signed bank and blob ExecTxResults match byte for byte,
+including errors. For 57 staking, slashing and distribution transactions
+the comparison excludes gas used.
+
+### Fibre
+
+Rattle derives Fibre parameters from empty-account genesis and advances
+the promise freshness floor in BeginBlock using nanosecond precision.
+The floor cannot decrease when governance increases the withdrawal delay.
+Run `python3 tests/test_fibre.py` for 16 historical parameter and floor
+queries. The replay still supplies escrow and payment effects.

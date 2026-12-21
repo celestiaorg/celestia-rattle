@@ -68,6 +68,12 @@ fn main() {
                         }
                     }
                 }
+                if name == "fibre" && (height == 1 || keys.contains_key(&name)) {
+                    writes.remove(&vec![7]);
+                    if height == 1 {
+                        writes.remove(&b"params".to_vec());
+                    }
+                }
                 if let Some(old) = keys.insert(name.clone(), current.clone()) {
                     for key in old.difference(&current) {
                         writes.insert(key.clone(), None);
