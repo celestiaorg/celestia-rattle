@@ -175,48 +175,52 @@ impl Bank {
         Ok((gas, priority))
     }
 
-    pub fn send(&mut self, tree: &Tree, raw: &[u8], record: Option<&[u8]>, now: usize) -> Res<()> {
-        if self.read(tree, &[5]) != Some(&[16u8, 1][..]) {
+    // Debit the full input before crediting any output, even when the
+    // input address is itself one of the recipients.
+    pub fn send(
+        &mut self,
+        tree: &Tree,
+        tx: &Transfer,
+        record: Option<&[u8]>,
+        now: usize,
+    ) -> Res<usize> {
+        let params = self.read(tree, &[5]).ok_or("missing bank params")?;
+        if params != [16, 1] {
             return Err("send disabled");
         }
-        let msg = Msg::parse(raw)?;
-        let from = account(msg.b(1))?;
-        let to = account(msg.b(2))?;
-        if blocked(&to) || blocked(&from) {
-            return Err("blocked module account");
-        }
-
-        let list = msg.many(3);
-        if list.is_empty() {
-            return Err("missing coins");
-        }
-        let mut previous = &b""[..];
-        for item in list {
-            let c = Msg::parse(item)?;
-            let d = denom(c.b(1))?;
-            if d <= previous {
-                return Err("unsorted or duplicate coins");
-            }
-            previous = d;
-            let n = coin(c.b(2))?;
+        let mut gas = crate::gas::read(1, params.len()) + crate::gas::HAS * tx.input.coins.len();
+        let from = &tx.input.addr;
+        gas += crate::gas::read(1 + from.len(), record.map(|r| r.len()).unwrap_or(0));
+        for (d, n) in &tx.input.coins {
+            let k = key(from, d);
+            let old = self.read(tree, &k).unwrap_or(&[]);
+            gas += crate::gas::read(k.len(), old.len());
             let locked = match record {
                 Some(raw) => crate::vesting::locked_for(raw, now, d)?,
                 None => 0,
             };
-            let funds = amount(self.read(tree, &key(&from, d)).unwrap_or(b"0"))?;
-            let remaining = funds
-                .checked_sub(n)
-                .filter(|remaining| *remaining >= locked)
+            let remaining = amount(old)
+                .unwrap_or(0)
+                .checked_sub(*n)
+                .filter(|x| *x >= locked)
                 .ok_or("insufficient funds")?;
-            if from != to {
-                let received = amount(self.read(tree, &key(&to, d)).unwrap_or(b"0"))?
-                    .checked_add(n)
+            gas += crate::gas::set_balance(k.len(), remaining);
+            self.set_coin(from, d, remaining);
+        }
+        for out in &tx.outputs {
+            for (d, n) in &out.coins {
+                let k = key(&out.addr, d);
+                let old = self.read(tree, &k).unwrap_or(&[]);
+                let total = amount(old)
+                    .unwrap_or(0)
+                    .checked_add(*n)
                     .ok_or("balance overflow")?;
-                self.set_coin(&from, d, remaining);
-                self.set_coin(&to, d, received);
+                gas +=
+                    crate::gas::read(k.len(), old.len()) + crate::gas::set_balance(k.len(), total);
+                self.set_coin(&out.addr, d, total);
             }
         }
-        Ok(())
+        Ok(gas)
     }
 
     fn fees(&self, tree: &Tree) -> Res<Vec<(Vec<u8>, u128)>> {
@@ -646,4 +650,79 @@ pub fn query(
     }
     bytes(&mut out, 2, &page);
     Ok(out)
+}
+
+pub const MULTI: &[u8] = b"/cosmos.bank.v1beta1.MsgMultiSend";
+pub const SEND: &[u8] = b"/cosmos.bank.v1beta1.MsgSend";
+
+pub struct Payment<'a> {
+    pub addr: Vec<u8>,
+    pub coins: Vec<(&'a [u8], u128)>,
+    pub display: Vec<u8>,
+}
+fn payment<'a>(addr: &[u8], coins: Vec<&'a [u8]>) -> Res<Payment<'a>> {
+    let addr = account(addr)?;
+    if blocked(&addr) {
+        return Err("blocked module account");
+    }
+    let mut entries = Vec::new();
+    let mut display = Vec::new();
+    let mut previous = &b""[..];
+    if coins.is_empty() {
+        return Err("missing coins");
+    }
+    for raw in coins {
+        let c = Msg::parse(raw)?;
+        let d = denom(c.b(1))?;
+        if d <= previous {
+            return Err("unsorted or duplicate coins");
+        }
+        previous = d;
+        entries.push((d, coin(c.b(2))?));
+        if !display.is_empty() {
+            display.push(44);
+        }
+        display.extend_from_slice(c.b(2));
+        display.extend_from_slice(d);
+    }
+    Ok(Payment {
+        addr,
+        coins: entries,
+        display,
+    })
+}
+pub struct Transfer<'a> {
+    pub input: Payment<'a>,
+    pub outputs: Vec<Payment<'a>>,
+}
+pub fn transfer<'a>(any: &Msg<'a>) -> Res<Transfer<'a>> {
+    let raw = Msg::parse(any.b(2))?;
+    if any.b(1) == SEND {
+        return Ok(Transfer {
+            input: payment(raw.b(1), raw.many(3))?,
+            outputs: vec![payment(raw.b(2), raw.many(3))?],
+        });
+    }
+    if raw.many(1).len() != 1 || raw.many(2).is_empty() {
+        return Err("expected one input and at least one output");
+    }
+    let source = Msg::parse(raw.b(1))?;
+    let input = payment(source.b(1), source.many(2))?;
+    let mut remaining = input.coins.clone();
+    let mut outputs = Vec::new();
+    for item in raw.many(2) {
+        let output = Msg::parse(item)?;
+        let out = payment(output.b(1), output.many(2))?;
+        for (d, n) in &out.coins {
+            let i = remaining
+                .binary_search_by(|c| c.0.cmp(d))
+                .map_err(|_| "output denomination mismatch")?;
+            remaining[i].1 = remaining[i].1.checked_sub(*n).ok_or("unbalanced outputs")?;
+        }
+        outputs.push(out);
+    }
+    if remaining.iter().any(|c| c.1 != 0) {
+        return Err("unbalanced outputs");
+    }
+    Ok(Transfer { input, outputs })
 }

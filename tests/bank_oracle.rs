@@ -141,6 +141,15 @@ fn main() {
                         let info = AuthInfo::decode(tx.auth_info_bytes.as_slice()).unwrap();
                         let first = &body.messages[0];
                         let sender = match first.type_url.as_str() {
+                            "/cosmos.bank.v1beta1.MsgMultiSend" => {
+                                celestia_proto::cosmos::bank::v1beta1::MsgMultiSend::decode(
+                                    first.value.as_slice(),
+                                )
+                                .unwrap()
+                                .inputs[0]
+                                    .address
+                                    .clone()
+                            }
                             "/cosmos.staking.v1beta1.MsgDelegate"
                             | "/cosmos.staking.v1beta1.MsgUndelegate" => {
                                 MsgDelegate::decode(first.value.as_slice())

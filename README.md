@@ -60,7 +60,7 @@ It checks gas wanted and consumed, message data, fee transfers, signer
 events and handler events. The signed path charges transaction size,
 signature verification, circuit checks, auth indexes, fee transfers,
 MsgSend bank accesses and blob shares. The gas boundary suite compares
-27 signed bank and blob commitments, including failures that retain
+30 signed bank and blob commitments, including failures that retain
 fees and sequence changes but roll back messages. Error logs, gas used
 on failures, CheckTx-specific reads, and handler gas for staking and
 distribution are incomplete. Unsigned simulations skip SDK gas accounting.
@@ -297,7 +297,11 @@ strings and default send settings. The tests in tests/test_bank.py show
 how to construct a complete session.
 
 FinalizeBlock runs mint, credits the fee collector, and applies Cosmos TxRaw
-bodies containing MsgSend with sorted, unique denominations. Vesting locks
+bodies containing MsgSend and single-input MsgMultiSend with sorted,
+unique denominations. Multi-send checks conservation per denomination
+and debits the entire input before crediting outputs. Run
+`python3 tests/test_multisend.py` to compare repeated recipients,
+mixed coins and rollback against the live router. Vesting locks
 apply separately to each denomination. It discards the entire message batch on failure.
 Commit publishes the new roots. Queries support versioned store keys,
 Balance, SupplyOf, Params and DenomMetadata. Additional queries include

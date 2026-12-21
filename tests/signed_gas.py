@@ -36,6 +36,8 @@ if __name__=="__main__":
     cases=[([send(sender,B,1)],b""),([send(sender,B,10**12-800)],b""),
            ([send(sender,B,5),send(sender,B,7)],"é".encode()*128),
            ([send(sender,sender,77)],b"memo")]
+    from test_multisend import multi
+    cases.append(([multi(sender)],b""))
     cases.extend(([blobs(sender,n)],b"") for n in (1,478,479,960,3000))
     for messages,memo in cases:
         def make(limit):
@@ -57,4 +59,4 @@ if __name__=="__main__":
     for tx,code in [(sign(key,sender,gas=10000),11),(sign(key,sender,memo=b"x"*257),12)]:
         actual,_,balances=result(tx,sender)
         assert dict(fields(actual))[1]==code and balances==[10**12,0]
-    print("Matched 27 signed bank and blob commitments at, above and below gas limits")
+    print("Matched 30 signed bank and blob commitments at, above and below gas limits")
