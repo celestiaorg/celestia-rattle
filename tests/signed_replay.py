@@ -61,7 +61,7 @@ def eligible(body):
             if not urls or not urls <= SUPPORTED:
                 return None
             signers = values(tx[2], 1)
-            if len(signers) != 1 or dict(fields(signers[0])).get(2) != b"\x0a\x02\x08\x01":
+            if len(signers) != 1 or dict(fields(signers[0])).get(2) not in (b"\x0a\x02\x08\x01", b"\x0a\x02\x08\x7f"):
                 return None
             count += 1
     except (ValueError, KeyError, StopIteration, RuntimeError):
@@ -103,7 +103,7 @@ def run(net):
             pending = (req, answer, eligible(body))
         elif k == 11:
             raw, response, count = pending
-            if unrelated_writes(delta, raw) and net not in ("gov","v9-gov","consensus"):
+            if unrelated_writes(delta, raw) and net not in ("gov","v9-gov","consensus","utf8","v9-utf8"):
                 count = None
             expected.append((len(requests), response, count))
             requests.extend([(raw, b"\0" if count is not None else delta), (req, b"")])

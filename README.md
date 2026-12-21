@@ -33,9 +33,12 @@ No compiler or binary is vendored.
 
 The optional signed executable runs the simulator's keeper subset on
 stdin and stdout. It requires auth genesis, a nonempty chain ID and one
-secp256k1 SIGN_MODE_DIRECT signer per transaction. Rattle builds SignDoc
+secp256k1 signer per transaction. For SIGN_MODE_DIRECT, Rattle builds SignDoc
 from the original body and auth bytes, the chain ID and the stored
-account number. It checks sequence and timeout height, and persists the
+account number. SIGN_MODE_LEGACY_AMINO_JSON supports bank sends and
+description-only validator edits with canonical coin amounts. Run
+`python3 tests/signed_amino.py` for celestia-rs sign bytes, Go string
+escaping and rejection of modified transactions. The app checks sequence and timeout height, and persists the
 public key on first successful authorization. A small Rust static library
 uses RustCrypto k256, SHA-256 and RIPEMD-160 to check the signature and
 the sender address through Rattle's C ABI. The executable takes no private keys.
@@ -463,8 +466,9 @@ custom Hyperlane state and network upgrades are outside its scope.
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
-cli, evidence, both governance networks, consensus, v9-exec, both authz-feegrant networks and comet-queries. It checks 907
-commits and 316 transaction results against celestia-rs, including proposal
+cli, evidence, both governance networks, consensus, v9-exec, both authz-feegrant
+networks, both UTF-8 networks and comet-queries. It checks 1,026
+commits and 352 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -478,9 +482,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,437 empty blocks and 376 signed blocks run without
+pinned recordings, 1,443 empty blocks and 380 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 409 selected signed transaction results match byte for byte,
+effects. All 413 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
