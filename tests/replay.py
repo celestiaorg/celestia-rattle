@@ -37,10 +37,10 @@ def run(path):
     height=0
     for (kind,answer),output in zip(expected,actual):
         if kind in (5,20):
-            # Module events, validators, and tx results are outside this comparison.
-            tags=(3,4) if kind==5 else (4,5,6)
+            # Module events and tx results are outside this comparison.
+            tags=(2,3,4) if kind==5 else (3,4,5,6)
             def select(raw):
-                return {k:v for k,v in fields(next(fields(raw))[1]) if k in tags}
+                return [(k,v) for k,v in fields(next(fields(raw))[1]) if k in tags]
             assert select(answer)==select(output), (height,kind,select(answer),select(output))
         else:
             assert answer==output, (height,kind,answer[:80],output[:80])

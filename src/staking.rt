@@ -1,0 +1,184 @@
+// Derive validator set transitions from the validator records at EndBlock.
+// Delegation, slashing and unbonding still supply those records in replay.
+use crate::{
+    Res, address, auth,
+    cache::Cache,
+    json,
+    mint::amount,
+    proto::{Msg, bytes, integer, message},
+};
+
+#[derive(Clone)]
+struct Validator {
+    operator: Vec<u8>,
+    key: Vec<u8>,
+    power: usize,
+}
+
+fn validator(op: Vec<u8>, key: &[u8], tokens: &[u8]) -> Res<Validator> {
+    let any = Msg::parse(key)?;
+    let pk = Msg::parse(any.b(2))?.b(1);
+    let kind = match any.b(1) {
+        b"/cosmos.crypto.ed25519.PubKey" if pk.len() == 32 => 1,
+        b"/cosmos.crypto.secp256k1.PubKey" if pk.len() == 33 => 2,
+        _ => return Err("unsupported validator key"),
+    };
+    let power = amount(tokens)? / 1_000_000;
+    if power > 0x7fffffffffffffff {
+        return Err("power overflow");
+    }
+    Ok(Validator {
+        operator: op,
+        key: message(kind, pk),
+        power: power as usize,
+    })
+}
+
+#[derive(Clone)]
+pub struct Set {
+    max: usize,
+    candidates: Vec<Validator>,
+    active: Vec<Validator>,
+}
+
+fn update(v: &Validator, power: usize) -> Vec<u8> {
+    let mut result = message(1, &v.key);
+    integer(&mut result, 2, power);
+    result
+}
+
+fn power_key(op: &[u8]) -> Vec<u8> {
+    let mut key = vec![17, op.len() as u8];
+    key.extend_from_slice(op);
+    key
+}
+
+impl Set {
+    pub fn genesis(app: &[u8], out: &mut Vec<u8>) -> Res<Option<Self>> {
+        let Ok(staking) = json::get(app, b"staking") else {
+            return Ok(None);
+        };
+        let params = json::get(staking, b"params")?;
+        let max = amount(json::get(params, b"max_validators")?)? as usize;
+        if json::get(staking, b"exported").unwrap_or(b"false") == b"true" {
+            return Err("exported validator genesis unsupported");
+        }
+        let mut set = Set {
+            max,
+            candidates: Vec::new(),
+            active: Vec::new(),
+        };
+        for record in json::array(json::get(staking, b"validators")?)? {
+            if json::get(record, b"jailed").unwrap_or(b"false") == b"true" {
+                continue;
+            }
+            let op = address::decode(json::text(json::get(record, b"operator_address")?)?)?;
+            let pk = auth::public_key(json::get(record, b"consensus_pubkey")?)?;
+            let tokens = json::text(json::get(record, b"tokens")?)?;
+            if set.candidates.iter().any(|v| v.operator == op) {
+                return Err("duplicate genesis validator");
+            }
+            set.candidates.push(validator(op, &pk, tokens)?);
+        }
+        for tx in json::array(json::get(json::get(app, b"genutil")?, b"gen_txs")?)? {
+            for msg in json::array(json::get(json::get(tx, b"body")?, b"messages")?)? {
+                if json::text(json::get(msg, b"@type")?)?
+                    != b"/cosmos.staking.v1beta1.MsgCreateValidator"
+                {
+                    return Err("unsupported genesis transaction");
+                }
+                let op = address::decode(json::text(json::get(msg, b"validator_address")?)?)?;
+                let pk = auth::public_key(json::get(msg, b"pubkey")?)?;
+                let coin = json::get(msg, b"value")?;
+                if json::text(json::get(coin, b"denom")?)? != b"utia" {
+                    return Err("wrong bond denom");
+                }
+                if set.candidates.iter().any(|v| v.operator == op) {
+                    return Err("duplicate genesis validator");
+                }
+                set.candidates.push(validator(
+                    op,
+                    &pk,
+                    json::text(json::get(coin, b"amount")?)?,
+                )?);
+            }
+        }
+        set.active = set.select();
+        for v in &set.active {
+            bytes(out, 2, &update(v, v.power));
+        }
+        Ok(Some(set))
+    }
+
+    fn select(&self) -> Vec<Validator> {
+        let mut active: Vec<Validator> = self
+            .candidates
+            .iter()
+            .filter(|v| v.power > 0)
+            .cloned()
+            .collect();
+        active.sort_by(|a, b| b.power.cmp(&a.power).then(a.operator.cmp(&b.operator)));
+        active.truncate(self.max);
+        active
+    }
+
+    pub fn observe(&mut self, key: &[u8], value: Option<&[u8]>) -> Res<()> {
+        if key == [0x51] {
+            self.max = Msg::parse(value.ok_or("staking params deleted")?)?.n(2);
+        }
+        if key.first() != Some(&0x21) {
+            return Ok(());
+        }
+        if key.len() < 3 || key[1] as usize != key.len() - 2 {
+            return Err("invalid operator key");
+        }
+        let op = &key[2..];
+        self.candidates.retain(|v| v.operator != op);
+        if let Some(raw) = value {
+            let msg = Msg::parse(raw)?;
+            if msg.n(3) == 0 {
+                self.candidates
+                    .push(validator(op.to_vec(), msg.b(2), msg.b(5))?);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn end(&mut self, cache: &mut Cache, first: bool, out: &mut Vec<u8>) -> Res<()> {
+        let selected = self.select();
+        let mut total = 0u128;
+        let mut updates = Vec::new();
+        for v in &selected {
+            total += v.power as u128;
+            let changed = !self
+                .active
+                .iter()
+                .any(|old| old.operator == v.operator && old.power == v.power);
+            if first || changed {
+                let mut encoded = Vec::new();
+                integer(&mut encoded, 1, v.power);
+                cache.set(power_key(&v.operator), Some(encoded));
+            }
+            if changed {
+                let u = update(v, v.power);
+                bytes(out, 3, &u);
+                bytes(&mut updates, 1, &u);
+            }
+        }
+        self.active.sort_by(|a, b| a.operator.cmp(&b.operator));
+        for v in &self.active {
+            if !selected.iter().any(|next| next.operator == v.operator) {
+                cache.set(power_key(&v.operator), None);
+                let u = update(v, 0);
+                bytes(out, 3, &u);
+                bytes(&mut updates, 1, &u);
+            }
+        }
+        if first || !updates.is_empty() {
+            cache.set(vec![0x12], Some(message(1, total.to_string().as_bytes())));
+        }
+        cache.set(vec![0x61], Some(updates));
+        self.active = selected;
+        Ok(())
+    }
+}

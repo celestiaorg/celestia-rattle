@@ -148,9 +148,9 @@ writes to Rattle at FinalizeBlock. Rattle independently rebuilds the trees
 and app hashes, stages updates until Commit, and serves historical reads.
 It computes proposal squares and data roots from the supplied transactions.
 The comparison covers Info, Flush, PrepareProposal, ProcessProposal, Commit,
-the InitChain hash and timeouts, and FinalizeBlock consensus parameters,
-hash and timeouts. It excludes module events, tx results, validator updates
-and other requests. A reference upgrade halt ends comparison at the last
+the InitChain validator list, hash and timeouts, and FinalizeBlock validator
+updates, consensus parameters, hash and timeouts. It excludes module
+events, tx results and other requests. A reference upgrade halt ends comparison at the last
 committed height.
 
 With the pinned celestia-rs checkout and its Rust toolchain installed, run
@@ -161,6 +161,14 @@ tests/oracle.sh
 python3 tests/test_abci.py
 python3 tests/replay.py "$CELESTIA_RS"/conformance/fixtures/devnet/*/abci.rec
 ```
+
+For non-exported devnet genesis, the staking keeper selects validators
+from genesis records and MsgCreateValidator entries. EndBlock consumes
+changed validator records from the reference, ranks unjailed operators
+by whole TIA, and computes promotions, power changes and removals.
+Rattle alone writes last validator powers, total power and validator
+updates. The harness omits those keys at every height. The reference
+still executes delegation, slashing, bonding and unbonding.
 
 The replay also builds the auth params, account indexes and counter, base
 accounts, four vesting types and six module accounts from devnet genesis.

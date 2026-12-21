@@ -72,6 +72,9 @@ fn main() {
                 delta.extend(encode_frame(name.as_bytes()));
                 let mut fields = Vec::new();
                 for (key, value) in writes {
+                    if name == "staking" && matches!(key.first(), Some(0x11 | 0x12 | 0x61)) {
+                        continue;
+                    }
                     // Only the accounts changed by genesis transactions remain.
                     // Account indexes, params, counters and module accounts are native.
                     if name == "acc" && height == 1 {
