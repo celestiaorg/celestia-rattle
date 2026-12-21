@@ -32,4 +32,7 @@ args[4]="target/fee_oracle"
 for name in ["math","x_ante"]:
     args.extend(["--extern",name+"="+libs[name]])
 subprocess.run(args,check=True)
+args[2]="tests/sign_oracle.rs"
+args[4]="target/sign_oracle"
+subprocess.run(args,check=True)
 PY

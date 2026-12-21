@@ -29,6 +29,36 @@ driver on PATH. The tested driver was the unofficial
 [dvelkow preview](https://github.com/dvelkow/rattle-prebuilt) for 3237c149.
 No compiler or binary is vendored.
 
+## Signed ABCI experiment
+
+The optional signed executable runs the simulator's keeper subset on
+stdin and stdout. It requires auth genesis, a nonempty chain ID and one
+secp256k1 SIGN_MODE_DIRECT signer per transaction. Rattle builds SignDoc
+from the original body and auth bytes, the chain ID and the stored
+account number. It checks sequence and timeout height, and persists the
+public key on first successful authorization. A small Rust static library
+uses RustCrypto k256, SHA-256 and RIPEMD-160 to check the signature and
+the sender address through Rattle's C ABI. The executable takes no private keys.
+
+Build on x86-64 Linux with the pinned prebuilt Rattle tools, Cargo (Rust
+2024 edition), and a C linker. For another toolchain set RATTLE_LIB to
+the directory containing the prebuilt .rtb, .rtg, .rti and .rtc files.
+The signature comparison also requires Python cryptography 45 or newer.
+
+```sh
+./build.sh
+./build-signed.sh
+tests/oracle.sh
+python3 tests/signed_check.py
+target/celestia-signed abci-signed [journal]
+```
+
+Signed journals have a distinct format. Only use trusted genesis and
+isolated test inputs. This experiment lacks the full Cosmos ante chain,
+gas metering, multisig, other signing modes and complete transaction
+validation. The ordinary abci-sim commands continue to accept unsigned
+transactions. Neither executable is suitable for a validator.
+
 ## Binary interface
 
 Except for streaming ABCI, commands read stdin to EOF and write binary stdout except for layout.
