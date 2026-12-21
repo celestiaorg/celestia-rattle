@@ -1,0 +1,214 @@
+// Stateless ABCI inclusion proofs over a caller-supplied block.
+use crate::{
+    Res, builder, erasure,
+    proto::{Msg, bytes, integer},
+    shares::{NS, SIZE},
+    square, wire,
+};
+
+struct Row<'a> {
+    eds: &'a [u8],
+    width: usize,
+    index: usize,
+    from: usize,
+    to: usize,
+}
+
+impl Row<'_> {
+    // Emit maximal subtrees outside the requested interval in leaf order.
+    fn siblings(&self, lo: usize, hi: usize, out: &mut Vec<u8>) -> Res<()> {
+        if hi <= self.from || lo >= self.to {
+            bytes(
+                out,
+                3,
+                &square::axis_root(
+                    self.eds,
+                    self.index * self.width + lo,
+                    1,
+                    hi - lo,
+                    self.width,
+                )?,
+            );
+        } else if lo < self.from || hi > self.to {
+            let mid = (lo + hi) / 2;
+            self.siblings(lo, mid, out)?;
+            self.siblings(mid, hi, out)?;
+        }
+        Ok(())
+    }
+}
+
+fn proof(ods: &[u8], start: usize, end: usize) -> Res<Vec<u8>> {
+    let eds = erasure::extend(ods)?;
+    let (side, _) = square::dimensions(ods.len() / SIZE, 64)?;
+    let width = 2 * side;
+    let roots = square::roots(&eds, width)?;
+    let first = start / side;
+    let last = (end - 1) / side;
+    let ns = &ods[start * SIZE..start * SIZE + NS];
+    let mut out = vec![];
+    let mut rows = vec![];
+    for share in ods[start * SIZE..end * SIZE].chunks_exact(SIZE) {
+        bytes(&mut out, 1, share);
+    }
+    for i in first..=last {
+        bytes(&mut rows, 1, &roots[i]);
+        let from = start.saturating_sub(i * side);
+        let to = (end - i * side).min(side);
+        let mut nmt = vec![];
+        integer(&mut nmt, 1, from);
+        integer(&mut nmt, 2, to);
+        Row {
+            eds: &eds,
+            width,
+            index: i,
+            from,
+            to,
+        }
+        .siblings(0, width, &mut nmt)?;
+        bytes(&mut out, 2, &nmt);
+    }
+    for i in first..=last {
+        let mut path = vec![];
+        integer(&mut path, 1, roots.len());
+        integer(&mut path, 2, i);
+        bytes(&mut path, 3, &square::merkle(&roots[i..i + 1]));
+        let mut span = 1;
+        while span < roots.len() {
+            let sibling = ((i / span) ^ 1) * span;
+            bytes(
+                &mut path,
+                4,
+                &square::merkle(&roots[sibling..sibling + span]),
+            );
+            span *= 2;
+        }
+        bytes(&mut rows, 2, &path);
+    }
+    integer(&mut rows, 4, first);
+    integer(&mut rows, 5, last);
+    bytes(&mut out, 3, &ns[1..]);
+    bytes(&mut out, 4, &rows);
+    integer(&mut out, 5, ns[0] as usize);
+    Ok(out)
+}
+
+fn parse(s: &str) -> Result<i64, String> {
+    s.parse::<i64>().map_err(|_| {
+        let digits = s
+            .strip_prefix('+')
+            .or_else(|| s.strip_prefix('-'))
+            .unwrap_or(s);
+        let reason = if !digits.is_empty() && digits.bytes().all(|x| x.is_ascii_digit()) {
+            "value out of range"
+        } else {
+            "invalid syntax"
+        };
+        format!("strconv.ParseInt: parsing {s:?}: {reason}")
+    })
+}
+
+fn hex(ns: &[u8]) -> String {
+    ns.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn generate(tx: bool, args: &[&str], data: &[u8]) -> Result<Vec<u8>, String> {
+    let count = if tx { 1 } else { 2 };
+    if args.len() != count {
+        return Err(format!(
+            "expected query path length: {count} actual: {} ",
+            args.len()
+        ));
+    }
+    let start = parse(args[0])?;
+    if tx && start < 0 {
+        return Err(format!(
+            "path[0] element: {:?} produced a negative value: {start}",
+            args[0]
+        ));
+    }
+    let end = if tx { 0 } else { parse(args[1])? };
+    let bad = "error reading block: unexpected EOF";
+    let block = Msg::parse(data).map_err(|_| bad)?;
+    let mut framed = vec![];
+    let mut total = 0;
+    for body in block.many(2) {
+        for raw in Msg::parse(body).map_err(|_| bad)?.many(1) {
+            wire::frame(&mut framed, raw);
+            total += 1;
+        }
+    }
+    if tx && start as usize >= total {
+        return Err(format!("txIndex {start} out of bounds"));
+    }
+    let ods = builder::build(&framed, 128, 64, "construct")?;
+    if tx {
+        let (a, b) = builder::tx_range(&ods, start as usize)?;
+        return Ok(proof(&ods, a, b)?);
+    }
+    if start < 0 {
+        return Err(format!("start share {start} should be positive"));
+    }
+    if end < 0 {
+        return Err(format!("end share {end} should be positive"));
+    }
+    if end <= start {
+        return Err(format!(
+            "end share {end} cannot be lower or equal to the starting share {start}"
+        ));
+    }
+    let (a, b) = (start as usize, end as usize);
+    if b > ods.len() / SIZE {
+        return Err(format!(
+            "end share {end} is higher than block shares {}",
+            ods.len() / SIZE
+        ));
+    }
+    let ns = &ods[a * SIZE..a * SIZE + NS];
+    for i in a + 1..b {
+        let other = &ods[i * SIZE..i * SIZE + NS];
+        if ns != other {
+            return Err(format!(
+                "shares range contain different namespaces at index {}: {} and {} ",
+                i - a,
+                hex(ns),
+                hex(other)
+            ));
+        }
+    }
+    Ok(proof(&ods, a, b)?)
+}
+
+pub fn query(route: &str, data: &[u8], h: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![];
+    let mut parts = route.split('/');
+    let name = parts.next().unwrap_or("");
+    let tx = name == "txInclusionProof";
+    if h > height {
+        integer(&mut out, 1, 26);
+        bytes(&mut out,3,b"cannot query with height in the future; please provide a valid height: invalid height");
+        bytes(&mut out, 10, b"sdk");
+    } else if !tx && name != "shareInclusionProof" {
+        integer(&mut out, 1, 6);
+        bytes(
+            &mut out,
+            3,
+            format!("no custom querier found for route {name}: unknown request").as_bytes(),
+        );
+        bytes(&mut out, 10, b"sdk");
+    } else {
+        match generate(tx, &parts.collect::<Vec<_>>(), data) {
+            Ok(value) => {
+                bytes(&mut out, 7, &value);
+                integer(&mut out, 9, h);
+            }
+            Err(reason) => {
+                integer(&mut out, 1, 1);
+                bytes(&mut out, 3, reason.as_bytes());
+                integer(&mut out, 9, h);
+                bytes(&mut out, 10, b"undefined");
+            }
+        }
+    }
+    out
+}

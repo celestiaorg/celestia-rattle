@@ -674,3 +674,14 @@ sequences, signal tallies, upgrade plans, and missing account and proposal
 responses. The transaction simulation service accepts a limited set of
 single-signer bank, staking and distribution messages at the latest
 committed height. It discards simulated writes and does not verify signatures.
+
+### Block inclusion proofs
+
+Query `/custom/txInclusionProof/<index>` or
+`/custom/shareInclusionProof/<begin>/<end>` with a protobuf Tendermint Block
+in the ABCI request data. The share interval excludes the end index and must
+stay within one namespace. These stateless queries reconstruct the supplied
+block, so the caller must check the proof against a trusted data root.
+They use the same ordered lanes and maximum ODS width of 128 as the builder.
+Run `python3 tests/inclusion.py` after building both executables and the Rust
+oracle to compare full ShareProof values and query errors.
