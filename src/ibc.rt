@@ -175,6 +175,9 @@ pub struct Keeper<'a> {
     pub balances: &'a Tree,
     pub auth: &'a mut Cache,
     pub accounts: &'a Tree,
+    pub ica: &'a mut Cache,
+    pub ica_tree: &'a Tree,
+    pub app_hash: &'a [u8],
     pub forwarding: &'a mut Cache,
     pub forwarding_tree: &'a Tree,
     pub caps: &'a mut Cache,
@@ -971,6 +974,13 @@ fn channel_path(port: &[u8], id: &[u8]) -> Res<String> {
     Ok(format!("ports/{}/channels/{}", text(port)?, text(id)?))
 }
 impl Keeper<'_> {
+    fn owner(name: &[u8]) -> &'static [u8] {
+        if name == b"ports/icahost" || name.starts_with(b"capabilities/ports/icahost/") {
+            HOST
+        } else {
+            TRANSFER
+        }
+    }
     fn owns(&mut self, name: &[u8], direct: bool, authenticate: bool) -> Res<()> {
         for key in self.caps.prefix_keys(self.cap_tree, b"capability_index") {
             let v = self
@@ -983,7 +993,7 @@ impl Keeper<'_> {
                 let o = Msg::parse(owner)?;
                 if o.b(2) == name {
                     ibc |= o.b(1) == b"ibc";
-                    transfer |= o.b(1) == TRANSFER
+                    transfer |= o.b(1) == Self::owner(name)
                 }
             }
             if ibc && transfer {
@@ -991,7 +1001,7 @@ impl Keeper<'_> {
                     self.gas += gas::read(24, name.len());
                 }
                 self.gas += if direct {
-                    gas::read(13 + name.len(), 8)
+                    gas::read(Self::owner(name).len() + 5 + name.len(), 8)
                 } else {
                     2 * gas::read(8 + name.len(), 8) + gas::read(key.len(), v.len())
                 };
@@ -1025,7 +1035,7 @@ impl Keeper<'_> {
             ),
         );
         let mut owners = vec![];
-        for module in [&b"ibc"[..], TRANSFER] {
+        for module in [&b"ibc"[..], Self::owner(name)] {
             self.gas += gas::write(module.len() + 21, name.len())
                 + gas::write(module.len() + 5 + name.len(), 8);
             self.gas += gas::read(key.len(), owners.len());
@@ -1038,6 +1048,9 @@ impl Keeper<'_> {
         Ok(())
     }
     fn chan_init(&mut self, m: &Msg, out: &mut Results, trying: bool) -> Res<()> {
+        if trying && m.b(1) == HOST {
+            return self.ica_open(m, out, false);
+        }
         let ch = Msg::parse(m.b(if trying { 3 } else { 2 }))?;
         let cp = Msg::parse(ch.b(3))?;
         if m.b(1) != TRANSFER
@@ -1134,6 +1147,9 @@ impl Keeper<'_> {
         Ok(())
     }
     fn chan_ack(&mut self, m: &Msg, out: &mut Results, confirm: bool) -> Res<()> {
+        if confirm && m.b(1) == HOST {
+            return self.ica_open(m, out, true);
+        }
         if m.b(1) != TRANSFER || (!confirm && m.b(4) != VERSION) {
             return Err("unsupported transfer version");
         }
@@ -2572,4 +2588,187 @@ fn leaf_weight(any: &Msg) -> Res<usize> {
         }
     }
     Ok(1)
+}
+
+// ICS-27 ordered host channels. The connection proof fixes the controller
+// and the previous app hash binds a new account to the registration block.
+const HOST: &[u8] = b"icahost";
+fn ica_channel(state: usize, port: &[u8], id: &[u8], hop: &[u8], version: &[u8]) -> Vec<u8> {
+    let mut cp = message(1, port);
+    optional(&mut cp, 2, id);
+    let mut v = vec![];
+    integer(&mut v, 1, state);
+    integer(&mut v, 2, 2);
+    bytes(&mut v, 3, &cp);
+    bytes(&mut v, 4, hop);
+    bytes(&mut v, 5, version);
+    v
+}
+impl Keeper<'_> {
+    fn ica_read(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        let v = self.ica.read(self.ica_tree, key);
+        self.gas += gas::read(key.len(), v.unwrap_or_default().len());
+        v.map(|s| s.to_vec())
+    }
+    fn ica_lookup(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.gas += gas::HAS;
+        self.ica.read(self.ica_tree, key)?;
+        self.ica_read(key)
+    }
+    fn ica_set(&mut self, key: &[u8], v: &[u8]) {
+        self.gas += gas::write(key.len(), v.len());
+        self.ica.set(key.to_vec(), Some(v.to_vec()));
+    }
+    fn host_enabled(&mut self) -> Res<Vec<u8>> {
+        let params = self.ica_read(b"params").ok_or("missing ICA params")?;
+        if Msg::parse(&params)?.n(1) != 1 {
+            return Err("ICA disabled");
+        }
+        Ok(params)
+    }
+    fn ica_open(&mut self, m: &Msg, out: &mut Results, confirm: bool) -> Res<()> {
+        let id = if confirm {
+            text(m.b(2))?.to_string()
+        } else {
+            if !m.b(2).is_empty() {
+                return Err("unsupported previous channel");
+            }
+            self.owns(b"ports/icahost", false, true)?;
+            format!("channel-{}", self.next(b"nextChannelSequence")?)
+        };
+        let path = channel_path(HOST, id.as_bytes())?;
+        let key = format!("channelEnds/{path}");
+        let cap = format!("capabilities/{path}");
+        let raw = if confirm {
+            self.owns(cap.as_bytes(), false, true)?;
+            self.get(key.as_bytes())?
+        } else {
+            m.b(3).to_vec()
+        };
+        let ch = Msg::parse(&raw)?;
+        let cp = Msg::parse(ch.b(3))?;
+        if ch.n(1) != 2
+            || ch.n(2) != 2
+            || ch.many(4).len() != 1
+            || ch.n(6) != 0
+            || !cp.b(1).starts_with(b"icacontroller-")
+        {
+            return Err("unsupported ICA channel");
+        }
+        let peer = channel_path(cp.b(1), cp.b(2))?;
+        let hop = text(ch.b(4))?;
+        let owner = text(cp.b(1))?;
+        let conn = self.get(format!("connections/{hop}").as_bytes())?;
+        let end = Msg::parse(&conn)?;
+        if end.n(3) != 3 {
+            return Err("ICA connection is not open");
+        }
+        let remote = Msg::parse(end.b(4))?.b(2);
+        let expected = if confirm {
+            ica_channel(3, HOST, m.b(2), remote, ch.b(5))
+        } else {
+            ica_channel(1, HOST, b"", remote, m.b(4))
+        };
+        self.verify(
+            &end,
+            m.b(if confirm { 4 } else { 6 }),
+            m.b(if confirm { 3 } else { 5 }),
+            format!("channelEnds/{peer}").as_bytes(),
+            &expected,
+            false,
+        )?;
+        self.host_enabled()?;
+        let active = format!("activeChannel/{owner}/{hop}");
+        let mut attrs = vec![
+            (b"port_id".as_slice(), HOST),
+            (b"channel_id", id.as_bytes()),
+            (b"counterparty_port_id", cp.b(1)),
+            (b"counterparty_channel_id", cp.b(2)),
+            (b"connection_id", ch.b(4)),
+        ];
+        let version;
+        if confirm {
+            self.get(key.as_bytes())?;
+            self.ica_set(active.as_bytes(), id.as_bytes());
+            self.get(key.as_bytes())?;
+            version = ch.b(5).to_vec();
+        } else {
+            let md = crate::json::parse(m.b(4))?;
+            self.get(format!("connections/{hop}").as_bytes())?;
+            if packet_field(md, b"version")? != b"ics27-1"
+                || packet_field(md, b"host_connection_id")? != ch.b(4)
+                || packet_field(md, b"controller_connection_id")? != remote
+                || packet_field(md, b"encoding")? != b"proto3"
+                || packet_field(md, b"tx_type")? != b"sdk_multi_msg"
+                || !packet_field(md, b"address")?.is_empty()
+            {
+                return Err("invalid ICA metadata");
+            }
+            if let Some(existing) = self.ica_lookup(active.as_bytes()) {
+                let old =
+                    self.get(format!("channelEnds/{}", channel_path(HOST, &existing)?).as_bytes())?;
+                if Msg::parse(&old)?.n(1) != 4 {
+                    return Err("active ICA channel exists");
+                }
+            }
+            self.claim(cap.as_bytes())?;
+            let address_key = format!("owner/{owner}/{hop}");
+            let addr = if let Some(a) = self.ica_lookup(address_key.as_bytes()) {
+                let raw = bank::account(&a)?;
+                let record = auth::signer_record(self.auth, self.accounts, &raw)?;
+                self.gas += gas::read(raw.len() + 1, record.len());
+                if Msg::parse(record)?.b(1) != auth::ICA {
+                    return Err("invalid interchain account");
+                }
+                a
+            } else {
+                let mut material = hash(b"module".to_vec());
+                material.extend_from_slice(b"interchainaccounts\0icahost-accounts");
+                let mut seed = hash(hash(material));
+                seed.extend_from_slice(ch.b(4));
+                seed.extend_from_slice(cp.b(1));
+                seed.extend_from_slice(self.app_hash);
+                let raw = hash(seed);
+                self.gas += auth::interchain(self.auth, self.accounts, &raw, cp.b(1))?;
+                let a = address::encode(&raw);
+                self.ica_set(address_key.as_bytes(), &a);
+                a
+            };
+            version=format!("{{\"version\":\"ics27-1\",\"controller_connection_id\":{},\"host_connection_id\":{},\"address\":{},\"encoding\":\"proto3\",\"tx_type\":\"sdk_multi_msg\"}}",quote(remote),quote(ch.b(4)),quote(&addr)).into_bytes();
+            attrs.push((b"version", &version));
+        }
+        self.set(
+            key.as_bytes(),
+            &ica_channel(
+                if confirm { 3 } else { 2 },
+                cp.b(1),
+                cp.b(2),
+                ch.b(4),
+                &version,
+            ),
+        );
+        if !confirm {
+            for kind in ["Send", "Recv", "Ack"] {
+                self.set(
+                    format!("nextSequence{kind}/{path}").as_bytes(),
+                    &1usize.to_be_bytes(),
+                );
+            }
+        }
+        out.emit(
+            if confirm {
+                b"channel_open_confirm"
+            } else {
+                b"channel_open_try"
+            },
+            &attrs,
+        );
+        out.emit(b"message", &[(b"module", b"ibc_channel")]);
+        if !confirm {
+            let mut response = message(1, &version);
+            bytes(&mut response, 2, id.as_bytes());
+            out.response(CHAN_TRY, &response);
+        }
+        Ok(())
+    }
 }

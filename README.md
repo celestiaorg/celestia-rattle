@@ -636,9 +636,10 @@ those errors does not exercise the successful interop path with raised limits.
 Run `python3 tests/ibc_interop.py` to exercise the successful paths. It uses
 the separate stdio command `abci-signed-ibc-fixture` and sets the equivalent
 10,000-part test override in Rust. Normal servers keep the 2,049-part limit.
-The comparison covers every reply through height 123 of ibc-edge and height
-59 of ibc-upgrades, including both ends of the connection handshake, ICS-20
-OpenTry and OpenConfirm, packet replay and future header rejection.
+The comparison covers every reply through height 129 of ibc-edge and height
+64 of ibc-upgrades, including both ends of the connection handshake, ICS-20
+OpenTry and OpenConfirm, packet replay, future header rejection and ordered
+ICS-27 host account registration.
 
 The two standard IBC networks exercise unordered ICS-20 channel creation,
 native token escrow, voucher mint and burn, proof verification, acknowledgements,
