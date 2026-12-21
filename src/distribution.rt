@@ -1,0 +1,338 @@
+// Cosmos SDK x/distribution, using scaled 18-digit LegacyDec amounts.
+use crate::{
+    Res, address, bank,
+    cache::Cache,
+    json,
+    mint::amount,
+    params::decimal,
+    proto::{Msg, bytes, integer, message},
+    state::Tree,
+};
+
+const SCALE: u128 = 1_000_000_000_000_000_000;
+
+fn key(prefix: u8, op: &[u8]) -> Vec<u8> {
+    let mut k = vec![prefix, op.len() as u8];
+    k.extend_from_slice(op);
+    k
+}
+
+pub fn genesis(app: &[u8]) -> Res<Option<Cache>> {
+    let Ok(section) = json::get(app, b"distribution") else {
+        return Ok(None);
+    };
+    let mut cache = Cache::new();
+    let p = json::get(section, b"params")?;
+    let mut params = Vec::new();
+    for (i, field) in [
+        "community_tax",
+        "base_proposer_reward",
+        "bonus_proposer_reward",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let value = decimal(json::text(json::get(p, field.as_bytes())?)?)?;
+        if amount(&value)? > SCALE {
+            return Err("invalid distribution rate");
+        }
+        bytes(&mut params, i + 1, &value);
+    }
+    match json::get(p, b"withdraw_addr_enabled")? {
+        b"true" => integer(&mut params, 4, 1),
+        b"false" => {}
+        _ => return Err("invalid withdrawal flag"),
+    }
+    for field in [
+        "outstanding_rewards",
+        "validator_accumulated_commissions",
+        "validator_historical_rewards",
+        "validator_current_rewards",
+        "delegator_starting_infos",
+        "validator_slash_events",
+        "delegator_withdraw_infos",
+    ] {
+        if !json::array(json::get(section, field.as_bytes()).unwrap_or(b"[]"))?.is_empty() {
+            return Err("exported distribution state unsupported");
+        }
+    }
+    let pool = json::get(section, b"fee_pool")?;
+    if !json::array(json::get(pool, b"community_pool")?)?.is_empty() {
+        return Err("nonempty initial community pool");
+    }
+    cache.set(vec![9], Some(params));
+    cache.set(vec![0], Some(Vec::new()));
+    Ok(Some(cache))
+}
+
+fn history_key(op: &[u8], period: usize) -> Vec<u8> {
+    let mut k = key(5, op);
+    k.extend_from_slice(&period.to_le_bytes());
+    k
+}
+pub fn validator(cache: &mut Cache, op: &[u8]) {
+    cache.set(key(2, op), Some(Vec::new()));
+    cache.set(key(7, op), Some(Vec::new()));
+    cache.set(history_key(op, 0), Some(vec![16, 1]));
+    cache.set(key(6, op), Some(vec![16, 1]));
+}
+
+pub fn delegation(
+    cache: &mut Cache,
+    initial: &Cache,
+    op: &[u8],
+    del: &[u8],
+    shares: &[u8],
+) -> Res<()> {
+    let tree = Tree::new();
+    let val = Msg::parse(
+        initial
+            .read(&tree, &key(0x21, op))
+            .ok_or("missing validator")?,
+    )?;
+    let tokens = amount(val.b(5))?
+        .checked_mul(SCALE)
+        .ok_or("stake overflow")?;
+    let stake = crate::staking::mul_div(tokens, amount(shares)?, amount(val.b(6))?)?.0;
+    let current = key(6, op);
+    let period = Msg::parse(cache.read(&tree, &current).ok_or("missing reward period")?)?.n(2);
+    let old = history_key(op, period - 1);
+    let references = Msg::parse(cache.read(&tree, &old).ok_or("missing history")?)?.n(2);
+    cache.set(
+        old,
+        if references == 1 {
+            None
+        } else {
+            Some(vec![16, 1])
+        },
+    );
+    cache.set(history_key(op, period), Some(vec![16, 2]));
+    let mut next = Vec::new();
+    integer(&mut next, 2, period + 1);
+    cache.set(current, Some(next));
+    let mut k = key(4, op);
+    k.push(del.len() as u8);
+    k.extend_from_slice(del);
+    let mut info = Vec::new();
+    integer(&mut info, 1, period);
+    bytes(&mut info, 2, stake.to_string().as_bytes());
+    cache.set(k, Some(info));
+    Ok(())
+}
+
+fn credit(cache: &mut Cache, tree: &Tree, k: Vec<u8>, d: &[u8], n: u128) -> Res<()> {
+    let old = Msg::parse(cache.read(tree, &k).ok_or("missing distribution record")?)?;
+    let mut total = n;
+    let mut coins = Vec::new();
+    for raw in old.many(1) {
+        let c = Msg::parse(raw)?;
+        if c.b(1) == d {
+            total = total
+                .checked_add(amount(c.b(2))?)
+                .ok_or("reward overflow")?;
+        } else {
+            coins.push((c.b(1), raw.to_vec()));
+        }
+    }
+    if total > 0 {
+        let mut coin = message(1, d);
+        bytes(&mut coin, 2, total.to_string().as_bytes());
+        coins.push((d, coin));
+    }
+    coins.sort_by(|a, b| a.0.cmp(b.0));
+    let mut raw = Vec::new();
+    for (_, coin) in coins {
+        bytes(&mut raw, 1, &coin);
+    }
+    if k[0] == 6 || k[0] == 5 {
+        integer(&mut raw, 2, old.n(2));
+    }
+    cache.set(k, Some(raw));
+    Ok(())
+}
+
+pub fn begin(
+    cache: &mut Cache,
+    tree: &Tree,
+    staking: Option<&Tree>,
+    req: &Msg,
+    amounts: &[(Vec<u8>, u128)],
+) -> Res<()> {
+    let proposer = req.b(8);
+    cache.set(
+        vec![1],
+        Some(if proposer.is_empty() {
+            Vec::new()
+        } else {
+            message(1, proposer)
+        }),
+    );
+    if req.n(5) == 1 {
+        return Ok(());
+    }
+    let votes = Msg::parse(req.b(2))?.many(2);
+    let mut total = 0u128;
+    let mut voters = Vec::new();
+    for raw in votes {
+        let v = Msg::parse(Msg::parse(raw)?.b(1))?;
+        let power = v.n(3) as u128;
+        total = total.checked_add(power).ok_or("power overflow")?;
+        voters.push((v.b(1), power));
+    }
+    for (d, n) in amounts {
+        let fees = *n;
+        let mut remaining = fees.checked_mul(SCALE).ok_or("fee overflow")?;
+        if total > 0 {
+            let stake = staking.ok_or("missing staking store")?;
+            let p = Msg::parse(
+                cache
+                    .read(tree, &[9])
+                    .ok_or("missing distribution params")?,
+            )?;
+            let multiplier = SCALE
+                .checked_sub(amount(p.b(1))?)
+                .ok_or("invalid community tax")?;
+            let rewards = fees * multiplier;
+            for (address, power) in &voters {
+                let op = stake
+                    .at(stake.root, &key(0x22, address))
+                    .ok_or("unknown voter")?;
+                let val = Msg::parse(
+                    stake
+                        .at(stake.root, &key(0x21, op))
+                        .ok_or("missing validator")?,
+                )?;
+                let rates = Msg::parse(Msg::parse(val.b(10))?.b(1))?;
+                let fraction = *power * SCALE / total;
+                let reward = crate::staking::mul_div(rewards, fraction, SCALE)?.0;
+                let commission = crate::mint::mul(reward, amount(rates.b(1))?)?;
+                credit(cache, tree, key(7, op), d, commission)?;
+                credit(
+                    cache,
+                    tree,
+                    key(6, op),
+                    d,
+                    reward.checked_sub(commission).ok_or("invalid commission")?,
+                )?;
+                credit(cache, tree, key(2, op), d, reward)?;
+                remaining = remaining.checked_sub(reward).ok_or("invalid rewards")?;
+            }
+        }
+        credit(cache, tree, vec![0], d, remaining)?;
+    }
+    Ok(())
+}
+
+pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>> {
+    let req = Msg::parse(data)?;
+    let k = match method {
+        "Params" => vec![9],
+        "CommunityPool" => return Ok(tree.at(root, &[0]).ok_or("missing pool")?.to_vec()),
+        "ValidatorCommission" | "ValidatorOutstandingRewards" => {
+            if !req.b(1).starts_with(b"celestiavaloper1") {
+                return Err("invalid operator");
+            }
+            key(
+                if method == "ValidatorCommission" {
+                    7
+                } else {
+                    2
+                },
+                &address::decode(req.b(1))?,
+            )
+        }
+        "DelegatorWithdrawAddress" => {
+            let del = bank::account(req.b(1))?;
+            let to = tree.at(root, &key(3, &del)).unwrap_or(&del);
+            return Ok(message(1, &address::encode(to)));
+        }
+        _ => return Err("unsupported distribution query"),
+    };
+    Ok(message(
+        1,
+        tree.at(root, &k).ok_or("missing distribution record")?,
+    ))
+}
+
+// Close the validator reward period before the staking keeper burns tokens.
+pub fn slash(
+    cache: &mut Cache,
+    tree: &Tree,
+    stake: &Tree,
+    op: &[u8],
+    height: usize,
+    burn: u128,
+) -> Res<()> {
+    if burn == 0 {
+        return Ok(());
+    }
+    let v = Msg::parse(
+        stake
+            .at(stake.root, &key(0x21, op))
+            .ok_or("missing validator")?,
+    )?;
+    let tokens = amount(v.b(5))?;
+    if tokens == 0 {
+        return Ok(());
+    }
+    let burn = burn.min(tokens);
+    let (mut fraction, r) = crate::staking::mul_div(SCALE, burn, tokens)?;
+    if r > 0 {
+        fraction += 1;
+    }
+    let current_key = key(6, op);
+    let current = Msg::parse(
+        cache
+            .read(tree, &current_key)
+            .ok_or("missing reward period")?,
+    )?;
+    let period = current.n(2);
+    let old = history_key(op, period.checked_sub(1).ok_or("invalid period")?);
+    let prior = Msg::parse(cache.read(tree, &old).ok_or("missing history")?)?;
+    let refs = prior.n(2);
+    let mut previous = Vec::new();
+    let mut next = Vec::new();
+    for raw in prior.many(1) {
+        bytes(&mut previous, 1, raw);
+        bytes(&mut next, 1, raw);
+    }
+    integer(
+        &mut previous,
+        2,
+        refs.checked_sub(1).ok_or("missing reference")?,
+    );
+    integer(&mut next, 2, 2);
+    let rewards = current
+        .many(1)
+        .into_iter()
+        .map(|b| b.to_vec())
+        .collect::<Vec<_>>();
+    cache.set(old, if refs == 1 { None } else { Some(previous) });
+    let history = history_key(op, period);
+    cache.set(history.clone(), Some(next));
+    for raw in rewards {
+        let coin = Msg::parse(&raw)?;
+        credit(
+            cache,
+            tree,
+            history.clone(),
+            coin.b(1),
+            amount(coin.b(2))? / tokens,
+        )?;
+    }
+    let mut fresh = Vec::new();
+    integer(
+        &mut fresh,
+        2,
+        period.checked_add(1).ok_or("period overflow")?,
+    );
+    cache.set(current_key, Some(fresh));
+    let mut event = key(8, op);
+    event.extend_from_slice(&height.to_be_bytes());
+    event.extend_from_slice(&period.to_be_bytes());
+    let mut raw = Vec::new();
+    integer(&mut raw, 1, period);
+    bytes(&mut raw, 2, fraction.to_string().as_bytes());
+    cache.set(event, Some(raw));
+    Ok(())
+}

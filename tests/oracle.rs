@@ -31,10 +31,14 @@ fn main() {
         }
     }
     let mut keys = BTreeMap::new();
+    let mut regular = false;
     for req in requests {
         let Some(value) = req.value.clone() else {
             continue;
         };
+        if let request::Value::FinalizeBlock(ref b) = value {
+            regular = b.txs.is_empty() && b.misbehavior.is_empty();
+        }
         let response = match value {
             request::Value::Flush(_) => response::Value::Flush(ResponseFlush {}),
             v => app.handle(v),
@@ -108,6 +112,9 @@ fn main() {
                     }
                 }
                 // The Rattle mint keeper derives the store from genesis and header time.
+                if name == "distribution" && (height == 1 || regular) {
+                    fields.clear();
+                }
                 if name == "mint"
                     || (height == 1
                         && matches!(

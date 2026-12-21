@@ -160,6 +160,24 @@ impl App {
                     return Ok(out);
                 }
             }
+            if name == "distribution" {
+                if let Some(method) = path.strip_prefix("/cosmos.distribution.v1beta1.Query/") {
+                    if h == 0 || h > self.height || i >= self.history[h - 1].len() {
+                        return Err("unknown height");
+                    }
+                    let result = crate::distribution::query(
+                        &s.tree,
+                        self.history[h - 1][i],
+                        method,
+                        q.b(1),
+                    )?;
+                    if !result.is_empty() {
+                        bytes(&mut out, 7, &result);
+                    }
+                    integer(&mut out, 9, h);
+                    return Ok(out);
+                }
+            }
             if name == "slashing" {
                 if let Some(method) = path.strip_prefix("/cosmos.slashing.v1beta1.Query/") {
                     if h == 0 || h > self.height || i >= self.history[h - 1].len() {
@@ -255,6 +273,36 @@ impl App {
     }
 
     fn staged(&mut self, req: &Msg, delta: &[u8], out: &mut Vec<u8>) -> Res<()> {
+        let mut fees = Vec::new();
+        if self.height > 0 {
+            let minted =
+                crate::mint::begin(&mut self.stores, &self.genesis, req.b(6), self.height + 1)?;
+            if let Some(bank) = self.stores.iter().find(|s| s.name == b"bank") {
+                fees = self.bank.fees(&bank.tree, minted)?;
+            }
+        }
+        let mut votes = crate::cache::Cache::new();
+        let mut penalties = Vec::new();
+        if self.height > 0
+            && self
+                .validators
+                .as_ref()
+                .and_then(|s| s.slashing.as_ref())
+                .is_some()
+        {
+            let prior = self
+                .stores
+                .iter()
+                .find(|s| s.name == b"staking")
+                .map(|s| &s.tree);
+            let tree = &self
+                .stores
+                .iter()
+                .find(|s| s.name == b"slashing")
+                .ok_or("missing slashing store")?
+                .tree;
+            penalties = crate::slashing::begin(&mut votes, tree, req, prior)?;
+        }
         let mut r = Reader { rest: delta };
         let mut last = Vec::new();
         while !r.rest.is_empty() {
@@ -275,6 +323,12 @@ impl App {
             };
             let mut writes = Reader { rest: r.bytes()? };
             let staking = name == b"staking" && self.validators.is_some();
+            let distribution = name == b"distribution"
+                && self
+                    .validators
+                    .as_ref()
+                    .and_then(|v| v.distribution.as_ref())
+                    .is_some();
             let slash = name == b"slashing"
                 && self
                     .validators
@@ -295,6 +349,36 @@ impl App {
             } else {
                 crate::cache::Cache::new()
             };
+            if distribution {
+                if self.height == 0 {
+                    merged = self
+                        .validators
+                        .as_ref()
+                        .and_then(|v| v.distribution.clone())
+                        .ok_or("missing reward state")?;
+                }
+                let prior = self
+                    .stores
+                    .iter()
+                    .find(|s| s.name == b"staking")
+                    .map(|s| &s.tree);
+                crate::distribution::begin(&mut merged, &self.stores[id].tree, prior, req, &fees)?;
+                if let Some(stake) = prior {
+                    for (addr, burn, _) in &penalties {
+                        let mut k = vec![0x22, 20];
+                        k.extend_from_slice(addr);
+                        let op = stake.at(stake.root, &k).ok_or("unknown voter")?;
+                        crate::distribution::slash(
+                            &mut merged,
+                            &self.stores[id].tree,
+                            stake,
+                            op,
+                            req.n(5),
+                            *burn,
+                        )?;
+                    }
+                }
+            }
             if slash {
                 if self.height == 0 {
                     merged = self
@@ -303,12 +387,11 @@ impl App {
                         .and_then(|v| v.slashing.clone())
                         .ok_or("missing signing state")?;
                 }
-                let prior = self
-                    .stores
-                    .iter()
-                    .find(|s| s.name == b"staking")
-                    .map(|s| &s.tree);
-                crate::slashing::begin(&mut merged, &self.stores[id].tree, req, prior)?;
+                if self.height == 0 {
+                    crate::slashing::begin(&mut merged, &self.stores[id].tree, req, None)?;
+                } else {
+                    merged = votes.clone();
+                }
             }
             if staking {
                 self.validators
@@ -337,7 +420,7 @@ impl App {
                         .observe(key, value)?;
                     crate::staking::indexes(&mut merged, &self.stores[id].tree, key, value)?;
                 }
-                if slash || native_bank || native_auth || staking {
+                if distribution || slash || native_bank || native_auth || staking {
                     merged.set(key.to_vec(), value.map(|v| v.to_vec()));
                 } else {
                     self.stores[id].tree.write(key, value, self.height + 1)?;
@@ -350,7 +433,7 @@ impl App {
                     out,
                 )?;
             }
-            if slash || native_bank || native_auth || staking {
+            if distribution || slash || native_bank || native_auth || staking {
                 merged.flush(&mut self.stores[id].tree, self.height + 1)?;
             }
         }
@@ -454,6 +537,9 @@ impl App {
                     .find(|s| s.name == b"staking")
                     .ok_or("missing staking store")?
                     .tree;
+                if set.distribution.is_some() {
+                    return Err("distribution delegation hook unsupported");
+                }
                 let withdraw = any.b(1) == crate::staking::UNDELEGATE;
                 let crate::staking::DelegationChange {
                     addr,
@@ -507,7 +593,32 @@ impl App {
         self.bank.issue(tree, minted)?;
         let mut stake = crate::cache::Cache::new();
         let mut departures = Vec::new();
+        let mut rewards = crate::cache::Cache::new();
         if let Some(set) = &mut self.validators {
+            if let Some(initial) = &set.distribution {
+                let i = self
+                    .stores
+                    .iter()
+                    .position(|s| s.name == b"distribution")
+                    .ok_or("missing reward store")?;
+                let prior = self
+                    .stores
+                    .iter()
+                    .find(|s| s.name == b"staking")
+                    .map(|s| &s.tree);
+                let mut cache = if v == 1 {
+                    initial.clone()
+                } else {
+                    crate::cache::Cache::new()
+                };
+                let fees = if v == 1 {
+                    Vec::new()
+                } else {
+                    self.bank.distribute(&self.stores[0].tree)?
+                };
+                crate::distribution::begin(&mut cache, &self.stores[i].tree, prior, req, &fees)?;
+                rewards = cache;
+            }
             let mut penalties = Vec::new();
             if let Some(initial) = &set.slashing {
                 let i = self
@@ -540,6 +651,16 @@ impl App {
             }
             for (addr, penalty, factor) in penalties {
                 let (key, burned, waiting) = set.jail(&mut stake, tree, &addr, penalty, factor)?;
+                if let Some(dist) = self.stores.iter().find(|s| s.name == b"distribution") {
+                    crate::distribution::slash(
+                        &mut rewards,
+                        &dist.tree,
+                        tree,
+                        &key[2..],
+                        v,
+                        burned,
+                    )?;
+                }
                 self.bank.burn_pool(&self.stores[0].tree, burned, true)?;
                 self.bank.burn_pool(&self.stores[0].tree, waiting, false)?;
                 departures.push(key);
@@ -590,6 +711,9 @@ impl App {
                 crate::auth::track(&mut self.auth, &self.stores[2].tree, &addr, now, n, true)?;
             }
         }
+        if let Some(dist) = self.stores.iter_mut().find(|s| s.name == b"distribution") {
+            rewards.flush(&mut dist.tree, v)?;
+        }
         if self.has_auth() {
             self.auth.flush(&mut self.stores[2].tree, v)?;
         }
@@ -610,7 +734,11 @@ impl App {
         } else {
             self.staged(req, delta.ok_or("missing module effects")?, &mut out)
                 .and_then(|_| {
-                    crate::mint::begin(&mut self.stores, &self.genesis, req.b(6), self.height + 1)
+                    if self.height == 0 {
+                        crate::mint::begin(&mut self.stores, &self.genesis, req.b(6), 1)
+                    } else {
+                        Ok(0)
+                    }
                 })
                 .map(|_| ())
         };
@@ -673,7 +801,8 @@ impl App {
                     }
                     if validators.is_some() {
                         crate::staking::validate_pools(app, &bank)?;
-                    } else if crate::json::get(app, b"slashing").is_ok()
+                    } else if crate::json::get(app, b"distribution").is_ok()
+                        || crate::json::get(app, b"slashing").is_ok()
                         || crate::json::get(app, b"genutil").is_ok()
                     {
                         return Err("genutil requires staking");
@@ -687,6 +816,7 @@ impl App {
                             section,
                             false,
                             validators.is_some(),
+                            crate::json::get(app, b"distribution").is_ok(),
                         )?;
                         crate::auth::genesis_signers(&mut initial, app)?;
                         self.check = initial.clone();
@@ -712,6 +842,12 @@ impl App {
                             tree: Tree::new(),
                         });
                     }
+                    if crate::json::get(app, b"distribution").is_ok() {
+                        stores.push(Store {
+                            name: b"distribution".to_vec(),
+                            tree: Tree::new(),
+                        });
+                    }
                     self.check_bank = bank.clone();
                     self.bank = bank;
                     self.stores = stores;
@@ -719,7 +855,7 @@ impl App {
                     return Err("SDK genesis needs module execution");
                 } else if let Ok(section) = crate::json::get(req.b(5), b"auth") {
                     let mut initial = crate::cache::Cache::new();
-                    crate::auth::init(&mut initial, &Tree::new(), section, true, true)?;
+                    crate::auth::init(&mut initial, &Tree::new(), section, true, true, true)?;
                     crate::auth::genesis_signers(&mut initial, req.b(5))?;
                     if crate::json::get(req.b(5), b"bank").is_ok() {
                         self.bank = crate::bank::from_genesis(req.b(5))?;

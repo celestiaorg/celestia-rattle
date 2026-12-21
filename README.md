@@ -236,6 +236,21 @@ protobuf fields. The minfee parser accepts unsigned decimals up to 18
 fractional digits. Run `python3 tests/test_params.py` for historical Params
 and NetworkMinGasPrice queries against the reference.
 
+## Distribution
+
+Rattle initializes validator reward periods from staking genesis, updates
+the previous proposer, and allocates fees and mint proceeds by voting
+power. It tracks community tax, validator commission, outstanding rewards
+and the cumulative reward ratio at a downtime slash. The replay harness
+omits distribution writes at genesis and on subsequent blocks without
+transactions or evidence. It supplies effects for other blocks.
+
+Run `python3 tests/test_distribution.py` to compare the query service and
+raw historical records against celestia-rs. The standalone runner accepts
+empty distribution genesis with staking and auth. It supports normal
+vote allocation and downtime events. Delegation changes with distribution
+enabled and exported distribution histories are currently unsupported.
+
 ## Mint
 
 The replay harness discards the Rust mint store writes. Rattle recreates
@@ -255,7 +270,7 @@ The tests cover the reference inflation and provision vectors.
 
 `abci-sim` is a trusted, in-memory module test runner. It uses ordinary
 ABCI frames and runs Rattle without the Rust oracle. InitChain expects JSON
-app state restricted to bank, mint and optional auth, blob, minfee and staking with genutil and slashing, multi-denomination balances, plain ASCII account
+app state restricted to bank, mint and optional auth, blob, minfee and staking with genutil, distribution and slashing, multi-denomination balances, plain ASCII account
 strings and default send settings. The tests in tests/test_bank.py show
 how to construct a complete session.
 
