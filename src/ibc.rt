@@ -26,11 +26,8 @@ pub fn ante_only(url: &[u8]) -> usize {
         SAFE_QUERY => 1,
         SOFTWARE => 3,
         b"/ibc.core.channel.v1.MsgChannelUpgradeOpen" => 7,
-        b"/ibc.core.channel.v1.MsgChannelCloseConfirm" => 5,
-        b"/ibc.core.channel.v1.MsgChannelCloseInit" => 3,
         b"/ibc.core.channel.v1.MsgChannelUpgradeCancel"
-        | b"/ibc.core.channel.v1.MsgChannelUpgradeTimeout"
-        | b"/ibc.core.channel.v1.MsgTimeoutOnClose" => 6,
+        | b"/ibc.core.channel.v1.MsgChannelUpgradeTimeout" => 6,
         b"/ibc.core.channel.v1.MsgChannelUpgradeConfirm" => 8,
         b"/ibc.core.channel.v1.MsgChannelUpgradeTry" => 9,
         _ => 0,
@@ -46,6 +43,9 @@ pub fn signer(url: &[u8]) -> usize {
         CHAN_INIT => 3,
         SEND => 4,
         PACKET_ACK | TIMEOUT => 5,
+        CLOSE_INIT => 3,
+        CLOSE_CONFIRM => 5,
+        TIMEOUT_CLOSE => 6,
         RECV => 4,
         CHAN_TRY => 7,
         CHAN_CONFIRM => 5,
@@ -296,7 +296,8 @@ impl Keeper<'_> {
             CONFIRM => self.handshake(&m, out, true)?,
             ACK => self.ack(&m, out)?,
             CHAN_INIT | CHAN_TRY => return self.chan_init(&m, out, url == CHAN_TRY),
-            PACKET_ACK | TIMEOUT => return self.settle(url, &m, out),
+            CLOSE_INIT | CLOSE_CONFIRM => self.close(&m, out, url == CLOSE_CONFIRM)?,
+            PACKET_ACK | TIMEOUT | TIMEOUT_CLOSE => return self.settle(url, &m, out),
             SEND => return self.send(&m, out),
             CHAN_ACK | CHAN_CONFIRM => self.chan_ack(&m, out, url == CHAN_CONFIRM)?,
             _ => return Err("unsupported IBC message"),
@@ -350,6 +351,55 @@ impl Keeper<'_> {
         let v = self.get(path.as_bytes())?;
         Ok(Some(duration(Msg::parse(Msg::parse(&v)?.b(2))?.b(1))?))
     }
+    fn evidence(
+        &mut self,
+        id: &str,
+        c: &Msg,
+        proof: &Msg,
+        raw: &[u8],
+        out: &mut Results,
+    ) -> Res<()> {
+        let mut headers = vec![];
+        for tag in [2, 3] {
+            let update = Msg::parse(proof.b(tag))?;
+            let th = Msg::parse(update.b(3))?;
+            let key = format!("clients/{id}/consensusStates/{}-{}", th.n(1), th.n(2));
+            let prior = self.get(key.as_bytes())?;
+            let state = Msg::parse(Msg::parse(&prior)?.b(2))?;
+            crate::light::verify(c, &state, &update, self.now as i128)?;
+            let signed = Msg::parse(update.b(1))?;
+            let h = Msg::parse(signed.b(1))?;
+            let bid = Msg::parse(Msg::parse(signed.b(2))?.b(3))?;
+            headers.push((h.n(3), duration(h.b(4))?, bid.b(1)));
+        }
+        let (a, b) = (headers[0], headers[1]);
+        if a.0 < b.0 {
+            return Err("invalid evidence height order");
+        }
+        if (a.0 == b.0 && a.2 != b.2) || (a.0 > b.0 && a.1 <= b.1) {
+            self.set(&client_path(id), &encode_client(c, c.b(7), true));
+            out.emit(
+                b"client_misbehaviour",
+                &[
+                    (b"client_id", id.as_bytes()),
+                    (b"client_type", TM.as_bytes()),
+                ],
+            );
+        } else {
+            out.emit(
+                b"update_client",
+                &[
+                    (b"client_id", id.as_bytes()),
+                    (b"client_type", TM.as_bytes()),
+                    (b"consensus_height", b""),
+                    (b"consensus_heights", b""),
+                    (b"header", &crate::hyperlane::hex(raw)[2..]),
+                ],
+            );
+        }
+        out.emit(b"message", &[(b"module", b"ibc_client")]);
+        Ok(())
+    }
     fn update(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
         let id = text(m.b(1))?;
         let raw = self.get(&client_path(id))?;
@@ -359,11 +409,39 @@ impl Keeper<'_> {
         if any.b(1) == SOLO_STATE {
             return self.solo_update(id, &c, &msg, m.b(2), out);
         }
-        if any.b(1) != TM_STATE || msg.b(1) != crate::light::HEADER || !c.b(6).is_empty() {
-            return Err("unsupported or frozen client");
+        if any.b(1) != TM_STATE {
+            return Err("unsupported client");
         }
-        self.active(id, &c)?;
+        if !c.b(6).is_empty() {
+            self.allowed(TM)?;
+            self.failure = Some((
+                29,
+                b"client",
+                format!(
+                    "cannot update client ({id}) with status Frozen: client state is not active"
+                ),
+            ));
+            return Err("frozen client");
+        }
+        if let Err(e) = self.active(id, &c) {
+            if e == "expired IBC client" {
+                self.failure = Some((
+                    29,
+                    b"client",
+                    format!(
+                        "cannot update client ({id}) with status Expired: client state is not active"
+                    ),
+                ));
+            }
+            return Err(e);
+        }
         let update = Msg::parse(msg.b(2))?;
+        if msg.b(1) == crate::light::EVIDENCE {
+            return self.evidence(id, &c, &update, m.b(2), out);
+        }
+        if msg.b(1) != crate::light::HEADER {
+            return Err("invalid client update");
+        }
         let th = Msg::parse(update.b(3))?;
         let trusted = format!("clients/{id}/consensusStates/{}-{}", th.n(1), th.n(2));
         // Recheck charges no verification reads. Authenticate the header
@@ -394,7 +472,20 @@ impl Keeper<'_> {
             ));
             return Err("future header");
         }
-        crate::light::verify(&c, &cons, &update, now)?;
+        if let Err(e) = crate::light::verify(&c, &cons, &update, now) {
+            if e == "unexpected validator change" {
+                let old = text(&crate::hyperlane::hex(cons.b(3))[2..])?.to_ascii_uppercase();
+                let new = text(&crate::hyperlane::hex(h.b(8))[2..])?.to_ascii_uppercase();
+                self.failure = Some((
+                    1,
+                    b"undefined",
+                    format!(
+                        "failed to verify header: expected old header next validators ({old}) to match those from new header ({new})"
+                    ),
+                ));
+            }
+            return Err(e);
+        }
         let mut next = message(1, h.b(4));
         bytes(&mut next, 2, &message(1, h.b(11)));
         bytes(&mut next, 3, h.b(9));
@@ -1434,11 +1525,11 @@ impl Keeper<'_> {
         let raw = self.get(key.as_bytes())?;
         let ch = Msg::parse(&raw)?;
         let cp = Msg::parse(ch.b(3))?;
-        if ch.n(1) != 3 || ch.n(2) != 1 || ch.b(5) != VERSION {
+        if !matches!(ch.n(1), 3 | 4) || ch.n(2) != 1 || ch.b(5) != VERSION {
             return Err("transfer channel closed");
         }
         let name = format!("capabilities/{path}");
-        self.owns(name.as_bytes(), true, true)?;
+        self.owns(name.as_bytes(), true, ch.n(1) != 4)?;
 
         let full = if let Some(s) = d.strip_prefix(b"ibc/") {
             let mut key = vec![2];
@@ -1469,6 +1560,14 @@ impl Keeper<'_> {
             quote(m.b(4))
         );
         self.get(key.as_bytes())?;
+        if ch.n(1) == 4 {
+            self.failure = Some((
+                5,
+                b"channel",
+                "channel is not OPEN (got STATE_CLOSED): invalid channel state".to_string(),
+            ));
+            return Err("channel closed");
+        }
         let seq = self.next(format!("nextSequenceSend/{path}").as_bytes())?;
         let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
         let end = Msg::parse(&conn)?;
@@ -1525,6 +1624,9 @@ impl Keeper<'_> {
 }
 
 const PACKET_ACK: &[u8] = b"/ibc.core.channel.v1.MsgAcknowledgement";
+const CLOSE_INIT: &[u8] = b"/ibc.core.channel.v1.MsgChannelCloseInit";
+const CLOSE_CONFIRM: &[u8] = b"/ibc.core.channel.v1.MsgChannelCloseConfirm";
+const TIMEOUT_CLOSE: &[u8] = b"/ibc.core.channel.v1.MsgTimeoutOnClose";
 const TIMEOUT: &[u8] = b"/ibc.core.channel.v1.MsgTimeout";
 const SUCCESS: &[u8] = br#"{"result":"AQ=="}"#;
 fn packet_field<'a>(data: &'a [u8], key: &[u8]) -> Res<&'a [u8]> {
@@ -1565,7 +1667,7 @@ impl Keeper<'_> {
         Ok(())
     }
     fn settle(&mut self, url: &[u8], m: &Msg, out: &mut Results) -> Res<()> {
-        let timeout = url == TIMEOUT;
+        let timeout = url == TIMEOUT || url == TIMEOUT_CLOSE;
         let p = Msg::parse(m.b(1))?;
         let seq = p.n(1);
         let path = channel_path(p.b(2), p.b(3))?;
@@ -1594,7 +1696,28 @@ impl Keeper<'_> {
         if self.get(&k)? != commitment(p.b(6), &h, p.n(8)) {
             return Err("packet commitment mismatch");
         }
-        if timeout {
+        if url == TIMEOUT_CLOSE {
+            self.gas += gas::read(24, format!("capabilities/{path}").len());
+            let mut closed = channel(4, p.b(2), p.b(3), Msg::parse(end.b(4))?.b(2));
+            integer(&mut closed, 6, m.n(7));
+            self.verify(
+                &end,
+                m.b(4),
+                m.b(3),
+                format!("channelEnds/{peer}").as_bytes(),
+                &closed,
+                false,
+            )?;
+            self.verify(
+                &end,
+                m.b(4),
+                m.b(2),
+                format!("receipts/{peer}/sequences/{seq}").as_bytes(),
+                b"",
+                true,
+            )?;
+            self.get(key.as_bytes())?;
+        } else if timeout {
             let proof = Msg::parse(m.b(3))?;
             let height = (proof.n(1), proof.n(2));
             let ts = self.client_time(text(end.b(1))?, height)?;
@@ -2940,6 +3063,62 @@ impl Keeper<'_> {
         out.callback(event, failed)?;
         self.write_ack(p, ack.as_bytes(), out)?;
         out.response(RECV, &[8, 2]);
+        Ok(())
+    }
+}
+
+impl Keeper<'_> {
+    fn close(&mut self, m: &Msg, out: &mut Results, confirm: bool) -> Res<()> {
+        if m.b(1) != TRANSFER {
+            return Err("unsupported close port");
+        }
+        let path = channel_path(m.b(1), m.b(2))?;
+        self.owns(format!("capabilities/{path}").as_bytes(), false, confirm)?;
+        if !confirm {
+            self.failure = Some((
+                8,
+                b"ibc",
+                format!(
+                    "channel close init callback failed for port ID: transfer, channel ID: {}: user cannot close channel: invalid request",
+                    text(m.b(2))?
+                ),
+            ));
+            return Err("user cannot close channel");
+        }
+        let key = format!("channelEnds/{path}");
+        let raw = self.get(key.as_bytes())?;
+        let ch = Msg::parse(&raw)?;
+        let cp = Msg::parse(ch.b(3))?;
+        let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let end = Msg::parse(&conn)?;
+        if end.n(3) != 3 || ch.n(1) != 3 || ch.n(2) != 1 || ch.b(5) != VERSION {
+            return Err("unexpected channel state");
+        }
+        let peer = channel_path(cp.b(1), cp.b(2))?;
+        let mut expected = channel(4, m.b(1), m.b(2), Msg::parse(end.b(4))?.b(2));
+        integer(&mut expected, 6, m.n(6));
+        self.verify(
+            &end,
+            m.b(4),
+            m.b(3),
+            format!("channelEnds/{peer}").as_bytes(),
+            &expected,
+            false,
+        )?;
+        let mut closed = channel(4, cp.b(1), cp.b(2), ch.b(4));
+        integer(&mut closed, 6, ch.n(6));
+        self.set(key.as_bytes(), &closed);
+        out.emit(
+            b"channel_close_confirm",
+            &[
+                (b"port_id", m.b(1)),
+                (b"channel_id", m.b(2)),
+                (b"counterparty_port_id", cp.b(1)),
+                (b"counterparty_channel_id", cp.b(2)),
+                (b"connection_id", ch.b(4)),
+            ],
+        );
+        out.emit(b"message", &[(b"module", b"ibc_channel")]);
         Ok(())
     }
 }
