@@ -474,9 +474,9 @@ Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
 cli, evidence, both governance networks, consensus, v9-exec, both authz-feegrant
-networks, both UTF-8 networks, comet-queries, Fibre, both Hyperlane and zkISM forwarding networks and all three upgrade networks.
-It checks 1,671
-commits and 497 transaction results against celestia-rs, including proposal
+networks, both UTF-8 networks, comet-queries, Fibre, both Hyperlane and zkISM forwarding networks both standard IBC networks and all three upgrade networks.
+It checks 1,887
+commits and 536 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -490,9 +490,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,454 empty blocks and 482 signed blocks run without
+pinned recordings, 1,454 empty blocks and 792 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 515 selected signed transaction results match byte for byte,
+effects. All 825 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -626,3 +626,10 @@ building the signed executable and Rust oracle. This compares selected
 blocks and uses reference writes elsewhere. The default Rust application
 rejects headers with 10,000 block parts in the edge recordings. Matching
 those errors does not exercise the successful interop path with raised limits.
+
+The two standard IBC networks exercise unordered ICS-20 channel creation,
+native token escrow, voucher mint and burn, proof verification, acknowledgements,
+timeouts, and single-hop packet forwarding. A callback failure on a missing
+outgoing channel rolls back token changes and produces an error acknowledgement.
+Forwarding with retries, forwarded refunds, arbitrary memo escapes, and full
+error handling are incomplete. This runtime is experimental.

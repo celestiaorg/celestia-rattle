@@ -24,6 +24,7 @@ pub fn signer(url: &[u8]) -> usize {
         CHAN_INIT => 3,
         SEND => 4,
         PACKET_ACK | TIMEOUT => 5,
+        RECV => 4,
         CHAN_ACK => 7,
         _ => 0,
     }
@@ -132,6 +133,8 @@ pub struct Keeper<'a> {
     pub balances: &'a Tree,
     pub auth: &'a mut Cache,
     pub accounts: &'a Tree,
+    pub forwarding: &'a mut Cache,
+    pub forwarding_tree: &'a Tree,
     pub caps: &'a mut Cache,
     pub cap_tree: &'a Tree,
     pub transfer: &'a mut Cache,
@@ -243,6 +246,7 @@ impl Keeper<'_> {
             ACK => self.ack(&m, out)?,
             CHAN_INIT => return self.chan_init(&m, out),
             PACKET_ACK | TIMEOUT => return self.settle(url, &m, out),
+            RECV => return self.recv(&m, out),
             SEND => return self.send(&m, out),
             CHAN_ACK => self.chan_ack(&m, out)?,
             _ => return Err("unsupported IBC message"),
@@ -805,7 +809,7 @@ fn channel_path(port: &[u8], id: &[u8]) -> Res<String> {
     Ok(format!("ports/{}/channels/{}", text(port)?, text(id)?))
 }
 impl Keeper<'_> {
-    fn owns(&mut self, name: &[u8], direct: bool) -> Res<()> {
+    fn owns(&mut self, name: &[u8], direct: bool, authenticate: bool) -> Res<()> {
         for key in self.caps.prefix_keys(self.cap_tree, b"capability_index") {
             let v = self
                 .caps
@@ -821,7 +825,9 @@ impl Keeper<'_> {
                 }
             }
             if ibc && transfer {
-                self.gas += gas::read(24, name.len());
+                if authenticate {
+                    self.gas += gas::read(24, name.len());
+                }
                 self.gas += if direct {
                     gas::read(13 + name.len(), 8)
                 } else {
@@ -896,7 +902,7 @@ impl Keeper<'_> {
         } else {
             return Err("inactive client");
         }
-        self.owns(b"ports/transfer", false)?;
+        self.owns(b"ports/transfer", false, true)?;
         let seq = self.next(b"nextChannelSequence")?;
         if seq > u32::MAX as usize {
             return Err("invalid channel sequence");
@@ -939,7 +945,7 @@ impl Keeper<'_> {
             return Err("unsupported transfer version");
         }
         let path = channel_path(m.b(1), m.b(2))?;
-        self.owns(format!("capabilities/{path}").as_bytes(), false)?;
+        self.owns(format!("capabilities/{path}").as_bytes(), false, true)?;
         let key = format!("channelEnds/{path}");
         let raw = self.get(key.as_bytes())?;
         let ch = Msg::parse(&raw)?;
@@ -1162,6 +1168,10 @@ impl Keeper<'_> {
             .map_err(|_| "invalid timestamp")
     }
     fn send(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        self.send_packet(m, out)?;
+        Ok(())
+    }
+    fn send_packet(&mut self, m: &Msg, out: &mut Results) -> Res<usize> {
         let path = channel_path(m.b(1), m.b(2))?;
         let params = self
             .transfer_read(b"params")
@@ -1185,6 +1195,7 @@ impl Keeper<'_> {
         if n == 0 || n.to_string().as_bytes() != coin.b(2) || (h.n(2) == 0 && m.n(7) == 0) {
             return Err("invalid packet");
         }
+        self.gas += self.bank.send_enabled(self.balances, &[(d, n)])?;
         let key = format!("channelEnds/{path}");
         let raw = self.get(key.as_bytes())?;
         let ch = Msg::parse(&raw)?;
@@ -1193,8 +1204,8 @@ impl Keeper<'_> {
             return Err("transfer channel closed");
         }
         let name = format!("capabilities/{path}");
-        self.owns(name.as_bytes(), true)?;
-        self.gas += self.bank.send_enabled(self.balances, &[(d, n)])?;
+        self.owns(name.as_bytes(), true, true)?;
+
         let full = if let Some(s) = d.strip_prefix(b"ibc/") {
             let mut key = vec![2];
             key.extend_from_slice(&crate::wire::hex(text(s)?)?);
@@ -1275,7 +1286,7 @@ impl Keeper<'_> {
         let mut response = vec![];
         integer(&mut response, 1, seq);
         out.response(SEND, &response);
-        Ok(())
+        Ok(seq)
     }
 }
 
@@ -1299,7 +1310,7 @@ impl Keeper<'_> {
         let seq = p.n(1);
         let path = channel_path(p.b(2), p.b(3))?;
         let peer = channel_path(p.b(4), p.b(5))?;
-        self.owns(format!("capabilities/{path}").as_bytes(), false)?;
+        self.owns(format!("capabilities/{path}").as_bytes(), false, true)?;
         let key = format!("channelEnds/{path}");
         let raw = self.get(key.as_bytes())?;
         let ch = Msg::parse(&raw)?;
@@ -1366,6 +1377,21 @@ impl Keeper<'_> {
             b"",
         )?;
         self.gas += gas::HAS;
+        let fkey = format!("{}/{}/{}", text(p.b(3))?, text(p.b(2))?, seq).into_bytes();
+        if let Some(v) = self.forwarding.read(self.forwarding_tree, &fkey) {
+            if timeout || m.b(2) != SUCCESS {
+                return Err("unsupported forwarded refund");
+            }
+            self.gas += gas::read(fkey.len(), v.len()) + gas::DELETE;
+            let original = restore_packet(v)?;
+            self.forwarding.set(fkey, None);
+            let incoming = Msg::parse(&original)?;
+            let path = channel_path(incoming.b(4), incoming.b(5))?;
+            self.owns(format!("capabilities/{path}").as_bytes(), false, false)?;
+            self.write_ack(&incoming, m.b(2), out)?;
+            out.response(url, &[8, 2]);
+            return Ok(());
+        }
         let data = p.b(6);
         let sender = packet_field(data, b"sender")?;
         let receiver = packet_field(data, b"receiver")?;
@@ -1431,5 +1457,355 @@ impl Keeper<'_> {
         }
         out.response(url, &[8, 2]);
         Ok(())
+    }
+}
+
+pub const RECV: &[u8] = b"/ibc.core.channel.v1.MsgRecvPacket";
+const CALLBACK_ERROR: &[u8] =
+    br#"{"error":"ABCI code: 1: error handling packet: see events for details"}"#;
+impl Keeper<'_> {
+    fn write_ack(&mut self, p: &Msg, ack: &[u8], out: &mut Results) -> Res<()> {
+        let path = channel_path(p.b(4), p.b(5))?;
+        let raw = self.get(format!("channelEnds/{path}").as_bytes())?;
+        let ch = Msg::parse(&raw)?;
+        if ch.n(1) != 3 || ack.is_empty() {
+            return Err("invalid acknowledgement");
+        }
+        self.gas += gas::read(24, format!("capabilities/{path}").len()) + gas::HAS;
+        let key = format!("acks/{path}/sequences/{}", p.n(1));
+        if self.cache.read(self.tree, key.as_bytes()).is_some() {
+            return Err("duplicate acknowledgement");
+        }
+        self.set(key.as_bytes(), &hash(ack.to_vec()));
+        packet_event(out, b"write_acknowledgement", p, ch.b(4), ack)
+    }
+    fn recv(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        let p = Msg::parse(m.b(1))?;
+        let seq = p.n(1);
+        let path = channel_path(p.b(4), p.b(5))?;
+        let peer = channel_path(p.b(2), p.b(3))?;
+        self.owns(format!("capabilities/{path}").as_bytes(), false, true)?;
+        let raw = self.get(format!("channelEnds/{path}").as_bytes())?;
+        let ch = Msg::parse(&raw)?;
+        let cp = Msg::parse(ch.b(3))?;
+        if p.b(4) != TRANSFER
+            || ch.n(1) != 3
+            || ch.n(2) != 1
+            || ch.b(5) != VERSION
+            || cp.b(1) != p.b(2)
+            || cp.b(2) != p.b(3)
+            || seq == 0
+            || p.b(6).is_empty()
+        {
+            return Err("invalid incoming packet");
+        }
+        if self
+            .read(format!("channelUpgrades/counterpartyUpgrade/{path}").as_bytes())
+            .is_some()
+        {
+            return Err("unsupported channel upgrade");
+        }
+        let raw = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let conn = Msg::parse(&raw)?;
+        let h = Msg::parse(p.b(7))?;
+        if conn.n(3) != 3
+            || (h.n(2) == 0 && p.n(8) == 0)
+            || elapsed(&h, p.n(8), (revision(self.chain)?, self.height), self.now)
+        {
+            return Err("expired packet");
+        }
+        let checked = self.verify(
+            &conn,
+            m.b(3),
+            m.b(2),
+            format!("commitments/{peer}/sequences/{seq}").as_bytes(),
+            &commitment(p.b(6), &h, p.n(8)),
+            true,
+        );
+        if let Some((code, _, _)) = self.failure.take() {
+            let (n, reason) = if code == 12 {
+                let path = client_path(text(conn.b(1))?);
+                let raw = self.cache.read(self.tree, &path).ok_or("missing client")?;
+                let state = Msg::parse(Msg::parse(raw)?.b(2))?;
+                let t = Msg::parse(state.b(3))?.n(3);
+                let time = Msg::parse(m.b(2))?.n(2);
+                (
+                    6,
+                    format!(
+                        "the consensus state timestamp is greater than the signature timestamp ({t} >= {time}): invalid solo machine proof"
+                    ),
+                )
+            } else {
+                (5, "signature verification failed".to_string())
+            };
+            self.failure = Some((
+                n,
+                b"06-solomachine",
+                format!(
+                    "receive packet verification failed: couldn't verify counterparty packet commitment: failed packet commitment verification for client ({}): {reason}",
+                    text(conn.b(1))?
+                ),
+            ));
+        }
+        checked?;
+        if let Some(start) = self.read(format!("recvStartSequence/{path}").as_bytes()) {
+            if seq < usize::from_be_bytes(start.try_into().map_err(|_| "bad receive sequence")?) {
+                return Err("obsolete packet");
+            }
+        }
+        let key = format!("receipts/{path}/sequences/{seq}");
+        self.gas += gas::read(key.len(), 0);
+        if self.cache.read(self.tree, key.as_bytes()).is_some() {
+            return Err("duplicate packet");
+        }
+        self.set(key.as_bytes(), &[1]);
+        packet_event(out, b"recv_packet", &p, ch.b(4), b"")?;
+        let mut events = Results::default();
+        let bank = self.bank.mark();
+        let auth = self.auth.mark();
+        let transfer = self.transfer.mark();
+        let ibc = self.cache.mark();
+        let ack = self.receive_tokens(&p, &mut events)?;
+        let failed = !ack.is_empty() && ack != SUCCESS;
+        if failed {
+            self.bank.revert(bank);
+            self.auth.revert(auth);
+            self.transfer.revert(transfer);
+            self.cache.revert(ibc);
+        }
+        out.callback(events, failed)?;
+        if !ack.is_empty() {
+            self.write_ack(&p, &ack, out)?;
+        }
+        out.response(RECV, &[8, 2]);
+        Ok(())
+    }
+    fn receive_tokens(&mut self, p: &Msg, out: &mut Results) -> Res<Vec<u8>> {
+        let data = crate::json::parse(p.b(6))?;
+        let sender = packet_field(data, b"sender")?;
+        let receiver = packet_field(data, b"receiver")?;
+        let d = packet_field(data, b"denom")?;
+        let amount_str = packet_field(data, b"amount")?;
+        let n = amount(amount_str)?;
+        let decoded = decode_memo(data)?;
+        let forward = crate::json::get(&decoded, b"forward").ok();
+        let mut derived = vec![];
+        if forward.is_some() {
+            let mut seed = hash(PFM.to_vec());
+            seed.extend_from_slice(p.b(5));
+            seed.push(b'/');
+            seed.extend_from_slice(sender);
+            derived = address::encode(&hash(seed)[..20]);
+        }
+        let (receiver, memo) = if forward.is_some() {
+            (&derived[..], &b""[..])
+        } else {
+            (receiver, &decoded[..])
+        };
+        if n == 0 || sender.is_empty() || receiver.is_empty() || d.is_empty() {
+            return Err("invalid packet data");
+        }
+        let params = self
+            .transfer_read(b"params")
+            .ok_or("missing transfer params")?;
+        if Msg::parse(&params)?.n(2) == 0 {
+            return Err("receive disabled");
+        }
+        let mut attrs: Vec<(&[u8], &[u8])> = vec![
+            (b"module", TRANSFER),
+            (b"sender", sender),
+            (b"receiver", receiver),
+            (b"denom", d),
+            (b"amount", amount_str),
+            (b"memo", memo),
+        ];
+        let Ok(to) = bank::account(receiver) else {
+            let why = format!(
+                "failed to decode receiver address: {}: decoding bech32 failed: invalid separator index {}",
+                text(receiver)?,
+                text(receiver)?.rfind('1').map(|x| x as i64).unwrap_or(-1)
+            );
+            attrs.push((b"success", b"false"));
+            attrs.push((b"error", why.as_bytes()));
+            out.emit(b"fungible_token_packet", &attrs);
+            return Ok(CALLBACK_ERROR.to_vec());
+        };
+        if bank::blocked(&to) {
+            return Err("blocked recipient");
+        }
+        let prefix = format!("transfer/{}/", text(p.b(3))?);
+        if let Some(local) = d.strip_prefix(prefix.as_bytes()) {
+            let denom = if local.starts_with(b"transfer/channel-") {
+                voucher(local)
+            } else {
+                bank::denom(local)?.to_vec()
+            };
+            self.move_token(&escrow(p.b(5)), &to, &denom, n, out)?;
+            self.total_escrow(&denom, n, false)?;
+        } else {
+            let path = format!("transfer/{}", text(p.b(5))?);
+            let full = format!("{path}/{}", text(d)?);
+            let denom = voucher(full.as_bytes());
+            let mut key = vec![2];
+            key.extend_from_slice(&hash(full.as_bytes().to_vec()));
+            self.gas += gas::HAS;
+            if self.transfer.read(self.transfer_tree, &key).is_none() {
+                let mut trace = message(1, path.as_bytes());
+                bytes(&mut trace, 2, d);
+                self.transfer_set(key, trace);
+            }
+            let mut metadata = vec![1];
+            metadata.extend_from_slice(&denom);
+            self.gas += gas::HAS;
+            if self.bank.read(self.balances, &metadata).is_none() {
+                let mut raw = message(1, format!("IBC token from {full}").as_bytes());
+                bytes(&mut raw, 2, &message(1, d));
+                bytes(&mut raw, 3, &denom);
+                bytes(&mut raw, 4, full.as_bytes());
+                bytes(&mut raw, 5, format!("{full} IBC token").as_bytes());
+                bytes(&mut raw, 6, text(d)?.to_uppercase().as_bytes());
+                self.gas += gas::write(metadata.len(), raw.len());
+                self.bank.set(metadata, Some(raw));
+            }
+            out.emit(
+                b"denomination_trace",
+                &[(b"trace_hash", &denom[4..]), (b"denom", &denom)],
+            );
+            self.supply(&denom, n, true, out)?;
+            self.move_token(&hash(TRANSFER.to_vec())[..20], &to, &denom, n, out)?;
+        }
+        attrs.push((b"success", b"true"));
+        out.emit(b"fungible_token_packet", &attrs);
+        if let Some(fwd) = forward {
+            let denom = if let Some(local) = d.strip_prefix(prefix.as_bytes()) {
+                if local.starts_with(b"transfer/channel-") {
+                    voucher(local)
+                } else {
+                    local.to_vec()
+                }
+            } else {
+                voucher(format!("transfer/{}/{}", text(p.b(5))?, text(d)?).as_bytes())
+            };
+            return self.forward(p, fwd, sender, receiver, &denom, amount_str, out);
+        }
+        Ok(SUCCESS.to_vec())
+    }
+}
+
+// The historical store key deliberately preserves the upstream spelling.
+pub const PFM: &[u8] = b"packetfowardmiddleware";
+fn decode_memo(data: &[u8]) -> Res<Vec<u8>> {
+    let Ok(raw) = crate::json::get(data, b"memo") else {
+        return Ok(vec![]);
+    };
+    if raw.len() < 2 || raw[0] != 34 || raw[raw.len() - 1] != 34 {
+        return Err("invalid memo");
+    }
+    let mut it = raw[1..raw.len() - 1].iter().copied();
+    let mut result = vec![];
+    while let Some(c) = it.next() {
+        if c != 92 {
+            result.push(c);
+            continue;
+        }
+        result.push(match it.next().ok_or("short escape")? {
+            b'n' => 10,
+            b't' => 9,
+            b'r' => 13,
+            b'b' => 8,
+            b'f' => 12,
+            c @ (34 | 47 | 92) => c,
+            _ => return Err("unsupported memo escape"),
+        });
+    }
+    text(&result)?;
+    Ok(result)
+}
+fn restore_packet(v: &[u8]) -> Res<Vec<u8>> {
+    let f = Msg::parse(v)?;
+    let (rev, n) = text(f.b(7))?.split_once('-').ok_or("bad refund height")?;
+    let mut h = vec![];
+    integer(&mut h, 1, rev.parse().map_err(|_| "bad refund revision")?);
+    integer(&mut h, 2, n.parse().map_err(|_| "bad refund height")?);
+    let mut p = vec![];
+    integer(&mut p, 1, f.n(9));
+    bytes(&mut p, 2, f.b(5));
+    bytes(&mut p, 3, f.b(4));
+    bytes(&mut p, 4, f.b(3));
+    bytes(&mut p, 5, f.b(2));
+    bytes(&mut p, 6, f.b(8));
+    bytes(&mut p, 7, &h);
+    integer(&mut p, 8, f.n(6));
+    Ok(p)
+}
+impl Keeper<'_> {
+    fn forward(
+        &mut self,
+        p: &Msg,
+        md: &[u8],
+        sender: &[u8],
+        from: &[u8],
+        d: &[u8],
+        n: &[u8],
+        out: &mut Results,
+    ) -> Res<Vec<u8>> {
+        let port = packet_field(md, b"port")?;
+        let id = packet_field(md, b"channel")?;
+        let to = packet_field(md, b"receiver")?;
+        if port != TRANSFER
+            || crate::json::entries(md)?
+                .iter()
+                .any(|(k, _)| !matches!(*k, b"receiver" | b"port" | b"channel"))
+        {
+            return Err("unsupported forward options");
+        }
+        let timeout = 600000000000usize;
+        let mut coin = message(1, d);
+        bytes(&mut coin, 2, n);
+        let mut raw = message(1, port);
+        bytes(&mut raw, 2, id);
+        bytes(&mut raw, 3, &coin);
+        bytes(&mut raw, 4, from);
+        bytes(&mut raw, 5, to);
+        bytes(&mut raw, 6, b"");
+        integer(
+            &mut raw,
+            7,
+            self.now
+                .checked_add(timeout)
+                .ok_or("forward timeout overflow")?,
+        );
+        let outgoing = channel_path(port, id)?;
+        if self
+            .cache
+            .read(self.tree, format!("channelEnds/{outgoing}").as_bytes())
+            .is_none()
+        {
+            self.transfer_read(b"params");
+            self.gas += self.bank.send_enabled(self.balances, &[(d, amount(n)?)])?;
+            self.read(format!("channelEnds/{outgoing}").as_bytes());
+            let reason = format!(
+                "packet-forward-middleware error: port ID ({}) channel ID ({}): channel not found: insufficient funds",
+                text(port)?,
+                text(id)?
+            );
+            return Ok(format!("{{\"error\":{}}}", quote(reason.as_bytes())).into_bytes());
+        }
+        let seq = self.send_packet(&Msg::parse(&raw)?, out)?;
+        let mut f = message(1, sender);
+        bytes(&mut f, 2, p.b(5));
+        bytes(&mut f, 3, p.b(4));
+        bytes(&mut f, 4, p.b(3));
+        bytes(&mut f, 5, p.b(2));
+        integer(&mut f, 6, p.n(8));
+        let h = Msg::parse(p.b(7))?;
+        bytes(&mut f, 7, format!("{}-{}", h.n(1), h.n(2)).as_bytes());
+        bytes(&mut f, 8, p.b(6));
+        integer(&mut f, 9, p.n(1));
+        integer(&mut f, 11, timeout);
+        let key = format!("{}/{}/{seq}", text(id)?, text(port)?).into_bytes();
+        self.gas += gas::write(key.len(), f.len());
+        self.forwarding.set(key, Some(f));
+        Ok(vec![])
     }
 }

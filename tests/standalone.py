@@ -10,7 +10,7 @@ NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", 
             "staking", "v9-staking", "cli", "staking-lifecycle", "evidence", "gov", "v9-gov", "consensus", "v9-exec",
             "authz-feegrant", "v9-authz-feegrant", "utf8", "v9-utf8",
             "v9-upgrade", "v9-upgrade-boundary", "upgrade", "fibre", "hyperlane", "v9-hyperlane",
-            "zkism-forwarding", "v9-zkism-forwarding")
+            "zkism-forwarding", "v9-zkism-forwarding", "ibc", "v9-ibc")
 
 
 def run(net):
