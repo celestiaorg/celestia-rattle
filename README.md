@@ -265,6 +265,13 @@ Run `python3 tests/test_bonded.py` to compare auth, bank, mint and staking
 commitments against live Rust keepers with no external state writes.
 That comparison excludes distribution and slashing hooks.
 
+Base accounts can combine MsgDelegate to an active validator with MsgSend
+in a single transaction. The message branch covers bank, auth and staking
+writes and the validator set. A failing message rolls back that branch.
+EndBlock selects validators after all messages. Run
+`python3 tests/test_delegate.py` to compare two starting exchange rates
+with the Rust keepers. Vesting delegation and staking events are pending.
+
 ## Historical queries
 
 An ABCI Query for `/store/<name>/key` with `prove=true` and a committed
