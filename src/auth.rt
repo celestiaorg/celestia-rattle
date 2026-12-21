@@ -266,8 +266,13 @@ pub fn ante(
     let raw = Msg::parse(tx)?;
     let auth = Msg::parse(raw.b(2))?;
     let signers = auth.many(1);
-    if signers.len() != 1 {
-        return Err("expected one signer");
+    let multi = signers.len() > 1;
+    if signers.is_empty() || (multi && (crate::verifier().is_none() || blob.is_some())) {
+        return Err("expected supported signers");
+    }
+    let signatures = raw.many(3);
+    if crate::verifier().is_some() && signatures.len() != signers.len() {
+        return Err("signature count mismatch");
     }
     let signer = Msg::parse(signers[0])?;
     let body = Msg::parse(raw.b(1))?;
@@ -275,7 +280,7 @@ pub fn ante(
     if messages.is_empty() {
         return Err("empty TxBody");
     }
-    let mut addr = Vec::new();
+    let mut addresses = Vec::new();
     let mut ante_only = false;
     for item in messages {
         let any = Msg::parse(item)?;
@@ -369,32 +374,60 @@ pub fn ante(
         {
             return Err("unsupported message");
         }
-        let sender = message_sender(&any)?;
-        if !addr.is_empty() && addr != sender {
-            return Err("multiple signers");
+        if multi && any.b(1) != bank::SEND {
+            return Err("unsupported multi-account message");
         }
-        addr = sender;
+        let sender = message_sender(&any)?;
+        if !addresses.contains(&sender) {
+            addresses.push(sender);
+        }
     }
-    let value = cache
-        .read(tree, &account_key(&addr))
-        .ok_or("unknown signer")?;
-    let any = Msg::parse(value)?;
-    if any.b(1) == b"/cosmos.auth.v1beta1.ModuleAccount" {
-        return Err("invalid signer");
-    }
-
-    let base = Msg::parse(crate::vesting::base(value)?)?;
-    if crate::verifier().is_none() && signer.n(3) != base.n(4) {
-        return Err("account sequence mismatch");
-    }
-    let pk = match crate::verifier() {
-        Some(verify) => verify_tx(verify, &raw, &signer, &base, &addr, chain, height)?,
-        None => base.b(2).to_vec(),
-    };
-    let seq = base.n(4).checked_add(1).ok_or("sequence overflow")?;
     let fee = Msg::parse(auth.b(2))?;
-    if !fee.b(3).is_empty() && bank::account(fee.b(3))? != addr {
-        return Err("unsupported fee payer");
+    let addr = if fee.b(3).is_empty() {
+        addresses[0].clone()
+    } else {
+        bank::account(fee.b(3))?
+    };
+    if !addresses.contains(&addr) {
+        addresses.push(addr.clone());
+    }
+    if addresses.len() != signers.len() {
+        return Err("signer count mismatch");
+    }
+    let mut verified = vec![];
+    for (i, address) in addresses.iter().enumerate() {
+        let info = Msg::parse(signers[i])?;
+        if multi && info.b(2) != [10, 2, 8, 1] {
+            return Err("multiple signers require direct mode");
+        }
+        let value = signer_record(cache, tree, address)?;
+        if Msg::parse(value)?.b(1) == b"/cosmos.auth.v1beta1.ModuleAccount" {
+            return Err("invalid signer");
+        }
+        let base = Msg::parse(crate::vesting::base(value)?)?;
+        if crate::verifier().is_none() && info.n(3) != base.n(4) {
+            return Err("account sequence mismatch");
+        }
+        let key = match crate::verifier() {
+            Some(verify) => verify_tx(
+                verify,
+                &raw,
+                signatures[i],
+                &info,
+                &base,
+                address,
+                chain,
+                height,
+            )?,
+            None => base.b(2).to_vec(),
+        };
+        let seq = base.n(4).checked_add(1).ok_or("sequence overflow")?;
+        verified.push(crate::gas::Authorization {
+            addr: address,
+            old: value.to_vec(),
+            key,
+            seq,
+        });
     }
     let payer = if fee.b(4).is_empty() {
         addr.clone()
@@ -428,10 +461,7 @@ pub fn ante(
             &payer,
             &prior,
             allowance_cost,
-            &addr,
-            value,
-            &pk,
-            seq,
+            &verified,
             network_len,
             blob.unwrap_or(0),
             false,
@@ -446,7 +476,12 @@ pub fn ante(
         return Err("unsupported IBC handler");
     }
     let mark = cache.mark();
-    advance(cache, tree, &addr, seq, &pk)?;
+    for item in &verified {
+        if let Err(e) = advance(cache, tree, item.addr, item.seq, &item.key) {
+            cache.revert(mark);
+            return Err(e);
+        }
+    }
     let mut normalized = Vec::new();
     for coin in fee.many(1) {
         bytes(&mut normalized, 1, coin);
@@ -463,7 +498,7 @@ pub fn ante(
     let mut out = Vec::new();
     integer(&mut out, 5, gas);
     integer(&mut out, 6, used);
-    bytes(&mut out, 15, &addr);
+    bytes(&mut out, 15, &addresses[0]);
     integer(&mut out, 16, priority);
     integer(&mut out, 17, signer.n(3));
     integer(&mut out, 18, revoked as usize);
@@ -617,6 +652,7 @@ pub type Verifier = fn(&[u8], &[u8], &[u8], &[u8]) -> bool;
 fn verify_tx(
     verify: Verifier,
     raw: &Msg,
+    signature: &[u8],
     signer: &Msg,
     base: &Msg,
     addr: &[u8],
@@ -625,7 +661,6 @@ fn verify_tx(
 ) -> Res<Vec<u8>> {
     if raw.many(1).len() != 1
         || raw.many(2).len() != 1
-        || raw.many(3).len() != 1
         || chain.is_empty()
         || !matches!(signer.b(2), [10, 2, 8, 1] | [10, 2, 8, 127])
     {
@@ -662,7 +697,7 @@ fn verify_tx(
         integer(&mut doc, 4, base.n(3));
         doc
     };
-    if !verify(bytes_key, addr, &doc, raw.b(3)) {
+    if !verify(bytes_key, addr, &doc, signature) {
         return Err("signature verification failed");
     }
     Ok(key.to_vec())

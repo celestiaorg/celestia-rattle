@@ -32,8 +32,13 @@ No compiler or binary is vendored.
 ## Signed ABCI experiment
 
 The optional signed executable runs the simulator's keeper subset on
-stdin and stdout. It requires auth genesis, a nonempty chain ID and one
-secp256k1 signer per transaction. For SIGN_MODE_DIRECT, Rattle builds SignDoc
+stdin and stdout. It requires auth genesis, a nonempty chain ID and
+secp256k1 signatures. Batches of MsgSend support multiple direct signers
+in first-use order, including an explicit fee payer. All signers authorize
+the same body and AuthInfo with their own account numbers and sequences.
+Other messages require one signer. Run `python3 tests/signed_multiple.py`
+to check fee payments, sequence updates, events and atomic rejection against
+the SDK. For SIGN_MODE_DIRECT, Rattle builds SignDoc
 from the original body and auth bytes, the chain ID and the stored
 account number. SIGN_MODE_LEGACY_AMINO_JSON supports bank sends and
 description-only validator edits with canonical coin amounts. Run
