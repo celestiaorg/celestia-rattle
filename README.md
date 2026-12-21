@@ -235,7 +235,7 @@ It stores optional Ed25519 and secp256k1 key bytes without verifying them.
 Base accounts and continuous, delayed, periodic and permanently locked
 vesting accounts can send. Fees and transfers respect utia locks using
 whole-second block time and the existing delegated vesting balance.
-Delegation changes and negative timestamps are unsupported. Run
+Negative timestamps are unsupported. Run
 `python3 tests/test_vesting.py` to compare the three keeper roots at
 vesting boundaries. It checks sequence numbers,
 creates recipient accounts, and maintains account-number indexes. CheckTx
@@ -265,7 +265,7 @@ Run `python3 tests/test_bonded.py` to compare auth, bank, mint and staking
 commitments against live Rust keepers with no external state writes.
 That comparison excludes distribution and slashing hooks.
 
-Base accounts can combine MsgDelegate to an active validator with MsgSend
+Base and vesting accounts can combine MsgDelegate to an active validator with MsgSend
 in a single transaction. The message branch covers bank, auth and staking
 writes and the validator set. A failing message rolls back that branch.
 EndBlock selects validators after all messages. Run
@@ -277,7 +277,10 @@ and above its minimum self-delegation. Funds move to the not-bonded pool
 until EndBlock reaches the completion time. The simulator tracks entry
 limits, merges same-block withdrawals, and restores the queue on journal
 replay. Run `python3 tests/test_unbond.py` for a comparison through payout.
-Validator exits, vesting delegation and staking events are pending.
+Vesting accounts delegate locked funds first. Payouts reduce delegated
+free balances before delegated vesting balances. Run
+`python3 tests/test_vesting_stake.py` to compare all four schedule types.
+Validator exits and staking events are pending.
 
 ## Historical queries
 
