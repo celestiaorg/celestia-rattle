@@ -79,7 +79,9 @@ fn main() {
                     }
                 }
                 // The Rattle mint keeper derives the store from genesis and header time.
-                if name == "mint" {
+                if name == "mint"
+                    || (height == 1 && matches!(name.as_str(), "blob" | "minfee" | "consensus"))
+                {
                     fields.clear();
                 }
                 delta.extend(encode_frame(&fields));

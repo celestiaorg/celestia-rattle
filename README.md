@@ -143,7 +143,7 @@ Each mutation is a framed key and the operation/value from the storage
 format above. Never expose this interface to peers.
 
 The reference harness runs the Rust App on the original ABCI recordings,
-exports non-mint written leaves and deletions at each commit, and provides those
+exports written leaves and deletions for unported effects, and provides those
 writes to Rattle at FinalizeBlock. Rattle independently rebuilds the trees
 and app hashes, stages updates until Commit, and serves historical reads.
 It computes proposal squares and data roots from the supplied transactions.
@@ -162,6 +162,13 @@ python3 tests/test_abci.py
 python3 tests/replay.py "$CELESTIA_RS"/conformance/fixtures/devnet/*/abci.rec
 ```
 
+Rattle derives the first blob, minfee and consensus stores from InitChain.
+The harness omits their first-height writes. Subsequent parameter changes
+still use reference effects. The consensus codec expects canonical nested
+protobuf fields. The minfee parser accepts unsigned decimals up to 18
+fractional digits. Run `python3 tests/test_params.py` for historical Params
+and NetworkMinGasPrice queries against the reference.
+
 ## Mint
 
 The replay harness discards the Rust mint store writes. Rattle recreates
@@ -178,7 +185,7 @@ The tests cover the reference inflation and provision vectors.
 
 `abci-sim` is a trusted, in-memory module test runner. It uses ordinary
 ABCI frames and runs Rattle without the Rust oracle. InitChain expects JSON
-app state restricted to bank, mint and optional auth, utia balances, plain ASCII account
+app state restricted to bank, mint and optional auth, blob and minfee, utia balances, plain ASCII account
 strings and default send settings. The tests in tests/test_bank.py show
 how to construct a complete session.
 
