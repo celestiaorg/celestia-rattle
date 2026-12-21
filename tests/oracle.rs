@@ -78,6 +78,10 @@ fn main() {
                         fields.extend(encode_frame(&v));
                     }
                 }
+                // The Rattle mint keeper derives the store from genesis and header time.
+                if name == "mint" {
+                    fields.clear();
+                }
                 delta.extend(encode_frame(&fields));
             }
         }

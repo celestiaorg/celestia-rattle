@@ -143,7 +143,7 @@ Each mutation is a framed key and the operation/value from the storage
 format above. Never expose this interface to peers.
 
 The reference harness runs the Rust App on the original ABCI recordings,
-exports written leaves and deletions at each commit, and provides those
+exports non-mint written leaves and deletions at each commit, and provides those
 writes to Rattle at FinalizeBlock. Rattle independently rebuilds the trees
 and app hashes, stages updates until Commit, and serves historical reads.
 It computes proposal squares and data roots from the supplied transactions.
@@ -161,3 +161,15 @@ tests/oracle.sh
 python3 tests/test_abci.py
 python3 tests/replay.py "$CELESTIA_RS"/conformance/fixtures/devnet/*/abci.rec
 ```
+
+## Mint
+
+The replay harness discards the Rust mint store writes. Rattle recreates
+GenesisTime and Minter with the block timestamps, bank supply, 365.2425-day
+year, rounded LegacyDec disinflation and the inflation floor. The bank store
+still comes from the reference during replay, including fee distribution.
+The arithmetic accepts nonnegative values fitting in 128 bits after scaling.
+
+`mint GENESIS_NS BLOCK_NS` prints the inflation rate scaled by 10^18.
+`mint PREVIOUS_NS BLOCK_NS ANNUAL_SCALED` prints whole minted utia.
+The tests cover the reference inflation and provision vectors.
