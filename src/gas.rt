@@ -32,6 +32,60 @@ pub fn set_balance(key: usize, n: u128) -> usize {
         write(key + 1, 0) + write(key, n.to_string().len())
     }
 }
+// The SDK can exhaust gas on the flat, key, or value charge of a
+// single access. Preserve the first failing charge and its descriptor.
+struct Meter<'a> {
+    used: usize,
+    limit: usize,
+    failure: &'a mut Option<bank::TxFailure>,
+}
+impl Meter<'_> {
+    fn charge(&mut self, cost: usize, location: &str) -> Res<()> {
+        self.used = self.used.checked_add(cost).ok_or("gas overflow")?;
+        if self.used > self.limit {
+            *self.failure = Some(bank::TxFailure {
+                code: 11,
+                gas_wanted: true,
+                space: b"sdk",
+                gas: self.used,
+                reason: format!(
+                    "out of gas in location: {location}; gasWanted: {}, gasUsed: {}: out of gas",
+                    self.limit, self.used
+                ),
+            });
+            return Err("out of gas");
+        }
+        Ok(())
+    }
+    fn read(&mut self, key: usize, value: usize) -> Res<()> {
+        self.charge(1000, "ReadFlat")?;
+        self.charge(3 * key, "ReadPerByte")?;
+        self.charge(3 * value, "ReadPerByte")
+    }
+    fn write(&mut self, key: usize, value: usize) -> Res<()> {
+        self.charge(2000, "WriteFlat")?;
+        self.charge(30 * key, "WritePerByte")?;
+        self.charge(30 * value, "WritePerByte")
+    }
+    fn balance(&mut self, key: usize, n: u128) -> Res<()> {
+        if n == 0 {
+            self.charge(DELETE, "Delete")?;
+            self.charge(DELETE, "Delete")
+        } else {
+            self.write(key + 1, 0)?;
+            self.write(key, n.to_string().len())
+        }
+    }
+    fn account(&mut self, addr: usize, old: usize, new: usize) -> Res<()> {
+        self.read(1 + addr, old)?;
+        if old != 0 {
+            self.charge(DELETE, "Delete")?;
+        }
+        self.charge(HAS, "Has")?;
+        self.write(21, addr)?;
+        self.write(1 + addr, new)
+    }
+}
 pub fn transfer(
     bank: &Cache,
     tree: &Tree,
@@ -44,7 +98,27 @@ pub fn transfer(
     base: usize,
     failure: &mut Option<bank::TxFailure>,
 ) -> Res<usize> {
-    let mut gas = read(1 + from.len(), account); // LockedCoins
+    let mut m = Meter {
+        used: base,
+        limit: usize::MAX,
+        failure,
+    };
+    charge_transfer(&mut m, bank, tree, from, to, coins, account, locked, locks)?;
+    Ok(m.used - base)
+}
+
+fn charge_transfer(
+    m: &mut Meter,
+    bank: &Cache,
+    tree: &Tree,
+    from: &[u8],
+    to: &[u8],
+    coins: Vec<&[u8]>,
+    account: usize,
+    locked: u128,
+    locks: Option<(&[u8], usize)>,
+) -> Res<()> {
+    m.read(1 + from.len(), account)?;
     for item in coins {
         let c = Msg::parse(item)?;
         let d = c.b(1);
@@ -52,13 +126,13 @@ pub fn transfer(
         let src = bank::key(from, d);
         let dest = bank::key(to, d);
         let old = bank.read(tree, &src).unwrap_or(&[]);
-        gas += read(src.len(), old.len());
+        m.read(src.len(), old.len())?;
         let locked = match locks {
             Some((record, now)) => crate::vesting::locked_for(record, now, d)?,
             None => locked,
         };
-        let left = bank::debit(old, locked, d, n, base + gas, failure)?;
-        gas += set_balance(src.len(), left);
+        let left = bank::debit(old, locked, d, n, m.used, m.failure)?;
+        m.balance(src.len(), left)?;
         let before = bank.read(tree, &dest).unwrap_or(&[]);
         let received = if from == to {
             left
@@ -72,13 +146,13 @@ pub fn transfer(
         } else {
             left.to_string().len()
         };
-        gas += read(dest.len(), size)
-            + set_balance(
-                dest.len(),
-                received.checked_add(n).ok_or("balance overflow")?,
-            );
+        m.read(dest.len(), size)?;
+        m.balance(
+            dest.len(),
+            received.checked_add(n).ok_or("balance overflow")?,
+        )?;
     }
-    Ok(gas + HAS)
+    m.charge(HAS, "Has")
 }
 
 fn account_len(old: &[u8], key: &[u8], seq: usize) -> Res<usize> {
@@ -117,6 +191,8 @@ pub fn ante(
     verified: &[Authorization],
     network_len: usize,
     blob_gas: usize,
+    check_read: usize,
+    minimum: u128,
     simulation: bool,
     now: usize,
     failure: &mut Option<bank::TxFailure>,
@@ -128,9 +204,16 @@ pub fn ante(
     let limit = if simulation { usize::MAX } else { fee.n(2) };
     let params = cache.read(tree, &[0]).ok_or("missing auth params")?;
     let p = Msg::parse(params)?;
-    let mut used = body.many(1).len() * HAS;
+    let mut meter = Meter {
+        used: 0,
+        limit,
+        failure,
+    };
+    for _ in body.many(1) {
+        meter.charge(HAS, "Has")?;
+    }
     if !body.b(2).is_empty() {
-        used += read(1, params.len());
+        meter.read(1, params.len())?;
         if body.b(2).len() > p.n(1) {
             return Err("memo too large");
         }
@@ -138,27 +221,44 @@ pub fn ante(
     if p.n(2) == 0 {
         return Err("too many signatures");
     }
-    used += 10 * tx.len();
+    meter.charge(10 * tx.len(), "txSize")?;
     if simulation {
         // Incomplete secp256k1 signature replaces a legacy Amino StdSignature
         // (38-byte key, two length prefixes, 64-byte signature, 6-byte framing).
         if raw.b(3).is_empty() {
-            used += read(1, params.len()) + 10 * (38 + 2 + 66 + 6);
+            meter.read(1, params.len())?;
+            meter.charge(10 * (38 + 2 + 66 + 6), "txSize")?;
         }
     } else {
-        used += read(6, network_len);
+        let mut paid = 0u128;
+        for coin in fee.many(1) {
+            let c = Msg::parse(coin)?;
+            if c.b(1) == b"utia" {
+                paid = amount(c.b(2))?;
+            }
+        }
+        if check_read != 0 {
+            meter.price(4_000_000_000_000_000, paid, true)?;
+        }
+        meter.read(6, network_len)?;
+        meter.price(minimum, paid, false)?;
     }
     let first = Msg::parse(body.b(1))?;
     if first.b(1) == crate::promise::PAY {
-        used += 1378 + 1000 * Msg::parse(first.b(2))?.many(3).len();
+        meter.charge(
+            1378 + 1000 * Msg::parse(first.b(2))?.many(3).len(),
+            "ReadPerByte",
+        )?;
     }
 
-    used += allowance_cost + read(1 + payer.len(), payer_record.len());
+    meter.charge(allowance_cost, "ReadPerByte")?;
+    meter.read(1 + payer.len(), payer_record.len())?;
     if !fee.b(1).is_empty() && !(simulation && Msg::parse(fee.b(1))?.b(2) == b"0") {
         let collector = crate::sha256::hash(b"fee_collector".to_vec());
         let to = &collector[..20];
-        used += read(21, crate::auth::signer_record(cache, tree, to)?.len());
-        used += transfer(
+        meter.read(21, crate::auth::signer_record(cache, tree, to)?.len())?;
+        charge_transfer(
+            &mut meter,
             bank,
             funds,
             payer,
@@ -167,8 +267,6 @@ pub fn ante(
             payer_record.len(),
             0,
             Some((payer_record, now)),
-            used,
-            failure,
         )?;
     }
     // Key installation, signature gas and verification are separate SDK
@@ -187,47 +285,46 @@ pub fn ante(
             } else {
                 1
             };
-            used += read(1 + item.addr.len(), len);
+            meter.read(1 + item.addr.len(), len)?;
         }
         if Msg::parse(crate::vesting::base(&item.old)?)?
             .b(2)
             .is_empty()
         {
             len = account_len(&item.old, &item.key, item.seq - 1)?;
-            used += set_account(item.addr.len(), item.old.len(), len);
+            meter.account(item.addr.len(), item.old.len(), len)?;
         }
         lengths.push(len);
     }
-    used += read(1, params.len());
+    meter.read(1, params.len())?;
     if supplied > p.n(2) {
         return Err("too many signatures");
     }
-    used += read(1, params.len());
+    meter.read(1, params.len())?;
     for (i, (item, &len)) in verified.iter().zip(&lengths).enumerate() {
-        used += read(1 + item.addr.len(), len);
-        let cost = if Msg::parse(&item.key)?.b(1) == crate::multisig::URL {
+        meter.read(1 + item.addr.len(), len)?;
+        if Msg::parse(&item.key)?.b(1) == crate::multisig::URL {
             let sigs = raw.many(3);
             let n = crate::multisig::signed_count(
                 &item.key,
                 Msg::parse(infos[i])?.b(2),
                 sigs.get(i).ok_or("missing multisignature")?,
             )?;
-            p.n(5).checked_mul(n).ok_or("signature gas overflow")?
+            for _ in 0..n {
+                meter.charge(p.n(5), "ante verify: secp256k1")?;
+            }
         } else if Msg::parse(&item.key)?.b(1) == crate::auth::P256 {
-            p.n(5) / 2
+            meter.charge(p.n(5) / 2, "ante verify: secp256r1")?;
         } else {
-            p.n(5)
-        };
-        used = used.checked_add(cost).ok_or("out of gas")?;
+            meter.charge(p.n(5), "ante verify: secp256k1")?;
+        }
     }
     for (i, item) in verified.iter().enumerate() {
-        used += read(1 + item.addr.len(), lengths[i]);
-        if used > limit {
-            return Err("out of gas");
-        }
+        meter.read(1 + item.addr.len(), lengths[i])?;
+        let used = meter.used;
         let signer = Msg::parse(infos[i])?;
         if signer.n(3) != item.seq - 1 {
-            *failure = Some(bank::TxFailure {
+            *meter.failure = Some(bank::TxFailure {
                 gas_wanted: true,
                 space: b"sdk",
                 code: 32,
@@ -241,7 +338,7 @@ pub fn ante(
             return Err("account sequence mismatch");
         }
         if let Some(reason) = &item.invalid {
-            *failure = Some(bank::TxFailure {
+            *meter.failure = Some(bank::TxFailure {
                 gas_wanted: true,
                 space: b"sdk",
                 code: 4,
@@ -251,8 +348,9 @@ pub fn ante(
             return Err("signature verification failed");
         }
     }
+    let used = meter.used;
     if blob_gas > limit - used {
-        *failure = Some(bank::TxFailure {
+        *meter.failure = Some(bank::TxFailure {
             gas_wanted: true,
             space: b"sdk",
             code: 13,
@@ -265,18 +363,48 @@ pub fn ante(
         return Err("insufficient fee");
     }
     let before_sequence = used;
+    if check_read != 0 {
+        meter.read(6, (check_read - 1018) / 3)?;
+    }
     for (item, &len) in verified.iter().zip(&lengths) {
-        used += read(1 + item.addr.len(), len)
-            + set_account(
-                item.addr.len(),
-                len,
-                account_len(&item.old, &item.key, item.seq)?,
-            );
+        meter.read(1 + item.addr.len(), len)?;
+        meter.account(
+            item.addr.len(),
+            len,
+            account_len(&item.old, &item.key, item.seq)?,
+        )?;
     }
-    if used > limit {
-        return Err("out of gas");
+    Ok((meter.used, before_sequence))
+}
+
+impl Meter<'_> {
+    fn price(&mut self, rate: u128, paid: u128, node: bool) -> Res<()> {
+        let scale = 1_000_000_000_000_000_000u128;
+        let required = (rate / scale)
+            .checked_mul(self.limit as u128)
+            .and_then(|n| n.checked_add(((rate % scale) * self.limit as u128).div_ceil(scale)))
+            .ok_or("fee range")?;
+        if paid < required {
+            let what = if node {
+                "insufficient minimum gas price for this node"
+            } else {
+                "insufficient gas price for the network"
+            };
+            let text = crate::events::decimal(rate);
+            let price = text.trim_end_matches('0').trim_end_matches('.');
+            *self.failure = Some(bank::TxFailure {
+                code: 13,
+                gas_wanted: true,
+                space: b"sdk",
+                gas: self.used,
+                reason: format!(
+                    "{what}; got: {paid}utia, required: {required}utia (min gas price: {price} utia/gas): insufficient fee"
+                ),
+            });
+            return Err("insufficient fee");
+        }
+        Ok(())
     }
-    Ok((used, before_sequence))
 }
 
 pub fn receive(auth: &mut Cache, accounts: &Tree, to: &[u8]) -> Res<usize> {
