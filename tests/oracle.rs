@@ -86,24 +86,6 @@ fn main() {
                     {
                         continue;
                     }
-                    // Only the accounts changed by genesis transactions remain.
-                    // Account indexes, params, counters and module accounts are native.
-                    if name == "acc" && height == 1 {
-                        if key.first() != Some(&1) {
-                            continue;
-                        }
-                        let any = celestia_proto::Any::decode(value.as_deref().unwrap()).unwrap();
-                        if any.type_url != "/cosmos.auth.v1beta1.BaseAccount" {
-                            continue;
-                        }
-                        let base = celestia_proto::cosmos::auth::v1beta1::BaseAccount::decode(
-                            any.value.as_slice(),
-                        )
-                        .unwrap();
-                        if base.sequence == 0 {
-                            continue;
-                        }
-                    }
                     fields.extend(encode_frame(&key));
                     fields.push(u8::from(value.is_some()));
                     if let Some(v) = value {
@@ -112,7 +94,8 @@ fn main() {
                 }
                 // The Rattle mint keeper derives the store from genesis and header time.
                 if name == "mint"
-                    || (height == 1 && matches!(name.as_str(), "blob" | "minfee" | "consensus"))
+                    || (height == 1
+                        && matches!(name.as_str(), "blob" | "minfee" | "consensus" | "acc"))
                 {
                     fields.clear();
                 }

@@ -223,9 +223,9 @@ up to 128 bits. It rounds to 18 decimal places before truncating to utia.
 
 The replay also builds the auth params, account indexes and counter, base
 accounts, four vesting types and six module accounts from devnet genesis.
-It assumes the devnet module creation order. The Rust harness supplies
-BaseAccount records with nonzero sequences at height one for genesis
-transactions, then subsequent auth writes. Run `python3 tests/test_accounts.py`
+It assumes the devnet module creation order. Rattle applies key installation
+and sequence changes for trusted single-signer genesis transactions.
+The Rust harness supplies subsequent auth writes. Run `python3 tests/test_accounts.py`
 to compare account lookups by address and number, module lookups, params
 and address conversions against celestia-rs.
 
