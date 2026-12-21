@@ -72,6 +72,25 @@ fn main() {
                 delta.extend(encode_frame(name.as_bytes()));
                 let mut fields = Vec::new();
                 for (key, value) in writes {
+                    // Rattle processes regular votes. Keep bonding, unjailing,
+                    // and evidence transitions from the SDK hooks.
+                    if name == "slashing" {
+                        if height == 1 || (key.first() == Some(&0x12) && value.is_some()) {
+                            continue;
+                        }
+                        if key.first() == Some(&1)
+                            && let Some(data) = value.as_deref()
+                        {
+                            let info=celestia_proto::cosmos::slashing::v1beta1::ValidatorSigningInfo::decode(data).unwrap();
+                            if info.index_offset > 0
+                                && !info.tombstoned
+                                && info.start_height < height as i64
+                                && info.jailed_until.unwrap_or_default().seconds == 0
+                            {
+                                continue;
+                            }
+                        }
+                    }
                     if name == "staking"
                         && height == 1
                         && matches!(key.first(), Some(0x51 | 0x21 | 0x31))

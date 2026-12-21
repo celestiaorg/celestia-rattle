@@ -1,0 +1,191 @@
+// Cosmos x/slashing signing records and rolling missed-block bitsets.
+use crate::{
+    Res, address,
+    cache::Cache,
+    json,
+    mint::amount,
+    params::decimal,
+    proto::{Msg, bytes, integer, message},
+    state::Tree,
+};
+
+fn key(prefix: u8, addr: &[u8]) -> Res<Vec<u8>> {
+    if addr.len() != 20 {
+        return Err("invalid consensus address");
+    }
+    let mut k = vec![prefix, 20];
+    k.extend_from_slice(addr);
+    Ok(k)
+}
+
+pub fn genesis(section: &[u8]) -> Res<Cache> {
+    let mut cache = Cache::new();
+    let p = json::get(section, b"params")?;
+    let window = amount(json::text(json::get(p, b"signed_blocks_window")?)?)?;
+    if window == 0 || window > i64::MAX as u128 {
+        return Err("invalid signing window");
+    }
+    let mut raw = Vec::new();
+    integer(&mut raw, 1, window as usize);
+    for (id, name) in [
+        (2, &b"min_signed_per_window"[..]),
+        (3, &b"downtime_jail_duration"[..]),
+        (4, &b"slash_fraction_double_sign"[..]),
+        (5, &b"slash_fraction_downtime"[..]),
+    ] {
+        let value = json::text(json::get(p, name)?)?;
+        if id == 3 {
+            let seconds = amount(value.strip_suffix(b"s").ok_or("invalid jail duration")?)?;
+            if seconds == 0 || seconds > i64::MAX as u128 {
+                return Err("invalid jail duration");
+            }
+            let mut duration = Vec::new();
+            integer(&mut duration, 1, seconds as usize);
+            bytes(&mut raw, id, &duration);
+        } else {
+            let fraction = decimal(value)?;
+            if amount(&fraction)? > 1_000_000_000_000_000_000 {
+                return Err("invalid slashing fraction");
+            }
+            bytes(&mut raw, id, &fraction);
+        }
+    }
+    cache.set(vec![0], Some(raw));
+    for name in [&b"signing_infos"[..], &b"missed_blocks"[..]] {
+        if !json::array(json::get(section, name).unwrap_or(b"[]"))?.is_empty() {
+            return Err("exported slashing history unsupported");
+        }
+    }
+    Ok(cache)
+}
+
+pub fn register(cache: &mut Cache, pk: &[u8], bonded: bool) -> Res<()> {
+    let any = Msg::parse(pk)?;
+    let public = Msg::parse(any.b(2))?.b(1);
+    if any.b(1) != b"/cosmos.crypto.ed25519.PubKey" || public.len() != 32 {
+        return Err("invalid validator key");
+    }
+    let digest = crate::sha256::hash(public.to_vec());
+    let addr = &digest[..20];
+    cache.set(key(3, addr)?, Some(pk.to_vec()));
+    if bonded {
+        let mut info = message(1, &address::prefixed(addr, b"celestiavalcons"));
+        bytes(&mut info, 4, &[]);
+        cache.set(key(1, addr)?, Some(info));
+    }
+    Ok(())
+}
+
+// Chunks are indexed little-endian. The bitset payload starts with its
+// length in bits and stores each 64-bit word in big-endian byte order.
+fn update(
+    cache: &mut Cache,
+    tree: &Tree,
+    addr: &[u8],
+    index: usize,
+    missed: bool,
+    count: usize,
+) -> Res<usize> {
+    let mut k = key(0x12, addr)?;
+    k.extend_from_slice(&((index / 1024) as u64).to_le_bytes());
+    let bit = index % 1024;
+    let offset = 8 + 8 * (bit / 64) + 7 - (bit % 64) / 8;
+    let mask = 1u8 << (bit % 8);
+    let old = cache.read(tree, &k);
+    if let Some(data) = old {
+        if data.len() != 136 || data[..8] != 1024u64.to_be_bytes() {
+            return Err("invalid bitmap");
+        }
+    }
+    let was = old.map(|data| data[offset] & mask != 0).unwrap_or(false);
+    if was == missed {
+        return Ok(count);
+    }
+    let mut data = old.map(|b| b.to_vec()).unwrap_or_else(|| vec![0u8; 136]);
+    data[..8].copy_from_slice(&1024u64.to_be_bytes());
+    data[offset] ^= mask;
+    cache.set(k, Some(data));
+    if missed {
+        count.checked_add(1)
+    } else {
+        count.checked_sub(1)
+    }
+    .ok_or("invalid missed vote count")
+}
+
+pub fn begin(
+    cache: &mut Cache,
+    tree: &Tree,
+    req: &Msg,
+    staking: Option<&Tree>,
+    standalone: bool,
+) -> Res<()> {
+    let params = Msg::parse(cache.read(tree, &[0]).ok_or("missing slashing params")?)?;
+    let window = params.n(1);
+    if window == 0 {
+        return Err("invalid signing window");
+    }
+    let min = crate::mint::round(
+        amount(params.b(2))?
+            .checked_mul(window as u128)
+            .ok_or("signing window overflow")?,
+        1_000_000_000_000_000_000,
+    ) as usize;
+    for vote in Msg::parse(req.b(2))?.many(2) {
+        let v = Msg::parse(vote)?;
+        let addr = Msg::parse(v.b(1))?.b(1);
+        // The previous commit may still contain a vote from a validator
+        // jailed at the prior height, before the set change takes effect.
+        if let Some(store) = staking {
+            let op = store
+                .at(store.root, &key(0x22, addr)?)
+                .ok_or("unknown consensus address")?;
+            let val = store
+                .at(store.root, &key(0x21, op)?)
+                .ok_or("unknown operator")?;
+            if Msg::parse(val)?.n(3) != 0 {
+                continue;
+            }
+        }
+        let k = key(1, addr)?;
+        let raw = cache.read(tree, &k).ok_or("missing signing info")?.to_vec();
+        let info = Msg::parse(&raw)?;
+        if info.n(5) != 0 {
+            continue;
+        }
+        let index = info.n(3);
+        let count = update(cache, tree, addr, index % window, v.n(3) == 1, info.n(6))?;
+        if standalone
+            && req.n(5).saturating_sub(info.n(2)) > window
+            && count > window.saturating_sub(min)
+        {
+            return Err("downtime penalty requires staking slash");
+        }
+        let mut next = message(1, info.b(1));
+        integer(&mut next, 2, info.n(2));
+        integer(
+            &mut next,
+            3,
+            index.checked_add(1).ok_or("signing offset overflow")?,
+        );
+        bytes(&mut next, 4, info.b(4));
+        integer(&mut next, 6, count);
+        cache.set(k, Some(next));
+    }
+    Ok(())
+}
+
+pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>> {
+    let req = Msg::parse(data)?;
+    let k = match method {
+        "Params" => vec![0],
+        "SigningInfo" if req.b(1).starts_with(b"celestiavalcons1") => {
+            key(1, &address::decode(req.b(1))?)?
+        }
+        _ => return Err("invalid slashing query"),
+    };
+    Ok(message(
+        1,
+        tree.at(root, &k).ok_or("unknown signing record")?,
+    ))
+}

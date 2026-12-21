@@ -255,7 +255,7 @@ The tests cover the reference inflation and provision vectors.
 
 `abci-sim` is a trusted, in-memory module test runner. It uses ordinary
 ABCI frames and runs Rattle without the Rust oracle. InitChain expects JSON
-app state restricted to bank, mint and optional auth, blob, minfee and staking with genutil, multi-denomination balances, plain ASCII account
+app state restricted to bank, mint and optional auth, blob, minfee and staking with genutil and slashing, multi-denomination balances, plain ASCII account
 strings and default send settings. The tests in tests/test_bank.py show
 how to construct a complete session.
 
@@ -298,12 +298,22 @@ sequences directly and calls x/bank and x/mint. It skips the full ante chain.
 ### Standalone staking
 
 With auth enabled, the simulator accepts a pre-funded bonded validator
-set with an empty genutil transaction list. It checks both staking pool
+set or trusted genutil MsgCreateValidator transactions. Genesis signatures
+are not verified. It checks both staking pool
 balances and rejects initial unbonding and redelegation queues. It tracks
 the header and validator set for the configured historical window.
 Run `python3 tests/test_bonded.py` to compare auth, bank, mint and staking
 commitments against live Rust keepers with no external state writes.
 That comparison excludes distribution and slashing hooks.
+
+With slashing genesis, Rattle builds the Ed25519 consensus key index
+and signing records for newly bonded genesis validators. It counts
+absent votes in a rolling bitmap and skips previously jailed validators
+in replay. Exported signing histories are unsupported. Replay still
+uses the reference for later bonding, penalties and evidence effects.
+Standalone mode rejects a block that needs a downtime penalty. Run
+`python3 tests/test_slashing.py` to compare historical Params and
+SigningInfo and exercise missed votes with a four-block window.
 
 Base and vesting accounts can combine MsgDelegate to an active validator with MsgSend
 in a single transaction. The message branch covers bank, auth and staking
