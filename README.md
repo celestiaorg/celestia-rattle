@@ -734,9 +734,15 @@ thresholds, nonconsecutive keys, aggregate events, gas and rejection tests.
 ### Ante gas boundaries
 
 Run `python3 tests/ante_vectors.py` with zstd installed to exercise the
-1,633 gas vectors, 21 key cases and 120 Amino signing vectors in the celestia-rs conformance fixtures. The offline
+1,633 gas vectors, 21 key cases, 120 Amino signing vectors and 412 Celestia cases in the celestia-rs conformance fixtures. The offline
 `ante-vectors` command loads account and balance records into isolated
 caches. Tests compare gas wanted and consumed, priority, error codes and
 text, events, and the changed key-value pairs. Reads and writes charge the
 flat fee, key bytes and value bytes separately. Fee grants and Fibre
 promise checks still aggregate some charges.
+
+The Celestia vectors exercise genesis account numbers, transaction wrapper
+sizes, rechecking blob shares against governance limits, nested messages,
+and parameter restrictions. The fixture runner models the SDK harness's
+outer panic reports separately from the ABCI server. Rechecking a transaction
+still requires a valid signature in the server.

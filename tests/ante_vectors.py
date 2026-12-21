@@ -20,8 +20,10 @@ def records(items):
 
 
 def case(v):
-    return (msg(1,b64decode(v["tx"]))+num(2,{"check":1,"simulate":2}.get(v["mode"],0))+
-            num(3,v["height"])+msg(4,v["chain_id"].encode())+msg(5,records(v["pre_delta"])))
+    return (msg(1,b64decode(v["tx"]))+num(2,{"check":1,"simulate":2,"recheck":3}.get(v["mode"],0))+
+            num(3,v["height"])+msg(4,v["chain_id"].encode())+msg(5,records(v["pre_delta"]))+
+            msg(6,msg(1,num(2,max(0,v["max_gas"]))))+msg(7,v["node_min_gas_price"].encode())+
+            num(8,len(b64decode(v.get("ctx_tx_bytes") or ""))))
 
 
 def event(raw):
@@ -61,3 +63,4 @@ if __name__=="__main__":
     compare("gas")
     compare("amino")
     compare("keys")
+    compare("celestia")
