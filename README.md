@@ -687,3 +687,20 @@ block, so the caller must check the proof against a trusted data root.
 They use the same ordered lanes and maximum ODS width of 128 as the builder.
 Run `python3 tests/inclusion.py` after building both executables and the Rust
 oracle to compare full ShareProof values and query errors.
+
+### Transaction wire validation
+
+The signed server checks the TxRaw envelope, nested protobuf fields, Any
+interfaces and v9/v10 wrapper rules before admission or execution. The
+registry covers 391 message descriptors. To regenerate it from the reference
+checkout, run `python3 tests/generate_registry.py ../celestia-rs`.
+The verifier uses RustCrypto p256 for compressed P-256 public key parsing.
+
+After running `tests/oracle.sh` and `./build-signed.sh`, run
+`python3 tests/decoder.py`. This compares acceptance and complete decoder
+error strings on 4,968 vectors with live celestia-rs. The command
+`target/celestia-signed tx-wire` reads length-prefixed transactions and writes
+one length-prefixed diagnostic per input. Empty diagnostics mean wire
+validation succeeded. The test does not compare re-encoded transactions or
+establish that the ante handler accepts the transaction. The numeric validator
+caps the reported bit length at 321 for larger out-of-range integers.

@@ -1,0 +1,622 @@
+// SDK transaction wire checks. The outer ADR-027 pass takes precedence over
+// unknown fields. Body and AuthInfo have separate unknown-field policies.
+use crate::{proto::Msg, registry::TYPES, wire::Reader};
+
+fn parse(raw: &[u8]) -> crate::Res<Msg<'_>> {
+    Msg::read(raw, true)
+}
+fn id(name: &str) -> usize {
+    TYPES.binary_search_by_key(&name, |m| m.0).unwrap()
+}
+
+fn reason(err: &str) -> &'static str {
+    match err {
+        "varint overflow" => "proto: variable length integer overflow",
+        _ => "unexpected EOF",
+    }
+}
+
+fn envelope(raw: &[u8]) -> Result<(), String> {
+    let mut r = Reader { rest: raw };
+    let mut prev = 0;
+    let invalid = |e| format!("invalid length; {}", reason(e));
+    while !r.rest.is_empty() {
+        let tag = r.number().map_err(invalid)?;
+        let n = tag >> 3;
+        if n == 0 || n > 0x7fffffff {
+            return Err("invalid length; proto: invalid field number".into());
+        }
+        if tag & 7 != 2 {
+            return Err(format!("expected 2 wire type, got {}", tag & 7));
+        }
+        if n < prev {
+            return Err(format!(
+                "txRaw must follow ADR-027, got tagNum {n} after tagNum {prev}"
+            ));
+        }
+        prev = n;
+        let before = r.rest.len();
+        let len = r.number().map_err(invalid)?;
+        let used = before - r.rest.len();
+        if used > 1 && len < 1usize << ((used - 1) * 7) {
+            return Err(format!(
+                "length prefix varint for tagNum {n} is not as short as possible"
+            ));
+        }
+        r.take(len).map_err(invalid)?;
+    }
+    Ok(())
+}
+
+fn resolve(url: &[u8], legacy: bool) -> Result<usize, String> {
+    let s = go_string(url);
+    if let Some(name) = s.strip_prefix('/') {
+        if let Ok(i) = TYPES.binary_search_by_key(&name, |m| m.0) {
+            if TYPES[i].2
+                && !(legacy
+                    && (name.starts_with("celestia.fibre.v1.")
+                        || name.starts_with("celestia.valaddr.v1.")
+                        || name.starts_with("hyperlane.warp.v1.MsgCreateNativeSyntheticToken")))
+            {
+                return Ok(i);
+            }
+        }
+    }
+    Err(format!("unable to resolve type URL {s}"))
+}
+
+const WIRE: [&str; 8] = [
+    "varint",
+    "fixed64",
+    "bytes",
+    "start_group",
+    "end_group",
+    "fixed32",
+    "unknown type: 6",
+    "unknown type: 7",
+];
+fn walk(raw: &[u8], schema: usize, allow: bool, legacy: bool, custom: bool) -> Result<(), String> {
+    // Resume the parent after each child without consuming the host stack.
+    let mut stack = vec![(raw, schema, 0usize)];
+    while let Some((raw, schema, depth)) = stack.pop() {
+        if raw.is_empty() {
+            continue;
+        }
+        if depth >= 10000 {
+            return Err("recursion limit reached".into());
+        }
+        let (name, go, _, _, fields) = TYPES[schema];
+        let mut r = Reader { rest: raw };
+        while !r.rest.is_empty() {
+            let tag = r.number().map_err(|_| "invalid length")?;
+            let n = tag >> 3;
+            let wt = tag & 7;
+            let got = WIRE[wt];
+            if n == 0 || n > 0x7fffffff {
+                return Err("invalid length".into());
+            }
+            let field = fields.iter().find(|x| {
+                x.0 == n && !(legacy && name == "celestia.forwarding.v1.MsgForward" && n >= 7)
+            });
+            if let Some(&(_, kind, _, _, _)) = field {
+                let want = match kind {
+                    1 | 6 | 16 => 1,
+                    2 | 7 | 15 => 5,
+                    9 | 11 | 12 => 2,
+                    _ => 0,
+                };
+                if wt != want && !(wt == 2 && want == 0) {
+                    return Err(format!(
+                        "Mismatched {go:?}: {{TagNum: {n}, GotWireType: {got:?} != WantWireType: {:?}}}",
+                        WIRE[want]
+                    ));
+                }
+            } else if !allow || n & 1024 == 0 {
+                return Err(format!(
+                    "errUnknownField {go:?}: {{TagNum: {n}, WireType:{got:?}}}"
+                ));
+            }
+            let failure = |e: &str| {
+                format!("could not consume field value for tagNum: {n}, wireType: {got:?}; {e}")
+            };
+            let err = |e| failure(reason(e));
+            match wt {
+                0 => {
+                    r.number().map_err(err)?;
+                }
+                1 => {
+                    r.take(8).map_err(err)?;
+                }
+                2 => {
+                    let data = r.bytes().map_err(err)?;
+                    if let Some(&(_, kind, child, repeated, code)) = field {
+                        if custom {
+                            if !repeated && !matches!(kind, 9 | 11 | 12) {
+                                return Err(format!("proto: wrong wireType = 2 for field {n}"));
+                            }
+                            check_custom(code, data)?;
+                        }
+                        if kind == 11 {
+                            stack.push((r.rest, schema, depth));
+                            if !custom && TYPES[child].0 == "google.protobuf.Any" {
+                                // Check Any's own fields before resolving its payload.
+                                walk(data, child, allow, legacy, false)?;
+                                let any = parse(data)?;
+                                let inner = resolve(any.b(1), legacy)?;
+                                stack.push((any.b(2), inner, depth + 1));
+                            } else {
+                                stack.push((data, child, depth + 1));
+                            }
+                            break;
+                        }
+                    }
+                }
+                5 => {
+                    r.take(4).map_err(err)?;
+                }
+                3 => r.group(n).map_err(err)?,
+                4 => return Err(failure("proto: mismatching end group marker")),
+                _ => return Err(failure("proto: cannot parse reserved wire type")),
+            }
+        }
+    }
+    Ok(())
+}
+
+const INTERFACES: [&str; 10] = [
+    "types.Msg",
+    "types.PubKey",
+    "authz.Authorization",
+    "feegrant.FeeAllowanceI",
+    "v1beta1.Content",
+    "exported.Evidence",
+    "exported.ClientState",
+    "exported.ConsensusState",
+    "exported.ClientMessage",
+    "tx.TxExtensionOptionI",
+];
+
+fn unpack(raw: &[u8], iface: usize, depth: usize, left: &mut usize) -> Result<(), String> {
+    if depth == 0 {
+        return Err("max depth exceeded".into());
+    }
+    if *left == 0 {
+        return Err("call limit exceeded".into());
+    }
+    let any = parse(raw)?;
+    if any.b(1).is_empty() {
+        return Ok(());
+    }
+    *left -= 1;
+    let i = resolve(any.b(1), false)?;
+    let ty = INTERFACES[iface];
+    if iface == 9 {
+        return Err(format!("no registered implementations of type {ty}"));
+    }
+    if TYPES[i].3 & (1 << iface) == 0 {
+        return Err(format!(
+            "no concrete type registered for type URL {} against interface *{ty}",
+            String::from_utf8_lossy(any.b(1))
+        ));
+    }
+    walk(any.b(2), i, true, false, true)?;
+    let msg = parse(any.b(2))?;
+    let children: &[(usize, usize)] = match TYPES[i].0 {
+        "cosmos.authz.v1beta1.MsgExec" => &[(2, 0)],
+        "cosmos.authz.v1beta1.MsgGrant" => {
+            return unpack(parse(msg.b(3))?.b(1), 2, depth - 1, left);
+        }
+        "cosmos.crypto.multisig.LegacyAminoPubKey" => &[(2, 1)],
+        "cosmos.evidence.v1beta1.MsgSubmitEvidence" => &[(2, 5)],
+        "cosmos.feegrant.v1beta1.AllowedMsgAllowance" => &[(1, 3)],
+        "cosmos.feegrant.v1beta1.MsgGrantAllowance" => &[(3, 3)],
+        "cosmos.gov.v1.MsgExecLegacyContent" | "cosmos.gov.v1beta1.MsgSubmitProposal" => &[(1, 4)],
+        "cosmos.gov.v1.MsgSubmitProposal" => &[(1, 0)],
+        "cosmos.staking.v1beta1.MsgCreateValidator" => &[(6, 1)],
+        "ibc.core.client.v1.MsgCreateClient" => &[(1, 6), (2, 7)],
+        "ibc.core.client.v1.MsgUpdateClient" | "ibc.core.client.v1.MsgSubmitMisbehaviour" => {
+            &[(2, 8)]
+        }
+        "ibc.core.client.v1.MsgUpgradeClient" => &[(2, 6), (3, 7)],
+        "ibc.core.client.v1.MsgIBCSoftwareUpgrade" => &[(2, 6)],
+        "ibc.core.client.v1.UpgradeProposal" | "ibc.core.connection.v1.MsgConnectionOpenAck" => {
+            &[(4, 6)]
+        }
+        "ibc.core.connection.v1.MsgConnectionOpenTry" => &[(3, 6)],
+        "ibc.lightclients.solomachine.v3.ClientState" => {
+            if msg.many(3).is_empty() {
+                return Err(
+                    "runtime error: invalid memory address or nil pointer dereference: panic"
+                        .into(),
+                );
+            }
+            return unpack(parse(msg.b(3))?.b(1), 1, depth - 1, left);
+        }
+        "ibc.lightclients.solomachine.v3.ConsensusState" => &[(1, 1)],
+        "ibc.lightclients.solomachine.v3.Header" => &[(3, 1)],
+        _ => &[],
+    };
+    for &(field, kind) in children {
+        for child in msg.many(field) {
+            unpack(child, kind, depth - 1, left)?;
+        }
+    }
+    Ok(())
+}
+
+fn sdk(tx: &[u8], legacy: bool) -> Result<(), String> {
+    envelope(tx)?;
+    walk(tx, id("cosmos.tx.v1beta1.TxRaw"), false, legacy, false)?;
+    let raw = parse(tx)?;
+    walk(
+        raw.b(1),
+        id("cosmos.tx.v1beta1.TxBody"),
+        true,
+        legacy,
+        false,
+    )?;
+    walk(raw.b(1), id("cosmos.tx.v1beta1.TxBody"), true, legacy, true)?;
+    let body = parse(raw.b(1))?;
+    for (field, kind) in [(1, 0), (1023, 9), (2047, 9)] {
+        for value in body.many(field) {
+            unpack(value, kind, 10, &mut 100)?;
+        }
+    }
+    walk(
+        raw.b(2),
+        id("cosmos.tx.v1beta1.AuthInfo"),
+        false,
+        legacy,
+        false,
+    )?;
+    walk(
+        raw.b(2),
+        id("cosmos.tx.v1beta1.AuthInfo"),
+        false,
+        legacy,
+        true,
+    )?;
+    for signer in parse(raw.b(2))?.many(1) {
+        unpack(parse(signer)?.b(1), 1, 10, &mut 100)?;
+    }
+    Ok(())
+}
+
+fn list(raw: &[u8]) -> String {
+    format!(
+        "[{}]",
+        raw.iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+fn blob(raw: &[u8], legacy: bool) -> Result<&[u8], String> {
+    let Ok(w) = parse(raw) else {
+        return Ok(raw);
+    };
+    if w.b(3) != b"BLOB" || w.many(3).iter().any(|v| std::str::from_utf8(v).is_err()) {
+        return Ok(raw);
+    }
+    let values = w.many(2);
+    if values.iter().any(|v| parse(v).is_err()) {
+        return Ok(raw);
+    }
+    let noncanonical = "non-canonical BlobTx encoding";
+    if !legacy && w.check_tags(&[], &[10, 18, 26]).is_err() {
+        return Err(noncanonical.into());
+    }
+    if values.is_empty() {
+        return Err("no blobs provided".into());
+    }
+    if !legacy
+        && parse(w.b(1))
+            .is_ok_and(|m| m.b(3) == b"BLOB" && m.many(2).iter().all(|b| parse(b).is_ok()))
+    {
+        return Err("nested BlobTx wrapper".into());
+    }
+    let mut canonical = vec![];
+    crate::wire::field(&mut canonical, 10, w.b(1));
+    for (i, bytes) in values.iter().enumerate() {
+        let b = parse(bytes)?;
+        if !legacy && b.check_tags(&[], &[10, 18, 24, 32, 42]).is_err() {
+            return Err(format!("{noncanonical}: blob {i}"));
+        }
+        let id = b.b(1);
+        let ns = b.n(4) as u32;
+        let version = b.n(3) as u32;
+        if ns > 255 {
+            return Err("namespace version can not be greater than MaxNamespaceVersion".into());
+        }
+        if version > 127 {
+            return Err("share version can not be greater than MaxShareVersion 127".into());
+        }
+        if ns != 0 && ns != 255 {
+            return Err(format!(
+                "invalid namespace: unsupported namespace version {ns}"
+            ));
+        }
+        if id.len() != 28 {
+            return Err(format!(
+                "invalid namespace: unsupported namespace id length: id {} must be 28 bytes but it was {} bytes",
+                list(id),
+                id.len()
+            ));
+        }
+        if ns == 0 && id[..18].iter().any(|b| *b != 0) {
+            return Err(format!(
+                "invalid namespace: unsupported namespace id with version 0. ID {} must start with 18 leading zeros",
+                list(id)
+            ));
+        }
+        if b.b(2).is_empty() {
+            return Err("data can not be empty".into());
+        }
+        if ns != 0 {
+            return Err(format!("namespace version must be 0 got {ns}"));
+        }
+        match version {
+            0 if !b.b(5).is_empty() => return Err("share version 0 does not support signer".into()),
+            1 | 2 if b.b(5).len() != 20 => {
+                return Err(format!(
+                    "share version {version} requires signer of size 20 bytes"
+                ));
+            }
+            2 if b.b(2).len() != 36 => {
+                return Err(format!(
+                    "share version 2 requires data of size 36 bytes (fibre_blob_version + commitment), got {}",
+                    b.b(2).len()
+                ));
+            }
+            0..=2 => {}
+            _ => {
+                return Err(format!(
+                    "share version {version} not supported. Please use 0, 1, or 2"
+                ));
+            }
+        }
+        if !legacy {
+            let mut item = crate::proto::message(1, id);
+            crate::proto::bytes(&mut item, 2, b.b(2));
+            crate::proto::integer(&mut item, 3, version as usize);
+            crate::wire::field(&mut item, 42, b.b(5));
+            crate::proto::bytes(&mut canonical, 2, &item);
+        }
+    }
+    crate::proto::bytes(&mut canonical, 3, b"BLOB");
+    if !legacy && canonical != raw {
+        return Err(noncanonical.into());
+    }
+    Ok(w.b(1))
+}
+
+// Gogoproto accepts ten-byte uint32 fields with high bits discarded.
+// Lengths and SDK wire checks keep their stricter protobuf-go semantics.
+fn skip_index(r: &mut Reader) -> crate::Res<()> {
+    for _ in 0..10 {
+        if r.take(1)?[0] < 128 {
+            return Ok(());
+        }
+    }
+    Err("invalid share index")
+}
+fn index_wrapper(raw: &[u8]) -> crate::Res<&[u8]> {
+    let mut r = Reader { rest: raw };
+    let mut tx = &raw[..0];
+    let mut marker = &raw[..0];
+    while !r.rest.is_empty() {
+        let tag = r.number()?;
+        match tag {
+            10 => tx = r.bytes()?,
+            16 => skip_index(&mut r)?,
+            18 => {
+                let mut packed = Reader { rest: r.bytes()? };
+                while !packed.rest.is_empty() {
+                    skip_index(&mut packed)?;
+                }
+            }
+            26 => marker = r.bytes()?,
+            0..=31 => return Err("invalid index wrapper"),
+            _ if tag & 7 == 3 => r.group(tag >> 3)?,
+            _ => r.skip(tag)?,
+        }
+    }
+    if marker == b"INDX" {
+        Ok(tx)
+    } else {
+        Err("not an index wrapper")
+    }
+}
+
+pub fn validate(tx: &[u8], legacy: bool) -> Result<(), String> {
+    if !legacy && tx.is_empty() {
+        return Err("tx bytes are empty".into());
+    }
+    let raw = blob(tx, legacy)?;
+    let index = index_wrapper(raw).ok();
+    let inner = index.unwrap_or(raw);
+    sdk(inner, legacy).map_err(|e| {
+        if e.ends_with(": panic") {
+            e
+        } else {
+            format!("{e}: tx parse error")
+        }
+    })?;
+    if !legacy && index.is_some() {
+        let body = parse(parse(inner)?.b(1))?;
+        if body.many(1).len() != 1 {
+            return Err("index wrapper txs must contain exactly one message".into());
+        }
+        if parse(body.b(1))?.b(1) != crate::payment::URL {
+            return Err("index wrapper txs must contain a MsgPayForBlobs".into());
+        }
+    }
+    Ok(())
+}
+
+// The reference decoder transports malformed Go string bytes in plane 16.
+fn go_string(mut input: &[u8]) -> String {
+    let mut s = String::new();
+    while !input.is_empty() {
+        match std::str::from_utf8(input) {
+            Ok(t) => {
+                s.push_str(t);
+                break;
+            }
+            Err(e) => {
+                let i = e.valid_up_to();
+                s.push_str(std::str::from_utf8(&input[..i]).unwrap());
+                s.push(char::from_u32(0x10ff00 + input[i] as u32).unwrap());
+                input = &input[i + 1..];
+            }
+        }
+    }
+    s
+}
+
+fn check_custom(kind: u8, data: &[u8]) -> Result<(), String> {
+    match kind {
+        1 | 2 if !data.is_empty() => number(data, kind == 2)?,
+        3 => {
+            if !data.starts_with(b"0x") || data.len() != 66 {
+                return Err("invalid hex address length".into());
+            }
+            for &b in &data[2..] {
+                if !b.is_ascii_hexdigit() {
+                    let suffix = if b.is_ascii_graphic() || b == 32 || (b >= 161 && b != 173) {
+                        format!(" '{}'", b as char)
+                    } else {
+                        String::new()
+                    };
+                    return Err(format!("encoding/hex: invalid byte: U+{b:04X}{suffix}"));
+                }
+            }
+        }
+        5 => {
+            if data.len() != 33 {
+                return Err("wrong ECDSA PK bytes".into());
+            }
+            if !crate::valid_p256(data) {
+                return Err("wrong ECDSA PK bytes, unknown curve type".into());
+            }
+        }
+        4 | 8 => {
+            let m = parse(data)?;
+            let s = m.n(1) as i64;
+            let n = m.n(2) as i32;
+            if kind == 4 {
+                let why = if s < -62135596800 {
+                    " before 0001-01-01"
+                } else if s >= 253402300800 {
+                    " after 10000-01-01"
+                } else if !(0..1000000000).contains(&n) {
+                    ": nanos not in range [0, 1e9)"
+                } else {
+                    return Ok(());
+                };
+                return Err(format!(
+                    "timestamp: &timestamppb.Timestamp{{Seconds: {s},\nNanos: {n},\n}}{why}"
+                ));
+            }
+            let why = if s.unsigned_abs() > 315576000000 {
+                ": seconds out of range"
+            } else if n.unsigned_abs() >= 1000000000 {
+                ": nanos out of range"
+            } else if (s < 0 && n > 0) || (s > 0 && n < 0) {
+                ": seconds and nanos have different signs"
+            } else if i64::try_from(s as i128 * 1000000000 + n as i128).is_err() {
+                " is out of range for time.Duration"
+            } else {
+                return Ok(());
+            };
+            return Err(format!(
+                "duration: &durationpb.Duration{{Seconds: {s},\nNanos: {n},\n}}{why}"
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// Go math/big literal syntax. Five limbs cover the SDK's scaled decimal
+// bound (2^256 * 10^18); no unbounded magnitude allocation is needed.
+fn number(input: &[u8], decimal: bool) -> Result<(), String> {
+    let mut digits = match input[0] {
+        b'-' | b'+' => &input[1..],
+        _ => input,
+    };
+    let mut base = 10;
+    let mut sep = true;
+    if digits.len() > 1 && digits[0] == 48 {
+        base = match digits[1] {
+            b'x' | b'X' => 16,
+            b'b' | b'B' => 2,
+            b'o' | b'O' => 8,
+            _ => 0,
+        };
+        if base == 0 {
+            base = 8;
+        } else {
+            digits = &digits[2..];
+            sep = false;
+        }
+    }
+    let bad = || {
+        let mut text = String::new();
+        for &b in input {
+            match b {
+                b'"' | b'\\' => {
+                    text.push('\\');
+                    text.push(b as char);
+                }
+                32..=126 => text.push(b as char),
+                _ => text.push_str(&format!("\\x{b:02x}")),
+            }
+        }
+        format!("math/big: cannot unmarshal \"{text}\" into a *big.Int")
+    };
+    let mut words = [0u64; 5];
+    let mut overflow = false;
+    for &b in digits {
+        if b == 95 && !sep {
+            sep = true;
+            continue;
+        }
+        let mut carry = (b as char).to_digit(base).ok_or_else(bad)? as u128;
+        sep = false;
+        for word in &mut words {
+            carry += *word as u128 * base as u128;
+            *word = carry as u64;
+            carry >>= 64;
+        }
+        overflow |= carry != 0;
+    }
+    if sep || digits.is_empty() {
+        return Err(bad());
+    }
+    if decimal {
+        if overflow || words[4] >= 1000000000000000000 {
+            return Err("decimal out of range".into());
+        }
+    } else if overflow || words[4] != 0 {
+        let bits = if overflow {
+            321
+        } else {
+            320 - words[4].leading_zeros()
+        };
+        return Err(format!("integer out of range; got: {bits}, max: 256"));
+    }
+    Ok(())
+}
+
+pub fn mempool(tx: &[u8], legacy: bool) -> Result<(), String> {
+    if legacy {
+        if let Ok(raw) = parse(blob(tx, legacy)?) {
+            if raw.many(1).len() > 1 || raw.many(2).len() > 1 {
+                return Err("transaction contains a duplicate TxRaw field".into());
+            }
+        }
+    }
+    validate(tx, legacy)
+}

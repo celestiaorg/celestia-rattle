@@ -217,3 +217,14 @@ pub unsafe extern "C" fn verify_ics23(
     let value = unsafe { std::slice::from_raw_parts(value, v) };
     ics23::verify_membership::<Host>(&proof, &spec, &root, key, value)
 }
+
+/// Decode a compressed SEC1 P-256 public key for the SDK interface registry.
+///
+/// # Safety
+/// The Rattle caller provides a readable borrowed slice for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valid_p256(data: *const u8, len: usize) -> bool {
+    len == 33
+        && p256::PublicKey::from_sec1_bytes(unsafe { std::slice::from_raw_parts(data, len) })
+            .is_ok()
+}

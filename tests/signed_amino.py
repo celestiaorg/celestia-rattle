@@ -34,5 +34,8 @@ if __name__ == "__main__":
             bad.append(msg(1, tx[1]+extra)+msg(2, tx[2])+msg(3, tx[3]))
         responses = execute([start(sender)] + [msg(8, msg(1, t)) for t in bad+[good]])
         codes = [dict(fields(v)).get(1, 0) for k, v in responses if k == 9]
-        assert len(codes) == len(bad)+1 and all(codes[:-1]) and codes[-1] == 0, codes
+        # Unknown critical fields fail decoding before the ante handler.
+        exceptions = [dict(fields(v))[1] for k, v in responses if k == 1]
+        assert exceptions == [b'errUnknownField "*tx.TxBody": {TagNum: 7, WireType:"varint"}: tx parse error']
+        assert len(codes) == len(bad) and all(codes[:-1]) and codes[-1] == 0, codes
     print("3 Amino signatures accepted and 18 modified transactions rejected")

@@ -27,6 +27,9 @@ args[4]="target/pfb_oracle"
 for name in ["txdecode"]:
     args.extend(["--extern",name+"="+libs[name]])
 subprocess.run(args,check=True)
+args[2]="tests/decoder_oracle.rs"
+args[4]="target/decoder_oracle"
+subprocess.run(args,check=True)
 args[2]="tests/fee_oracle.rs"
 args[4]="target/fee_oracle"
 for name in ["math"]:
