@@ -47,6 +47,27 @@ class Staking(unittest.TestCase):
         clean=run([(start(2),b""),first,commit,second,commit,third,commit])
         self.assertEqual(replies[:3]+replies[4:],clean)
 
+    def test_delegation_rounding(self):
+        from test_bank import A
+        operator=b"celestiavaloper1sn4ar00k4tn9rh82nnxxqjra4t5rap7dykkzd9"
+        addr=bytes.fromhex("84ebd1bdf6aae651dcea9ccc60487daae83e87cd")
+        lp=bytes([len(addr)])+addr
+        route=b"/cosmos.staking.v1beta1.Query/Delegation"
+        q=msg(6,msg(1,msg(1,A)+msg(2,operator))+msg(2,route))
+        scale=10**18
+        for tokens,shares,total in [(1,2*scale-1,2*scale),(1,2*scale-2,2*scale),
+                                    (10**21,10**36-19,10**36),(10**22,10**37,3*10**37)]:
+            val=msg(1,operator)+msg(2,msg(1,b"/cosmos.crypto.ed25519.PubKey")+msg(2,msg(1,key(1))))
+            val+=msg(5,str(tokens).encode())+msg(6,str(total).encode())
+            delegation=msg(1,A)+msg(2,operator)+msg(3,str(shares).encode())
+            writes=batch(b"staking",[(b"\x21"+lp,val),(b"\x31"+lp+lp,delegation)])
+            result=run([(start(1),b""),(msg(20,num(5,1)),writes),(msg(11),b""),(q,b"")])
+            value=dict(fields(result[-1][1]))[7]
+            inner=dict(fields(value))[1]
+            balance=dict(fields(inner))[2]
+            expected=(tokens*shares*scale+total//2)//total//scale
+            self.assertEqual(int(dict(fields(balance))[2]),expected)
+
     def test_stored_updates(self):
         def query(k):
             return msg(6,msg(1,k)+msg(2,b"/store/staking/key")),b""
@@ -54,3 +75,19 @@ class Staking(unittest.TestCase):
         replies=run([(start(2),b""),block,(msg(11),b""),query(b"\x12"),query(b"\x61")])
         self.assertEqual(dict(fields(replies[3][1]))[7],msg(1,b"10"))
         self.assertEqual(dict(fields(replies[4][1]))[7],msg(1,update(2,9))+msg(1,update(1,1)))
+
+
+if __name__=="__main__":
+    from pathlib import Path
+    import os
+    from test_params import compare
+    for devnet in ["empty","staking","staking-lifecycle"]:
+        path=Path(os.getenv("CELESTIA_RS","../celestia-rs"))/"conformance/fixtures/devnet"/devnet/"genesis.json"
+        app=json.loads(path.read_text())["app_state"]
+        validator=app["genutil"]["gen_txs"][0]["body"]["messages"][0]["validator_address"].encode()
+        account=app["auth"]["accounts"][0]["address"].encode()
+        pair=msg(1,account)+msg(2,validator)
+        routes=[(b"Params",b""),(b"Pool",b""),(b"Validator",msg(1,validator)),
+                (b"Delegation",pair),(b"DelegatorValidator",pair)]
+        compare([(b"/cosmos.staking.v1beta1.Query/"+k,v) for k,v in routes],devnet)
+        print(f"{devnet}: matched 20 historical staking responses")

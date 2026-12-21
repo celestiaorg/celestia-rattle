@@ -37,6 +37,7 @@ fn validator(op: Vec<u8>, key: &[u8], tokens: &[u8]) -> Res<Validator> {
 #[derive(Clone)]
 pub struct Set {
     max: usize,
+    params: Vec<u8>,
     candidates: Vec<Validator>,
     active: Vec<Validator>,
 }
@@ -65,6 +66,7 @@ impl Set {
         }
         let mut set = Set {
             max,
+            params: encode_params(params)?,
             candidates: Vec::new(),
             active: Vec::new(),
         };
@@ -145,6 +147,9 @@ impl Set {
     }
 
     pub fn end(&mut self, cache: &mut Cache, first: bool, out: &mut Vec<u8>) -> Res<()> {
+        if first {
+            cache.set(vec![0x51], Some(self.params.clone()));
+        }
         let selected = self.select();
         let mut total = 0u128;
         let mut updates = Vec::new();
@@ -181,4 +186,152 @@ impl Set {
         self.active = selected;
         Ok(())
     }
+}
+
+fn encode_params(params: &[u8]) -> Res<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut duration = Vec::new();
+    if let Ok(raw) = json::get(params, b"unbonding_time") {
+        let text = json::text(raw)?;
+        let seconds = text.strip_suffix(b"s").ok_or("bad staking duration")?;
+        let n = amount(seconds)?;
+        if n > 315576000000 {
+            return Err("duration out of range");
+        }
+        integer(&mut duration, 1, n as usize);
+    }
+    bytes(&mut out, 1, &duration);
+    for (i, k) in ["max_validators", "max_entries", "historical_entries"]
+        .iter()
+        .enumerate()
+    {
+        let n = amount(json::get(params, k.as_bytes()).unwrap_or(b"0"))?;
+        if n > 4294967295 {
+            return Err("staking parameter overflow");
+        }
+        integer(&mut out, i + 2, n as usize);
+    }
+    if let Ok(denom) = json::get(params, b"bond_denom") {
+        if json::text(denom)? != b"utia" {
+            return Err("unsupported staking denominator");
+        }
+        bytes(&mut out, 5, b"utia");
+    }
+    let rate = json::get(params, b"min_commission_rate").unwrap_or(b"\"0\"");
+    bytes(&mut out, 6, &crate::params::decimal(json::text(rate)?)?);
+    Ok(out)
+}
+
+// Compute tokens*shares/total, rounding to 18 decimal places before
+// truncation. Keep only a quotient and a remainder to avoid a wide product.
+fn tokens_from_shares(tokens: u128, shares: u128, total: u128) -> Res<u128> {
+    if total == 0 || shares > total {
+        return Err("invalid delegation shares");
+    }
+    let mut q = 0u128;
+    let mut r = 0u128;
+    for bit in (0..128).rev() {
+        q *= 2;
+        if r >= total - r {
+            r -= total - r;
+            q += 1;
+        } else {
+            r *= 2;
+        }
+        if (tokens >> bit) & 1 == 1 {
+            if r >= total - shares {
+                r -= total - shares;
+                q += 1;
+            } else {
+                r += shares;
+            }
+        }
+    }
+    if total - r <= total / 2_000_000_000_000_000_000 {
+        q += 1;
+    }
+    Ok(q)
+}
+
+pub fn query(
+    stores: &[crate::state::Store],
+    roots: &[usize],
+    i: usize,
+    method: &str,
+    data: &[u8],
+) -> Res<Vec<u8>> {
+    let req = Msg::parse(data)?;
+    let tree = &stores[i].tree;
+    let root = roots[i];
+    if method == "Params" {
+        return Ok(message(
+            1,
+            tree.at(root, &[0x51]).ok_or("missing staking params")?,
+        ));
+    }
+    if method == "Pool" {
+        let bank = stores
+            .iter()
+            .position(|s| s.name == b"bank")
+            .ok_or("missing bank")?;
+        let bank_root = *roots.get(bank).ok_or("missing bank root")?;
+        let mut pool = Vec::new();
+        for (j, name) in ["not_bonded_tokens_pool", "bonded_tokens_pool"]
+            .iter()
+            .enumerate()
+        {
+            let addr = crate::sha256::hash(name.as_bytes().to_vec());
+            let key = crate::bank::balance_key(&addr[..20]);
+            let balance = stores[bank].tree.at(bank_root, &key).unwrap_or(b"0");
+            bytes(&mut pool, j + 1, balance);
+        }
+        return Ok(message(1, &pool));
+    }
+    let raw = if method == "Validator" {
+        req.b(1)
+    } else {
+        req.b(2)
+    };
+    if !raw.starts_with(b"celestiavaloper1") {
+        return Err("invalid operator address");
+    }
+    let op = address::decode(raw)?;
+    let mut key = vec![0x21, op.len() as u8];
+    key.extend_from_slice(&op);
+    if method == "Validator" {
+        return Ok(message(1, tree.at(root, &key).ok_or("unknown validator")?));
+    }
+    let del = crate::bank::account(req.b(1))?;
+    let mut index = vec![
+        if method == "UnbondingDelegation" {
+            0x32
+        } else {
+            0x31
+        },
+        del.len() as u8,
+    ];
+    index.extend_from_slice(&del);
+    index.extend_from_slice(&key[1..]);
+    let record = tree.at(root, &index).ok_or("unknown delegation")?;
+    if method == "UnbondingDelegation" {
+        return Ok(message(1, record));
+    }
+    let val = tree.at(root, &key).ok_or("unknown validator")?;
+    if method == "DelegatorValidator" {
+        return Ok(message(1, val));
+    }
+    if method != "Delegation" {
+        return Err("unsupported staking query");
+    }
+    let validator = Msg::parse(val)?;
+    let n = tokens_from_shares(
+        amount(validator.b(5))?,
+        amount(Msg::parse(record)?.b(3))?,
+        amount(validator.b(6))?,
+    )?;
+    let mut coin = message(1, b"utia");
+    bytes(&mut coin, 2, n.to_string().as_bytes());
+    let mut result = message(1, record);
+    bytes(&mut result, 2, &coin);
+    Ok(message(1, &result))
 }

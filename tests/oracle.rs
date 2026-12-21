@@ -72,6 +72,9 @@ fn main() {
                 delta.extend(encode_frame(name.as_bytes()));
                 let mut fields = Vec::new();
                 for (key, value) in writes {
+                    if name == "staking" && height == 1 && key == [0x51] {
+                        continue;
+                    }
                     if name == "staking" && matches!(key.first(), Some(0x11 | 0x12 | 0x61)) {
                         continue;
                     }

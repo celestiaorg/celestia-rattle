@@ -166,9 +166,14 @@ For non-exported devnet genesis, the staking keeper selects validators
 from genesis records and MsgCreateValidator entries. EndBlock consumes
 changed validator records from the reference, ranks unjailed operators
 by whole TIA, and computes promotions, power changes and removals.
-Rattle alone writes last validator powers, total power and validator
-updates. The harness omits those keys at every height. The reference
+Rattle encodes genesis staking parameters with whole-second durations.
+It writes last validator powers, total power and validator updates. The harness omits those keys at every height. The reference
 still executes delegation, slashing, bonding and unbonding.
+
+Run `python3 tests/test_staking.py` to compare historical Params, Pool,
+Validator, Delegation and DelegatorValidator queries. The delegation
+calculation uses integer arithmetic for scaled shares and token amounts
+up to 128 bits. It rounds to 18 decimal places before truncating to utia.
 
 The replay also builds the auth params, account indexes and counter, base
 accounts, four vesting types and six module accounts from devnet genesis.
