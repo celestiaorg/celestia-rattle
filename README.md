@@ -209,7 +209,12 @@ bank and mint root at every height against live celestia-rs SDK keepers.
 
 With auth genesis present, the simulation expects one SignerInfo per transaction.
 It stores optional Ed25519 and secp256k1 key bytes without verifying them.
-Only BaseAccount entries can sign in this simulation. It checks sequence numbers,
+Base accounts and continuous, delayed, periodic and permanently locked
+vesting accounts can send. Fees and transfers respect utia locks using
+whole-second block time and the existing delegated vesting balance.
+Delegation changes and negative timestamps are unsupported. Run
+`python3 tests/test_vesting.py` to compare the three keeper roots at
+vesting boundaries. It checks sequence numbers,
 creates recipient accounts, and maintains account-number indexes. CheckTx
 reserves declared utia fees and sequences in a separate cache. The signer
 must pay directly and specify positive gas. The network minimum applies
