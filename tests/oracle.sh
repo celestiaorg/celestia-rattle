@@ -22,4 +22,9 @@ args[4] = "target/bank_oracle"
 for name in ["celestia_proto","sdk","x_auth","x_bank","x_mint","multistore","serde_json"]:
     args.extend(["--extern",name+"="+libs[name]])
 subprocess.run(args,check=True)
+args[2]="tests/pfb_oracle.rs"
+args[4]="target/pfb_oracle"
+for name in ["txdecode","x_blob"]:
+    args.extend(["--extern",name+"="+libs[name]])
+subprocess.run(args,check=True)
 PY

@@ -1,0 +1,196 @@
+// MsgPayForBlobs checks are separate from SDK signature/fee verification.
+use crate::{
+    Res, bank,
+    proto::{Msg, bytes, integer, message},
+    square, wire,
+};
+
+pub const URL: &[u8] = b"/celestia.blob.v1.MsgPayForBlobs";
+pub struct Payment {
+    pub inner: Vec<u8>,
+    pub event: Vec<u8>,
+    pub gas: usize,
+    pub estimate: usize,
+}
+
+pub fn validate(tx: &[u8]) -> Res<Payment> {
+    if tx.len() > 8388608 {
+        return Err("oversized blob transaction");
+    }
+    let w = wire::wrapper(tx)?;
+    if w.marker != b"BLOB" || w.items.is_empty() {
+        return Err("missing blob wrapper");
+    }
+    let result = declared(&w.tx)?.ok_or("missing payment message")?;
+    let sdk = Msg::parse(&w.tx)?;
+    if sdk.b(3) == b"BLOB" {
+        return Err("nested blob transaction");
+    }
+    let body = Msg::parse(sdk.b(1))?;
+    let any = Msg::parse(body.b(1))?;
+    let pfb = Msg::parse(any.b(2))?;
+    let signer = bank::account(pfb.b(1))?;
+    let ns = pfb.many(2);
+    let sizes = pfb.numbers(3)?;
+    let commitments = pfb.many(4);
+    let versions = pfb.numbers(8)?;
+    if w.items.len() != ns.len() {
+        return Err("inconsistent blob count");
+    }
+    let mut canonical = message(1, &w.tx);
+    let mut gas = 0;
+    for (i, item) in w.items.iter().enumerate() {
+        let blob = Msg::parse(item)?;
+        if ns[i].len() != 29 || ns[i][0] != 0 || ns[i][..28].iter().all(|b| *b == 0) {
+            return Err("reserved or invalid blob namespace");
+        }
+        if blob.n(4) != 0 || blob.b(1) != &ns[i][1..] {
+            return Err("blob namespace mismatch");
+        }
+        if versions[i] > 1 || versions[i] != blob.n(3) {
+            return Err("blob share version mismatch");
+        }
+        if sizes[i] != blob.b(2).len() {
+            return Err("blob size mismatch");
+        }
+        if versions[i] == 1 && blob.b(5) != signer.as_slice() {
+            return Err("blob signer mismatch");
+        }
+        let mut b = message(1, blob.b(1));
+        bytes(&mut b, 2, blob.b(2));
+        integer(&mut b, 3, versions[i]);
+        wire::field(&mut b, 42, blob.b(5));
+        bytes(&mut canonical, 2, &b);
+        let shares = wire::blob(item)?;
+        if commitments[i] != square::commitment(&shares, 64)?.as_slice() {
+            return Err("blob commitment mismatch");
+        }
+        gas += shares.len() * 8;
+    }
+    bytes(&mut canonical, 3, b"BLOB");
+    if canonical.as_slice() != tx {
+        return Err("noncanonical blob wrapper");
+    }
+    if gas != result.gas {
+        return Err("inconsistent share gas");
+    }
+    Ok(result)
+}
+
+// Celestia-core strips attachments before FinalizeBlock. At that stage
+// only the declarations are available to the SDK message handler.
+fn declared(tx: &[u8]) -> Res<Option<Payment>> {
+    let sdk = Msg::parse(tx)?;
+    let body = Msg::parse(sdk.b(1))?;
+    let msgs = body.many(1);
+    if msgs.len() != 1 {
+        return Ok(None);
+    }
+    let any = Msg::parse(msgs[0])?;
+    if any.b(1) != URL {
+        return Ok(None);
+    }
+    let pfb = Msg::parse(any.b(2))?;
+    bank::account(pfb.b(1))?;
+    let ns = pfb.many(2);
+    let sizes = pfb.numbers(3)?;
+    let commitments = pfb.many(4);
+    let versions = pfb.numbers(8)?;
+    let count = ns.len();
+    if count == 0 || sizes.len() != count || commitments.len() != count || versions.len() != count {
+        return Err("inconsistent blob component counts");
+    }
+    let mut gas = 0usize;
+    for i in 0..count {
+        if ns[i].len() != 29
+            || ns[i][..19].iter().any(|b| *b != 0)
+            || ns[i][..28].iter().all(|b| *b == 0)
+        {
+            return Err("reserved or invalid blob namespace");
+        }
+        if versions[i] > 1 || sizes[i] == 0 || sizes[i] > 0xffffffff || commitments[i].len() != 32 {
+            return Err("invalid blob declaration");
+        }
+        let first = if versions[i] == 1 { 458 } else { 478 };
+        let rest = sizes[i].saturating_sub(first);
+        gas += 4096 * (1 + (rest + 481) / 482);
+    }
+    let event = event(&pfb, &sizes, &ns);
+    Ok(Some(Payment {
+        inner: tx.to_vec(),
+        event,
+        gas,
+        estimate: gas + 700 * count + 75000,
+    }))
+}
+
+pub fn classify(tx: &[u8], finalizing: bool) -> Res<Option<Payment>> {
+    let Ok(raw) = Msg::parse(tx) else {
+        return Ok(None);
+    };
+    if raw.b(3) == b"BLOB" {
+        return Ok(Some(validate(tx)?));
+    }
+    if finalizing {
+        return declared(tx);
+    }
+    if let Ok(Some(_)) = declared(tx) {
+        return Err("payment without blobs");
+    }
+    Ok(None)
+}
+
+fn base64(data: &[u8]) -> Vec<u8> {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &b in data {
+        acc = (acc << 8) | (b as u32);
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            result.push(alphabet[((acc >> bits) & 63) as usize]);
+        }
+    }
+    if bits > 0 {
+        result.push(alphabet[((acc << (6 - bits)) & 63) as usize]);
+    }
+    while result.len() % 4 != 0 {
+        result.push(61);
+    }
+    result
+}
+
+fn attr(event: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    let mut pair = message(1, name);
+    bytes(&mut pair, 2, value);
+    integer(&mut pair, 3, 1);
+    bytes(event, 2, &pair);
+}
+
+fn event(pfb: &Msg, sizes: &[usize], ns: &[&[u8]]) -> Vec<u8> {
+    let mut out = message(1, b"celestia.blob.v1.EventPayForBlobs");
+    let mut lengths = vec![91u8];
+    let mut namespaces = vec![91u8];
+    for i in 0..sizes.len() {
+        if i > 0 {
+            lengths.push(44);
+            namespaces.push(44);
+        }
+        lengths.extend_from_slice(sizes[i].to_string().as_bytes());
+        namespaces.push(34);
+        namespaces.extend_from_slice(&base64(ns[i]));
+        namespaces.push(34);
+    }
+    lengths.push(93);
+    namespaces.push(93);
+    let mut signer = vec![34u8];
+    signer.extend_from_slice(pfb.b(1));
+    signer.push(34);
+    attr(&mut out, b"blob_sizes", &lengths);
+    attr(&mut out, b"namespaces", &namespaces);
+    attr(&mut out, b"signer", &signer);
+    attr(&mut out, b"msg_index", b"0");
+    out
+}

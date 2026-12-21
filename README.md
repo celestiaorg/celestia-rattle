@@ -225,3 +225,16 @@ after restart. Startup reexecutes the whole history. Back up the journal
 before changing versions. Truncated or corrupted records cause an error,
 and this format has no automatic repair or pruning. Protect the file as
 trusted input. Checksums do not authenticate a writer.
+
+## Blob payments
+
+`pfb` accepts one raw BlobTx and prints the x/blob gas charge and estimate.
+It validates canonical wrapper encoding, message shape, namespaces, versions,
+sizes, v1 signer equality and share commitments. During proposal processing
+the simulation requires the full wrapper. FinalizeBlock can also execute the
+stripped inner SDK transaction, as sent by celestia-core. That path can only
+validate declarations, so prior proposal validation is essential. The
+simulation reports the x/blob gas and typed event without charging SDK fees.
+
+Run `python3 tests/test_payment.py` after tests/oracle.sh for recorded
+v9/v10 payments, altered attachments, gas and typed event bytes.
