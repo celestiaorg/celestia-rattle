@@ -299,3 +299,153 @@ pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>
     }
     Ok(out)
 }
+
+use crate::gas::{DELETE, HAS, read, write};
+use crate::promise::{Certificate, timestamp};
+
+fn date(n: i128) -> Res<Vec<u8>> {
+    crate::unbond::sortable_time(n.div_euclid(1000000000), n.rem_euclid(1000000000) as usize)
+}
+fn go_date(n: i128) -> Res<String> {
+    let mut s = date(n)?;
+    s[10] = 32;
+    while s.last() == Some(&48) {
+        s.pop();
+    }
+    if s.last() == Some(&46) {
+        s.pop();
+    }
+    s.extend_from_slice(b" +0000 UTC");
+    String::from_utf8(s).map_err(|_| "invalid time")
+}
+
+pub fn check_payment(
+    cache: &Cache,
+    tree: &Tree,
+    cert: &Certificate,
+    now: i128,
+    height: usize,
+    timeout: bool,
+    gas: &mut usize,
+    why: &mut Option<String>,
+) -> Res<()> {
+    let raw = cache.read(tree, b"params").ok_or("missing Fibre params")?;
+    let params = Msg::parse(raw)?;
+    let floor = cache.read(tree, &[7]).unwrap_or(&[]);
+    *gas += read(6, raw.len()) + read(1, floor.len());
+    if cert.created <= now - timestamp(&Msg::parse(params.b(1))?)?
+        || date(cert.created)?.as_slice() <= floor
+        || cert.created > now + 600000000000
+    {
+        return Err("invalid payment promise creation time");
+    }
+    let expires = cert.created + timestamp(&Msg::parse(params.b(2))?)?;
+    if !timeout
+        && (now >= expires
+            || cert.height > height + 1
+            || height.saturating_sub(cert.height) > params.n(3))
+    {
+        return Err("expired or out-of-window promise");
+    }
+    *gas += HAS;
+    if cache.read(tree, &key(5, &cert.digest)).is_some() {
+        *why=Some("payment promise stateful verification failed: payment promise has already been processed".to_string());
+        return Err("duplicate payment");
+    }
+    let escrow = cache
+        .read(tree, &key(2, &cert.owner))
+        .ok_or("missing escrow")?;
+    *gas += read(1 + cert.owner.len(), escrow.len());
+    if value(Msg::parse(escrow)?.b(2))? < cert.amount {
+        return Err("insufficient escrow funds");
+    }
+    if timeout && now < expires {
+        *why = Some(format!(
+            "payment promise has not yet timed out. Timeout at: {}, current time: {}",
+            go_date(expires)?,
+            go_date(now)?
+        ));
+        return Err("promise not expired");
+    }
+    Ok(())
+}
+
+impl Block {
+    fn reduce(&mut self, tree: &Tree, owner: &[u8], mut left: u128, gas: &mut usize) -> Res<()> {
+        let prefix = key(3, owner);
+        let keys = self.cache.prefix_keys(tree, &prefix);
+        for (i, k) in keys.into_iter().enumerate() {
+            let raw = self.cache.read(tree, &k).ok_or("missing withdrawal")?;
+            // SDK charges the first seek and each Next on the current entry.
+            let seek = 30 + 3 * (k.len() + raw.len());
+            *gas += if i == 0 { 2 * seek } else { seek };
+            let w = Msg::parse(raw)?;
+            let n = value(w.b(2))?;
+            let mut secondary = key(4, &date(timestamp(&Msg::parse(w.b(4))?)?)?);
+            secondary.push(47);
+            secondary.extend_from_slice(&date(timestamp(&Msg::parse(w.b(3))?)?)?);
+            secondary.push(47);
+            secondary.extend_from_slice(owner);
+            let next = if n > left {
+                let mut v = crate::proto::message(1, owner);
+                bytes(&mut v, 2, &coin(n - left));
+                bytes(&mut v, 3, w.b(3));
+                bytes(&mut v, 4, w.b(4));
+                *gas += write(k.len(), v.len()) + write(secondary.len(), v.len());
+                Some(v)
+            } else {
+                *gas += 2 * DELETE;
+                None
+            };
+            self.cache.set(k, next.clone());
+            self.cache.set(secondary, next);
+            left = left.saturating_sub(n);
+            if left == 0 {
+                return Ok(());
+            }
+        }
+        if left != 0 {
+            return Err("withdrawals do not cover payment");
+        }
+        Ok(())
+    }
+
+    pub fn settle(
+        &mut self,
+        tree: &Tree,
+        c: &Certificate,
+        height: usize,
+        timeout: bool,
+        gas: &mut usize,
+        why: &mut Option<String>,
+    ) -> Res<()> {
+        let now = timestamp(&Msg::parse(&self.time)?)?;
+        check_payment(&self.cache, tree, c, now, height, timeout, gas, why)?;
+        let raw = self
+            .cache
+            .read(tree, &key(2, &c.owner))
+            .ok_or("missing escrow")?;
+        *gas += read(1 + c.owner.len(), raw.len());
+        let escrow = Msg::parse(raw)?;
+        let total = value(escrow.b(2))?;
+        let available = value(escrow.b(3))?;
+        *gas += save(
+            &mut self.cache,
+            &c.owner,
+            total - c.amount,
+            available.saturating_sub(c.amount),
+        );
+        if c.amount > available {
+            self.reduce(tree, &c.owner, c.amount - available, gas)?;
+        }
+        let mut record = crate::proto::message(1, &c.digest);
+        bytes(&mut record, 2, &self.time);
+        let mut index = key(6, &date(now)?);
+        index.push(47);
+        index.extend_from_slice(&c.digest);
+        *gas += write(index.len(), record.len()) + write(33, record.len());
+        self.cache.set(index, Some(record.clone()));
+        self.cache.set(key(5, &c.digest), Some(record));
+        Ok(())
+    }
+}

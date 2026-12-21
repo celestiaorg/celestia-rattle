@@ -1,0 +1,184 @@
+// Fibre payment certificates. Signatures cover the Comet raw-bytes envelope,
+// including the chain, promise height and Go UTC time.MarshalBinary bytes.
+use crate::{
+    Res,
+    mint::amount,
+    proto::{Msg, bytes},
+    sha256::hash,
+    state::Store,
+    wire,
+};
+pub const PAY: &[u8] = b"/celestia.fibre.v1.MsgPayForFibre";
+pub const TIMEOUT: &[u8] = b"/celestia.fibre.v1.MsgPaymentPromiseTimeout";
+pub fn supports(url: &[u8]) -> bool {
+    url == PAY || url == TIMEOUT
+}
+
+pub struct Certificate {
+    pub owner: Vec<u8>,
+    pub digest: Vec<u8>,
+    pub amount: u128,
+    pub created: i128,
+    pub height: usize,
+    doc: Vec<u8>,
+}
+
+pub fn timestamp(t: &Msg) -> Res<i128> {
+    if t.n(2) >= 1_000_000_000 {
+        return Err("invalid timestamp");
+    }
+    Ok(t.n(1) as i64 as i128 * 1_000_000_000 + t.n(2) as i128)
+}
+
+pub fn decode(m: &Msg, chain: &[u8]) -> Res<Certificate> {
+    let p = Msg::parse(m.b(2))?;
+    let key = Msg::parse(p.b(8))?.b(1);
+    let ns = p.b(3);
+    let t = Msg::parse(p.b(7))?;
+    let created = timestamp(&t)?;
+    if chain.is_empty()
+        || chain.len() > 20
+        || p.b(1) != chain
+        || p.n(2) as i64 <= 0
+        || ns.len() != 29
+        || ns[..19].iter().any(|b| *b != 0)
+        || ns[..28].iter().all(|b| *b == 0)
+        || p.n(4) == 0
+        || p.n(4) > u32::MAX as usize
+        || p.n(5) != 0
+        || p.b(6).len() != 32
+        || p.b(7).is_empty()
+        || created == -62135596800000000000
+        || key.len() != 33
+        || p.b(9).len() != 64
+    {
+        return Err("invalid Fibre promise");
+    }
+    let mut raw = key.to_vec();
+    raw.extend_from_slice(ns);
+    raw.extend_from_slice(&(p.n(4) as u32).to_be_bytes());
+    raw.extend_from_slice(p.b(6));
+    raw.extend_from_slice(&[0; 4]);
+    raw.extend_from_slice(&p.n(2).to_be_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&(t.n(1) as i64).wrapping_add(62135596800).to_be_bytes());
+    raw.extend_from_slice(&(t.n(2) as u32).to_be_bytes());
+    raw.extend_from_slice(&[255, 255]);
+    let mut body = Vec::new();
+    bytes(&mut body, 1, chain);
+    bytes(&mut body, 2, &raw);
+    bytes(&mut body, 3, b"fibre/pp:v0");
+    let mut doc = b"COMET::RAW_BYTES::SIGN".to_vec();
+    wire::frame(&mut doc, &body);
+    let mut addr = vec![0; 20];
+    let verify = crate::verifier().ok_or("signed mode required")?;
+    if !crate::cosmos_address(key, &mut addr) || !verify(key, &addr, &doc, p.b(9)) {
+        return Err("invalid promise signature");
+    }
+    let mut signed = doc.clone();
+    signed.extend_from_slice(p.b(9));
+    Ok(Certificate {
+        owner: crate::address::encode(&addr),
+        digest: hash(signed),
+        amount: 650000 + 45000 * (p.n(4) as u128).div_ceil(262144),
+        created,
+        height: p.n(2),
+        doc,
+    })
+}
+
+fn validators(cert: &Certificate, signatures: Vec<&[u8]>, stores: &[Store]) -> Res<()> {
+    let t = &stores
+        .iter()
+        .find(|s| s.name == b"staking")
+        .ok_or("missing staking")?
+        .tree;
+    let info = Msg::parse(
+        t.at(t.root, &crate::staking::historical_key(cert.height))
+            .ok_or("missing historical validators")?,
+    )?;
+    let validators = info.many(2);
+    if signatures.is_empty()
+        || signatures.len() > 1000
+        || signatures.len() > validators.len()
+        || signatures.iter().any(|s| !s.is_empty() && s.len() != 64)
+    {
+        return Err("invalid validator signature count");
+    }
+    let mut total = 0u128;
+    let mut keys = Vec::new();
+    for raw in validators {
+        let v = Msg::parse(raw)?;
+        let pk = Msg::parse(v.b(2))?;
+        let key = Msg::parse(pk.b(2))?.b(1);
+        if pk.b(1) != b"/cosmos.crypto.ed25519.PubKey" || key.len() != 32 {
+            return Err("invalid validator key");
+        }
+        let power = amount(v.b(5))?;
+        total = total.checked_add(power).ok_or("power overflow")?;
+        keys.push((key, power));
+    }
+    let required = total.checked_mul(2).ok_or("power overflow")? / 3;
+    let mut signed = Vec::new();
+    let mut weight = 0;
+    for ((k, power), signature) in keys.into_iter().zip(signatures) {
+        if signature.is_empty() {
+            continue;
+        }
+        if !crate::validator_signature(k, &cert.doc, signature) {
+            return Err("invalid validator signature");
+        }
+        if !signed.contains(&k) {
+            signed.push(k);
+            weight += power;
+        }
+        if weight >= required {
+            return Ok(());
+        }
+    }
+    Err("not enough validator power")
+}
+
+pub fn check(
+    tx: &[u8],
+    stores: &[Store],
+    chain: &[u8],
+    check_time: Option<(usize, usize, usize)>,
+) -> Res<()> {
+    let body = Msg::parse(Msg::parse(tx)?.b(1))?;
+    let messages = body.many(1);
+    for item in &messages {
+        let any = Msg::parse(item)?;
+        if any.b(1) == TIMEOUT {
+            decode(&Msg::parse(any.b(2))?, chain)?;
+            continue;
+        }
+        if any.b(1) != PAY {
+            continue;
+        }
+        if messages.len() != 1 {
+            return Err("expected one Fibre payment");
+        }
+        let m = Msg::parse(any.b(2))?;
+        let cert = decode(&m, chain)?;
+        validators(&cert, m.many(3), stores)?;
+        if let Some((sec, nanos, height)) = check_time {
+            let tree = &stores
+                .iter()
+                .find(|s| s.name == b"fibre")
+                .ok_or("missing Fibre store")?
+                .tree;
+            crate::fibre::check_payment(
+                &crate::cache::Cache::new(),
+                tree,
+                &cert,
+                sec as i128 * 1000000000 + nanos as i128,
+                height,
+                false,
+                &mut 0,
+                &mut None,
+            )?;
+        }
+    }
+    Ok(())
+}

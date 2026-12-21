@@ -57,6 +57,7 @@ python3 tests/signed_gas.py
 python3 tests/signed_staking.py
 python3 tests/signed_rewards.py
 python3 tests/signed_fibre.py
+python3 tests/signed_promises.py
 target/celestia-signed abci-signed [journal]
 ```
 
@@ -473,9 +474,9 @@ Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
 cli, evidence, both governance networks, consensus, v9-exec, both authz-feegrant
-networks, both UTF-8 networks, comet-queries and all three upgrade networks.
-It checks 1,255
-commits and 387 transaction results against celestia-rs, including proposal
+networks, both UTF-8 networks, comet-queries, Fibre and all three upgrade networks.
+It checks 1,405
+commits and 408 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -489,9 +490,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,454 empty blocks and 389 signed blocks run without
+pinned recordings, 1,454 empty blocks and 397 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 422 selected signed transaction results match byte for byte,
+effects. All 430 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -500,13 +501,20 @@ Rattle derives Fibre parameters from empty-account genesis and advances
 the promise freshness floor in BeginBlock using nanosecond precision.
 The floor cannot decrease when governance increases the withdrawal delay.
 Run `python3 tests/test_fibre.py` for 38 historical parameter, floor and escrow
-queries. The replay still supplies payment promise effects.
+queries.
 
 The standalone router supports utia deposits and delayed withdrawal requests,
 including lazy module account creation, vesting locks, duplicate rejection
 and atomic rollback. BeginBlock releases matured withdrawals and prunes
-old processed payment records. Exported Fibre genesis records and payment
-promise transactions remain unsupported in the standalone runner.
+old processed payment records. The signed binary verifies payment promises
+against the escrow public key and uses ed25519-dalek strict verification
+for historical validator signatures. It checks the certificate again in
+FinalizeBlock, where the reference assumes prior proposal verification.
+Noncanonical keys or signatures may therefore behave differently.
+Settlements debit available escrow before reducing pending withdrawals,
+pay the fee collector and record the hash and processing time. Timeouts
+use the same settlement and replay protection after expiry. Imported
+Fibre payment history remains unsupported.
 
 The valaddr keeper stores Fibre provider hosts under consensus addresses.
 MsgSetFibreProviderInfo requires an operator signer and a valid host and port.
@@ -514,7 +522,8 @@ EndBlock removes stale records for missing validators or jailed, unbonded
 validators after the seven-day grace period. Run `python3 tests/test_valaddr.py`
 to compare historical provider and bonded-provider queries.
 
-Run `python3 tests/signed_fibre.py` after rebuilding the Rust oracle to
+Run `python3 tests/signed_fibre.py
+python3 tests/signed_promises.py` after rebuilding the Rust oracle to
 compare signed escrow execution at, above and below the gas limit.
 
 ### Governance

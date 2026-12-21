@@ -34,6 +34,8 @@ SUPPORTED = {
     b"/cosmos.bank.v1beta1.MsgMultiSend",
     b"/celestia.blob.v1.MsgPayForBlobs",
     b"/celestia.valaddr.v1.MsgSetFibreProviderInfo",
+    b"/celestia.fibre.v1.MsgPayForFibre",
+    b"/celestia.fibre.v1.MsgPaymentPromiseTimeout",
     b"/celestia.fibre.v1.MsgDepositToEscrow",
     b"/celestia.fibre.v1.MsgRequestWithdrawal",
     b"/cosmos.slashing.v1beta1.MsgUnjail",
