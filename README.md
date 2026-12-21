@@ -455,10 +455,10 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,410 empty blocks and 132 signed blocks run without
+pinned recordings, 1,410 empty blocks and 135 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
 effects. All 99 signed bank and blob ExecTxResults match byte for byte,
-including errors. For 66 staking, slashing, Fibre and distribution transactions
+including errors. For 69 staking, slashing, Fibre and distribution transactions
 the comparison excludes gas used.
 
 ### Fibre
@@ -474,3 +474,9 @@ including lazy module account creation, vesting locks, duplicate rejection
 and atomic rollback. BeginBlock releases matured withdrawals and prunes
 old processed payment records. Exported Fibre genesis records and payment
 promise transactions remain unsupported in the standalone runner.
+
+The valaddr keeper stores Fibre provider hosts under consensus addresses.
+MsgSetFibreProviderInfo requires an operator signer and a valid host and port.
+EndBlock removes stale records for missing validators or jailed, unbonded
+validators after the seven-day grace period. Run `python3 tests/test_valaddr.py`
+to compare historical provider and bonded-provider queries.

@@ -9,7 +9,8 @@ PAYMENTS={b"/cosmos.bank.v1beta1.MsgSend",b"/cosmos.bank.v1beta1.MsgMultiSend",
           b"/celestia.blob.v1.MsgPayForBlobs"}
 
 
-OTHER={b"/celestia.fibre.v1.MsgDepositToEscrow", b"/celestia.fibre.v1.MsgRequestWithdrawal",
+OTHER={b"/celestia.valaddr.v1.MsgSetFibreProviderInfo",
+       b"/celestia.fibre.v1.MsgDepositToEscrow", b"/celestia.fibre.v1.MsgRequestWithdrawal",
        b"/cosmos.slashing.v1beta1.MsgUnjail",b"/cosmos.staking.v1beta1.MsgDelegate", b"/cosmos.staking.v1beta1.MsgUndelegate",
          b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
          b"/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
@@ -45,7 +46,7 @@ def eligible(body):
 def unrelated_writes(delta):
     it=frames(delta)
     for store,writes in zip(it,it):
-        if writes and store not in (b"acc",b"bank",b"distribution",b"staking",b"slashing",b"mint",b"fibre"):
+        if writes and store not in (b"acc",b"bank",b"distribution",b"staking",b"slashing",b"mint",b"fibre",b"valaddr"):
             return True
     return False
 
@@ -104,4 +105,4 @@ if __name__=="__main__":
     counts=tuple(map(sum, zip(*(run(n) for n in networks))))
     print("Transactions, signed blocks, empty blocks:", counts)
     if all_nets:
-        assert all(n >= minimum for n, minimum in zip(counts, (165, 132, 1410))), counts
+        assert all(n >= minimum for n, minimum in zip(counts, (168, 135, 1410))), counts
