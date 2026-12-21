@@ -15,6 +15,7 @@ fn main() {
     let emit = std::env::args().any(|s| s == "--events");
     let mut auth = false;
     let mut staking = false;
+    let mut slashing = false;
     let mut chain = String::new();
     let mut last_hash = vec![
         227, 176, 196, 66, 152, 252, 28, 20, 154, 251, 244, 200, 153, 111, 185, 36, 39, 174, 65,
@@ -22,7 +23,7 @@ fn main() {
     ];
     let mut ms = MultiStore::new();
     for name in [
-        "acc", "bank", "mint", "staking", "circuit", "minfee", "blob",
+        "acc", "bank", "mint", "staking", "circuit", "minfee", "blob", "slashing",
     ] {
         ms.mount(name, Kind::Iavl).unwrap();
     }
@@ -51,6 +52,10 @@ fn main() {
                 x_bank::init_genesis(&mut ctx, &gs["bank"]).unwrap();
                 if staking {
                     x_staking::init_genesis(&mut ctx, &gs["staking"]).unwrap();
+                    slashing = gs.get("slashing").is_some();
+                    if slashing {
+                        x_slashing::init_genesis(&mut ctx, &gs["slashing"]).unwrap();
+                    }
                 }
                 if signed {
                     x_minfee::init_genesis_json(&mut ctx, &gs["minfee"]).unwrap();
@@ -74,6 +79,18 @@ fn main() {
                 );
                 x_mint::begin_block(&mut ctx).unwrap();
                 if staking {
+                    if slashing {
+                        for vote in req.decided_last_commit.unwrap_or_default().votes {
+                            let val = vote.validator.unwrap();
+                            x_slashing::handle_validator_signature(
+                                &mut ctx,
+                                &val.address,
+                                val.power,
+                                vote.block_id_flag,
+                            )
+                            .unwrap();
+                        }
+                    }
                     x_staking::begin_block(&mut ctx).unwrap();
                 }
                 let mut prepared = Vec::new();
@@ -167,19 +184,22 @@ fn main() {
                     x_staking::end_block(&mut ctx).unwrap();
                 }
                 ms.flush().unwrap();
-                let infos: Vec<_> = ["bank", "mint", "acc", "staking", "minfee", "blob"]
-                    .into_iter()
-                    .filter(|name| signed || !matches!(*name, "minfee" | "blob"))
-                    .filter(|name| staking || *name != "staking")
-                    .filter(|name| auth || *name != "acc")
-                    .map(|name| StoreInfo {
-                        name: name.into(),
-                        commit_id: CommitId {
-                            version: req.height,
-                            hash: ms.root().get_store(name).unwrap().tree().root_hash(),
-                        },
-                    })
-                    .collect();
+                let infos: Vec<_> = [
+                    "bank", "mint", "acc", "staking", "minfee", "blob", "slashing",
+                ]
+                .into_iter()
+                .filter(|name| signed || !matches!(*name, "minfee" | "blob"))
+                .filter(|name| slashing || *name != "slashing")
+                .filter(|name| staking || *name != "staking")
+                .filter(|name| auth || *name != "acc")
+                .map(|name| StoreInfo {
+                    name: name.into(),
+                    commit_id: CommitId {
+                        version: req.height,
+                        hash: ms.root().get_store(name).unwrap().tree().root_hash(),
+                    },
+                })
+                .collect();
                 last_hash = multistore::commit_info_hash(&infos).unwrap().to_vec();
                 if !emit {
                     std::io::stdout().write_all(&last_hash).unwrap();

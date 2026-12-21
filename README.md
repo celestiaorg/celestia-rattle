@@ -313,8 +313,11 @@ in replay. Exported signing histories are unsupported. Replay still
 uses the reference for later bonding, staking and bank effects of
 penalties, and evidence handling. Standalone execution burns the downtime
 penalty, jails the validator, moves the remaining stake to the not-bonded
-pool and processes validator unbonding at maturity. Nonzero slashes while
-undelegations are pending are unsupported. Run
+pool and processes validator unbonding at maturity. Eligible unbonding
+delegations are charged first. The remainder is burned from the bonded
+pool. Run `python3 tests/test_downtime.py` to check the five-store
+standalone commitment through a partial withdrawal, a missed vote,
+jailing and both queue completions. Run
 `python3 tests/test_slashing.py` to compare historical Params and
 SigningInfo and exercise missed votes with a four-block window, a 2%
 penalty and validator unbonding.
