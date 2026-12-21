@@ -499,13 +499,40 @@ pub fn receive(input: &mut impl Read) -> Res<Option<Vec<u8>>> {
     Ok(Some(frame))
 }
 
+struct Session {
+    app: App,
+    journal: Option<crate::journal::Journal>,
+}
+
+impl Session {
+    fn open(simulation: bool, path: Option<&str>) -> Res<Self> {
+        let mut app = App::new();
+        app.simulation = simulation;
+        let journal = match path {
+            Some(p) => Some(crate::journal::Journal::open(p, &mut app)?),
+            None => None,
+        };
+        Ok(Self { app, journal })
+    }
+
+    fn exchange(&mut self, raw: &[u8], extra: Option<&[u8]>) -> Res<Vec<u8>> {
+        let reply = match self.app.handle(raw, extra) {
+            Ok(answer) => {
+                if let Some(journal) = &mut self.journal {
+                    journal.record(raw, &self.app.committed)?;
+                }
+                answer
+            }
+            Err(err) => message(1, &message(1, err.as_bytes())),
+        };
+        let mut frame = Vec::new();
+        wire::frame(&mut frame, &reply);
+        Ok(frame)
+    }
+}
+
 pub fn serve(replay: bool, simulation: bool, path: Option<&str>) -> Res<()> {
-    let mut app = App::new();
-    app.simulation = simulation;
-    let mut log = match path {
-        Some(p) => Some(crate::journal::Journal::open(p, &mut app)?),
-        None => None,
-    };
+    let mut session = Session::open(simulation, path)?;
     let mut input = std::io::stdin();
     let mut output = std::io::stdout();
     while let Some(raw) = receive(&mut input)? {
@@ -514,19 +541,50 @@ pub fn serve(replay: bool, simulation: bool, path: Option<&str>) -> Res<()> {
         } else {
             None
         };
-        let reply = match app.handle(&raw, extra.as_deref()) {
-            Ok(answer) => {
-                if let Some(journal) = &mut log {
-                    journal.record(&raw, &app.committed)?;
-                }
-                answer
-            }
-            Err(err) => message(1, &message(1, err.as_bytes())),
-        };
-        let mut frame = Vec::new();
-        wire::frame(&mut frame, &reply);
+        let frame = session.exchange(&raw, extra.as_deref())?;
         output.write_all(&frame).map_err(|_| "write error")?;
         output.flush().map_err(|_| "flush error")?;
     }
     Ok(())
+}
+
+// One shared state machine, one reader per ABCI connection. Neither a
+// partial request nor a slow reader holds the application lock.
+pub fn local(port: &str, path: Option<&str>) -> Res<()> {
+    use std::sync::{Arc, Mutex};
+    let n = port.parse::<u16>().map_err(|_| "invalid TCP port")?;
+    let server =
+        std::net::TcpListener::bind(("127.0.0.1", n)).map_err(|_| "loopback bind failed")?;
+    let session = Arc::new(Mutex::new(Session::open(true, path)?));
+    let addr = server
+        .local_addr()
+        .map_err(|_| "cannot read bound address")?;
+    println!("{addr}");
+    std::io::stdout()
+        .flush()
+        .map_err(|_| "cannot report bound address")?;
+    loop {
+        let (mut sock, _) = server.accept().map_err(|_| "accept failed")?;
+        let state = session.clone();
+        std::thread::spawn(move || {
+            let _ = sock.set_nodelay(true);
+            while let Ok(Some(raw)) = receive(&mut sock) {
+                let frame = {
+                    let mut guard = state.lock().unwrap();
+                    match guard.exchange(&raw, None) {
+                        Ok(reply) => reply,
+                        // Stop before any other connection can observe state
+                        // that failed to reach the journal.
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(2);
+                        }
+                    }
+                };
+                if sock.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 }

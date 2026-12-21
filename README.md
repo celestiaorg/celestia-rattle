@@ -238,3 +238,13 @@ simulation reports the x/blob gas and typed event without charging SDK fees.
 
 Run `python3 tests/test_payment.py` after tests/oracle.sh for recorded
 v9/v10 payments, altered attachments, gas and typed event bytes.
+
+### Local ABCI connections
+
+`./celestia abci-sim-tcp 0 [JOURNAL]` starts the **unauthenticated
+simulator** on 127.0.0.1 and prints its bound address. Substitute a port
+number for 0 to choose a fixed port. Use it only on an isolated computer
+with trusted local clients. Any local process can submit transactions.
+Never forward the port or attach this simulator to a live chain.
+`python3 tests/socket_check.py` starts a temporary instance and checks
+commit visibility across connections, partial frames and reconnects.
