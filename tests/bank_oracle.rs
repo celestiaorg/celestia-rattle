@@ -1,6 +1,6 @@
 // Compare live SDK keepers with optional auth and staking state.
 use celestia_core_proto::abci::{Request, request::Value};
-use celestia_proto::cosmos::staking::v1beta1::{MsgDelegate, MsgUndelegate};
+use celestia_proto::cosmos::staking::v1beta1::MsgDelegate;
 use celestia_proto::cosmos::{
     bank::v1beta1::MsgSend,
     tx::v1beta1::{TxBody, TxRaw},
@@ -11,6 +11,7 @@ use sdk::{Context, ExecMode, Header, Kind, MultiStore};
 use std::io::{Read, Write};
 
 fn main() {
+    let emit = std::env::args().any(|s| s == "--events");
     let mut auth = false;
     let mut staking = false;
     let mut chain = String::new();
@@ -19,7 +20,7 @@ fn main() {
         228, 100, 155, 147, 76, 164, 149, 153, 27, 120, 82, 184, 85,
     ];
     let mut ms = MultiStore::new();
-    for name in ["acc", "bank", "mint", "staking"] {
+    for name in ["acc", "bank", "mint", "staking", "circuit"] {
         ms.mount(name, Kind::Iavl).unwrap();
     }
     let mut input = Vec::new();
@@ -69,8 +70,8 @@ fn main() {
                     x_staking::begin_block(&mut ctx).unwrap();
                 }
                 let mut prepared = Vec::new();
-                for tx in req.txs {
-                    let tx = TxRaw::decode(tx.as_slice()).unwrap();
+                for raw_tx in req.txs {
+                    let tx = TxRaw::decode(raw_tx.as_slice()).unwrap();
                     let body = TxBody::decode(tx.body_bytes.as_slice()).unwrap();
                     if auth {
                         use celestia_proto::cosmos::tx::v1beta1::AuthInfo;
@@ -114,39 +115,26 @@ fn main() {
                         account.base_mut().sequence += 1;
                         x_auth::set_account(&mut ctx, &account).unwrap();
                     }
-                    prepared.push(body);
+                    prepared.push(raw_tx);
                 }
-                for body in prepared {
-                    let cp = ctx.branch();
-                    let mut ok = true;
-                    for any in body.messages {
-                        if any.type_url == "/cosmos.staking.v1beta1.MsgUndelegate" {
-                            let msg = MsgUndelegate::decode(any.value.as_slice()).unwrap();
-                            if x_staking::msgs::handle_undelegate(&mut ctx, &msg).is_err() {
-                                ok = false;
-                                break;
-                            }
-                            continue;
+                for raw_tx in prepared {
+                    let mut tx = app::tx::Prepared {
+                        tx: Some(app::txpipe::decode_tx(&raw_tx).unwrap()),
+                        tx_bytes: raw_tx,
+                        gas: kvstore::GasMeter::infinite(),
+                        gas_wanted: 0,
+                        ante_events: Vec::new(),
+                    };
+                    let result = app::tx::run_msgs(&mut ctx, &mut tx, true);
+                    if emit {
+                        let mut res = celestia_core_proto::abci::ExecTxResult::default();
+                        if let Ok(r) = result {
+                            res.events = r.events;
+                            res.data = r.data;
                         }
-                        if any.type_url == "/cosmos.staking.v1beta1.MsgDelegate" {
-                            let msg = MsgDelegate::decode(any.value.as_slice()).unwrap();
-                            if x_staking::msgs::handle_delegate(&mut ctx, &msg).is_err() {
-                                ok = false;
-                                break;
-                            }
-                            continue;
-                        }
-                        assert_eq!(any.type_url, "/cosmos.bank.v1beta1.MsgSend");
-                        let msg = MsgSend::decode(any.value.as_slice()).unwrap();
-                        if x_bank::msgs::handle_send(&mut ctx, &msg).is_err() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        ctx.write(cp);
-                    } else {
-                        ctx.discard(cp);
+                        std::io::stdout()
+                            .write_all(&res.encode_length_delimited_to_vec())
+                            .unwrap();
                     }
                 }
                 if staking {
@@ -166,7 +154,9 @@ fn main() {
                     })
                     .collect();
                 last_hash = multistore::commit_info_hash(&infos).unwrap().to_vec();
-                std::io::stdout().write_all(&last_hash).unwrap();
+                if !emit {
+                    std::io::stdout().write_all(&last_hash).unwrap();
+                }
             }
             Value::Commit(_) => {
                 ms.commit().unwrap();

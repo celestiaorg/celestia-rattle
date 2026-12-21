@@ -280,7 +280,12 @@ replay. Run `python3 tests/test_unbond.py` for a comparison through payout.
 Vesting accounts delegate locked funds first. Payouts reduce delegated
 free balances before delegated vesting balances. Run
 `python3 tests/test_vesting_stake.py` to compare all four schedule types.
-Validator exits and staking events are pending.
+Validator exits are pending.
+
+Run `python3 tests/test_events.py` to compare TxMsgData and indexed bank
+and staking events with the celestia-rs message router. The comparison
+excludes ante events, block events and SDK gas. Failed message batches
+discard events and response data along with the message writes.
 
 ## Historical queries
 

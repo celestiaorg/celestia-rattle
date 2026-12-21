@@ -92,8 +92,11 @@ if __name__=="__main__":
                 if inner not in payments:
                     continue
                 delivered=run([genesis(),block(1,inner)])[1][1]
-                event=dict(fields(dict(fields(delivered))[2]))[7]
-                assert event in [v for k,v in fields(result) if k==7]
+                simulated=dict(fields(delivered))[2]
+                actual=[v for k,v in fields(simulated) if k==7]
+                expected=[v for k,v in fields(result) if k==7]
+                assert actual==expected[-2:], (actual,expected[-2:])
+                assert dict(fields(simulated))[2]==dict(fields(result))[2]
                 events+=1
     assert events>0
-    print(f"Matched {events} typed blob events from Rust FinalizeBlock")
+    print(f"Matched {events} blob message response and event pairs from Rust FinalizeBlock")
