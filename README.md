@@ -248,8 +248,12 @@ transactions or evidence. It supplies effects for other blocks.
 Run `python3 tests/test_distribution.py` to compare the query service and
 raw historical records against celestia-rs. The standalone runner accepts
 empty distribution genesis with staking and auth. It supports normal
-vote allocation and downtime events. Delegation changes with distribution
-enabled and exported distribution histories are currently unsupported.
+vote allocation, downtime events and changes to active delegations.
+The distribution hooks close reward periods before each stake change,
+retain whole coins for later withdrawal, and return the fractional part
+to the community pool. Run `python3 tests/test_rewards.py` for a direct
+comparison of store commitments and transaction events, including rollback.
+Exported distribution histories are unsupported.
 
 ## Mint
 

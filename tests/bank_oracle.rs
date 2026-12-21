@@ -16,6 +16,7 @@ fn main() {
     let mut auth = false;
     let mut staking = false;
     let mut slashing = false;
+    let mut distribution = false;
     let mut chain = String::new();
     let mut last_hash = vec![
         227, 176, 196, 66, 152, 252, 28, 20, 154, 251, 244, 200, 153, 111, 185, 36, 39, 174, 65,
@@ -23,7 +24,15 @@ fn main() {
     ];
     let mut ms = MultiStore::new();
     for name in [
-        "acc", "bank", "mint", "staking", "circuit", "minfee", "blob", "slashing",
+        "acc",
+        "bank",
+        "mint",
+        "staking",
+        "circuit",
+        "minfee",
+        "blob",
+        "slashing",
+        "distribution",
     ] {
         ms.mount(name, Kind::Iavl).unwrap();
     }
@@ -51,6 +60,11 @@ fn main() {
                 }
                 x_bank::init_genesis(&mut ctx, &gs["bank"]).unwrap();
                 if staking {
+                    distribution = gs.get("distribution").is_some();
+                    if distribution {
+                        x_staking::set_hooks(std::sync::Arc::new(x_distribution::Hooks));
+                        x_distribution::init_genesis(&mut ctx, &gs["distribution"]).unwrap();
+                    }
                     x_staking::init_genesis(&mut ctx, &gs["staking"]).unwrap();
                     slashing = gs.get("slashing").is_some();
                     if slashing {
@@ -79,6 +93,10 @@ fn main() {
                 );
                 x_mint::begin_block(&mut ctx).unwrap();
                 if staking {
+                    if distribution {
+                        ctx.vote_infos = req.decided_last_commit.clone().unwrap_or_default().votes;
+                        x_distribution::begin_block(&mut ctx).unwrap();
+                    }
                     if slashing {
                         for vote in req.decided_last_commit.unwrap_or_default().votes {
                             let val = vote.validator.unwrap();
@@ -185,10 +203,18 @@ fn main() {
                 }
                 ms.flush().unwrap();
                 let infos: Vec<_> = [
-                    "bank", "mint", "acc", "staking", "minfee", "blob", "slashing",
+                    "bank",
+                    "mint",
+                    "acc",
+                    "staking",
+                    "minfee",
+                    "blob",
+                    "slashing",
+                    "distribution",
                 ]
                 .into_iter()
                 .filter(|name| signed || !matches!(*name, "minfee" | "blob"))
+                .filter(|name| distribution || *name != "distribution")
                 .filter(|name| slashing || *name != "slashing")
                 .filter(|name| staking || *name != "staking")
                 .filter(|name| auth || *name != "acc")

@@ -19,7 +19,7 @@ for name in ['app','abci_server','celestia_core_proto','prost','celestia_proto']
 subprocess.run(args,check=True)
 args[2] = "tests/bank_oracle.rs"
 args[4] = "target/bank_oracle"
-for name in ["sdk","kvstore","x_blob","x_minfee","x_ante","x_staking","x_slashing","x_auth","x_bank","x_mint","multistore","serde_json"]:
+for name in ["sdk","kvstore","x_blob","x_minfee","x_ante","x_staking","x_distribution","x_slashing","x_auth","x_bank","x_mint","multistore","serde_json"]:
     args.extend(["--extern",name+"="+libs[name]])
 subprocess.run(args,check=True)
 args[2]="tests/pfb_oracle.rs"

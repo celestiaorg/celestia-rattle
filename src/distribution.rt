@@ -280,6 +280,21 @@ pub fn slash(
     if r > 0 {
         fraction += 1;
     }
+    let period = close(cache, tree, op, tokens)?;
+    let mut event = key(8, op);
+    event.extend_from_slice(&height.to_be_bytes());
+    event.extend_from_slice(&period.to_be_bytes());
+    let mut raw = Vec::new();
+    integer(&mut raw, 1, period);
+    bytes(&mut raw, 2, fraction.to_string().as_bytes());
+    cache.set(event, Some(raw));
+    Ok(())
+}
+
+fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> {
+    if tokens == 0 {
+        return Err("empty validator");
+    }
     let current_key = key(6, op);
     let current = Msg::parse(
         cache
@@ -327,12 +342,158 @@ pub fn slash(
         period.checked_add(1).ok_or("period overflow")?,
     );
     cache.set(current_key, Some(fresh));
-    let mut event = key(8, op);
-    event.extend_from_slice(&height.to_be_bytes());
-    event.extend_from_slice(&period.to_be_bytes());
-    let mut raw = Vec::new();
-    integer(&mut raw, 1, period);
-    bytes(&mut raw, 2, fraction.to_string().as_bytes());
-    cache.set(event, Some(raw));
+
+    Ok(period)
+}
+fn pair(prefix: u8, a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut k = key(prefix, a);
+    if prefix != 10 {
+        k.push(b.len() as u8);
+    }
+    k.extend_from_slice(b);
+    k
+}
+fn read_coin(raw: &[u8], denom: &[u8]) -> Res<u128> {
+    for item in Msg::parse(raw)?.many(1) {
+        let c = Msg::parse(item)?;
+        if c.b(1) == denom {
+            return amount(c.b(2));
+        }
+    }
+    Ok(0)
+}
+fn drop_reference(cache: &mut Cache, tree: &Tree, k: Vec<u8>) -> Res<()> {
+    let prior = Msg::parse(cache.read(tree, &k).ok_or("missing previous period")?)?;
+    let left = prior.n(2).checked_sub(1).ok_or("invalid references")?;
+    let mut next = Vec::new();
+    for raw in prior.many(1) {
+        bytes(&mut next, 1, raw);
+    }
+    integer(&mut next, 2, left);
+    cache.set(k, if left == 0 { None } else { Some(next) });
+    Ok(())
+}
+
+pub fn before(
+    cache: &mut Cache,
+    tree: &Tree,
+    stake: &Cache,
+    validators: &Tree,
+    raw: &[u8],
+    height: usize,
+) -> Res<bool> {
+    let msg = Msg::parse(raw)?;
+    let op = address::decode(msg.b(2))?;
+    let del = bank::account(msg.b(1))?;
+    let v = Msg::parse(
+        stake
+            .read(validators, &key(0x21, &op))
+            .ok_or("validator missing")?,
+    )?;
+    let period = close(cache, tree, &op, amount(v.b(5))?)?;
+    if stake.read(validators, &pair(0x31, &del, &op)).is_none() {
+        return Ok(false);
+    }
+    let starting = pair(4, &op, &del);
+    let info = Msg::parse(cache.read(tree, &starting).ok_or("missing reward start")?)?;
+    let previous = history_key(&op, info.n(1));
+    let initial = cache
+        .read(tree, &previous)
+        .ok_or("missing reward ratio")?
+        .to_vec();
+    let end = cache
+        .read(tree, &history_key(&op, period))
+        .ok_or("missing reward ratio")?
+        .to_vec();
+    let stake_amount = if info.n(3) == height {
+        0
+    } else {
+        amount(info.b(2))?
+    };
+    let outstanding = key(2, &op);
+    let owed = cache
+        .read(tree, &outstanding)
+        .ok_or("missing outstanding")?
+        .to_vec();
+    let mut left = Vec::new();
+    for item in Msg::parse(&owed)?.many(1) {
+        let c = Msg::parse(item)?;
+        let d = c.b(1);
+        let ratio = read_coin(&end, d)?
+            .checked_sub(read_coin(&initial, d)?)
+            .ok_or("negative reward ratio")?;
+        let part = crate::staking::mul_div(stake_amount, ratio % SCALE, SCALE)?.0;
+        let reward = stake_amount
+            .checked_mul(ratio / SCALE)
+            .and_then(|x| x.checked_add(part))
+            .ok_or("reward overflow")?
+            .min(amount(c.b(2))?);
+        let remaining = amount(c.b(2))? - reward;
+        if remaining > 0 {
+            let mut coin = message(1, d);
+            bytes(&mut coin, 2, remaining.to_string().as_bytes());
+            bytes(&mut left, 1, &coin);
+        }
+        if reward >= SCALE {
+            let user = pair(10, &del, &op);
+            if cache.read(tree, &user).is_none() {
+                cache.set(user.clone(), Some(Vec::new()));
+            }
+            credit(cache, tree, user, d, reward / SCALE)?;
+        }
+        credit(cache, tree, vec![0], d, reward % SCALE)?;
+    }
+    cache.set(outstanding, Some(left));
+    // Even a zero-reward withdrawal rewrites the pool.
+    let pool = cache
+        .read(tree, &[0])
+        .ok_or("missing community pool")?
+        .to_vec();
+    cache.set(vec![0], Some(pool));
+    drop_reference(cache, tree, previous)?;
+    cache.set(starting, None);
+    Ok(true)
+}
+
+pub fn after(
+    cache: &mut Cache,
+    tree: &Tree,
+    stake: &Cache,
+    validators: &Tree,
+    raw: &[u8],
+    height: usize,
+) -> Res<()> {
+    let msg = Msg::parse(raw)?;
+    let op = address::decode(msg.b(2))?;
+    let del = bank::account(msg.b(1))?;
+    let Some(d) = stake.read(validators, &pair(0x31, &del, &op)) else {
+        // No starting info will refer to the newly closed period.
+        let period = Msg::parse(
+            cache
+                .read(tree, &key(6, &op))
+                .ok_or("missing reward period")?,
+        )?
+        .n(2);
+        return drop_reference(cache, tree, history_key(&op, period - 1));
+    };
+    let v = Msg::parse(
+        stake
+            .read(validators, &key(0x21, &op))
+            .ok_or("missing validator")?,
+    )?;
+    let tokens = amount(v.b(5))?.checked_mul(SCALE).ok_or("stake overflow")?;
+    let shares = amount(Msg::parse(d)?.b(3))?;
+    let value = crate::staking::mul_div(tokens, shares, amount(v.b(6))?)?.0;
+    let period = Msg::parse(
+        cache
+            .read(tree, &key(6, &op))
+            .ok_or("missing reward period")?,
+    )?
+    .n(2);
+    let mut info = Vec::new();
+    integer(&mut info, 1, period - 1);
+    bytes(&mut info, 2, value.to_string().as_bytes());
+    integer(&mut info, 3, height);
+    cache.set(pair(4, &op, &del), Some(info));
     Ok(())
 }
