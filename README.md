@@ -202,3 +202,15 @@ state transitions for preauthenticated inputs only.
 Run `python3 tests/test_auth.py` for the corresponding three-store
 comparison. The Rust harness uses the reference account keeper to update
 sequences directly and calls x/bank and x/mint. It skips the full ante chain.
+
+## Historical queries
+
+An ABCI Query for `/store/<name>/key` with `prove=true` and a committed
+height above one returns an IAVL membership or neighbor-based non-membership
+proof and a simple Merkle proof of the store root. Both use ICS-23
+CommitmentProof messages. The historical view retains prior tree roots
+in memory. No proof is produced for a completely empty tree.
+
+After building the oracle, run `python3 tests/test_proof.py`. It requests
+proofs from the Rust app immediately at each commit and compares the complete
+proof operations with historical reads after Rattle has advanced to height 20.
