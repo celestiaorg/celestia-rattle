@@ -746,3 +746,10 @@ sizes, rechecking blob shares against governance limits, nested messages,
 and parameter restrictions. The fixture runner models the SDK harness's
 outer panic reports separately from the ABCI server. Rechecking a transaction
 still requires a valid signature in the server.
+
+The same command runs 184 basic SDK cases. The Go-generated fixtures
+include coin amounts in negative-fee errors and replace each invalid
+UTF-8 byte in binary address diagnostics. The offline adapter reproduces
+that formatting. ABCI keeps the live celestia-rs error format, which
+omits the negative amount. Run `python3 tests/ante_errors.py` to check
+the live behavior.

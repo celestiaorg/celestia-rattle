@@ -1,11 +1,16 @@
 """Exercise the signed ante code on the reference gas boundary fixtures."""
 from base64 import b64decode
 from collections import Counter
+import codecs
 import json
 import subprocess
 from protocol import fields, frame, frames, msg, num
 from signed_replay import ROOT, values
 from signed_check import TARGET
+
+
+# Go JSON replaces each invalid UTF-8 byte in binary SDK error strings.
+codecs.register_error("go_json", lambda err: ("\ufffd", err.start + 1))
 
 
 def row(item):
@@ -43,7 +48,7 @@ def compare(name):
         e = v["expect"]
         f = dict(fields(reply))
         got = (f.get(1,0),f.get(8,b"").decode(),f.get(5,0),f.get(6,0),f.get(16,0),
-               f.get(3,b"").decode(errors="replace"))
+               f.get(3,b"").decode(errors="go_json"))
         want = tuple(e[k] for k in ("code","codespace","gas_wanted","gas_used","priority","log"))
         if got != want:
             reason = "result"
@@ -64,3 +69,4 @@ if __name__=="__main__":
     compare("amino")
     compare("keys")
     compare("celestia")
+    compare("basic")
