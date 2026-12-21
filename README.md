@@ -106,3 +106,23 @@ crate directly and compares every extended byte at each supported width.
 ```sh
 CELESTIA_RS=../celestia-rs tests/differential.sh
 ```
+
+## State storage
+
+The Rattle IAVL tree uses path copying, versioned node hashes and AVL
+rotations. The multistore root commits to names in byte order and SHA-256
+digests of the store roots. The in-memory arena retains old paths.
+
+`state` reads a replay stream. Integers are unsigned varints. Byte strings
+have an unsigned varint length prefix. Start with a store count and that many
+store names. Each batch gives a version, write count and the writes in order.
+Each write contains a zero-based index into the sorted names, a key and an
+operation (0 deletes, 1 sets and is followed by a byte string). Each batch
+emits a 32-byte root per sorted store followed by the 32-byte app hash.
+
+To reproduce the first commit from the reference devnet key-value snapshots,
+run the following. This checks the storage layer independently of execution.
+
+```sh
+python3 tests/test_state.py ../celestia-rs/conformance/fixtures/devnet
+```
