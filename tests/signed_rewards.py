@@ -60,10 +60,7 @@ if __name__=="__main__":
     roots=[dict(fields(v))[5] for k,v in replies if k==21]
     results=[r for k,v in replies if k==21 for tag,r in fields(v) if tag==2]
     assert len(results)==3
-    # The commission-only transaction is fully metered.
-    assert next(frames(expected)) == results[0]
-    assert [[(tag,v) for tag,v in fields(raw) if tag!=6] for raw in frames(expected)]==[
-        [(tag,v) for tag,v in fields(raw) if tag!=6] for raw in results]
+    assert list(frames(expected)) == results
     assert len(roots)==4 and b"".join(roots)==rust
     assert balance(replies[-1][1])>0
-    print("Matched four signed distribution commitments and three router results including commission gas")
+    print("Matched four signed distribution commitments and three router results including gas")

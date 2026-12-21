@@ -16,11 +16,11 @@ METERED = {
     b"/cosmos.slashing.v1beta1.MsgUnjail",
     b"/cosmos.distribution.v1beta1.MsgSetWithdrawAddress",
     b"/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
+    b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 }
 PARTIAL = {
     b"/cosmos.staking.v1beta1.MsgDelegate",
     b"/cosmos.staking.v1beta1.MsgUndelegate",
-    b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 }
 STORES = {b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
 
@@ -113,4 +113,4 @@ if __name__ == "__main__":
     counts = tuple(map(sum, zip(*(run(n) for n in networks))))
     print("Transactions, signed blocks, empty blocks, byte-exact results, commits:", counts)
     if all_nets:
-        assert all(n >= minimum for n, minimum in zip(counts, (168, 135, 1410, 121, 2295))), counts
+        assert all(n >= minimum for n, minimum in zip(counts, (168, 135, 1410, 138, 2295))), counts
