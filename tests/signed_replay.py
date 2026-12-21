@@ -9,7 +9,6 @@ ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/
 # These handlers only support ante rejections. Any successful execution
 # must fail the differential test until a keeper has been ported.
 ANTE_ONLY = {
-    b"/ibc.applications.interchain_accounts.host.v1.MsgModuleQuerySafe",
     b"/ibc.core.client.v1.MsgIBCSoftwareUpgrade",
     b"/ibc.core.channel.v1.MsgChannelUpgradeOpen",
     b"/ibc.core.channel.v1.MsgChannelUpgradeCancel",
@@ -18,6 +17,7 @@ ANTE_ONLY = {
     b"/ibc.core.channel.v1.MsgChannelUpgradeTry",
 }
 SUPPORTED = ANTE_ONLY | {
+    b"/ibc.applications.interchain_accounts.host.v1.MsgModuleQuerySafe",
     b"/ibc.core.channel.v1.MsgTimeoutOnClose",
     b"/ibc.core.channel.v1.MsgChannelCloseConfirm",
     b"/ibc.core.channel.v1.MsgChannelCloseInit",

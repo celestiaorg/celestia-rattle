@@ -637,12 +637,13 @@ Run `python3 tests/ibc_interop.py` to exercise the successful paths. It uses
 the separate stdio command `abci-signed-ibc-fixture` and sets the equivalent
 10,000-part test override in Rust. Normal servers keep the 2,049-part limit.
 The comparison covers every reply through all 171 heights of ibc-edge and height
-71 of ibc-upgrades, including both ends of the connection handshake, ICS-20
+106 of ibc-upgrades, including both ends of the connection handshake, ICS-20
 OpenTry and OpenConfirm, timeout on close, client freezing, packet replay,
 future header rejection and ordered
 ICS-27 host account registration. Ordered packets check the message allowlist
 and account owner before routing sends, community pool funding, delegations
-and transfers. Failed callbacks roll back those writes and return an error
+and transfers. The router also handles basic fee grants and selected safe
+queries for auth, bank, staking and circuit state. Failed callbacks roll back those writes and return an error
 acknowledgement. Other ICA routes and JSON transaction encoding are incomplete.
 
 The two standard IBC networks exercise unordered ICS-20 channel creation,
