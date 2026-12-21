@@ -42,8 +42,8 @@ in direct mode. Other messages require one signer. Run `python3 tests/signed_mul
 to check fee payments, sequence updates, events and atomic rejection against
 the SDK. For SIGN_MODE_DIRECT, Rattle builds SignDoc
 from the original body and auth bytes, the chain ID and the stored
-account number. SIGN_MODE_LEGACY_AMINO_JSON supports bank sends and
-description-only validator edits with canonical coin amounts. Run
+account number. SIGN_MODE_LEGACY_AMINO_JSON uses the SDK message descriptors
+to order and encode fields. Regenerate them with `python3 tests/generate_amino.py` after building the oracle. Run
 `python3 tests/signed_amino.py` for celestia-rs sign bytes, Go string
 escaping and rejection of modified transactions. The app checks sequence and timeout height, and persists the
 public key on first successful authorization. A small Rust static library
@@ -734,7 +734,7 @@ thresholds, nonconsecutive keys, aggregate events, gas and rejection tests.
 ### Ante gas boundaries
 
 Run `python3 tests/ante_vectors.py` with zstd installed to exercise the
-1,633 gas vectors in the celestia-rs conformance fixtures. The offline
+1,633 gas vectors and 120 Amino signing vectors in the celestia-rs conformance fixtures. The offline
 `ante-vectors` command loads account and balance records into isolated
 caches. Tests compare gas wanted and consumed, priority, error codes and
 text, events, and the changed key-value pairs. Reads and writes charge the

@@ -57,53 +57,173 @@ fn coins(m: &Msg, tag: usize) -> Res<String> {
     Ok(format!("[{}]", rows.join(",")))
 }
 
-fn encode(raw: &[u8]) -> Res<String> {
-    let any = Msg::parse(raw)?;
-    any.check_tags(&[10, 18], &[])?;
-    let m = Msg::parse(any.b(2))?;
-    let (name, value) = match any.b(1) {
-        b"/cosmos.bank.v1beta1.MsgSend" => {
-            m.check_tags(&[10, 18], &[26])?;
-            (
-                "MsgSend",
-                format!(
-                    "{{\"amount\":{},\"from_address\":{},\"to_address\":{}}}",
-                    coins(&m, 3)?,
-                    quote(m.b(1)),
-                    quote(m.b(2))
-                ),
-            )
+fn scalar(kind: u8, value: usize) -> Res<String> {
+    match kind {
+        3 => Ok(format!("\"{}\"", value as i64)),
+        4 => Ok(format!("\"{value}\"")),
+        5 | 14 => Ok((value as i32).to_string()),
+        8 if value <= 1 => Ok((value == 1).to_string()),
+        13 if value <= 0xffffffff => Ok(value.to_string()),
+        _ => Err("unsupported amino scalar"),
+    }
+}
+
+fn any(raw: &[u8], depth: usize) -> Res<String> {
+    let m = Msg::parse(raw)?;
+    m.check_tags(&[10, 18], &[])?;
+    let url = std::str::from_utf8(m.b(1)).map_err(|_| "invalid amino URL")?;
+    let name = url.strip_prefix('/').ok_or("invalid amino URL")?;
+    let index = crate::registry::TYPES
+        .binary_search_by_key(&name, |row| row.0)
+        .map_err(|_| "unknown amino message")?;
+    let alias = crate::amino_fields::FIELDS[index].0;
+    let label = if alias.is_empty() { url } else { alias };
+    let value = object(index, m.b(2), depth + 1)?;
+    Ok(format!("{{\"type\":\"{label}\",\"value\":{value}}}"))
+}
+
+fn value(kind: u8, child: usize, encoding: &str, raw: &[u8], depth: usize) -> Res<String> {
+    match encoding {
+        "int" | "dec" => {
+            if raw.is_empty() {
+                return Ok("\"0\"".into());
+            }
+            if !raw.iter().all(u8::is_ascii_digit) || (raw.len() > 1 && raw[0] == 48) {
+                return Err("noncanonical amino amount");
+            }
+            if encoding == "int" {
+                return Ok(quote(raw));
+            }
+            return Ok(format!(
+                "\"{}\"",
+                crate::events::decimal(crate::mint::amount(raw)?)
+            ));
         }
-        b"/cosmos.staking.v1beta1.MsgEditValidator" => {
-            m.check_tags(&[10, 18], &[])?;
-            let d = Msg::parse(m.b(1))?;
-            d.check_tags(&[10, 18, 26, 34, 42], &[])?;
-            let mut props = Vec::new();
-            for (key, i) in [
-                ("details", 5),
-                ("identity", 2),
-                ("moniker", 1),
-                ("security_contact", 4),
-                ("website", 3),
-            ] {
-                if !d.b(i).is_empty() {
-                    props.push(format!("\"{key}\":{}", quote(d.b(i))));
+        "" | "legacy_coins" => {}
+        _ => return Err("unsupported amino field encoding"),
+    }
+    match kind {
+        9 => Ok(quote(raw)),
+        11 => object(child, raw, depth + 1),
+        12 => Ok(quote(&crate::payment::base64(raw))),
+        _ => Err("unsupported amino bytes"),
+    }
+}
+
+fn object(index: usize, raw: &[u8], depth: usize) -> Res<String> {
+    if depth >= 48 {
+        return Err("amino nesting limit");
+    }
+    let (name, _, _, _, fields) = crate::registry::TYPES[index];
+    let (_, encoding, metadata) = crate::amino_fields::FIELDS[index];
+    let msg = Msg::parse(raw)?;
+    let mut single = vec![];
+    let mut repeated = vec![];
+    for &(id, kind, _, many, _) in fields {
+        let tag = id * 8 + if matches!(kind, 9 | 11 | 12) { 2 } else { 0 };
+        if many {
+            repeated.push(tag);
+            if tag % 8 == 0 {
+                repeated.push(tag + 2);
+            }
+        } else {
+            single.push(tag);
+        }
+    }
+    msg.check_tags(&single, &repeated)?;
+    match name {
+        "google.protobuf.Any" => return any(raw, depth),
+        "google.protobuf.Timestamp" => {
+            let time = crate::unbond::sortable_time(msg.n(1) as i64 as i128, msg.n(2))?;
+            let s = std::str::from_utf8(&time).map_err(|_| "invalid amino timestamp")?;
+            return Ok(format!(
+                "\"{}Z\"",
+                s.trim_end_matches('0').trim_end_matches('.')
+            ));
+        }
+        "google.protobuf.Duration" => {
+            let t = msg.n(1) as i64 as i128 * 1000000000 + msg.n(2) as i32 as i128;
+            return Ok(format!(
+                "\"{}\"",
+                i64::try_from(t).map_err(|_| "invalid duration")?
+            ));
+        }
+        _ => {}
+    }
+    if encoding == "key_field" {
+        return Ok(if msg.b(1).is_empty() {
+            "null".into()
+        } else {
+            quote(&crate::payment::base64(msg.b(1)))
+        });
+    }
+    if !encoding.is_empty() {
+        return Err("unsupported amino message encoding");
+    }
+    let mut properties = vec![];
+    let mut unions = vec![];
+    for &(id, key, required, enc, union, alias) in metadata {
+        let &(_, kind, child, many, _) = fields
+            .iter()
+            .find(|f| f.0 == id)
+            .ok_or("invalid amino metadata")?;
+        let is_bytes = matches!(kind, 9 | 11 | 12);
+        let mut rows = Vec::new();
+        if is_bytes {
+            for data in msg.many(id) {
+                if data.is_empty() && !many && kind != 11 && !required && union.is_empty() {
+                    continue;
+                }
+                rows.push(value(kind, child, enc, data, depth)?);
+            }
+        } else {
+            for n in msg.numbers(id)? {
+                if n != 0 || many || required || !union.is_empty() {
+                    rows.push(scalar(kind, n)?);
                 }
             }
-            (
-                "MsgEditValidator",
-                format!(
-                    "{{\"description\":{{{}}},\"validator_address\":{}}}",
-                    props.join(","),
-                    quote(m.b(2))
-                ),
-            )
         }
-        _ => return Err("unsupported amino message"),
-    };
-    Ok(format!(
-        "{{\"type\":\"cosmos-sdk/{name}\",\"value\":{value}}}"
-    ))
+        if !union.is_empty() {
+            if rows.is_empty() {
+                continue;
+            }
+            if alias.is_empty() || unions.contains(&union) {
+                return Err("invalid amino oneof");
+            }
+            unions.push(union);
+            properties.push(format!(
+                "\"{union}\":{{\"type\":\"{alias}\",\"value\":{{\"{key}\":{}}}}}",
+                rows[0]
+            ));
+            continue;
+        }
+        if rows.is_empty() && !required {
+            continue;
+        }
+        let text = if many {
+            if rows.is_empty() && enc != "legacy_coins" {
+                "null".to_string()
+            } else {
+                format!("[{}]", rows.join(","))
+            }
+        } else if let Some(v) = rows.pop() {
+            v
+        } else if kind == 11 {
+            return Err("missing required amino message");
+        } else if is_bytes {
+            value(kind, child, enc, &[], depth)?
+        } else {
+            scalar(kind, 0)?
+        };
+        properties.push(format!("\"{key}\":{text}"));
+    }
+    if metadata
+        .iter()
+        .any(|f| !f.4.is_empty() && !unions.contains(&f.4))
+    {
+        return Err("missing amino oneof");
+    }
+    Ok(format!("{{{}}}", properties.join(",")))
 }
 
 pub fn document(raw: &Msg, signer: &Msg, body: &Msg, chain: &[u8], account: usize) -> Res<Vec<u8>> {
@@ -130,7 +250,7 @@ pub fn document(raw: &Msg, signer: &Msg, body: &Msg, chain: &[u8], account: usiz
     }
     let mut msgs = Vec::new();
     for m in body.many(1) {
-        msgs.push(encode(m)?);
+        msgs.push(any(m, 0)?);
     }
     out.push_str(&format!(
         "}},\"memo\":{},\"msgs\":[{}],\"sequence\":\"{}\"",

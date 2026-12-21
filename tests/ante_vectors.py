@@ -59,3 +59,4 @@ def compare(name):
 
 if __name__=="__main__":
     compare("gas")
+    compare("amino")
