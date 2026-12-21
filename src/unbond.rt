@@ -1,0 +1,198 @@
+// Cosmos staking unbonding queue. Only the ordered completion times need
+// an in-memory index. Pair lists, balances and IDs live in the IAVL store.
+use crate::{
+    Res, address,
+    cache::Cache,
+    mint::amount,
+    proto::{Msg, bytes, integer, message},
+    state::Tree,
+};
+
+type Time = (usize, usize);
+#[derive(Clone, Default)]
+pub struct Queue {
+    times: Vec<Time>,
+    now: Time,
+    height: usize,
+}
+
+fn date_key(t: Time) -> Res<Vec<u8>> {
+    // Civil date from days since 1970, grouped in March-based 400-year eras.
+    if t.0 > 253402300799 || t.1 >= 1000000000 {
+        return Err("staking timestamp out of range");
+    }
+    let days = t.0 / 86400 + 719468;
+    let era = days / 146097;
+    let d = days % 146097;
+    let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
+    let doy = d - (365 * y + y / 4 - y / 100);
+    let m = (5 * doy + 2) / 153;
+    let day = doy - (153 * m + 2) / 5 + 1;
+    let month = (m + 2) % 12 + 1;
+    let year = y + era * 400 + if month <= 2 { 1 } else { 0 };
+    let (hour, minute, second, ns) = (t.0 / 3600 % 24, t.0 / 60 % 60, t.0 % 60, t.1);
+    let mut key = vec![0x41];
+    key.extend_from_slice(
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ns:09}")
+            .as_bytes(),
+    );
+    Ok(key)
+}
+
+fn pair_key(prefix: u8, a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut key = vec![prefix, a.len() as u8];
+    key.extend_from_slice(a);
+    key.push(b.len() as u8);
+    key.extend_from_slice(b);
+    key
+}
+
+fn id_key(prefix: u8, id: usize) -> Vec<u8> {
+    let mut k = vec![prefix];
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+fn pair(del: &[u8], operator: &[u8]) -> Vec<u8> {
+    let mut p = message(1, del);
+    bytes(&mut p, 2, operator);
+    p
+}
+
+fn entry(height: usize, time: &[u8], balance: u128, id: usize) -> Vec<u8> {
+    let mut e = Vec::new();
+    integer(&mut e, 1, height);
+    bytes(&mut e, 2, time);
+    let value = balance.to_string();
+    bytes(&mut e, 3, value.as_bytes());
+    bytes(&mut e, 4, value.as_bytes());
+    integer(&mut e, 5, id);
+    e
+}
+
+impl Queue {
+    pub fn begin(&mut self, h: usize, time: &[u8]) -> Res<()> {
+        let t = Msg::parse(time)?;
+        self.now = (t.n(1), t.n(2));
+        self.height = h;
+        Ok(())
+    }
+
+    pub fn add(
+        &mut self,
+        cache: &mut Cache,
+        tree: &Tree,
+        params: &[u8],
+        msg: &Msg,
+        n: u128,
+    ) -> Res<()> {
+        let p = Msg::parse(params)?;
+        let delay = Msg::parse(p.b(1))?.n(1);
+        let t = (
+            self.now
+                .0
+                .checked_add(delay)
+                .ok_or("completion time overflow")?,
+            self.now.1,
+        );
+        let q = date_key(t)?;
+        let mut time = Vec::new();
+        integer(&mut time, 1, t.0);
+        integer(&mut time, 2, t.1);
+        let del = crate::bank::account(msg.b(1))?;
+        let op = address::decode(msg.b(2))?;
+        let key = pair_key(0x32, &del, &op);
+        let old = Msg::parse(cache.read(tree, &key).unwrap_or(&[]))?;
+        let entries = old.many(3);
+        if entries.len() >= p.n(3) {
+            return Err("unbonding entry limit");
+        }
+        let last = cache.read(tree, &[0x37]).unwrap_or(&[0; 8]);
+        let id = usize::from_be_bytes(last.try_into().map_err(|_| "bad unbonding ID")?)
+            .checked_add(1)
+            .ok_or("unbonding ID overflow")?;
+        let addresses = pair(msg.b(1), msg.b(2));
+        let mut result = addresses.clone();
+        let mut merged = false;
+        for raw in entries {
+            let e = Msg::parse(raw)?;
+            if e.n(1) == self.height && e.b(2) == time {
+                let sum = amount(e.b(4))?.checked_add(n).ok_or("unbonding overflow")?;
+                bytes(&mut result, 3, &entry(self.height, &time, sum, e.n(5)));
+                merged = true;
+            } else {
+                bytes(&mut result, 3, raw);
+            }
+        }
+        if !merged {
+            bytes(&mut result, 3, &entry(self.height, &time, n, id));
+            cache.set(id_key(0x38, id), Some(key.clone()));
+            cache.set(id_key(0x39, id), Some(1usize.to_be_bytes().to_vec()));
+        }
+        cache.set(vec![0x37], Some(id.to_be_bytes().to_vec()));
+        cache.set(key, Some(result));
+        cache.set(pair_key(0x33, &op, &del), Some(Vec::new()));
+        let mut slice = cache.read(tree, &q).unwrap_or(&[]).to_vec();
+        bytes(&mut slice, 1, &addresses);
+        cache.set(q, Some(slice));
+        if let Err(i) = self.times.binary_search(&t) {
+            self.times.insert(i, t);
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, cache: &mut Cache, tree: &Tree) -> Res<Vec<(Vec<u8>, u128)>> {
+        let mut payouts = Vec::new();
+        let mut count = 0;
+        for &t in &self.times {
+            if t > self.now {
+                break;
+            }
+            count += 1;
+            let key = date_key(t)?;
+            let raw = cache
+                .read(tree, &key)
+                .ok_or("missing queue entry")?
+                .to_vec();
+            cache.set(key, None);
+            for p in Msg::parse(&raw)?.many(1) {
+                let pair = Msg::parse(p)?;
+                let del = crate::bank::account(pair.b(1))?;
+                let op = address::decode(pair.b(2))?;
+                let primary = pair_key(0x32, &del, &op);
+                let Some(old) = cache.read(tree, &primary) else {
+                    continue;
+                };
+                let mut next = p.to_vec();
+                let mut ids = Vec::new();
+                let mut sum = 0u128;
+                for item in Msg::parse(old)?.many(3) {
+                    let e = Msg::parse(item)?;
+                    let completion = Msg::parse(e.b(2))?;
+                    if (completion.n(1), completion.n(2)) <= self.now && e.n(6) == 0 {
+                        ids.push(e.n(5));
+                        sum = sum.checked_add(amount(e.b(4))?).ok_or("payout overflow")?;
+                    } else {
+                        bytes(&mut next, 3, item);
+                    }
+                }
+                for id in ids {
+                    cache.set(id_key(0x38, id), None);
+                }
+                let reverse = pair_key(0x33, &op, &del);
+                if next.len() == p.len() {
+                    cache.set(primary, None);
+                    cache.set(reverse, None);
+                } else {
+                    cache.set(primary, Some(next));
+                    cache.set(reverse, Some(Vec::new()));
+                }
+                if sum > 0 {
+                    payouts.push((del, sum));
+                }
+            }
+        }
+        self.times.drain(..count);
+        Ok(payouts)
+    }
+}

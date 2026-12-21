@@ -1,6 +1,6 @@
 // Compare live SDK keepers with optional auth and staking state.
 use celestia_core_proto::abci::{Request, request::Value};
-use celestia_proto::cosmos::staking::v1beta1::MsgDelegate;
+use celestia_proto::cosmos::staking::v1beta1::{MsgDelegate, MsgUndelegate};
 use celestia_proto::cosmos::{
     bank::v1beta1::MsgSend,
     tx::v1beta1::{TxBody, TxRaw},
@@ -77,7 +77,8 @@ fn main() {
                         let info = AuthInfo::decode(tx.auth_info_bytes.as_slice()).unwrap();
                         let first = &body.messages[0];
                         let sender = match first.type_url.as_str() {
-                            "/cosmos.staking.v1beta1.MsgDelegate" => {
+                            "/cosmos.staking.v1beta1.MsgDelegate"
+                            | "/cosmos.staking.v1beta1.MsgUndelegate" => {
                                 MsgDelegate::decode(first.value.as_slice())
                                     .unwrap()
                                     .delegator_address
@@ -119,6 +120,14 @@ fn main() {
                     let cp = ctx.branch();
                     let mut ok = true;
                     for any in body.messages {
+                        if any.type_url == "/cosmos.staking.v1beta1.MsgUndelegate" {
+                            let msg = MsgUndelegate::decode(any.value.as_slice()).unwrap();
+                            if x_staking::msgs::handle_undelegate(&mut ctx, &msg).is_err() {
+                                ok = false;
+                                break;
+                            }
+                            continue;
+                        }
                         if any.type_url == "/cosmos.staking.v1beta1.MsgDelegate" {
                             let msg = MsgDelegate::decode(any.value.as_slice()).unwrap();
                             if x_staking::msgs::handle_delegate(&mut ctx, &msg).is_err() {

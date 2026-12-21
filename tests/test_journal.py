@@ -34,6 +34,15 @@ class Journal(unittest.TestCase):
         self.assertEqual(balance(current[1]),42)
         self.assertEqual(dict(fields(info[1]))[5],dict(fields(retry[1]))[5])
 
+    def test_unbonding_restart(self):
+        from test_unbond import genesis, WAITING, batch, withdraw
+        first=block(1,batch(7,withdraw(A,321)))
+        self.session(genesis(),first,msg(11),block(2),msg(11))
+        replies=self.session(query(WAITING),block(3),msg(11),block(4),msg(11),query(WAITING))
+        self.assertEqual([balance(v) for k,v in replies if k==7],[321,0])
+        final=self.session(block(5),msg(11),query(A))
+        self.assertEqual(balance(final[-1][1]),10**12-3+321)
+
     def test_corruption(self):
         self.session(initial(),block(1),msg(11))
         raw=self.path.read_bytes()

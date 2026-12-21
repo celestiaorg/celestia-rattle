@@ -270,7 +270,14 @@ in a single transaction. The message branch covers bank, auth and staking
 writes and the validator set. A failing message rolls back that branch.
 EndBlock selects validators after all messages. Run
 `python3 tests/test_delegate.py` to compare two starting exchange rates
-with the Rust keepers. Vesting delegation and staking events are pending.
+with the Rust keepers.
+
+MsgUndelegate supports partial withdrawals that leave the validator active
+and above its minimum self-delegation. Funds move to the not-bonded pool
+until EndBlock reaches the completion time. The simulator tracks entry
+limits, merges same-block withdrawals, and restores the queue on journal
+replay. Run `python3 tests/test_unbond.py` for a comparison through payout.
+Validator exits, vesting delegation and staking events are pending.
 
 ## Historical queries
 
