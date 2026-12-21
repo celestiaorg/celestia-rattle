@@ -1,0 +1,292 @@
+// Trusted, isolated x/bank simulation. No signature verification here.
+use crate::{
+    Res, address, json,
+    mint::amount,
+    proto::{Msg, bytes, message},
+    sha256::hash,
+    state::{Store, Tree},
+};
+
+fn account(text: &[u8]) -> Res<Vec<u8>> {
+    if !text.starts_with(b"celestia1") {
+        return Err("invalid account prefix");
+    }
+    let addr = address::decode(text)?;
+    if addr.is_empty() || addr.len() > 255 {
+        return Err("invalid address length");
+    }
+    Ok(addr)
+}
+
+fn coin(n: &[u8]) -> Res<u128> {
+    if n.is_empty() || n[0] == 48 || n.iter().any(|x| !x.is_ascii_digit()) {
+        return Err("invalid coins");
+    }
+    amount(n)
+}
+
+fn balance_key(addr: &[u8]) -> Vec<u8> {
+    let mut k = vec![2u8, addr.len() as u8];
+    k.extend_from_slice(addr);
+    k.extend_from_slice(b"utia");
+    k
+}
+
+fn index_key(addr: &[u8]) -> Vec<u8> {
+    let mut k = b"\x03utia\x00".to_vec();
+    k.push(addr.len() as u8);
+    k.extend_from_slice(addr);
+    k
+}
+
+fn blocked(addr: &[u8]) -> bool {
+    for name in [
+        "fee_collector",
+        "distribution",
+        "mint",
+        "bonded_tokens_pool",
+        "not_bonded_tokens_pool",
+        "transfer",
+        "interchainaccounts",
+        "hyperlane",
+        "warp",
+        "forwarding",
+        "fibre",
+    ] {
+        if &hash(name.as_bytes().to_vec())[..20] == addr {
+            return true;
+        }
+    }
+    false
+}
+
+// Writes are kept in order for transaction rollback. At flush, coalesce
+// them by key in the same byte order used by SDK cachekv.
+pub struct Bank {
+    keys: Vec<Vec<u8>>,
+    values: Vec<Option<Vec<u8>>>,
+}
+
+impl Bank {
+    pub fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+    pub fn mark(&self) -> usize {
+        self.keys.len()
+    }
+    pub fn revert(&mut self, mark: usize) {
+        self.keys.truncate(mark);
+        self.values.truncate(mark);
+    }
+    fn set(&mut self, k: Vec<u8>, v: Option<Vec<u8>>) {
+        self.keys.push(k);
+        self.values.push(v);
+    }
+    fn read<'a>(&'a self, tree: &'a Tree, k: &[u8]) -> Option<&'a [u8]> {
+        for i in (0..self.keys.len()).rev() {
+            if self.keys[i].as_slice() == k {
+                return self.values[i].as_deref();
+            }
+        }
+        tree.at(tree.root, k)
+    }
+    fn balance(&self, tree: &Tree, addr: &[u8]) -> Res<u128> {
+        amount(self.read(tree, &balance_key(addr)).unwrap_or(b"0"))
+    }
+    fn set_balance(&mut self, addr: &[u8], n: u128) {
+        self.set(index_key(addr), if n > 0 { Some(Vec::new()) } else { None });
+        self.set(
+            balance_key(addr),
+            if n > 0 {
+                Some(n.to_string().into_bytes())
+            } else {
+                None
+            },
+        );
+    }
+    pub fn flush(&self, tree: &mut Tree, version: usize) -> Res<()> {
+        let mut order: Vec<usize> = (0..self.keys.len()).collect();
+        order.sort_by(|a, b| self.keys[*a].cmp(&self.keys[*b]));
+        for j in 0..order.len() {
+            let i = order[j];
+            if j + 1 < order.len() && self.keys[order[j + 1]] == self.keys[i] {
+                continue;
+            }
+            tree.write(&self.keys[i], self.values[i].as_deref(), version)?;
+        }
+        Ok(())
+    }
+    pub fn issue(&mut self, tree: &Tree, n: u128) -> Res<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let supply = amount(self.read(tree, b"\x00utia").unwrap_or(b"0"))?;
+        let new = supply.checked_add(n).ok_or("supply overflow")?;
+        let collector = hash(b"fee_collector".to_vec());
+        let addr = &collector[..20];
+        let funds = self
+            .balance(tree, addr)?
+            .checked_add(n)
+            .ok_or("balance overflow")?;
+        self.set(b"\x00utia".to_vec(), Some(new.to_string().into_bytes()));
+        self.set_balance(addr, funds);
+        Ok(())
+    }
+
+    fn send(&mut self, tree: &Tree, raw: &[u8]) -> Res<()> {
+        if self.read(tree, &[5]) != Some(&[16u8, 1][..]) {
+            return Err("send disabled");
+        }
+        let msg = Msg::parse(raw)?;
+        let from = account(msg.b(1))?;
+        let to = account(msg.b(2))?;
+        if blocked(&to) || blocked(&from) {
+            return Err("blocked module account");
+        }
+        if msg.many(3).len() != 1 {
+            return Err("expected one coin");
+        }
+        let c = Msg::parse(msg.b(3))?;
+        if c.b(1) != b"utia" {
+            return Err("unsupported denomination");
+        }
+        let n = coin(c.b(2))?;
+        let remaining = self
+            .balance(tree, &from)?
+            .checked_sub(n)
+            .ok_or("insufficient funds")?;
+        self.set_balance(&from, remaining);
+        let received = self
+            .balance(tree, &to)?
+            .checked_add(n)
+            .ok_or("balance overflow")?;
+        self.set_balance(&to, received);
+        Ok(())
+    }
+
+    fn execute(&mut self, tree: &Tree, tx: &[u8]) -> Res<()> {
+        let raw = Msg::parse(tx)?;
+        let body = Msg::parse(raw.b(1))?;
+        let msgs = body.many(1);
+        if msgs.is_empty() {
+            return Err("empty TxBody");
+        }
+        for raw in msgs {
+            let any = Msg::parse(raw)?;
+            if any.b(1) != b"/cosmos.bank.v1beta1.MsgSend" {
+                return Err("unsupported message");
+            }
+            self.send(tree, any.b(2))?;
+        }
+        Ok(())
+    }
+    pub fn transaction(&mut self, tree: &Tree, tx: &[u8]) -> Res<()> {
+        let mark = self.mark();
+        let result = self.execute(tree, tx);
+        if result.is_err() {
+            self.revert(mark);
+        }
+        result
+    }
+}
+
+fn genesis_coin(raw: &[u8]) -> Res<u128> {
+    if json::text(json::get(raw, b"denom")?)? != b"utia" {
+        return Err("expected utia");
+    }
+    coin(json::text(json::get(raw, b"amount")?)?)
+}
+
+pub fn genesis(raw: &[u8]) -> Res<(Bank, Vec<Store>)> {
+    let root = json::parse(raw)?;
+    for (k, _) in json::entries(root)? {
+        if k != b"bank" && k != b"mint" {
+            return Err("only bank and mint simulation supported");
+        }
+    }
+    if json::get(json::get(root, b"mint")?, b"bond_denom")? != b"\"utia\"" {
+        return Err("expected utia");
+    }
+    let bank = json::get(root, b"bank")?;
+    let params = json::get(bank, b"params")?;
+    let mut initial = Bank::new();
+    let tree = Tree::new();
+    for (obj, key) in [
+        (bank, &b"denom_metadata"[..]),
+        (bank, &b"send_enabled"[..]),
+        (params, &b"send_enabled"[..]),
+    ] {
+        if let Ok(entries) = json::get(obj, key) {
+            if !json::array(entries)?.is_empty() {
+                return Err("unsupported bank configuration");
+            }
+        }
+    }
+    let enabled = json::get(params, b"default_send_enabled")?;
+    if enabled != b"true" && enabled != b"false" {
+        return Err("invalid bank params");
+    }
+    initial.set(
+        vec![5],
+        Some(if enabled == b"true" {
+            vec![16, 1]
+        } else {
+            Vec::new()
+        }),
+    );
+    let mut total = 0u128;
+    for row in json::array(json::get(bank, b"balances")?)? {
+        let addr = account(json::text(json::get(row, b"address")?)?)?;
+        if initial.balance(&tree, &addr)? != 0 {
+            return Err("duplicate account");
+        }
+        let coins = json::array(json::get(row, b"coins")?)?;
+        if coins.len() != 1 {
+            return Err("expected one coin");
+        }
+        let n = genesis_coin(coins[0])?;
+        total = total.checked_add(n).ok_or("supply overflow")?;
+        initial.set_balance(&addr, n);
+    }
+    if let Ok(supply) = json::get(bank, b"supply") {
+        let coins = json::array(supply)?;
+        if !coins.is_empty() && (coins.len() != 1 || genesis_coin(coins[0])? != total) {
+            return Err("genesis supply mismatch");
+        }
+    }
+    if total > 0 {
+        initial.set(b"\x00utia".to_vec(), Some(total.to_string().into_bytes()));
+    }
+    let stores = vec![
+        Store {
+            name: b"bank".to_vec(),
+            tree,
+        },
+        Store {
+            name: b"mint".to_vec(),
+            tree: Tree::new(),
+        },
+    ];
+    Ok((initial, stores))
+}
+
+pub fn query(tree: &Tree, root: usize, path: &str, data: &[u8]) -> Res<Vec<u8>> {
+    let req = Msg::parse(data)?;
+    let key = if path == "/cosmos.bank.v1beta1.Query/Balance" {
+        if req.b(2) != b"utia" {
+            return Err("expected utia");
+        }
+        balance_key(&account(req.b(1))?)
+    } else {
+        if req.b(1) != b"utia" {
+            return Err("expected utia");
+        }
+        b"\x00utia".to_vec()
+    };
+    let mut coin = message(1, b"utia");
+    bytes(&mut coin, 2, tree.at(root, &key).unwrap_or(b"0"));
+    Ok(message(1, &coin))
+}

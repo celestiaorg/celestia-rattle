@@ -173,3 +173,21 @@ The arithmetic accepts nonnegative values fitting in 128 bits after scaling.
 `mint GENESIS_NS BLOCK_NS` prints the inflation rate scaled by 10^18.
 `mint PREVIOUS_NS BLOCK_NS ANNUAL_SCALED` prints whole minted utia.
 The tests cover the reference inflation and provision vectors.
+
+## Standalone keeper simulation
+
+`abci-sim` is a trusted, in-memory module test runner. It uses ordinary
+ABCI frames and runs Rattle without the Rust oracle. InitChain expects JSON
+app state restricted to bank and mint, utia balances, plain ASCII account
+strings and default send settings. The tests in tests/test_bank.py show
+how to construct a complete session.
+
+FinalizeBlock runs mint, credits the fee collector, and applies Cosmos TxRaw
+bodies containing MsgSend. It discards the entire message batch on failure.
+Commit publishes the new roots. Queries support versioned store keys,
+Balance and SupplyOf. Proposal checks run on a discarded branch.
+This mode **does not authenticate transactions** or charge fees. Keep it
+isolated from networks. Only the simulated stores contribute to its root.
+
+Run `python3 tests/test_bank.py` after tests/oracle.sh to compare the
+bank and mint root at every height against live celestia-rs SDK keepers.

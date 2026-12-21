@@ -29,6 +29,8 @@ fn timeouts() -> Vec<u8> {
 }
 
 struct App {
+    simulation: bool,
+    bank: crate::bank::Bank,
     initialized: bool,
     genesis: Vec<u8>,
     height: usize,
@@ -42,6 +44,8 @@ struct App {
 impl App {
     fn new() -> Self {
         Self {
+            simulation: false,
+            bank: crate::bank::Bank::new(),
             initialized: false,
             genesis: Vec::new(),
             height: 0,
@@ -98,6 +102,18 @@ impl App {
         let path = std::str::from_utf8(q.b(2)).map_err(|_| "invalid path")?;
         for (i, s) in self.stores.iter().enumerate() {
             let name = std::str::from_utf8(&s.name).map_err(|_| "bad store name")?;
+            if name == "bank"
+                && (path == "/cosmos.bank.v1beta1.Query/Balance"
+                    || path == "/cosmos.bank.v1beta1.Query/SupplyOf")
+            {
+                if h == 0 || h > self.height || i >= self.history[h - 1].len() {
+                    return Err("unknown height");
+                }
+                let result = crate::bank::query(&s.tree, self.history[h - 1][i], path, q.b(1))?;
+                bytes(&mut out, 7, &result);
+                integer(&mut out, 9, h);
+                return Ok(out);
+            }
             if path == format!("/store/{name}/key") {
                 if h == 0 || h > self.height || i >= self.history[h - 1].len() {
                     bytes(&mut out, 3, b"version does not exist");
@@ -148,15 +164,52 @@ impl App {
         Ok(())
     }
 
-    fn finalize(&mut self, req: &Msg, delta: &[u8]) -> Res<Vec<u8>> {
+    fn simulate(&mut self, req: &Msg, out: &mut Vec<u8>) -> Res<()> {
+        let v = self.height + 1;
+        // The first BeginBlock sees genesis balances before cachekv flush.
+        if v == 1 {
+            self.bank.flush(&mut self.stores[0].tree, 1)?;
+        }
+        let minted = crate::mint::begin(&mut self.stores, &self.genesis, req.b(6), v)?;
+        let tree = &mut self.stores[0].tree;
+        if v == 1 {
+            tree.root = 0;
+        }
+        self.bank.issue(tree, minted)?;
+        for tx in req.many(1) {
+            let mut result = Vec::new();
+            if let Err(err) = self.bank.transaction(tree, tx) {
+                integer(
+                    &mut result,
+                    1,
+                    if err == "insufficient funds" { 5 } else { 2 },
+                );
+                bytes(&mut result, 3, err.as_bytes());
+                bytes(&mut result, 8, b"sdk");
+            }
+            bytes(out, 2, &result);
+        }
+        self.bank.flush(tree, v)
+    }
+
+    fn finalize(&mut self, req: &Msg, delta: Option<&[u8]>) -> Res<Vec<u8>> {
         if !self.initialized || !self.pending.is_empty() || req.n(5) != self.height + 1 {
             return Err("unexpected FinalizeBlock");
         }
         let before: Vec<usize> = self.stores.iter().map(|s| s.tree.root).collect();
-        let result = self.staged(delta).and_then(|_| {
-            crate::mint::begin(&mut self.stores, &self.genesis, req.b(6), self.height + 1)
-        });
+        let mut out = Vec::new();
+        let mark = self.bank.mark();
+        let result = if self.simulation {
+            self.simulate(req, &mut out)
+        } else {
+            self.staged(delta.ok_or("missing module effects")?)
+                .and_then(|_| {
+                    crate::mint::begin(&mut self.stores, &self.genesis, req.b(6), self.height + 1)
+                })
+                .map(|_| ())
+        };
         if let Err(err) = result {
+            self.bank.revert(mark);
             self.stores.truncate(before.len());
             for (i, s) in self.stores.iter_mut().enumerate() {
                 s.tree.root = before[i];
@@ -164,7 +217,6 @@ impl App {
             return Err(err);
         }
         self.pending = app_hash(&mut self.stores);
-        let mut out = Vec::new();
         let cp = self.consensus(false);
         if !cp.is_empty() {
             bytes(&mut out, 4, cp);
@@ -190,7 +242,11 @@ impl App {
                     return Err("chain already initialized");
                 }
                 Msg::parse(req.b(3))?;
-                if effects.is_none() {
+                if self.simulation {
+                    let (bank, stores) = crate::bank::genesis(req.b(5))?;
+                    self.bank = bank;
+                    self.stores = stores;
+                } else if effects.is_none() {
                     return Err("SDK genesis needs module execution");
                 }
                 self.genesis = req.b(1).to_vec();
@@ -212,6 +268,7 @@ impl App {
                 }
                 self.committed = std::mem::take(&mut self.pending);
                 self.height += 1;
+                self.bank = crate::bank::Bank::new();
                 self.history
                     .push(self.stores.iter().map(|s| s.tree.root).collect());
             }
@@ -228,7 +285,25 @@ impl App {
                 for tx in req.many(if id == 16 { 2 } else { 1 }) {
                     wire::frame(&mut stream, tx);
                 }
-                if !stream.is_empty() && effects.is_none() {
+                if self.simulation && self.initialized && self.pending.is_empty() {
+                    let mark = self.bank.mark();
+                    let mut accepted = Vec::new();
+                    for tx in req.many(if id == 16 { 2 } else { 1 }) {
+                        let before = self.bank.mark();
+                        let valid = self.bank.transaction(&self.stores[0].tree, tx).is_ok();
+                        if !valid || (id == 16 && accepted.len() + tx.len() > req.n(1)) {
+                            self.bank.revert(before);
+                            if id == 17 {
+                                self.bank.revert(mark);
+                                return Ok(message(18, &[8, 2]));
+                            }
+                        } else {
+                            wire::frame(&mut accepted, tx);
+                        }
+                    }
+                    self.bank.revert(mark);
+                    stream = accepted;
+                } else if !stream.is_empty() && effects.is_none() {
                     return Err("transaction admission unavailable");
                 }
                 if id == 16 {
@@ -251,7 +326,7 @@ impl App {
                     integer(&mut out, 1, if ok { 1 } else { 2 });
                 }
             }
-            20 => out = self.finalize(&req, effects.ok_or("missing module effects")?)?,
+            20 => out = self.finalize(&req, effects)?,
             21 => {
                 let mut key = vec![1u8];
                 key.extend_from_slice(req.b(1));
@@ -304,8 +379,9 @@ fn receive(input: &mut impl Read) -> Res<Option<Vec<u8>>> {
     Ok(Some(frame))
 }
 
-pub fn serve(replay: bool) -> Res<()> {
+pub fn serve(replay: bool, simulation: bool) -> Res<()> {
     let mut app = App::new();
+    app.simulation = simulation;
     let mut input = std::io::stdin();
     let mut output = std::io::stdout();
     while let Some(raw) = receive(&mut input)? {

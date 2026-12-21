@@ -1,0 +1,88 @@
+// Compare a bank/mint projection of live Rust SDK state. Auth and staking
+// are mounted to satisfy keeper dependencies, but excluded from this root.
+use celestia_core_proto::abci::{Request, request::Value};
+use celestia_proto::cosmos::{
+    bank::v1beta1::MsgSend,
+    tx::v1beta1::{TxBody, TxRaw},
+};
+use multistore::{CommitId, StoreInfo};
+use prost::Message;
+use sdk::{Context, ExecMode, Header, Kind, MultiStore};
+use std::io::{Read, Write};
+
+fn main() {
+    let mut ms = MultiStore::new();
+    for name in ["acc", "bank", "mint", "staking"] {
+        ms.mount(name, Kind::Iavl).unwrap();
+    }
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    let mut raw = input.as_slice();
+    while !raw.is_empty() {
+        let request = Request::decode_length_delimited(&mut raw).unwrap();
+        match request.value.unwrap() {
+            Value::InitChain(req) => {
+                let gs: serde_json::Value = serde_json::from_slice(&req.app_state_bytes).unwrap();
+                let mut ctx = Context::new(
+                    &mut ms,
+                    Header {
+                        time: req.time.unwrap_or_default(),
+                        ..Default::default()
+                    },
+                    ExecMode::Finalize,
+                );
+                x_bank::init_genesis(&mut ctx, &gs["bank"]).unwrap();
+                x_mint::init_genesis_json(&mut ctx, &gs["mint"]).unwrap();
+            }
+            Value::FinalizeBlock(req) => {
+                let mut ctx = Context::new(
+                    &mut ms,
+                    Header {
+                        time: req.time.unwrap_or_default(),
+                        height: req.height,
+                        ..Default::default()
+                    },
+                    ExecMode::Finalize,
+                );
+                x_mint::begin_block(&mut ctx).unwrap();
+                for tx in req.txs {
+                    let tx = TxRaw::decode(tx.as_slice()).unwrap();
+                    let body = TxBody::decode(tx.body_bytes.as_slice()).unwrap();
+                    let cp = ctx.branch();
+                    let mut ok = true;
+                    for any in body.messages {
+                        assert_eq!(any.type_url, "/cosmos.bank.v1beta1.MsgSend");
+                        let msg = MsgSend::decode(any.value.as_slice()).unwrap();
+                        if x_bank::msgs::handle_send(&mut ctx, &msg).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        ctx.write(cp);
+                    } else {
+                        ctx.discard(cp);
+                    }
+                }
+                ms.flush().unwrap();
+                let infos: Vec<_> = ["bank", "mint"]
+                    .into_iter()
+                    .map(|name| StoreInfo {
+                        name: name.into(),
+                        commit_id: CommitId {
+                            version: req.height,
+                            hash: ms.root().get_store(name).unwrap().tree().root_hash(),
+                        },
+                    })
+                    .collect();
+                std::io::stdout()
+                    .write_all(&multistore::commit_info_hash(&infos).unwrap())
+                    .unwrap();
+            }
+            Value::Commit(_) => {
+                ms.commit().unwrap();
+            }
+            _ => {}
+        }
+    }
+}
