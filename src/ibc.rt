@@ -23,6 +23,7 @@ pub fn signer(url: &[u8]) -> usize {
         ACK => 10,
         CHAN_INIT => 3,
         SEND => 4,
+        PACKET_ACK | TIMEOUT => 5,
         CHAN_ACK => 7,
         _ => 0,
     }
@@ -241,6 +242,7 @@ impl Keeper<'_> {
             OPEN => self.open(&m, out)?,
             ACK => self.ack(&m, out)?,
             CHAN_INIT => return self.chan_init(&m, out),
+            PACKET_ACK | TIMEOUT => return self.settle(url, &m, out),
             SEND => return self.send(&m, out),
             CHAN_ACK => self.chan_ack(&m, out)?,
             _ => return Err("unsupported IBC message"),
@@ -449,6 +451,9 @@ impl Keeper<'_> {
         let c = Msg::parse(any.b(2))?;
         if any.b(1) == SOLO_STATE {
             self.allowed(SOLO)?;
+            if packet {
+                self.get(b"connectionParams")?;
+            }
             let p = Msg::parse(proof)?;
             return self.solo_advance(id, &c, p.n(2), p.b(1), path, value, None);
         }
@@ -998,10 +1003,6 @@ fn packet_event(out: &mut Results, kind: &[u8], p: &Msg, conn: &[u8], ack: &[u8]
         attrs.push((b"packet_data", p.b(6)));
         attrs.push((b"packet_data_hex", &data[2..]));
     }
-    if !ack.is_empty() {
-        attrs.push((b"packet_ack", ack));
-        attrs.push((b"packet_ack_hex", &encoded_ack[2..]));
-    }
     attrs.push((b"packet_timeout_height", height.as_bytes()));
     attrs.push((b"packet_timeout_timestamp", time.as_bytes()));
     attrs.push((b"packet_sequence", seq.as_bytes()));
@@ -1009,9 +1010,18 @@ fn packet_event(out: &mut Results, kind: &[u8], p: &Msg, conn: &[u8], ack: &[u8]
     attrs.push((b"packet_src_channel", p.b(3)));
     attrs.push((b"packet_dst_port", p.b(4)));
     attrs.push((b"packet_dst_channel", p.b(5)));
-    attrs.push((b"packet_channel_ordering", b"ORDER_UNORDERED"));
-    attrs.push((b"packet_connection", conn));
-    attrs.push((b"connection_id", conn));
+    if !ack.is_empty() {
+        attrs.push((b"packet_ack", ack));
+        attrs.push((b"packet_ack_hex", &encoded_ack[2..]));
+    }
+    if kind == b"timeout_packet" {
+        attrs.push((b"connection_id", conn));
+        attrs.push((b"packet_channel_ordering", b"ORDER_UNORDERED"));
+    } else {
+        attrs.push((b"packet_channel_ordering", b"ORDER_UNORDERED"));
+        attrs.push((b"packet_connection", conn));
+        attrs.push((b"connection_id", conn));
+    }
     out.emit(kind, &attrs);
     out.emit(b"message", &[(b"module", b"ibc_channel")]);
     Ok(())
@@ -1265,6 +1275,161 @@ impl Keeper<'_> {
         let mut response = vec![];
         integer(&mut response, 1, seq);
         out.response(SEND, &response);
+        Ok(())
+    }
+}
+
+const PACKET_ACK: &[u8] = b"/ibc.core.channel.v1.MsgAcknowledgement";
+const TIMEOUT: &[u8] = b"/ibc.core.channel.v1.MsgTimeout";
+const SUCCESS: &[u8] = br#"{"result":"AQ=="}"#;
+fn packet_field<'a>(data: &'a [u8], key: &[u8]) -> Res<&'a [u8]> {
+    crate::json::text(crate::json::get(data, key)?)
+}
+fn voucher(full: &[u8]) -> Vec<u8> {
+    let mut d = b"ibc/".to_vec();
+    d.extend_from_slice(&crate::hyperlane::hex(&hash(full.to_vec()))[2..]);
+    d.make_ascii_uppercase();
+    d[..3].make_ascii_lowercase();
+    d
+}
+impl Keeper<'_> {
+    fn settle(&mut self, url: &[u8], m: &Msg, out: &mut Results) -> Res<()> {
+        let timeout = url == TIMEOUT;
+        let p = Msg::parse(m.b(1))?;
+        let seq = p.n(1);
+        let path = channel_path(p.b(2), p.b(3))?;
+        let peer = channel_path(p.b(4), p.b(5))?;
+        self.owns(format!("capabilities/{path}").as_bytes(), false)?;
+        let key = format!("channelEnds/{path}");
+        let raw = self.get(key.as_bytes())?;
+        let ch = Msg::parse(&raw)?;
+        let cp = Msg::parse(ch.b(3))?;
+        if seq == 0
+            || p.b(2) != TRANSFER
+            || cp.b(1) != p.b(4)
+            || cp.b(2) != p.b(5)
+            || ch.n(1) != 3
+            || ch.n(2) != 1
+        {
+            return Err("invalid packet channel");
+        }
+        let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let end = Msg::parse(&conn)?;
+        if end.n(3) != 3 {
+            return Err("connection closed");
+        }
+        let k = format!("commitments/{path}/sequences/{seq}").into_bytes();
+        let h = Msg::parse(p.b(7))?;
+        if self.get(&k)? != commitment(p.b(6), &h, p.n(8)) {
+            return Err("packet commitment mismatch");
+        }
+        if timeout {
+            let proof = Msg::parse(m.b(3))?;
+            let height = (proof.n(1), proof.n(2));
+            let ts = self.client_time(text(end.b(1))?, height)?;
+            if !elapsed(&h, p.n(8), height, ts) {
+                return Err("timeout not reached");
+            }
+            self.verify(
+                &end,
+                m.b(3),
+                m.b(2),
+                format!("receipts/{peer}/sequences/{seq}").as_bytes(),
+                b"",
+                true,
+            )?;
+            self.get(key.as_bytes())?;
+        } else {
+            if m.b(2).is_empty() {
+                return Err("missing acknowledgement");
+            }
+            self.verify(
+                &end,
+                m.b(4),
+                m.b(3),
+                format!("acks/{peer}/sequences/{seq}").as_bytes(),
+                &hash(m.b(2).to_vec()),
+                true,
+            )?;
+        }
+        self.gas += gas::DELETE;
+        self.cache.set(k, None);
+        packet_event(
+            out,
+            if timeout {
+                b"timeout_packet"
+            } else {
+                b"acknowledge_packet"
+            },
+            &p,
+            ch.b(4),
+            b"",
+        )?;
+        self.gas += gas::HAS;
+        let data = p.b(6);
+        let sender = packet_field(data, b"sender")?;
+        let receiver = packet_field(data, b"receiver")?;
+        let d = packet_field(data, b"denom")?;
+        let n = packet_field(data, b"amount")?;
+        let memo = packet_field(data, b"memo").unwrap_or_default();
+        let failure = if timeout || m.b(2) == SUCCESS {
+            None
+        } else {
+            Some(packet_field(m.b(2), b"error")?)
+        };
+        if timeout || failure.is_some() {
+            let to = bank::account(sender)?;
+            let count = amount(n)?;
+            if text(d)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
+                let v = voucher(d);
+                self.supply(&v, count, true, out)?;
+                self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+                self.move_token(&hash(TRANSFER.to_vec())[..20], &to, &v, count, out)?;
+            } else {
+                let local = if d.starts_with(b"transfer/channel-") {
+                    voucher(d)
+                } else {
+                    d.to_vec()
+                };
+                self.move_token(&escrow(p.b(3)), &to, &local, count, out)?;
+                self.total_escrow(&local, count, false)?;
+            }
+        }
+        if timeout {
+            out.emit(
+                b"timeout",
+                &[
+                    (b"module", TRANSFER),
+                    (b"refund_receiver", sender),
+                    (b"refund_denom", d),
+                    (b"refund_amount", n),
+                    (b"memo", memo),
+                ],
+            );
+        } else {
+            let label = match failure {
+                Some(reason) => format!("error:{} ", quote(reason)),
+                None => "result:\"\\001\" ".to_string(),
+            };
+            out.emit(
+                b"fungible_token_packet",
+                &[
+                    (b"module", TRANSFER),
+                    (b"sender", sender),
+                    (b"receiver", receiver),
+                    (b"denom", d),
+                    (b"amount", n),
+                    (b"memo", memo),
+                    (b"acknowledgement", label.as_bytes()),
+                ],
+            );
+            if let Some(reason) = failure {
+                out.emit(b"fungible_token_packet", &[(b"error", reason)])
+            } else {
+                out.emit(b"fungible_token_packet", &[(b"success", &[1])])
+            }
+        }
+        out.response(url, &[8, 2]);
         Ok(())
     }
 }

@@ -7,6 +7,8 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/ibc.core.channel.v1.MsgAcknowledgement",
+    b"/ibc.core.channel.v1.MsgTimeout",
     b"/ibc.applications.transfer.v1.MsgTransfer",
     b"/ibc.core.channel.v1.MsgChannelOpenInit",
     b"/ibc.core.channel.v1.MsgChannelOpenAck",
