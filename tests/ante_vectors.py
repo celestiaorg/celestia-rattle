@@ -70,3 +70,4 @@ if __name__=="__main__":
     compare("keys")
     compare("celestia")
     compare("basic")
+    compare("modes")

@@ -753,3 +753,8 @@ UTF-8 byte in binary address diagnostics. The offline adapter reproduces
 that formatting. ABCI keeps the live celestia-rs error format, which
 omits the negative amount. Run `python3 tests/ante_errors.py` to check
 the live behavior.
+
+The 526 execution-mode vectors include node fee minimums, multi-signer
+simulation, and rechecks of previously admitted transactions. Only the
+offline vector runner assumes prior admission on recheck. It has no
+connection to a live chain or journal.
