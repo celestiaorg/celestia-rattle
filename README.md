@@ -516,7 +516,8 @@ updates proposal totals, and starts voting when the threshold is reached.
 MsgSubmitProposal verifies authority for known proposal message types, assigns
 proposal IDs, queues deadlines and applies initial utia deposits. Embedded
 message validation is partial. Escaped metadata strings, empty deposits
-and arbitrary proposal payloads are unsupported. Replay supplies cancellation,
+and arbitrary proposal payloads are unsupported. MsgCancelProposal checks the proposer, refunds deposits and burns cancellation
+fees for the default empty destination. Replay supplies
 tallying and execution.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 

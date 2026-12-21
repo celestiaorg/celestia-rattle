@@ -7,6 +7,7 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.gov.v1.MsgCancelProposal",
     b"/cosmos.gov.v1.MsgSubmitProposal",
     b"/cosmos.gov.v1.MsgDeposit",
     b"/cosmos.staking.v1beta1.MsgBeginRedelegate",
@@ -70,7 +71,7 @@ def unrelated_writes(delta, request):
             continue
         if store != b"gov":
             return True
-        if b"/cosmos.gov.v1.MsgDeposit" in request or b"/cosmos.gov.v1.MsgSubmitProposal" in request:
+        if any(url in request for url in (b"/cosmos.gov.v1.MsgDeposit", b"/cosmos.gov.v1.MsgSubmitProposal", b"/cosmos.gov.v1.MsgCancelProposal")):
             continue
         # Proposal deadlines can coincide with votes. Only accept vote sets.
         data = iter(writes)

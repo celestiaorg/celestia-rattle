@@ -11,7 +11,7 @@ use crate::{
 pub const VOTE: &[u8] = b"/cosmos.gov.v1.MsgVote";
 pub const WEIGHTED: &[u8] = b"/cosmos.gov.v1.MsgVoteWeighted";
 pub fn supports(url: &[u8]) -> bool {
-    url == VOTE || url == WEIGHTED || url == DEPOSIT || url == SUBMIT
+    url == VOTE || url == WEIGHTED || url == DEPOSIT || url == SUBMIT || url == CANCEL
 }
 const ONE: u128 = 1_000_000_000_000_000_000;
 
@@ -682,4 +682,144 @@ fn repack(raw: &[u8]) -> Res<Vec<u8>> {
     let mut out = crate::proto::message(1, any.b(1));
     bytes(&mut out, 2, &body);
     Ok(out)
+}
+
+pub const CANCEL: &[u8] = b"/cosmos.gov.v1.MsgCancelProposal";
+
+#[derive(Default)]
+pub struct Settlement {
+    pub refunds: Vec<(Vec<u8>, u128)>,
+    pub burned: u128,
+}
+
+fn drain(
+    cache: &mut Cache,
+    tree: &Tree,
+    prefix: u8,
+    id: usize,
+    cost: &mut usize,
+) -> Res<Vec<Vec<u8>>> {
+    let keys = cache.prefix_keys(tree, &id_key(prefix, id));
+    let mut rows = Vec::new();
+    *cost += 30;
+    for k in keys {
+        let raw = cache
+            .read(tree, &k)
+            .ok_or("missing governance entry")?
+            .to_vec();
+        let bytes = 3 * (k.len() + raw.len());
+        if rows.is_empty() {
+            *cost += bytes;
+        }
+        *cost += 30 + bytes + gas::DELETE;
+        rows.push(raw);
+        cache.set(k, None);
+    }
+    Ok(rows)
+}
+
+fn settle(
+    cache: &mut Cache,
+    tree: &Tree,
+    id: usize,
+    rate: u128,
+    auth: &Cache,
+    accounts: &Tree,
+    bank: &mut Cache,
+    funds: &Tree,
+    cost: &mut usize,
+) -> Res<Settlement> {
+    use crate::gas::{read, write};
+    let mut result = Settlement::default();
+    let digest = crate::sha256::hash(b"gov".to_vec());
+    let from = &digest[..20];
+    let module = crate::auth::signer_record(auth, accounts, from)?;
+    let src = bank::balance_key(from);
+    for row in drain(cache, tree, 0x10, id, cost)? {
+        let d = Msg::parse(&row)?;
+        let n = utia(d.many(3))?;
+        let charge = crate::staking::mul_div(n, rate, ONE)?.0;
+        result.burned = result.burned.checked_add(charge).ok_or("burn overflow")?;
+        let refund = n.checked_sub(charge).ok_or("invalid cancellation rate")?;
+        if refund > 0 {
+            let to = bank::account(d.b(2))?;
+            let amount = coin(refund);
+            let mut tx = bank::module_payment(d.b(2), vec![&amount], b"gov")?;
+            std::mem::swap(&mut tx.input, &mut tx.outputs[0]);
+            *cost += bank.move_coins(funds, &tx, &mut None, Some(module), 0, 0)? + gas::HAS;
+            result.refunds.push((to, refund));
+        }
+    }
+    if result.burned > 0 {
+        *cost += 2 * read(21, module.len())
+            + read(src.len(), bank.read(funds, &src).unwrap_or(&[]).len());
+        *cost += read(5, bank.read(funds, b"\x00utia").unwrap_or(&[]).len());
+        bank.burn(funds, result.burned, b"gov")?;
+        *cost += gas::set_balance(src.len(), bank.balance(funds, from)?);
+        *cost += match bank.read(funds, b"\x00utia") {
+            Some(v) => write(5, v.len()),
+            None => gas::DELETE,
+        };
+    }
+    Ok(result)
+}
+
+fn remove(cache: &mut Cache, p: &Msg, cost: &mut usize) -> Res<()> {
+    let id = p.n(1);
+    if !p.many(6).is_empty() {
+        cache.set(queue(2, p.b(6), id)?, None);
+        *cost += gas::DELETE;
+    }
+    if !p.many(9).is_empty() {
+        cache.set(queue(1, p.b(9), id)?, None);
+        cache.set(id_key(4, id), None);
+        *cost += 2 * gas::DELETE;
+    }
+    cache.set(id_key(0, id), None);
+    *cost += gas::DELETE;
+    Ok(())
+}
+
+pub fn cancel(
+    cache: &mut Cache,
+    tree: &Tree,
+    m: &Msg,
+    now: &[u8],
+    auth: &Cache,
+    accounts: &Tree,
+    bank: &mut Cache,
+    funds: &Tree,
+    cost: &mut usize,
+) -> Res<Option<Settlement>> {
+    let id = m.n(1);
+    let raw = cache
+        .read(tree, &id_key(0, id))
+        .ok_or("missing proposal")?
+        .to_vec();
+    *cost += gas::read(9, raw.len());
+    let p = Msg::parse(&raw)?;
+    if m.b(2) != p.b(13) {
+        return Ok(None);
+    }
+    if !matches!(p.n(3), 1 | 2)
+        || (!p.b(9).is_empty() && queue(1, p.b(9), id)? < queue(1, now, id)?)
+    {
+        return Err("closed proposal");
+    }
+    let raw_params = cache
+        .read(tree, &[0x30])
+        .ok_or("missing governance params")?;
+    *cost += gas::read(1, raw_params.len());
+    let cp = Msg::parse(raw_params)?;
+    if !cp.b(9).is_empty() {
+        return Err("custom cancellation destination unsupported");
+    }
+    let rate = amount(&params::decimal(cp.b(8))?)?;
+    let result = settle(cache, tree, id, rate, auth, accounts, bank, funds, cost)?;
+    if !p.many(8).is_empty() {
+        drain(cache, tree, 0x20, id, cost)?;
+    }
+    *cost += gas::read(9, raw.len());
+    remove(cache, &p, cost)?;
+    Ok(Some(result))
 }
