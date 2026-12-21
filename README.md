@@ -714,3 +714,8 @@ Run `python3 tests/ante_errors.py` to compare CheckTx and FinalizeBlock for
 23 malformed transactions on each of the v9 and v10 empty networks. These
 cover decoder exceptions, missing fee fields, signer counts, timeouts,
 memo length and early gas exhaustion.
+
+`python3 tests/signed_invalid.py` submits five signature mutations before
+the original valid transaction on seven recorded networks. It compares
+both CheckTx and FinalizeBlock responses, including signer addresses,
+failure gas and the state root after recovery.
