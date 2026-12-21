@@ -327,6 +327,9 @@ It stores optional Ed25519 and secp256k1 key bytes without verifying them.
 Base accounts and continuous, delayed, periodic and permanently locked
 vesting accounts can send. Fees and transfers respect utia locks using
 whole-second block time and the existing delegated vesting balance.
+The message router creates continuous and delayed accounts with
+MsgCreateVestingAccount. It rejects duplicate accounts and returns SDK code 18
+for permanent and periodic creation, matching the Celestia fork.
 Negative timestamps are unsupported. Run
 `python3 tests/test_vesting.py` to compare the three keeper roots at
 vesting boundaries. It checks sequence numbers,
@@ -459,8 +462,8 @@ custom Hyperlane state and network upgrades are outside its scope.
 
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
-and blob networks on both versions and comet-queries. It checks 156
-commits and 51 transaction results against celestia-rs, including proposal
+and blob networks, both vesting networks and comet-queries. It checks 264
+commits and 97 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -474,9 +477,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,410 empty blocks and 179 signed blocks run without
+pinned recordings, 1,410 empty blocks and 189 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 212 selected signed transaction results match byte for byte,
+effects. All 222 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
