@@ -1,0 +1,39 @@
+"""Compare complete devnets without feeding any reference state into Rattle."""
+import json
+import sys
+
+from protocol import fields, oracle
+from signed_check import execute
+from signed_replay import ROOT, values
+
+NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries")
+
+
+def run(net):
+    path = ROOT / net / "abci.rec"
+    requests, expected = [], []
+    for req, answer, _ in oracle(path.read_bytes(), True):
+        kind, _ = next(fields(req))
+        if kind in (2, 3, 5, 11, 16, 17, 20):
+            requests.append(req)
+            expected.append((kind + 1, next(fields(answer))))
+    commits = transactions = 0
+    for (kind, (result, want)), (tag, got) in zip(expected, execute(requests), strict=True):
+        context = net, commits + 1, kind
+        assert result == tag == kind, (context, tag, got[:100])
+        if kind in (6, 21):
+            # Skip module events. Keep complete ExecTxResults, including tx events.
+            for field in range(2, 5 if kind == 6 else 7):
+                assert values(got, field) == values(want, field), (context, field)
+            if kind == 21:
+                transactions += len(values(got, 2))
+        else:
+            assert got == want, (context, got[:100], want[:100])
+        commits += kind == 12
+    assert commits == json.loads(path.with_name("meta.json").read_text())["committed_heights"]
+    print(f"{net}: {commits} commits, {transactions} transaction results")
+
+
+if __name__ == "__main__":
+    for network in sys.argv[1:] or NETWORKS:
+        run(network)

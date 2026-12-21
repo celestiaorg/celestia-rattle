@@ -449,6 +449,21 @@ Never forward the port or attach this simulator to a live chain.
 `python3 tests/socket_check.py` starts a temporary instance and checks
 commit visibility across connections, partial frames and reconnects.
 
+### Standalone ABCI recordings
+
+For fresh v9 and v10 genesis with a capability module, `abci-signed` mounts
+the SDK stores and derives the initial state, including the module version
+map, localhost IBC connection, port capabilities and module parameters.
+This path assumes empty auxiliary modules. Imported channels, prior grants,
+custom Hyperlane state and network upgrades are outside its scope.
+
+Run `python3 tests/standalone.py` after building the signed executable and
+Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
+and blob networks on both versions and comet-queries. It checks 156
+commits and 51 transaction results against celestia-rs, including proposal
+responses, validator updates, app hashes and transaction events. It skips
+block-level module events and Query requests.
+
 ### Signed ABCI recordings
 
 After building the Rust oracle and running `./build-signed.sh`, run
