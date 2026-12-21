@@ -1,9 +1,14 @@
 """Compare complete devnets without feeding any reference state into Rattle."""
+from contextlib import ExitStack
+from pathlib import Path
+import select
+import socket
+import tempfile
 import json
 import sys
 import subprocess
 
-from protocol import fields, frame, frames, oracle
+from protocol import fields, frame, frames, oracle, msg, read_uint
 from signed_check import TARGET
 from signed_replay import ROOT, values
 
@@ -14,15 +19,56 @@ NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", 
             "zkism-forwarding", "v9-zkism-forwarding", "ibc", "v9-ibc", "ibc-edge", "ibc-upgrades")
 
 
-def run(net):
+def tcp_replies(records):
+    """Use separate ABCI connections and reopen the journal after a commit."""
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        def start():
+            process = stack.enter_context(subprocess.Popen(
+                [TARGET / "celestia-signed", "abci-signed-tcp", "0", Path(tmp) / "wal"],
+                stdout=subprocess.PIPE))
+            stack.callback(process.terminate)
+            assert select.select([process.stdout], [], [], 15)[0]
+            host, port = process.stdout.readline().decode().strip().split(":")
+            assert host == "127.0.0.1"
+            channels = {}
+            def exchange(req):
+                kind, _ = next(fields(req))
+                role = {3: "info", 6: "query", 8: "mempool"}.get(kind, "consensus")
+                if role not in channels:
+                    sock = stack.enter_context(socket.create_connection((host, int(port)), timeout=30))
+                    channels[role] = (sock, stack.enter_context(sock.makefile("rb")))
+                sock, stream = channels[role]
+                sock.sendall(frame(req))
+                size = read_uint(ord(stream.read(1)) for _ in range(10))
+                reply = stream.read(size)
+                assert len(reply) == size
+                return reply
+            return exchange
+        exchange = start()
+        restarted = False
+        for req, _, _ in records:
+            yield exchange(req)
+            if not restarted and next(fields(req))[0] == 11:
+                info = exchange(msg(3))
+                stack.close()
+                exchange = start()
+                assert exchange(msg(3)) == info
+                restarted = True
+        assert restarted
+
+
+def run(net, tcp=False):
     path = ROOT / net / "abci.rec"
     records = oracle(path.read_bytes(), True)
-    requests = b"".join(frame(req) for req, _, _ in records)
-    output = subprocess.check_output(
-        [TARGET / "celestia-signed", "abci-signed-latest"], input=requests
-    )
+    if tcp:
+        replies = tcp_replies(records)
+    else:
+        requests = b"".join(frame(req) for req, _, _ in records)
+        replies = frames(subprocess.check_output(
+            [TARGET / "celestia-signed", "abci-signed-latest"], input=requests
+        ))
     commits = transactions = 0
-    for i, ((req, want, _), got) in enumerate(zip(records, frames(output), strict=True)):
+    for i, ((req, want, _), got) in enumerate(zip(records, replies, strict=True)):
         kind, _ = next(fields(req))
         if got != want:
             offset = next((n for n, (x, y) in enumerate(zip(got, want)) if x != y),
@@ -39,5 +85,6 @@ def run(net):
 
 
 if __name__ == "__main__":
-    for network in sys.argv[1:] or NETWORKS:
-        run(network)
+    tcp = sys.argv[1:2] == ["--tcp"]
+    for network in sys.argv[1 + int(tcp):] or NETWORKS:
+        run(network, tcp)

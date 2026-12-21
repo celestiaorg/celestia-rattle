@@ -448,6 +448,14 @@ v9/v10 payments, altered attachments, gas and typed event bytes.
 
 ### Local ABCI connections
 
+`target/celestia-signed abci-signed-tcp 0 [JOURNAL]` starts the signed
+application on loopback with the latest-height proof policy. It prints
+the bound address and accepts concurrent ABCI connections. The journal
+is compatible with signed stdio. Local clients control consensus requests,
+so keep the listener isolated even when transaction signatures are checked.
+Run `python3 tests/standalone.py --tcp` to compare every reply over TCP
+with a journal restart after the first commit on each network.
+
 `./celestia abci-sim-tcp 0 [JOURNAL]` starts the **unauthenticated
 simulator** on 127.0.0.1 and prints its bound address. Substitute a port
 number for 0 to choose a fixed port. Use it only on an isolated computer
