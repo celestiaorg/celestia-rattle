@@ -15,6 +15,7 @@ fn main() {
     let signed = std::env::args().any(|s| s == "--signed");
     let emit = std::env::args().any(|s| s == "--events");
     let mut auth = false;
+    let mut fibre = false;
     let mut staking = false;
     let mut slashing = false;
     let mut distribution = false;
@@ -34,6 +35,7 @@ fn main() {
         "blob",
         "slashing",
         "distribution",
+        "fibre",
     ] {
         ms.mount(name, Kind::Iavl).unwrap();
     }
@@ -60,6 +62,10 @@ fn main() {
                     x_auth::init_genesis(&mut ctx, &gs["auth"]).unwrap();
                 }
                 x_bank::init_genesis(&mut ctx, &gs["bank"]).unwrap();
+                fibre = gs.get("fibre").is_some();
+                if fibre {
+                    x_fibre::init_genesis_json(&mut ctx, &gs["fibre"]).unwrap();
+                }
                 if staking {
                     distribution = gs.get("distribution").is_some();
                     slashing = gs.get("slashing").is_some();
@@ -100,6 +106,9 @@ fn main() {
                     ExecMode::Finalize,
                 );
                 x_mint::begin_block(&mut ctx).unwrap();
+                if fibre {
+                    x_fibre::begin_block(&mut ctx).unwrap();
+                }
                 if staking {
                     if distribution {
                         ctx.vote_infos = req.decided_last_commit.clone().unwrap_or_default().votes;
@@ -252,9 +261,11 @@ fn main() {
                     "blob",
                     "slashing",
                     "distribution",
+                    "fibre",
                 ]
                 .into_iter()
                 .filter(|name| signed || !matches!(*name, "minfee" | "blob"))
+                .filter(|name| fibre || *name != "fibre")
                 .filter(|name| distribution || *name != "distribution")
                 .filter(|name| slashing || *name != "slashing")
                 .filter(|name| staking || *name != "staking")

@@ -5,12 +5,12 @@ import subprocess
 import sys
 from protocol import fields, frame, frames, oracle, HERE
 
-PAYMENTS={b"/cosmos.bank.v1beta1.MsgSend",b"/cosmos.bank.v1beta1.MsgMultiSend",
-          b"/celestia.blob.v1.MsgPayForBlobs"}
+METERED={b"/cosmos.bank.v1beta1.MsgSend",b"/cosmos.bank.v1beta1.MsgMultiSend",
+          b"/celestia.blob.v1.MsgPayForBlobs",
+       b"/celestia.valaddr.v1.MsgSetFibreProviderInfo",
+       b"/celestia.fibre.v1.MsgDepositToEscrow", b"/celestia.fibre.v1.MsgRequestWithdrawal"}
 
-
-OTHER={b"/celestia.valaddr.v1.MsgSetFibreProviderInfo",
-       b"/celestia.fibre.v1.MsgDepositToEscrow", b"/celestia.fibre.v1.MsgRequestWithdrawal",
+OTHER={
        b"/cosmos.slashing.v1beta1.MsgUnjail",b"/cosmos.staking.v1beta1.MsgDelegate", b"/cosmos.staking.v1beta1.MsgUndelegate",
          b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
          b"/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
@@ -26,9 +26,9 @@ def eligible(body):
         for raw in txs:
             tx=dict(fields(raw))
             msgs=[dict(fields(m))[1] for k,m in fields(tx[1]) if k==1]
-            if not msgs or not set(msgs)<=PAYMENTS|OTHER:
+            if not msgs or not set(msgs)<=METERED|OTHER:
                 return False
-            full &= set(msgs)<=PAYMENTS
+            full &= set(msgs)<=METERED
             if sum(k == 1 for k, _ in fields(tx[2])) != 1:
                 return False
             auth=dict(fields(tx[2]))
@@ -71,7 +71,7 @@ def run(net):
     results=list(frames(subprocess.check_output([HERE.parent/"target/celestia-signed",
                                                  "abci-signed-replay"],input=stream)))
     assert len(results)==len(requests)
-    empty=blocks=transactions=0
+    empty=blocks=transactions=metered=0
     for h,(index,answer,selected) in enumerate(expected,1):
         k,v=next(fields(results[index]))
         assert k==21,(net,h,v[:100])
@@ -89,11 +89,12 @@ def run(net):
                 if selected==2:
                     assert [(k,v) for k,v in fields(a) if k!=6]==[(k,v) for k,v in fields(b) if k!=6],(net,h,len(a),len(b))
                     continue
+                metered+=1
                 assert a==b,(net,h,[(x,aa.get(x),bb.get(x)) for x in (5,6)],len(a),len(b))
         for tag in (3, 4, 5, 6):
             assert [x for k,x in fields(v) if k==tag]==[x for k,x in fields(want) if k==tag],(net,h,selected,tag)
     print(net,len(expected),"commits,",transactions,"signed transactions in",blocks,"blocks and",empty,"empty")
-    return transactions,blocks,empty
+    return transactions,blocks,empty,metered
 
 
 if __name__=="__main__":
@@ -103,6 +104,6 @@ if __name__=="__main__":
         root=Path(os.getenv("CELESTIA_RS","../celestia-rs"))/"conformance/fixtures/devnet"
         networks=sorted(path.parent.name for path in root.glob("*/abci.rec"))
     counts=tuple(map(sum, zip(*(run(n) for n in networks))))
-    print("Transactions, signed blocks, empty blocks:", counts)
+    print("Transactions, signed blocks, empty blocks, byte-exact results:", counts)
     if all_nets:
-        assert all(n >= minimum for n, minimum in zip(counts, (168, 135, 1410))), counts
+        assert all(n >= minimum for n, minimum in zip(counts, (168, 135, 1410, 111))), counts

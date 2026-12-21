@@ -457,8 +457,8 @@ and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
 pinned recordings, 1,410 empty blocks and 135 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 99 signed bank and blob ExecTxResults match byte for byte,
-including errors. For 69 staking, slashing, Fibre and distribution transactions
+effects. All 111 signed bank, blob and Fibre ExecTxResults match byte for byte,
+including errors. For 57 staking, slashing and distribution transactions
 the comparison excludes gas used.
 
 ### Fibre
@@ -480,3 +480,6 @@ MsgSetFibreProviderInfo requires an operator signer and a valid host and port.
 EndBlock removes stale records for missing validators or jailed, unbonded
 validators after the seven-day grace period. Run `python3 tests/test_valaddr.py`
 to compare historical provider and bonded-provider queries.
+
+Run `python3 tests/signed_fibre.py` after rebuilding the Rust oracle to
+compare signed escrow execution at, above and below the gas limit.
