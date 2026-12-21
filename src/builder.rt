@@ -1,0 +1,221 @@
+use crate::shares::{NS, SIZE};
+use crate::{Res, shares, square, wire};
+
+struct Entry {
+    shares: Vec<u8>,
+    owner: usize,
+    slot: usize,
+    width: usize,
+}
+
+struct Payment {
+    tx: Vec<u8>,
+    indexes: Vec<usize>,
+}
+
+fn count(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else if bytes <= 474 {
+        1
+    } else {
+        2 + (bytes - 475) / 478
+    }
+}
+
+fn pad(out: &mut Vec<u8>, target: usize, ns: &[u8], info: u8) -> Res<()> {
+    if out.len() > target * SIZE {
+        return Err("square placement overflow");
+    }
+    while out.len() < target * SIZE {
+        let end = out.len() + SIZE;
+        out.extend_from_slice(ns);
+        out.push(info | 1);
+        out.resize(end, 0);
+    }
+    Ok(())
+}
+
+pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec<u8>> {
+    if limit == 0 || limit > 128 || limit & (limit - 1) != 0 || threshold == 0 {
+        return Err("invalid maximum width or threshold");
+    }
+    let exact = mode == "construct";
+    let mut ordinary = Vec::new();
+    let mut accepted = Vec::new();
+    let mut payments = Vec::new();
+    let mut entries = Vec::new();
+    let mut reserved = 0;
+    let mut payload = 0;
+    let mut input = wire::Reader { rest: data };
+    while !input.rest.is_empty() {
+        let tx = input.bytes()?;
+        if tx.is_empty() {
+            return Err("empty transaction");
+        }
+        let parsed = match wire::wrapper(tx) {
+            Ok(w) if w.marker.as_slice() == b"BLOB" && !w.items.is_empty() => w,
+            _ => {
+                if exact && !payments.is_empty() {
+                    return Err("ordinary transaction after blob");
+                }
+                let old = ordinary.len();
+                wire::frame(&mut ordinary, tx);
+                if count(ordinary.len()) + count(reserved) + payload > limit * limit {
+                    if exact {
+                        return Err("square full");
+                    }
+                    ordinary.truncate(old);
+                }
+                continue;
+            }
+        };
+        // Reserve three varint bytes per index before actual positions are known.
+        let indexes = vec![16384usize; parsed.items.len()];
+        let mut worst = Vec::new();
+        wire::frame(&mut worst, &wire::indexed(&parsed.tx, &indexes));
+        let mut candidate = Vec::new();
+        let mut required = payload;
+        for (slot, raw) in parsed.items.iter().enumerate() {
+            let shares = wire::blob(raw)?;
+            let n = shares.len() / SIZE;
+            let (_, width) = square::dimensions(n, threshold)?;
+            required += n + width - 1;
+            candidate.push(Entry {
+                shares,
+                owner: payments.len(),
+                slot,
+                width,
+            });
+        }
+        if count(ordinary.len()) + count(reserved + worst.len()) + required > limit * limit {
+            if exact {
+                return Err("square full");
+            }
+            continue;
+        }
+        reserved += worst.len();
+        payload = required;
+        entries.extend(candidate);
+        payments.push(Payment {
+            tx: parsed.tx,
+            indexes,
+        });
+        wire::frame(&mut accepted, tx);
+    }
+    if mode == "included" {
+        ordinary.extend_from_slice(&accepted);
+        return Ok(ordinary);
+    }
+    // Stable namespace order preserves transaction order for equal namespaces.
+    entries.sort_by(|a, b| a.shares[..NS].cmp(&b.shares[..NS]));
+    let mut out = shares::compact(1, &ordinary)?;
+    let mut cursor = out.len() / SIZE + count(reserved);
+    let (side, _) = square::dimensions((cursor + payload).max(1), threshold)?;
+    for e in &entries {
+        cursor = ((cursor + e.width - 1) / e.width) * e.width;
+        payments[e.owner].indexes[e.slot] = cursor;
+        cursor += e.shares.len() / SIZE;
+    }
+    let mut pfb = Vec::new();
+    for p in &payments {
+        wire::frame(&mut pfb, &wire::indexed(&p.tx, &p.indexes));
+    }
+    out.extend_from_slice(&shares::compact(4, &pfb)?);
+    let mut previous = [0u8; NS];
+    previous[28] = 255;
+    let mut info = 1;
+    for e in &entries {
+        pad(&mut out, payments[e.owner].indexes[e.slot], &previous, info)?;
+        out.extend_from_slice(&e.shares);
+        previous.copy_from_slice(&e.shares[..NS]);
+        info = e.shares[29];
+    }
+    let mut tail = [255u8; NS];
+    tail[28] = 254;
+    pad(&mut out, side * side, &tail, 1)?;
+    Ok(out)
+}
+
+// A compact namespace forms a single sequence. Leave all padding in place
+// for the final byte-for-byte reconstruction check.
+fn read_compact(raw: &[u8], pos: &mut usize, id: u8) -> Res<Vec<u8>> {
+    let mut ns = [0u8; NS];
+    ns[28] = id;
+    let start = *pos;
+    while *pos < raw.len() && raw[*pos..*pos + NS] == ns[..] {
+        *pos += SIZE;
+    }
+    shares::decode(&raw[start..*pos], true)
+}
+
+fn recover_blob(raw: &[u8], index: usize) -> Res<Vec<u8>> {
+    if index >= raw.len() / SIZE {
+        return Err("index outside square");
+    }
+    let start = index * SIZE;
+    let first = &raw[start..start + SIZE];
+    if first[29] & 1 == 0 {
+        return Err("index points to continuation");
+    }
+    let mut end = start + SIZE;
+    while end < raw.len() && raw[end + 29] & 1 == 0 {
+        end += SIZE;
+    }
+    let data = shares::decode(&raw[start..end], false)?;
+    let mut blob = Vec::new();
+    wire::field(&mut blob, 10, &first[1..NS]);
+    wire::field(&mut blob, 18, &data);
+    let version = first[29] >> 1;
+    if version != 0 {
+        blob.push(24);
+        wire::number(&mut blob, version as usize);
+    }
+    if first[0] != 0 {
+        blob.push(32);
+        wire::number(&mut blob, first[0] as usize);
+    }
+    if version != 0 {
+        let offset = 34 + shares::reserved(&first[..NS]);
+        wire::field(&mut blob, 42, &first[offset..offset + 20]);
+    }
+    Ok(blob)
+}
+
+pub fn deconstruct(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
+    if raw.len() > 128 * 128 * SIZE {
+        return Err("square too large");
+    }
+    let (side, _) = square::dimensions(raw.len() / SIZE, threshold)?;
+    if raw.len() != side * side * SIZE {
+        return Err("invalid square dimensions");
+    }
+    let mut pos = 0;
+    let mut out = read_compact(raw, &mut pos, 1)?;
+    let payments = read_compact(raw, &mut pos, 4)?;
+    let mut r = wire::Reader { rest: &payments };
+    let mut used = vec![false; side * side];
+    while !r.rest.is_empty() {
+        let w = wire::wrapper(r.bytes()?)?;
+        if w.marker.as_slice() != b"INDX" || w.items.len() != 1 {
+            return Err("expected packed index wrapper");
+        }
+        let mut indexes = wire::Reader { rest: &w.items[0] };
+        let mut tx = Vec::new();
+        wire::field(&mut tx, 10, &w.tx);
+        while !indexes.rest.is_empty() {
+            let index = indexes.number()?;
+            if index < pos / SIZE || index >= used.len() || used[index] {
+                return Err("invalid or repeated blob index");
+            }
+            used[index] = true;
+            wire::field(&mut tx, 18, &recover_blob(raw, index)?);
+        }
+        wire::field(&mut tx, 26, b"BLOB");
+        wire::frame(&mut out, &tx);
+    }
+    if build(&out, side, threshold, "construct")?.as_slice() != raw {
+        return Err("noncanonical square");
+    }
+    Ok(out)
+}

@@ -6,10 +6,10 @@ to Anthropic's [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb756
 The executable uses Rattle's Rust dialect. The build skips proofs. Use trusted
 inputs only. The compiler is a research preview and the code is unaudited.
 
-The CLI can turn an ordinary transaction stream into a Celestia data hash.
+The CLI can turn a mixed transaction stream into a Celestia data hash.
 It also encodes individual blobs and calculates their share commitments.
 It does not implement ABCI, consensus, application state, networking, validator
-signing, mixed blob transaction square assembly, or missing-share recovery.
+signing, SDK message validation, or missing-share recovery.
 
 ## Build
 
@@ -21,7 +21,7 @@ Set RATTLE_HOME to the rattle subdirectory containing build/rattle.
 (cd "$RATTLE_HOME" && bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std})
 export RATTLE_HOME
 ./build.sh
-python3 tests/test.py -v
+python3 -m unittest discover -s tests -v
 ```
 
 Alternatively, with RATTLE_HOME unset, build.sh uses a compatible rattlec
@@ -55,9 +55,35 @@ printf 'blob-data' | ./celestia blob "$ns" 0 '' > shares.bin
 | uncompact | One canonical compact sequence to framed transactions. |
 | commit THRESHOLD | One sparse sequence to the 32-byte commitment. The usual threshold is 64. |
 | layout CURSOR THRESHOLD [COUNTS...] | Blob lengths in shares to aligned starts followed by the exclusive end. |
+| build WIDTH THRESHOLD | Select framed ordinary and protobuf BlobTx transactions in priority order, skip those that do not fit, and output the mixed ODS. |
+| included WIDTH THRESHOLD | Return the same selection as framed transactions, with ordinary transactions first. |
+| construct WIDTH THRESHOLD | Build the exact ordered block. Reject capacity overflow or ordinary transactions after blob transactions. |
+| deconstruct THRESHOLD | Recover framed transactions from a canonical mixed ODS. Reject inconsistent indexes and padding by rebuilding the square. |
 | square | Ordinary framed transactions to a row-major, tail-padded original data square (ODS). Empty input gives the minimum square. |
 | extend | ODS to a row-major extended square via GF(256) Reed-Solomon encoding. Supported ODS widths are powers of two from 1 through 128. |
 | dah / hash | ODS to a protobuf data availability header or the 32-byte Tendermint Merkle root over its row and column roots. |
+
+## Mixed blocks
+
+For a stream of unsigned-varint length-prefixed transaction bytes, use a
+power-of-two maximum width up to 128 and a positive subtree threshold.
+The following checks that selection and exact construction agree.
+
+```sh
+./celestia build 128 64 < candidates.bin > proposal.ods
+./celestia included 128 64 < candidates.bin > block.bin
+./celestia construct 128 64 < block.bin | cmp - proposal.ods
+./celestia deconstruct 64 < proposal.ods | cmp - block.bin
+./celestia hash < proposal.ods | od -An -tx1
+```
+
+The builder recognizes go-square BLOB wrappers and writes packed INDX
+wrappers in the PayForBlob namespace. It reserves worst-case index space
+before sorting blobs stably by namespace and aligning them to subtree widths.
+It counts actual encoded shares including signer overhead. The reverse path
+uses share sequence lengths and returns canonical protobuf wrappers. It cannot
+preserve unknown fields or field ordering and does not cross-check declared
+SDK payment sizes. PayForFibre transactions have no separate mixed-block lane.
 
 This is a low-level codec. It accepts structurally valid reserved namespaces
 for fixture compatibility and does not enforce transaction admission rules.
