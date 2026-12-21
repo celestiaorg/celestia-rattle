@@ -266,8 +266,9 @@ vesting balance for matching denominations. Run
 `python3 tests/test_withdraw.py` for payout and rollback comparisons.
 After the signed build, `python3 tests/signed_rewards.py` compares
 direct signatures, signer addresses, events and four commitments against
-the Rust ante handler and router. Exported distribution histories and
-claims against jailed validators are unsupported.
+the Rust ante handler and router. Reward calculation accounts for slash events between the delegation and
+claim, including claims on jailed validators. Exported distribution histories
+remain unsupported.
 
 ## Mint
 
@@ -376,15 +377,16 @@ EndBlock selects validators after all messages. Run
 `python3 tests/test_delegate.py` to compare two starting exchange rates
 with the Rust keepers.
 
-MsgUndelegate supports partial withdrawals that leave the validator active
-and above its minimum self-delegation. Funds move to the not-bonded pool
+MsgUndelegate supports partial withdrawals and jails validators who fall
+below their minimum self-delegation. Funds move to the not-bonded pool
 until EndBlock reaches the completion time. The simulator tracks entry
 limits, merges same-block withdrawals, and restores the queue on journal
 replay. Run `python3 tests/test_unbond.py` for a comparison through payout.
 Vesting accounts delegate locked funds first. Payouts reduce delegated
 free balances before delegated vesting balances. Run
 `python3 tests/test_vesting_stake.py` to compare all four schedule types.
-Validator exits are pending.
+Withdrawing the final shares of an unbonded validator removes its
+validator, reward and consensus key records.
 
 Run `python3 tests/test_events.py` to compare TxMsgData and indexed bank
 and staking events with the celestia-rs message router. The comparison
@@ -444,8 +446,9 @@ After building the Rust oracle and running `./build-signed.sh`, run
 The offline `abci-signed-replay` stream reserves a leading zero in the
 mutation batch for native transaction execution. Never accept this stream
 from peers. The harness selects whole blocks by message type, signature
-mode and fee shape before checking any response. It removes account,
-bank and distribution writes for those blocks. The pinned fixtures contain
+mode and fee shape before checking any response. It discards all supplied auth, bank, mint, staking, slashing and distribution
+writes for those blocks and runs the standalone state machine. The pinned fixtures contain
 99 signed bank and blob transactions across 66 selected blocks. The test
-compares every byte of their ExecTxResults, including errors, and checks
-all 2,295 committed app hashes. Other blocks still use reference effects.
+compares every byte of their ExecTxResults, including errors. It also checks
+52 staking and distribution transactions in 52 more blocks, excluding gas
+used for those handlers. It verifies all 2,295 committed app hashes. Other blocks still use reference effects.

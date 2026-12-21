@@ -1,4 +1,4 @@
-"""Replay actual signed payments without account, bank or reward deltas."""
+"""Replay signed transactions without reference mutations for six SDK modules."""
 import os
 from pathlib import Path
 import subprocess
@@ -9,7 +9,14 @@ PAYMENTS={b"/cosmos.bank.v1beta1.MsgSend",b"/cosmos.bank.v1beta1.MsgMultiSend",
           b"/celestia.blob.v1.MsgPayForBlobs"}
 
 
+STAKING={b"/cosmos.staking.v1beta1.MsgDelegate", b"/cosmos.staking.v1beta1.MsgUndelegate",
+         b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
+         b"/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
+         b"/cosmos.distribution.v1beta1.MsgSetWithdrawAddress"}
+
+
 def eligible(body):
+    full=True
     txs=[tx for tag,tx in fields(body) if tag==1]
     if not txs or any(k==3 for k,_ in fields(body)):
         return False
@@ -17,7 +24,10 @@ def eligible(body):
         for raw in txs:
             tx=dict(fields(raw))
             msgs=[dict(fields(m))[1] for k,m in fields(tx[1]) if k==1]
-            if not msgs or not set(msgs)<=PAYMENTS:
+            if not msgs or not set(msgs)<=PAYMENTS|STAKING:
+                return False
+            full &= set(msgs)<=PAYMENTS
+            if sum(k == 1 for k, _ in fields(tx[2])) != 1:
                 return False
             auth=dict(fields(tx[2]))
             fee=dict(fields(auth[2]))
@@ -28,14 +38,14 @@ def eligible(body):
                 return False
     except (ValueError,KeyError,StopIteration,RuntimeError):
         return False
-    return True
+    return 1 if full else 2
 
 
 def strip(delta):
     result=b"\x00"
     it=frames(delta)
     for store,writes in zip(it,it):
-        if store in (b"acc",b"bank",b"distribution"):
+        if store in (b"acc",b"bank",b"distribution",b"staking",b"slashing",b"mint"):
             writes=b""
         result+=frame(store)+frame(writes)
     return result
@@ -73,6 +83,9 @@ def run(net):
                 transactions+=1
                 aa,bb=dict(fields(a)),dict(fields(b))
                 assert aa.get(1)==bb.get(1),(net,h,aa.get(3),bb.get(3))
+                if selected==2:
+                    assert [(k,v) for k,v in fields(a) if k!=6]==[(k,v) for k,v in fields(b) if k!=6],(net,h,len(a),len(b))
+                    continue
                 assert a==b,(net,h,[(x,aa.get(x),bb.get(x)) for x in (5,6)],len(a),len(b))
         assert dict(fields(v))[5]==dict(fields(want))[5],(net,h,selected)
     print(net,len(expected),"commits,",transactions,"signed transactions in",blocks,"blocks")
@@ -81,7 +94,10 @@ def run(net):
 
 if __name__=="__main__":
     networks=sys.argv[1:] or ["blob","v9-blob","vesting","v9-exec","authz-feegrant"]
-    if networks==["--all"]:
+    all_nets=networks==["--all"]
+    if all_nets:
         root=Path(os.getenv("CELESTIA_RS","../celestia-rs"))/"conformance/fixtures/devnet"
         networks=sorted(path.parent.name for path in root.glob("*/abci.rec"))
-    assert sum(run(n) for n in networks)>0
+    count=sum(run(n) for n in networks)
+    if all_nets:
+        assert count>=151, count

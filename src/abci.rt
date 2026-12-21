@@ -282,8 +282,34 @@ impl App {
     }
 
     fn staged(&mut self, req: &Msg, delta: &[u8], out: &mut Vec<u8>) -> Res<()> {
+        // A leading empty name is reserved for the signed replay harness.
+        // No externally supplied writes may override these module results.
+        let native = delta.first() == Some(&0);
+        let mut r = Reader { rest: delta };
+        if native {
+            if crate::verifier().is_none() || self.height == 0 || !self.has_auth() {
+                return Err("invalid signed replay block");
+            }
+            r.number()?;
+            for tx in req.many(1) {
+                let raw = Msg::parse(tx)?;
+                for item in Msg::parse(raw.b(1))?.many(1) {
+                    let url = Msg::parse(item)?.b(1);
+                    if url != crate::bank::MULTI
+                        && url != crate::bank::SEND
+                        && url != crate::payment::URL
+                        && url != crate::staking::DELEGATE
+                        && url != crate::staking::UNDELEGATE
+                        && !crate::distribution::supports(url)
+                    {
+                        return Err("unsupported replay message");
+                    }
+                }
+            }
+            self.simulate(req, out)?;
+        }
         let mut fees = Vec::new();
-        if self.height > 0 {
+        if !native && self.height > 0 {
             let minted =
                 crate::mint::begin(&mut self.stores, &self.genesis, req.b(6), self.height + 1)?;
             if let Some(bank) = self.stores.iter().find(|s| s.name == b"bank") {
@@ -293,7 +319,8 @@ impl App {
         }
         let mut votes = crate::cache::Cache::new();
         let mut penalties = Vec::new();
-        if self.height > 0
+        if !native
+            && self.height > 0
             && self
                 .validators
                 .as_ref()
@@ -313,38 +340,6 @@ impl App {
                 .tree;
             penalties = crate::slashing::begin(&mut votes, tree, req, prior)?;
         }
-        // A leading empty name is reserved for the signed replay harness.
-        // No externally supplied writes may override these module results.
-        let payments = delta.first() == Some(&0);
-        let mut r = Reader { rest: delta };
-        if payments {
-            if crate::verifier().is_none()
-                || self.height == 0
-                || !self.has_auth()
-                || !penalties.is_empty()
-            {
-                return Err("invalid signed replay block");
-            }
-            r.number()?;
-            for tx in req.many(1) {
-                let raw = Msg::parse(tx)?;
-                for item in Msg::parse(raw.b(1))?.many(1) {
-                    let url = Msg::parse(item)?.b(1);
-                    if url != crate::bank::MULTI
-                        && url != crate::bank::SEND
-                        && url != crate::payment::URL
-                    {
-                        return Err("unsupported replay message");
-                    }
-                }
-            }
-            self.transactions(
-                req,
-                out,
-                &mut crate::cache::Cache::new(),
-                &mut crate::cache::Cache::new(),
-            )?;
-        }
         let mut last = Vec::new();
         while !r.rest.is_empty() {
             let name = r.bytes()?;
@@ -363,11 +358,16 @@ impl App {
                 }
             };
             let mut writes = Reader { rest: r.bytes()? };
-            if payments
-                && (name == b"acc" || name == b"bank" || name == b"distribution")
-                && !writes.rest.is_empty()
+            if native
+                && matches!(
+                    name,
+                    b"acc" | b"bank" | b"distribution" | b"staking" | b"slashing" | b"mint"
+                )
             {
-                return Err("signed replay received external payment writes");
+                if !writes.rest.is_empty() {
+                    return Err("signed replay received external keeper writes");
+                }
+                continue;
             }
             let staking = name == b"staking" && self.validators.is_some();
             let distribution = name == b"distribution"
@@ -383,8 +383,7 @@ impl App {
                     .and_then(|v| v.slashing.as_ref())
                     .is_some();
             let native_bank = name == b"bank" && self.bank.mark() > 0;
-            let native_auth =
-                (payments || self.height == 0) && name == b"acc" && self.auth.mark() > 0;
+            let native_auth = self.height == 0 && name == b"acc" && self.auth.mark() > 0;
             let mut merged = if staking && self.height == 0 {
                 self.validators
                     .as_ref()
@@ -588,11 +587,11 @@ impl App {
         match ante {
             Some(a) => {
                 let failed = result.is_err();
-                let mut response = if let Some(log) = detail {
+                let mut response = if let Some((code, log)) = detail {
                     let mut error = Vec::new();
-                    integer(&mut error, 1, 5);
+                    integer(&mut error, 1, code);
                     bytes(&mut error, 3, &log);
-                    bytes(&mut error, 8, b"sdk");
+                    bytes(&mut error, 8, if code == 3 { b"staking" } else { b"sdk" });
                     error
                 } else {
                     execution_result(result)
@@ -614,7 +613,7 @@ impl App {
         rewards: &mut crate::cache::Cache,
         has_auth: bool,
         used: &mut usize,
-        detail: &mut Option<Vec<u8>>,
+        detail: &mut Option<(usize, Vec<u8>)>,
         limit: usize,
     ) -> Res<Vec<u8>> {
         let body = Msg::parse(Msg::parse(tx)?.b(1))?;
@@ -642,6 +641,13 @@ impl App {
                     .ok_or("missing staking store")?
                     .tree;
                 let dist = self.stores.iter().find(|s| s.name == b"distribution");
+                let op = crate::address::decode(Msg::parse(any.b(2))?.b(2))?;
+                let mut k = vec![0x21, op.len() as u8];
+                k.extend_from_slice(&op);
+                if stake.read(tree, &k).is_none() {
+                    *detail=Some((3,format!("failed to execute message; message index: {index}: validator does not exist").into_bytes()));
+                    return Err("unknown validator");
+                }
                 let paid = if let Some(store) = dist {
                     crate::distribution::before(
                         rewards,
@@ -656,6 +662,8 @@ impl App {
                 };
                 let withdraw = any.b(1) == crate::staking::UNDELEGATE;
                 let crate::staking::DelegationChange {
+                    removed,
+                    bonded,
                     addr,
                     amount: n,
                     shares,
@@ -671,11 +679,17 @@ impl App {
                         self.height + 1,
                     )?;
                 }
-                result.staking(&any, n, shares, completion, paid)?;
+                if let (Some(op), Some(store)) = (removed, dist) {
+                    let (to, paid) = crate::distribution::remove(rewards, &store.tree, &op)?;
+                    self.bank.payout(&self.stores[0].tree, &to, &paid)?;
+                }
+                result.staking(&any, n, shares, completion, paid, bonded)?;
                 if withdraw {
-                    self.bank.release(&self.stores[0].tree, None, n)?;
+                    if bonded {
+                        self.bank.release(&self.stores[0].tree, None, n)?;
+                    }
                 } else {
-                    self.bank.bond(&self.stores[0].tree, &addr, n)?;
+                    self.bank.bond(&self.stores[0].tree, &addr, n, bonded)?;
                     crate::auth::track(&mut self.auth, &self.stores[2].tree, &addr, now, n, false)?;
                 }
             } else if has_auth && crate::distribution::supports(any.b(1)) {
@@ -692,6 +706,13 @@ impl App {
                 let del = crate::distribution::sender(any.b(1), Msg::parse(any.b(2))?.b(1))?;
                 let record = crate::auth::signer_record(&self.auth, &self.stores[2].tree, &del)?;
                 let vesting = Msg::parse(record)?.b(1).starts_with(b"/cosmos.vesting.");
+                if vesting && any.b(1) == crate::distribution::SET {
+                    let mut log=format!("failed to execute message; message index: {index}: cannot set withdraw address for vesting account ").into_bytes();
+                    log.extend_from_slice(&del);
+                    log.extend_from_slice(b": invalid request");
+                    *detail = Some((18, log));
+                    return Err("vesting withdrawal address");
+                }
                 let (to, paid) = crate::distribution::execute(
                     rewards,
                     &dist.tree,
@@ -735,13 +756,14 @@ impl App {
                     if *used > limit {
                         return Err("out of gas");
                     }
-                    *detail = Some(
+                    *detail = Some((
+                        5,
                         format!(
                             "failed to execute message; message index: {index}: {}",
                             f.reason
                         )
                         .into_bytes(),
-                    );
+                    ));
                 }
                 let mut gas = transfer?;
                 if has_auth {
@@ -839,8 +861,9 @@ impl App {
             tree.root = 0;
         }
         self.bank.issue(tree, minted)?;
+        let mut signing = crate::cache::Cache::new();
         let mut stake = crate::cache::Cache::new();
-        let mut departures = Vec::new();
+
         let mut rewards = crate::cache::Cache::new();
         if let Some(set) = &mut self.validators {
             if let Some(initial) = &set.distribution {
@@ -885,7 +908,7 @@ impl App {
                     crate::cache::Cache::new()
                 };
                 penalties = crate::slashing::begin(&mut cache, &self.stores[i].tree, req, prior)?;
-                cache.flush(&mut self.stores[i].tree, v)?;
+                signing = cache;
             }
             set.queue.begin(v, req.b(6))?;
             let tree = &self
@@ -911,19 +934,25 @@ impl App {
                 }
                 self.bank.burn_pool(&self.stores[0].tree, burned, true)?;
                 self.bank.burn_pool(&self.stores[0].tree, waiting, false)?;
-                departures.push(key);
             }
             set.history(&mut stake, tree, &self.chain, &self.committed, req, &[])?;
         }
         self.transactions(req, out, &mut stake, &mut rewards)?;
         let now = Msg::parse(req.b(6))?.n(1);
         if let Some(set) = &mut self.validators {
+            for k in set.removed_keys.drain(..) {
+                signing.set(k, None);
+            }
+            if let Some(store) = self.stores.iter_mut().find(|s| s.name == b"slashing") {
+                signing.flush(&mut store.tree, v)?;
+            }
             let tree = &mut self
                 .stores
                 .iter_mut()
                 .find(|s| s.name == b"staking")
                 .ok_or("missing staking store")?
                 .tree;
+            let mut departures = set.departures();
             set.end(&mut stake, v == 1, out)?;
             departures.sort_by(|a, b| a[2..].cmp(&b[2..]));
             let mut release = 0u128;
