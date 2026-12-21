@@ -1,0 +1,474 @@
+// Hyperlane and Warp use separate KV stores and shared router counters.
+use crate::{
+    Res,
+    cache::Cache,
+    events::Results,
+    gas::{HAS, read, write},
+    proto::{Msg, bytes, integer, message},
+    state::{Store, Tree},
+};
+const ISM: &[u8] = b"/hyperlane.core.interchain_security.v1.MsgCreateNoopIsm";
+const NOOP: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgCreateNoopHook";
+const MERKLE: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgCreateMerkleTreeHook";
+const IGP: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgCreateIgp";
+const CONFIG: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgSetDestinationGasConfig";
+const CREATE: &[u8] = b"/hyperlane.core.v1.MsgCreateMailbox";
+const SET: &[u8] = b"/hyperlane.core.v1.MsgSetMailbox";
+const TOKEN: &[u8] = b"/hyperlane.warp.v1.MsgCreateCollateralToken";
+const ENROLL: &[u8] = b"/hyperlane.warp.v1.MsgEnrollRemoteRouter";
+pub fn supports(url: &[u8]) -> bool {
+    [ISM, NOOP, MERKLE, IGP, CONFIG, CREATE, SET, TOKEN, ENROLL].contains(&url)
+}
+
+pub struct Block {
+    core: Cache,
+    warp: Cache,
+}
+impl Block {
+    pub fn new() -> Self {
+        Self {
+            core: Cache::new(),
+            warp: Cache::new(),
+        }
+    }
+    pub fn mark(&self) -> (usize, usize) {
+        (self.core.mark(), self.warp.mark())
+    }
+    pub fn revert(&mut self, mark: (usize, usize)) {
+        self.core.revert(mark.0);
+        self.warp.revert(mark.1);
+    }
+    pub fn flush(&self, stores: &mut [Store], height: usize) -> Res<()> {
+        for s in stores {
+            if s.name == b"hyperlane" {
+                self.core.flush(&mut s.tree, height)?;
+            }
+            if s.name == b"warp" {
+                self.warp.flush(&mut s.tree, height)?;
+            }
+        }
+        Ok(())
+    }
+}
+fn hex(b: &[u8]) -> Vec<u8> {
+    let mut out = b"0x".to_vec();
+    for n in b {
+        out.extend_from_slice(format!("{n:02x}").as_bytes());
+    }
+    out
+}
+fn text(raw: &[u8]) -> Res<&str> {
+    std::str::from_utf8(raw).map_err(|_| "invalid Hyperlane string")
+}
+fn id(raw: &[u8]) -> Res<usize> {
+    if raw.len() != 66 || !raw.starts_with(b"0x") || !raw[2..].iter().all(u8::is_ascii_hexdigit) {
+        return Err("invalid Hyperlane address");
+    }
+    usize::from_str_radix(text(&raw[50..])?, 16).map_err(|_| "invalid identifier")
+}
+fn key(prefix: &[u8], i: usize) -> Vec<u8> {
+    let mut k = prefix.to_vec();
+    k.extend_from_slice(&i.to_be_bytes());
+    k
+}
+fn domain(mut k: Vec<u8>, n: usize) -> Res<Vec<u8>> {
+    k.extend_from_slice(
+        &u32::try_from(n)
+            .map_err(|_| "invalid domain")?
+            .to_be_bytes(),
+    );
+    Ok(k)
+}
+fn quote(raw: &[u8]) -> Vec<u8> {
+    let mut v = vec![34];
+    v.extend_from_slice(raw);
+    v.push(34);
+    v
+}
+fn optional(raw: &[u8]) -> Vec<u8> {
+    if raw.is_empty() {
+        b"null".to_vec()
+    } else {
+        quote(raw)
+    }
+}
+fn num(n: usize) -> Vec<u8> {
+    n.to_string().into_bytes()
+}
+fn digest(raw: &[u8]) -> Res<Vec<u8>> {
+    let mut h = vec![0; 32];
+    if !crate::keccak256(raw, &mut h) {
+        return Err("Keccak unavailable");
+    }
+    Ok(h)
+}
+fn empty_tree() -> Res<Vec<u8>> {
+    let mut result = Vec::new();
+    let mut zero = vec![0; 32];
+    for _ in 0..32 {
+        bytes(&mut result, 1, &zero);
+        let mut next = zero.clone();
+        next.extend_from_slice(&zero);
+        zero = digest(&next)?;
+    }
+    Ok(result)
+}
+
+struct Kv<'a> {
+    cache: &'a mut Cache,
+    tree: &'a Tree,
+    zkism: Option<&'a Tree>,
+    gas: usize,
+}
+impl Kv<'_> {
+    fn get(&mut self, k: &[u8]) -> Res<Vec<u8>> {
+        let v = self.cache.read(self.tree, k);
+        self.gas += read(k.len(), v.unwrap_or_default().len());
+        v.map(|v| v.to_vec()).ok_or("missing Hyperlane record")
+    }
+    fn has(&mut self, k: &[u8]) -> bool {
+        self.gas += HAS;
+        self.cache.read(self.tree, k).is_some()
+    }
+    fn set(&mut self, k: Vec<u8>, v: Vec<u8>) {
+        self.gas += write(k.len(), v.len());
+        self.cache.set(k, Some(v));
+    }
+    fn next(&mut self, seq: u8, kind: u32) -> Res<(usize, Vec<u8>)> {
+        let k = vec![0, seq];
+        let i = usize::from_be_bytes(self.get(&k)?.try_into().map_err(|_| "invalid sequence")?);
+        self.set(
+            k,
+            i.checked_add(1)
+                .ok_or("sequence overflow")?
+                .to_be_bytes()
+                .to_vec(),
+        );
+        let prefix: &[u8] = match seq {
+            2 => b"hyperlane",
+            4 => b"router_ism",
+            5 => b"router_post_dispatch",
+            6 => b"router_app",
+            _ => return Err("unknown router"),
+        };
+        let mut raw = prefix.to_vec();
+        raw.resize(20, 0);
+        raw.extend_from_slice(&kind.to_be_bytes());
+        raw.extend_from_slice(&i.to_be_bytes());
+        Ok((i, hex(&raw)))
+    }
+}
+
+fn event(out: &mut Results, url: &[u8], attrs: &[(&[u8], Vec<u8>)]) {
+    let mut name = url[1..].to_vec();
+    if let Some(i) = name.windows(4).position(|s| s == b".Msg") {
+        name.splice(i + 1..i + 4, b"Event".iter().copied());
+    }
+    let fields: Vec<(&[u8], &[u8])> = attrs.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    out.emit(&name, &fields);
+}
+
+fn mailbox(
+    core: &mut Kv,
+    m: &Msg,
+    create: bool,
+    out: &mut Results,
+    why: &mut Option<String>,
+) -> Res<Vec<u8>> {
+    let owner = m.b(1);
+    let mut raw = vec![];
+    let mut i = 0;
+    if !create {
+        i = id(m.b(2))?;
+        raw = core.get(&key(&[0, 1], i))?;
+        if Msg::parse(&raw)?.b(2) != owner {
+            *why = Some(format!(
+                "{} does not own mailbox with id {}",
+                text(owner)?,
+                text(m.b(2))?
+            ));
+            return Err("wrong mailbox owner");
+        }
+    }
+    let old = Msg::parse(&raw)?;
+    let mut defaults = Vec::new();
+    for n in 3..=5 {
+        let v = m.b(n);
+        if v.is_empty() && !(create && n == 3) {
+            defaults.push(old.b(n + 2));
+            continue;
+        }
+        let number = id(v)?;
+        let kind =
+            usize::from_str_radix(text(&v[42..50])?, 16).map_err(|_| "invalid router kind")?;
+        let exists = if n == 3 {
+            if kind == 42 {
+                core.gas += HAS;
+                core.zkism
+                    .is_some_and(|t| t.at(t.root, &key(&[0], number)).is_some())
+            } else {
+                core.has(&key(&[1, 0], number))
+            }
+        } else {
+            let sub = match kind {
+                0 => 5,
+                3 => 4,
+                4 => 1,
+                _ => return Err("unknown hook type"),
+            };
+            core.has(&key(&[2, sub], number))
+        };
+        if !exists {
+            *why = Some(format!(
+                "{} with id {} does not exist",
+                if n == 3 { "ism" } else { "hook" },
+                text(v)?
+            ));
+            return Err("missing mailbox dependency");
+        }
+        defaults.push(v);
+    }
+    let mut address = m.b(2).to_vec();
+    let mut next_owner = owner;
+    let domain = if create { m.n(2) } else { old.n(8) };
+    if create {
+        (i, address) = core.next(2, 0)?;
+        event(
+            out,
+            CREATE,
+            &[
+                (b"default_hook", optional(m.b(4))),
+                (b"default_ism", quote(m.b(3))),
+                (b"local_domain", num(domain)),
+                (b"mailbox_id", quote(&address)),
+                (b"owner", quote(owner)),
+                (b"required_hook", optional(m.b(5))),
+            ],
+        );
+    } else {
+        if !m.b(6).is_empty() {
+            crate::bank::account(m.b(6))?;
+            next_owner = m.b(6);
+        }
+        if m.n(7) != 0 {
+            if !m.b(6).is_empty() {
+                return Err("conflicting mailbox owner");
+            }
+            next_owner = &[];
+        }
+        event(
+            out,
+            SET,
+            &[
+                (b"default_hook", optional(m.b(4))),
+                (b"default_ism", optional(m.b(3))),
+                (b"mailbox_id", quote(&address)),
+                (b"new_owner", quote(m.b(6))),
+                (b"owner", quote(owner)),
+                (
+                    b"renounce_ownership",
+                    (m.n(7) != 0).to_string().into_bytes(),
+                ),
+            ],
+        );
+    }
+    let mut value = message(1, &address);
+    if !next_owner.is_empty() {
+        bytes(&mut value, 2, next_owner);
+    }
+    integer(&mut value, 3, old.n(3));
+    integer(&mut value, 4, old.n(4));
+    for (j, v) in defaults.iter().enumerate() {
+        if !v.is_empty() {
+            bytes(&mut value, 5 + j, v);
+        }
+    }
+    integer(&mut value, 8, domain);
+    core.set(key(&[0, 1], i), value);
+    Ok(if create { message(1, &address) } else { vec![] })
+}
+
+fn configure(
+    core: &mut Kv,
+    warp: &mut Kv,
+    url: &[u8],
+    m: &Msg,
+    out: &mut Results,
+    why: &mut Option<String>,
+) -> Res<Vec<u8>> {
+    let owner = m.b(1);
+    if url == CREATE || url == SET {
+        return mailbox(core, m, url == CREATE, out, why);
+    }
+    if url == CONFIG || url == ENROLL {
+        let i = id(m.b(2))?;
+        let original = if url == CONFIG {
+            core.get(&key(&[2, 1], i))?
+        } else {
+            warp.get(&key(&[1], i))?
+        };
+        if Msg::parse(&original)?.b(2) != owner {
+            return Err("wrong Hyperlane owner");
+        }
+        let cfg = Msg::parse(m.b(3))?;
+        crate::mint::amount(cfg.b(3))?;
+        if url == CONFIG {
+            let oracle = Msg::parse(cfg.b(2))?;
+            crate::mint::amount(oracle.b(1))?;
+            crate::mint::amount(oracle.b(2))?;
+            core.set(domain(key(&[2, 3], i), cfg.n(1))?, m.b(3).to_vec());
+            event(
+                out,
+                url,
+                &[
+                    (b"gas_overhead", quote(cfg.b(3))),
+                    (b"gas_price", quote(oracle.b(2))),
+                    (b"igp_id", quote(m.b(2))),
+                    (b"owner", quote(owner)),
+                    (b"remote_domain", num(cfg.n(1))),
+                    (b"token_exchange_rate", quote(oracle.b(1))),
+                ],
+            );
+        } else {
+            id(cfg.b(2))?;
+            warp.set(domain(key(&[2], i), cfg.n(1))?, m.b(3).to_vec());
+            event(
+                out,
+                url,
+                &[
+                    (b"gas", quote(cfg.b(3))),
+                    (b"owner", quote(owner)),
+                    (b"receiver_contract", quote(cfg.b(2))),
+                    (b"receiver_domain", num(cfg.n(1))),
+                    (b"token_id", quote(m.b(2))),
+                ],
+            );
+        }
+        return Ok(vec![]);
+    }
+    if (url == TOKEN || url == MERKLE) && !core.has(&key(&[0, 1], id(m.b(2))?)) {
+        return Err("missing mailbox");
+    }
+    let (seq, kind, prefix): (u8, u32, &[u8]) = match url {
+        ISM => (4, 0, &[1, 0]),
+        NOOP => (5, 0, &[2, 5]),
+        MERKLE => (5, 3, &[2, 4]),
+        IGP => (5, 4, &[2, 1]),
+        TOKEN => (6, 1, &[1]),
+        _ => return Err("unknown Hyperlane message"),
+    };
+    let (i, address) = core.next(seq, kind)?;
+    let response = message(1, &address);
+    let mut v = response.clone();
+    if url == MERKLE {
+        bytes(&mut v, 2, m.b(2));
+        bytes(&mut v, 3, owner);
+        bytes(&mut v, 4, &empty_tree()?);
+        event(
+            out,
+            url,
+            &[
+                (b"mailbox_id", quote(m.b(2))),
+                (b"merkle_tree_hook_id", quote(&address)),
+                (b"owner", quote(owner)),
+            ],
+        );
+    } else {
+        bytes(&mut v, 2, owner);
+        if url == ISM {
+            let mut any = message(1, b"/hyperlane.core.interchain_security.v1.NoopISM");
+            bytes(&mut any, 2, &v);
+            v = any;
+            event(
+                out,
+                url,
+                &[(b"ism_id", quote(&address)), (b"owner", quote(owner))],
+            );
+        } else if url == NOOP {
+            event(
+                out,
+                url,
+                &[(b"noop_hook_id", quote(&address)), (b"owner", quote(owner))],
+            );
+        } else if url == IGP {
+            bytes(&mut v, 3, crate::bank::denom(m.b(2))?);
+            event(
+                out,
+                url,
+                &[
+                    (b"denom", quote(m.b(2))),
+                    (b"igp_id", quote(&address)),
+                    (b"owner", quote(owner)),
+                ],
+            );
+        } else {
+            integer(&mut v, 3, 1);
+            bytes(&mut v, 4, m.b(2));
+            bytes(&mut v, 5, crate::bank::denom(m.b(3))?);
+            bytes(&mut v, 6, b"0");
+            event(
+                out,
+                url,
+                &[
+                    (b"origin_denom", quote(m.b(3))),
+                    (b"origin_mailbox", quote(m.b(2))),
+                    (b"owner", quote(owner)),
+                    (b"token_id", quote(&address)),
+                ],
+            );
+        }
+    }
+    if url == TOKEN {
+        warp.set(key(prefix, i), v);
+    } else {
+        core.set(key(prefix, i), v);
+    }
+    Ok(response)
+}
+
+impl Block {
+    pub fn execute(
+        &mut self,
+        stores: &[Store],
+        any: &Msg,
+        out: &mut Results,
+        used: &mut usize,
+        why: &mut Option<String>,
+    ) -> Res<()> {
+        let mut core = Kv {
+            cache: &mut self.core,
+            tree: &stores
+                .iter()
+                .find(|s| s.name == b"hyperlane")
+                .ok_or("missing Hyperlane")?
+                .tree,
+            zkism: stores.iter().find(|s| s.name == b"zkism").map(|s| &s.tree),
+            gas: 0,
+        };
+        let mut warp = Kv {
+            cache: &mut self.warp,
+            tree: &stores
+                .iter()
+                .find(|s| s.name == b"warp")
+                .ok_or("missing Warp")?
+                .tree,
+            zkism: stores.iter().find(|s| s.name == b"zkism").map(|s| &s.tree),
+            gas: 0,
+        };
+        let url = any.b(1);
+        let m = Msg::parse(any.b(2))?;
+        out.start(
+            url,
+            m.b(1),
+            if url.starts_with(b"/hyperlane.warp.") {
+                b"warp"
+            } else {
+                b"core"
+            },
+        );
+        let response = configure(&mut core, &mut warp, url, &m, out, why);
+        *used += core.gas + warp.gas;
+        out.response(url, &response?);
+        Ok(())
+    }
+}

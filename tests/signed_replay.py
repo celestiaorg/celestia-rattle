@@ -7,6 +7,16 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/hyperlane.core.interchain_security.v1.MsgCreateNoopIsm",
+    b"/hyperlane.core.post_dispatch.v1.MsgCreateNoopHook",
+    b"/hyperlane.core.post_dispatch.v1.MsgCreateMerkleTreeHook",
+    b"/hyperlane.core.post_dispatch.v1.MsgCreateIgp",
+    b"/hyperlane.core.post_dispatch.v1.MsgSetDestinationGasConfig",
+    b"/hyperlane.core.v1.MsgCreateMailbox",
+    b"/hyperlane.core.v1.MsgSetMailbox",
+    b"/hyperlane.warp.v1.MsgCreateCollateralToken",
+    b"/hyperlane.warp.v1.MsgEnrollRemoteRouter",
+
     b"/cosmos.feegrant.v1beta1.MsgGrantAllowance",
     b"/cosmos.feegrant.v1beta1.MsgRevokeAllowance",
     b"/cosmos.feegrant.v1beta1.MsgPruneAllowances",
@@ -46,7 +56,7 @@ SUPPORTED = {
     b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 
 }
-STORES = {b"signal", b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
+STORES = {b"hyperlane", b"warp", b"signal", b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
 
 
 def values(raw, tag):

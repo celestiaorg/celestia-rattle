@@ -89,3 +89,18 @@ pub unsafe extern "C" fn validator_signature(
     key.verify_strict(data, &ed25519_dalek::Signature::from_bytes(sig))
         .is_ok()
 }
+
+/// Hyperlane message and Merkle tree hashing.
+///
+/// # Safety
+/// Input and output must be valid, disjoint Rattle slices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn keccak256(data: *const u8, len: usize, out: *mut u8, n: usize) -> bool {
+    if n != 32 || len == 0 {
+        return false;
+    }
+    let data = unsafe { std::slice::from_raw_parts(data, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, n) };
+    out.copy_from_slice(&sha3::Keccak256::digest(data));
+    true
+}
