@@ -8,7 +8,8 @@ from signed_replay import ROOT, values
 
 NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", "v9-vesting",
             "staking", "v9-staking", "cli", "staking-lifecycle", "evidence", "gov", "v9-gov", "consensus", "v9-exec",
-            "authz-feegrant", "v9-authz-feegrant", "utf8", "v9-utf8")
+            "authz-feegrant", "v9-authz-feegrant", "utf8", "v9-utf8",
+            "v9-upgrade", "v9-upgrade-boundary", "upgrade")
 
 
 def run(net):
@@ -22,6 +23,9 @@ def run(net):
     commits = transactions = 0
     for (kind, (result, want)), (tag, got) in zip(expected, execute(requests), strict=True):
         context = net, commits + 1, kind
+        if result == 1 and kind == 21:
+            assert tag == 1 and got == want, (context, tag, got[:100], want[:100])
+            continue
         assert result == tag == kind, (context, tag, got[:100])
         if kind in (6, 21):
             # Skip module events. Keep complete ExecTxResults, including tx events.

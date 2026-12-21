@@ -461,14 +461,21 @@ For fresh v9 and v10 genesis with a capability module, `abci-signed` mounts
 the SDK stores and derives the initial state, including the module version
 map, localhost IBC connection, port capabilities and module parameters.
 This path assumes empty auxiliary modules. Imported channels, prior grants,
-custom Hyperlane state and network upgrades are outside its scope.
+custom Hyperlane state and migrations from before v9 are outside its scope.
+Validator signals accumulate bonded voting power by version. At the
+threshold, MsgTryUpgrade schedules a version change and a software plan.
+The v10 handler updates evidence limits, replaces the Fibre module account,
+and mounts Fibre and valaddr when upgrading from v9. Governance can schedule
+or cancel software plans. Missing handlers stop block execution, as in
+the v11 halt at height 100 of the upgrade recording.
 
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
 cli, evidence, both governance networks, consensus, v9-exec, both authz-feegrant
-networks, both UTF-8 networks and comet-queries. It checks 1,026
-commits and 352 transaction results against celestia-rs, including proposal
+networks, both UTF-8 networks, comet-queries and all three upgrade networks.
+It checks 1,255
+commits and 387 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -482,9 +489,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,443 empty blocks and 380 signed blocks run without
+pinned recordings, 1,454 empty blocks and 389 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 413 selected signed transaction results match byte for byte,
+effects. All 422 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre

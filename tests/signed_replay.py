@@ -17,6 +17,8 @@ SUPPORTED = {
     b"/cosmos.gov.v1beta1.MsgSubmitProposal",
     b"/cosmos.gov.v1.MsgCancelProposal",
     b"/cosmos.gov.v1.MsgSubmitProposal",
+    b"/celestia.signal.v1.MsgSignalVersion",
+    b"/celestia.signal.v1.MsgTryUpgrade",
     b"/cosmos.gov.v1.MsgDeposit",
     b"/cosmos.staking.v1beta1.MsgBeginRedelegate",
     b"/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation",
@@ -42,7 +44,7 @@ SUPPORTED = {
     b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 
 }
-STORES = {b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
+STORES = {b"signal", b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
 
 
 def values(raw, tag):
@@ -103,7 +105,7 @@ def run(net):
             pending = (req, answer, eligible(body))
         elif k == 11:
             raw, response, count = pending
-            if unrelated_writes(delta, raw) and net not in ("gov","v9-gov","consensus","utf8","v9-utf8"):
+            if unrelated_writes(delta, raw) and net not in ("gov","v9-gov","consensus","utf8","v9-utf8","v9-upgrade","v9-upgrade-boundary","upgrade"):
                 count = None
             expected.append((len(requests), response, count))
             requests.extend([(raw, b"\0" if count is not None else delta), (req, b"")])
@@ -139,4 +141,4 @@ if __name__ == "__main__":
     counts = tuple(map(sum, zip(*(run(n) for n in networks))))
     print("Transactions, signed blocks, empty blocks, commits:", counts)
     if all_nets:
-        assert all(n >= minimum for n, minimum in zip(counts, (212, 179, 1410, 2295))), counts
+        assert all(n >= minimum for n, minimum in zip(counts, (422, 389, 1454, 2295))), counts
