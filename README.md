@@ -621,7 +621,7 @@ state transitions without independently checking the underlying library.
 
 Fresh chains can create Tendermint and solo-machine clients, apply Ed25519
 Tendermint headers, rotate solo keys, freeze solo clients on signed conflicting
-messages and initiate and acknowledge connections. Rattle assembles signed
+messages and execute all four steps of the connection handshake. Rattle assembles signed
 messages and checks validator power and trusted state. The signed build uses
 the Rust ics23 library for IAVL and multistore proof steps. This is a subset
 of the client and handshake protocols. It does not support arbitrary proof
@@ -632,6 +632,13 @@ building the signed executable and Rust oracle. This compares selected
 blocks and uses reference writes elsewhere. The default Rust application
 rejects headers with 10,000 block parts in the edge recordings. Matching
 those errors does not exercise the successful interop path with raised limits.
+
+Run `python3 tests/ibc_interop.py` to exercise the successful paths. It uses
+the separate stdio command `abci-signed-ibc-fixture` and sets the equivalent
+10,000-part test override in Rust. Normal servers keep the 2,049-part limit.
+The comparison covers every reply through height 57 of ibc-edge and height
+59 of ibc-upgrades, including both ends of the connection handshake, ICS-20
+OpenTry and OpenConfirm, packet replay and future header rejection.
 
 The two standard IBC networks exercise unordered ICS-20 channel creation,
 native token escrow, voucher mint and burn, proof verification, acknowledgements,

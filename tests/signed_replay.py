@@ -11,11 +11,7 @@ ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/
 ANTE_ONLY = {
     b"/ibc.applications.interchain_accounts.host.v1.MsgModuleQuerySafe",
     b"/ibc.core.client.v1.MsgIBCSoftwareUpgrade",
-    b"/ibc.core.connection.v1.MsgConnectionOpenTry",
-    b"/ibc.core.connection.v1.MsgConnectionOpenConfirm",
-    b"/ibc.core.channel.v1.MsgChannelOpenTry",
     b"/ibc.core.channel.v1.MsgChannelUpgradeOpen",
-    b"/ibc.core.channel.v1.MsgChannelOpenConfirm",
     b"/ibc.core.channel.v1.MsgChannelCloseConfirm",
     b"/ibc.core.channel.v1.MsgChannelCloseInit",
     b"/ibc.core.channel.v1.MsgChannelUpgradeCancel",
@@ -25,6 +21,10 @@ ANTE_ONLY = {
     b"/ibc.core.channel.v1.MsgChannelUpgradeTry",
 }
 SUPPORTED = ANTE_ONLY | {
+    b"/ibc.core.channel.v1.MsgChannelOpenConfirm",
+    b"/ibc.core.channel.v1.MsgChannelOpenTry",
+    b"/ibc.core.connection.v1.MsgConnectionOpenConfirm",
+    b"/ibc.core.connection.v1.MsgConnectionOpenTry",
     b"/ibc.core.channel.v1.MsgRecvPacket",
     b"/ibc.core.channel.v1.MsgAcknowledgement",
     b"/ibc.core.channel.v1.MsgTimeout",

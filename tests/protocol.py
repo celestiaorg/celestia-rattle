@@ -49,10 +49,12 @@ def fields(raw):
             raise ValueError(tag)
 
 
-def oracle(data, recording=False):
+def oracle(data, recording=False, ibc_fixture=False):
     cmd = [HERE.parent/"target/oracle"]
     if recording:
         cmd.append("--recording")
+    if ibc_fixture:
+        cmd.append("--ibc-fixture")
     result = subprocess.check_output(cmd, input=data)
     it = frames(result)
     return list(zip(it,it,it))

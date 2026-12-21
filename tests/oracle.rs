@@ -13,6 +13,9 @@ fn emit(data: &[u8]) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--ibc-fixture") {
+        app::ibc::set_max_block_parts_count(10_000);
+    }
     let app = app::AbciApp::new(app::App::new());
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input).unwrap();
