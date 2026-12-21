@@ -33,10 +33,12 @@ No compiler or binary is vendored.
 
 The optional signed executable runs the simulator's keeper subset on
 stdin and stdout. It requires auth genesis, a nonempty chain ID and
-secp256k1 signatures. Batches of MsgSend support multiple direct signers
+secp256k1 or P-256 signatures. Batches of MsgSend support multiple direct signers
 in first-use order, including an explicit fee payer. All signers authorize
 the same body and AuthInfo with their own account numbers and sequences.
-Other messages require one signer. Run `python3 tests/signed_multiple.py`
+An auxiliary signer can use SIGN_MODE_DIRECT_AUX to authorize the body
+and their own sequence. The fee payer must sign the complete transaction
+in direct mode. Other messages require one signer. Run `python3 tests/signed_multiple.py`
 to check fee payments, sequence updates, events and atomic rejection against
 the SDK. For SIGN_MODE_DIRECT, Rattle builds SignDoc
 from the original body and auth bytes, the chain ID and the stored
@@ -45,7 +47,7 @@ description-only validator edits with canonical coin amounts. Run
 `python3 tests/signed_amino.py` for celestia-rs sign bytes, Go string
 escaping and rejection of modified transactions. The app checks sequence and timeout height, and persists the
 public key on first successful authorization. A small Rust static library
-uses RustCrypto k256, SHA-256 and RIPEMD-160 to check the signature and
+uses RustCrypto k256, p256, SHA-256 and RIPEMD-160 to check the signature and
 the sender address through Rattle's C ABI. The executable takes no private keys.
 
 Build on x86-64 Linux with the pinned prebuilt Rattle tools, Cargo (Rust

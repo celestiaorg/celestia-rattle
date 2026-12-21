@@ -27,7 +27,11 @@ def public(key):
 
 
 def address(key):
-    raw=hashlib.new("ripemd160",hashlib.sha256(public(key)).digest()).digest()
+    if isinstance(key.curve, ec.SECP256R1):
+        prefix = hashlib.sha256(b"cosmos.crypto.secp256r1.PubKey").digest()
+        raw = hashlib.sha256(prefix + public(key)).digest()
+    else:
+        raw=hashlib.new("ripemd160",hashlib.sha256(public(key)).digest()).digest()
     path=b"/cosmos.auth.v1beta1.Query/AddressBytesToString"
     response=run([initial(),block(1),msg(11),msg(6,msg(1,msg(1,raw))+msg(2,path))])[-1][1]
     return dict(fields(dict(fields(response))[7]))[1]

@@ -228,3 +228,36 @@ pub unsafe extern "C" fn valid_p256(data: *const u8, len: usize) -> bool {
         && p256::PublicKey::from_sec1_bytes(unsafe { std::slice::from_raw_parts(data, len) })
             .is_ok()
 }
+
+/// Verify the SDK's fixed width, low-S P-256 signature.
+///
+/// # Safety
+/// Rattle supplies immutable borrowed key, signing document and signature
+/// slices for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify_p256(
+    key: *const u8,
+    key_len: usize,
+    doc: *const u8,
+    doc_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> bool {
+    if key_len != 33 || sig_len != 64 || doc_len == 0 {
+        return false;
+    }
+    let (key, doc, sig) = unsafe {
+        (
+            std::slice::from_raw_parts(key, key_len),
+            std::slice::from_raw_parts(doc, doc_len),
+            std::slice::from_raw_parts(sig, sig_len),
+        )
+    };
+    let Ok(public) = p256::ecdsa::VerifyingKey::from_sec1_bytes(key) else {
+        return false;
+    };
+    let Ok(signature) = p256::ecdsa::Signature::from_slice(sig) else {
+        return false;
+    };
+    signature.normalize_s().is_none() && public.verify(doc, &signature).is_ok()
+}
