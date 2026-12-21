@@ -513,9 +513,11 @@ counter, constitution and deposit, voting and tally parameters. It handles
 MsgVote and MsgVoteWeighted on active proposals, including replacement
 votes, fixed-point weights and metadata. MsgDeposit tracks utia deposits,
 updates proposal totals, and starts voting when the threshold is reached.
-The replay still supplies proposal
-submission, cancellation, tallying and execution.
-The standalone runner cannot create a voting period yet.
+MsgSubmitProposal verifies authority for known proposal message types, assigns
+proposal IDs, queues deadlines and applies initial utia deposits. Embedded
+message validation is partial. Escaped metadata strings, empty deposits
+and arbitrary proposal payloads are unsupported. Replay supplies cancellation,
+tallying and execution.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 
 ### Validator registration and edits

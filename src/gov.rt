@@ -1,5 +1,4 @@
-// Cosmos SDK v1 governance votes. Proposal activation and tallying are
-// separate keeper operations, supplied by replay until their port lands.
+// Cosmos SDK v1 governance proposals, deposits and votes.
 use crate::{
     Res, address, bank,
     cache::Cache,
@@ -12,7 +11,7 @@ use crate::{
 pub const VOTE: &[u8] = b"/cosmos.gov.v1.MsgVote";
 pub const WEIGHTED: &[u8] = b"/cosmos.gov.v1.MsgVoteWeighted";
 pub fn supports(url: &[u8]) -> bool {
-    url == VOTE || url == WEIGHTED || url == DEPOSIT
+    url == VOTE || url == WEIGHTED || url == DEPOSIT || url == SUBMIT
 }
 const ONE: u128 = 1_000_000_000_000_000_000;
 
@@ -441,4 +440,246 @@ pub fn deposit(
     *cost += gas::write(k.len(), record.len());
     cache.set(k, Some(record));
     Ok(Some(activate))
+}
+
+pub const SUBMIT: &[u8] = b"/cosmos.gov.v1.MsgSubmitProposal";
+pub type Failure = (usize, &'static [u8], Vec<u8>);
+
+fn invalid_metadata(m: &Msg) -> Res<Option<Vec<u8>>> {
+    let raw = m.b(4);
+    if raw.first() != Some(&123) {
+        return Ok(None);
+    }
+    let Ok(fields) = crate::json::entries(raw) else {
+        return Ok(None);
+    };
+    for (name, index) in [("title", 5), ("summary", 6)] {
+        let text = fields
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name.as_bytes()))
+            .map(|(_, v)| *v)
+            .unwrap_or(b"\"\"");
+        if text.len() < 2 || text[0] != 34 || text[text.len() - 1] != 34 {
+            return Ok(None);
+        }
+        if text.contains(&92) {
+            return Err("escaped metadata unsupported");
+        }
+        let decoded = String::from_utf8_lossy(&text[1..text.len() - 1]);
+        if decoded.as_bytes() != m.b(index) {
+            let mut reason =
+                format!("metadata {name} '{decoded}' must equal proposal {name} '").into_bytes();
+            reason.extend_from_slice(m.b(index));
+            reason.extend_from_slice(b"': invalid proposal content");
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
+}
+
+fn duration(s: usize) -> String {
+    if s >= 3600 {
+        format!("{}h{}m{}s", s / 3600, (s / 60) % 60, s % 60)
+    } else if s >= 60 {
+        format!("{}m{}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+fn fibre_error(raw: &[u8]) -> Res<Option<String>> {
+    let p = Msg::parse(raw)?;
+    for (tag, label, min, max) in [
+        (1, "withdrawal delay", 43800, 604800),
+        (2, "payment promise timeout", 600, 43200),
+        (4, "shard retention", 600, 604800),
+    ] {
+        let d = Msg::parse(p.b(tag))?;
+        let n = d.n(1);
+        let (bound, limit) = if n < min {
+            ("least", min)
+        } else if n > max || (n == max && d.n(2) != 0) {
+            ("most", max)
+        } else {
+            continue;
+        };
+        return Ok(Some(format!(
+            "{label} must be at {bound} {}: {}",
+            duration(limit),
+            duration(n)
+        )));
+    }
+    if p.n(3) == 0 || p.n(5) == 0 {
+        return Err("invalid fibre parameters");
+    }
+    Ok(None)
+}
+
+// Only accept known message layouts. Their signer must be the gov module.
+fn authority(url: &[u8]) -> Res<usize> {
+    match url {
+        b"/celestia.blob.v1.MsgUpdateBlobParams"
+        | b"/cosmos.upgrade.v1beta1.MsgSoftwareUpgrade"
+        | b"/cosmos.upgrade.v1beta1.MsgCancelUpgrade"
+        | b"/cosmos.gov.v1.MsgUpdateParams"
+        | b"/cosmos.bank.v1beta1.MsgSend"
+        | b"/cosmos.consensus.v1.MsgUpdateParams"
+        | b"/celestia.fibre.v1.MsgUpdateFibreParams"
+        | b"/cosmos.bank.v1beta1.MsgSetSendEnabled"
+        | b"/cosmos.circuit.v1.MsgResetCircuitBreaker" => Ok(1),
+        b"/cosmos.gov.v1.MsgExecLegacyContent" => Ok(2),
+        b"/ibc.core.client.v1.MsgIBCSoftwareUpgrade" | b"/ibc.core.client.v1.MsgRecoverClient" => {
+            Ok(3)
+        }
+        b"/ibc.core.channel.v1.MsgChannelUpgradeInit" => Ok(4),
+        b"/ibc.core.channel.v1.MsgChannelUpgradeCancel" => Ok(6),
+        _ => Err("unsupported proposal message"),
+    }
+}
+
+pub fn submit(
+    cache: &mut Cache,
+    tree: &Tree,
+    auth: &mut Cache,
+    accounts: &Tree,
+    m: &Msg,
+    now: &[u8],
+    gas: &mut usize,
+    failure: &mut Option<Failure>,
+) -> Res<(usize, Vec<u8>)> {
+    for (tag, name) in [(5, "title"), (6, "summary")] {
+        if m.b(tag).is_empty() {
+            *failure = Some((
+                18,
+                b"sdk",
+                format!("proposal {name} cannot be empty: invalid request").into_bytes(),
+            ));
+            return Err("empty proposal field");
+        }
+    }
+    let proposer = bank::account(m.b(3))?;
+    if m.many(1).is_empty() && m.b(4).is_empty() {
+        return Err("empty proposal");
+    }
+    if let Some(reason) = invalid_metadata(m)? {
+        *failure = Some((5, b"gov", reason));
+        return Err("invalid proposal metadata");
+    }
+    let raw = cache
+        .read(tree, &[0x30])
+        .ok_or("missing governance params")?
+        .to_vec();
+    let params = Msg::parse(&raw)?;
+    *gas += gas::read(1, raw.len());
+    let initial = utia(m.many(2))?;
+    let minimum = utia(params.many(if m.n(7) != 0 { 12 } else { 1 }))?;
+    let ratio = amount(&params::decimal(params.b(7))?)?;
+    if initial < crate::mint::mul(minimum, ratio)? {
+        return Err("insufficient initial deposit");
+    }
+    if m.b(4).len() > 255 || m.b(5).len() > 255 || m.b(6).len() > 10200 {
+        return Err("proposal metadata too long");
+    }
+    let gov = crate::sha256::hash(b"gov".to_vec());
+    let mut urls = Vec::new();
+    for raw in m.many(1) {
+        let any = Msg::parse(raw)?;
+        let body = Msg::parse(any.b(2))?;
+        let url = any.b(1);
+        let signer = body.b(authority(url)?);
+        if url == b"/celestia.fibre.v1.MsgUpdateFibreParams" {
+            if let Some(why) = fibre_error(body.b(2))? {
+                *failure = Some((
+                    12,
+                    b"gov",
+                    format!("invalid params: {why}: invalid proposal message").into_bytes(),
+                ));
+                return Err("invalid fibre params");
+            }
+        }
+        *gas += gas::module_account(auth, accounts, b"gov")?;
+        if bank::account(signer)? != gov[..20] {
+            let mut reason = signer.to_vec();
+            reason.extend_from_slice(b": expected gov account as only signer for proposal message");
+            *failure = Some((13, b"gov", reason));
+            return Err("invalid proposal authority");
+        }
+        if url == b"/cosmos.gov.v1.MsgExecLegacyContent" {
+            *failure = Some((
+                9,
+                b"gov",
+                b"gov: no handler exists for proposal type".to_vec(),
+            ));
+            return Err("legacy proposal unsupported");
+        }
+        urls.push(44);
+        urls.extend_from_slice(url);
+    }
+    let seq = cache.read(tree, &[3]).ok_or("missing proposal counter")?;
+    let id = usize::from_be_bytes(seq.try_into().map_err(|_| "invalid proposal counter")?);
+    *gas += gas::read(1, seq.len()) + gas::write(1, 8) + gas::read(1, raw.len());
+    cache.set(
+        vec![3],
+        Some(
+            id.checked_add(1)
+                .ok_or("proposal counter overflow")?
+                .to_be_bytes()
+                .to_vec(),
+        ),
+    );
+    let end = deadline(now, params.b(2))?;
+    let mut record = Vec::new();
+    integer(&mut record, 1, id);
+    for any in m.many(1) {
+        bytes(&mut record, 2, &repack(any)?);
+    }
+    integer(&mut record, 3, 1);
+    let mut tally = Vec::new();
+    for i in 1..=4 {
+        bytes(&mut tally, i, b"0");
+    }
+    bytes(&mut record, 4, &tally);
+    bytes(&mut record, 5, now);
+    bytes(&mut record, 6, &end);
+    for tag in 4..=6 {
+        if !m.b(tag).is_empty() {
+            bytes(&mut record, tag + 6, m.b(tag));
+        }
+    }
+    bytes(&mut record, 13, &address::encode(&proposer));
+    integer(&mut record, 14, m.n(7));
+    *gas += 90 * record.len();
+    proposal(cache, id, false, record, gas);
+    let k = queue(2, &end, id)?;
+    *gas += gas::write(k.len(), 8);
+    cache.set(k, Some(id.to_be_bytes().to_vec()));
+    Ok((id, urls))
+}
+
+// gogoproto emits the non-nullable Plan.time even if the caller omitted it.
+fn repack(raw: &[u8]) -> Res<Vec<u8>> {
+    let any = Msg::parse(raw)?;
+    if any.b(1) != b"/cosmos.upgrade.v1beta1.MsgSoftwareUpgrade" {
+        return Ok(raw.to_vec());
+    }
+    let m = Msg::parse(any.b(2))?;
+    let p = Msg::parse(m.b(2))?;
+    if !p.many(2).is_empty() {
+        return Ok(raw.to_vec());
+    }
+    let mut plan = crate::proto::message(1, p.b(1));
+    let mut zero = Vec::new();
+    integer(&mut zero, 1, (-62135596800i64) as usize);
+    bytes(&mut plan, 2, &zero);
+    integer(&mut plan, 3, p.n(3));
+    for i in 4..=5 {
+        if !p.b(i).is_empty() {
+            bytes(&mut plan, i, p.b(i));
+        }
+    }
+    let mut body = crate::proto::message(1, m.b(1));
+    bytes(&mut body, 2, &plan);
+    let mut out = crate::proto::message(1, any.b(1));
+    bytes(&mut out, 2, &body);
+    Ok(out)
 }
