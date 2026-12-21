@@ -475,7 +475,8 @@ Rust oracle. All 32 pinned devnets start from InitChain with no reference
 state or per-block writes supplied to the signed executable. The comparison
 covers 2,295 commits and 841 transaction results, including proposal
 responses, validator updates, app hashes, transaction events and all 29,299
-block-level module events. It also compares 2,044 Query responses and skips CheckTx.
+block-level module events. All 25,504 replies are compared byte for byte,
+including 2,044 Query and 1,228 CheckTx responses.
 
 ### Signed ABCI recordings
 

@@ -151,7 +151,14 @@ pub fn validate(m: &Msg) -> Res<&'static str> {
     Ok(TM)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Deliver,
+    Check,
+    Recheck,
+}
 pub struct Keeper<'a> {
+    pub mode: Mode,
     pub cache: &'a mut Cache,
     pub bank: &'a mut Cache,
     pub balances: &'a Tree,
@@ -270,7 +277,7 @@ impl Keeper<'_> {
             ACK => self.ack(&m, out)?,
             CHAN_INIT => return self.chan_init(&m, out),
             PACKET_ACK | TIMEOUT => return self.settle(url, &m, out),
-            RECV => return self.recv(&m, out),
+            RECV => return self.recv(&m, out, false),
             SEND => return self.send(&m, out),
             CHAN_ACK => self.chan_ack(&m, out)?,
             _ => return Err("unsupported IBC message"),
@@ -339,8 +346,17 @@ impl Keeper<'_> {
         self.active(id, &c)?;
         let update = Msg::parse(msg.b(2))?;
         let th = Msg::parse(update.b(3))?;
-        let prior =
-            self.get(format!("clients/{id}/consensusStates/{}-{}", th.n(1), th.n(2)).as_bytes())?;
+        let trusted = format!("clients/{id}/consensusStates/{}-{}", th.n(1), th.n(2));
+        // Recheck charges no verification reads. Authenticate the header
+        // even when a caller submits Recheck without a prior CheckTx.
+        let prior = if self.mode == Mode::Recheck {
+            self.cache
+                .read(self.tree, trusted.as_bytes())
+                .ok_or("missing trusted state")?
+                .to_vec()
+        } else {
+            self.get(trusted.as_bytes())?
+        };
         let cons = Msg::parse(Msg::parse(&prior)?.b(2))?;
         crate::light::verify(&c, &cons, &update, self.now as i128)?;
         let h = Msg::parse(Msg::parse(update.b(1))?.b(1))?;
@@ -358,7 +374,9 @@ impl Keeper<'_> {
         let mut current = prefix.into_bytes();
         current.extend_from_slice(&th.n(1).to_be_bytes());
         current.extend_from_slice(&h.n(3).to_be_bytes());
-        let conflict = if let Some(existing) = self.read(path.as_bytes()) {
+        let conflict = if self.mode != Mode::Deliver {
+            false
+        } else if let Some(existing) = self.read(path.as_bytes()) {
             existing != v
         } else {
             let n = keys.partition_point(|k| k < &current);
@@ -374,22 +392,24 @@ impl Keeper<'_> {
                 &[(b"client_id", m.b(1)), (b"client_type", TM.as_bytes())],
             );
         } else {
-            if let Some(oldest) = keys.first() {
-                if self
-                    .adjacent_time(id, Some(oldest))?
-                    .ok_or("missing consensus state")?
-                    + duration(c.b(3))?
-                    <= self.now as i128
-                {
-                    let base = format!(
-                        "clients/{id}/{}",
-                        text(self.cache.read(self.tree, oldest).ok_or("missing index")?)?
-                    );
-                    for suffix in ["", "/processedHeight", "/processedTime"] {
-                        self.cache.set(format!("{base}{suffix}").into_bytes(), None);
+            if self.mode == Mode::Deliver {
+                if let Some(oldest) = keys.first() {
+                    if self
+                        .adjacent_time(id, Some(oldest))?
+                        .ok_or("missing consensus state")?
+                        + duration(c.b(3))?
+                        <= self.now as i128
+                    {
+                        let base = format!(
+                            "clients/{id}/{}",
+                            text(self.cache.read(self.tree, oldest).ok_or("missing index")?)?
+                        );
+                        for suffix in ["", "/processedHeight", "/processedTime"] {
+                            self.cache.set(format!("{base}{suffix}").into_bytes(), None);
+                        }
+                        self.cache.set(oldest.clone(), None);
+                        self.gas += 4 * gas::DELETE;
                     }
-                    self.cache.set(oldest.clone(), None);
-                    self.gas += 4 * gas::DELETE;
                 }
             }
             if self.read(path.as_bytes()).is_none() {
@@ -788,7 +808,9 @@ impl Keeper<'_> {
                 integer(&mut frozen, 1, c.n(1));
                 integer(&mut frozen, 2, 1);
                 bytes(&mut frozen, 3, c.b(3));
-                self.set(&client_path(id), &wrapped(SOLO_STATE, &frozen));
+                if self.mode == Mode::Deliver {
+                    self.set(&client_path(id), &wrapped(SOLO_STATE, &frozen));
+                }
                 out.emit(
                     b"client_misbehaviour",
                     &[
@@ -1503,75 +1525,77 @@ impl Keeper<'_> {
         self.set(key.as_bytes(), &hash(ack.to_vec()));
         packet_event(out, b"write_acknowledgement", p, ch.b(4), ack)
     }
-    fn recv(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+    fn recv(&mut self, m: &Msg, out: &mut Results, checking: bool) -> Res<()> {
         let p = Msg::parse(m.b(1))?;
         let seq = p.n(1);
         let path = channel_path(p.b(4), p.b(5))?;
         let peer = channel_path(p.b(2), p.b(3))?;
-        self.owns(format!("capabilities/{path}").as_bytes(), false, true)?;
         let raw = self.get(format!("channelEnds/{path}").as_bytes())?;
-        let ch = Msg::parse(&raw)?;
-        let cp = Msg::parse(ch.b(3))?;
-        if p.b(4) != TRANSFER
-            || ch.n(1) != 3
-            || ch.n(2) != 1
-            || ch.b(5) != VERSION
-            || cp.b(1) != p.b(2)
-            || cp.b(2) != p.b(3)
-            || seq == 0
-            || p.b(6).is_empty()
-        {
-            return Err("invalid incoming packet");
-        }
-        if self
-            .read(format!("channelUpgrades/counterpartyUpgrade/{path}").as_bytes())
-            .is_some()
-        {
-            return Err("unsupported channel upgrade");
-        }
-        let raw = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
-        let conn = Msg::parse(&raw)?;
-        let h = Msg::parse(p.b(7))?;
-        if conn.n(3) != 3
-            || (h.n(2) == 0 && p.n(8) == 0)
-            || elapsed(&h, p.n(8), (revision(self.chain)?, self.height), self.now)
-        {
-            return Err("expired packet");
-        }
-        let checked = self.verify(
-            &conn,
-            m.b(3),
-            m.b(2),
-            format!("commitments/{peer}/sequences/{seq}").as_bytes(),
-            &commitment(p.b(6), &h, p.n(8)),
-            true,
-        );
-        if let Some((code, _, _)) = self.failure.take() {
-            let (n, reason) = if code == 12 {
-                let path = client_path(text(conn.b(1))?);
-                let raw = self.cache.read(self.tree, &path).ok_or("missing client")?;
-                let state = Msg::parse(Msg::parse(raw)?.b(2))?;
-                let t = Msg::parse(state.b(3))?.n(3);
-                let time = Msg::parse(m.b(2))?.n(2);
-                (
-                    6,
+        if self.mode != Mode::Recheck {
+            self.owns(format!("capabilities/{path}").as_bytes(), false, true)?;
+            let ch = Msg::parse(&raw)?;
+            let cp = Msg::parse(ch.b(3))?;
+            if p.b(4) != TRANSFER
+                || ch.n(1) != 3
+                || ch.n(2) != 1
+                || ch.b(5) != VERSION
+                || cp.b(1) != p.b(2)
+                || cp.b(2) != p.b(3)
+                || seq == 0
+                || p.b(6).is_empty()
+            {
+                return Err("invalid incoming packet");
+            }
+            if self
+                .read(format!("channelUpgrades/counterpartyUpgrade/{path}").as_bytes())
+                .is_some()
+            {
+                return Err("unsupported channel upgrade");
+            }
+            let raw = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+            let conn = Msg::parse(&raw)?;
+            let h = Msg::parse(p.b(7))?;
+            if conn.n(3) != 3
+                || (h.n(2) == 0 && p.n(8) == 0)
+                || elapsed(&h, p.n(8), (revision(self.chain)?, self.height), self.now)
+            {
+                return Err("expired packet");
+            }
+            let checked = self.verify(
+                &conn,
+                m.b(3),
+                m.b(2),
+                format!("commitments/{peer}/sequences/{seq}").as_bytes(),
+                &commitment(p.b(6), &h, p.n(8)),
+                true,
+            );
+            if let Some((code, _, _)) = self.failure.take() {
+                let (n, reason) = if code == 12 {
+                    let path = client_path(text(conn.b(1))?);
+                    let raw = self.cache.read(self.tree, &path).ok_or("missing client")?;
+                    let state = Msg::parse(Msg::parse(raw)?.b(2))?;
+                    let t = Msg::parse(state.b(3))?.n(3);
+                    let time = Msg::parse(m.b(2))?.n(2);
+                    (
+                        6,
+                        format!(
+                            "the consensus state timestamp is greater than the signature timestamp ({t} >= {time}): invalid solo machine proof"
+                        ),
+                    )
+                } else {
+                    (5, "signature verification failed".to_string())
+                };
+                self.failure = Some((
+                    n,
+                    b"06-solomachine",
                     format!(
-                        "the consensus state timestamp is greater than the signature timestamp ({t} >= {time}): invalid solo machine proof"
+                        "receive packet verification failed: couldn't verify counterparty packet commitment: failed packet commitment verification for client ({}): {reason}",
+                        text(conn.b(1))?
                     ),
-                )
-            } else {
-                (5, "signature verification failed".to_string())
-            };
-            self.failure = Some((
-                n,
-                b"06-solomachine",
-                format!(
-                    "receive packet verification failed: couldn't verify counterparty packet commitment: failed packet commitment verification for client ({}): {reason}",
-                    text(conn.b(1))?
-                ),
-            ));
+                ));
+            }
+            checked?;
         }
-        checked?;
         if let Some(start) = self.read(format!("recvStartSequence/{path}").as_bytes()) {
             if seq < usize::from_be_bytes(start.try_into().map_err(|_| "bad receive sequence")?) {
                 return Err("obsolete packet");
@@ -1583,7 +1607,10 @@ impl Keeper<'_> {
             return Err("duplicate packet");
         }
         self.set(key.as_bytes(), &[1]);
-        packet_event(out, b"recv_packet", &p, ch.b(4), b"")?;
+        packet_event(out, b"recv_packet", &p, Msg::parse(&raw)?.b(4), b"")?;
+        if checking {
+            return Ok(());
+        }
         let mut events = Results::default();
         let bank = self.bank.mark();
         let auth = self.auth.mark();
@@ -1983,4 +2010,53 @@ pub fn query(
     }
     bytes(&mut result, height_tag, &height);
     Ok(result)
+}
+
+pub fn relay(url: &[u8]) -> bool {
+    matches!(url, UPDATE | PACKET_ACK | TIMEOUT | RECV)
+}
+impl Keeper<'_> {
+    pub fn check(&mut self, any: &Msg, recheck: bool) -> Res<()> {
+        self.mode = if recheck { Mode::Recheck } else { Mode::Check };
+        let mut out = Results::default();
+        let m = Msg::parse(any.b(2))?;
+        match any.b(1) {
+            UPDATE => self.update(&m, &mut out),
+            RECV => self.recv(&m, &mut out, true),
+            PACKET_ACK | TIMEOUT => self.settle(any.b(1), &m, &mut out),
+            _ => Err("unknown relay message"),
+        }
+    }
+}
+
+// Bound nested execution before fee deduction. Fresh chains have no ICA
+// channels, so an execute packet without a negotiated encoding uses the
+// SDK's conservative 600-message weight.
+pub fn weight(any: &Msg) -> Res<usize> {
+    if any.b(1) == crate::authz::EXEC {
+        let mut n = 1;
+        for item in Msg::parse(any.b(2))?.many(2) {
+            n += leaf_weight(&Msg::parse(item)?)?;
+        }
+        Ok(n)
+    } else {
+        leaf_weight(any)
+    }
+}
+fn leaf_weight(any: &Msg) -> Res<usize> {
+    if any.b(1) == SAFE_QUERY {
+        return Ok(1 + Msg::parse(any.b(2))?.many(2).len());
+    }
+    if any.b(1) == RECV {
+        let p = Msg::parse(Msg::parse(any.b(2))?.b(1))?;
+        if p.b(4) == b"icahost"
+            && matches!(
+                crate::json::get(p.b(6), b"type"),
+                Ok(b"1" | b"\"TYPE_EXECUTE_TX\"")
+            )
+        {
+            return Ok(601);
+        }
+    }
+    Ok(1)
 }
