@@ -1,0 +1,192 @@
+// Signed transaction checks before account mutation. In particular, a
+// failure in SetUpContext still uses the consensus parameter read meter.
+use crate::{
+    Res, auth, bank,
+    cache::Cache,
+    gas,
+    proto::{Msg, bytes, integer},
+    state::Tree,
+};
+
+fn failure(code: usize, space: &[u8], log: &[u8], limit: usize, used: usize) -> Option<Vec<u8>> {
+    let mut out = vec![];
+    integer(&mut out, 1, code);
+    bytes(&mut out, 3, log);
+    integer(&mut out, 5, limit);
+    integer(&mut out, 6, used);
+    bytes(&mut out, 8, space);
+    Some(out)
+}
+
+fn exhausted(location: &str, limit: usize, gas: usize) -> Option<Vec<u8>> {
+    let reason = format!(
+        "out of gas in location: {location}; gasWanted: {limit}, gasUsed: {gas}: out of gas"
+    );
+    failure(11, b"sdk", reason.as_bytes(), limit, gas)
+}
+
+pub fn basic(
+    tx: &[u8],
+    height: usize,
+    recheck: bool,
+    cp: &[u8],
+    accounts: &Cache,
+    tree: &Tree,
+    bank: &Cache,
+    funds: &Tree,
+    network_len: usize,
+    now: usize,
+) -> Res<Option<Vec<u8>>> {
+    let raw = Msg::read(tx, true)?;
+    let body = Msg::read(raw.b(1), true)?;
+    let auth = Msg::parse(raw.b(2))?;
+    let messages = body.many(1);
+    let initial = gas::read(b"Consensus".len(), cp.len());
+    if messages.is_empty() {
+        return Ok(failure(
+            18,
+            b"sdk",
+            b"must contain at least one message: invalid request",
+            0,
+            initial,
+        ));
+    }
+    if auth.many(2).is_empty() {
+        return Ok(failure(
+            111222,
+            b"undefined",
+            b"recovered: runtime error: invalid memory address or nil pointer dereference: panic",
+            0,
+            initial,
+        ));
+    }
+    let fee = Msg::parse(auth.b(2))?;
+    let limit = fee.n(2);
+    let max = Msg::parse(Msg::parse(cp)?.b(1))?.n(2) as i64;
+    if max > 0 && limit > max as usize {
+        return Ok(failure(
+            41,
+            b"sdk",
+            format!("tx gas limit {limit} exceeds block max gas {max}: invalid gas limit")
+                .as_bytes(),
+            limit,
+            0,
+        ));
+    }
+    let mut used = gas::HAS * messages.len();
+    if used > limit {
+        return Ok(exhausted("Has", limit, (limit / gas::HAS + 1) * gas::HAS));
+    }
+    let reject = |code, log: &str| failure(code, b"sdk", log.as_bytes(), limit, used);
+    let mut signers = Vec::new();
+    if !recheck {
+        if limit > i64::MAX as usize {
+            return Ok(reject(
+                18,
+                &format!("invalid gas supplied; {limit} > 9223372036854775807: invalid request"),
+            ));
+        }
+        let mut negative = false;
+        for item in fee.many(1) {
+            let n = Msg::parse(item)?.b(2);
+            if n.is_empty() {
+                return Ok(reject(13, "invalid fee provided: null: insufficient fee"));
+            }
+            negative |= n.starts_with(b"-") && n[1..].iter().any(|b| *b != 48);
+        }
+        if negative {
+            return Ok(reject(13, "invalid fee provided: insufficient fee"));
+        }
+        let count = raw.many(3).len();
+        if count == 0 {
+            return Ok(reject(15, "no signatures supplied"));
+        }
+        for item in messages {
+            let any = Msg::read(item, true)?;
+            let Ok(addr) = auth::message_sender(&any) else {
+                return Ok(None);
+            };
+            if !signers.contains(&addr) {
+                signers.push(addr);
+            }
+        }
+        if !fee.b(3).is_empty() {
+            let payer = bank::account(fee.b(3))?;
+            if !signers.contains(&payer) {
+                signers.push(payer);
+            }
+        }
+        if signers.len() != count {
+            return Ok(reject(
+                4,
+                &format!(
+                    "wrong number of signers; expected {}, got {count}: unauthorized",
+                    signers.len()
+                ),
+            ));
+        }
+    }
+    let timeout = body.n(3);
+    if timeout > 0 && height > timeout {
+        return Ok(reject(
+            30,
+            &format!("block height: {height}, timeout height: {timeout}: tx timeout height"),
+        ));
+    }
+    let params = accounts.read(tree, &[0]).unwrap_or(&[]);
+    let len = body.b(2).len();
+    if len != 0 {
+        used += gas::read(1, params.len());
+        let max = Msg::parse(params)?.n(1);
+        if used > limit {
+            return Ok(exhausted("ReadFlat", limit, used));
+        }
+        if len > max {
+            return Ok(failure(12,b"sdk",format!("maximum number of characters is {max} but received {len} characters: memo too large").as_bytes(),limit,used));
+        }
+    }
+    used += 10 * tx.len();
+    if used > limit {
+        return Ok(exhausted("txSize", limit, used));
+    }
+    // A signature with no SignerInfo reaches the SDK's signature count
+    // check after a transient fee deduction. Meter the transfer read-only.
+    if auth.many(1).is_empty() && signers.len() == 1 && fee.b(4).is_empty() {
+        let payer = &signers[0];
+        used += gas::read(6, network_len);
+        let old = auth::signer_record(accounts, tree, payer).ok();
+        used += gas::read(1 + payer.len(), old.unwrap_or(&[]).len());
+        let Some(record) = old else {
+            let mut why = b"fee payer address: ".to_vec();
+            why.extend_from_slice(payer);
+            why.extend_from_slice(b" does not exist: unknown address");
+            return Ok(failure(9, b"sdk", &why, limit, used));
+        };
+        if !fee.b(1).is_empty() {
+            let collector = crate::sha256::hash(b"fee_collector".to_vec());
+            let to = &collector[..20];
+            used += gas::read(21, auth::signer_record(accounts, tree, to)?.len());
+            used += gas::transfer(
+                bank,
+                funds,
+                payer,
+                to,
+                fee.many(1),
+                record.len(),
+                0,
+                Some((record, now)),
+                used,
+                &mut None,
+            )?;
+        }
+        used += 2 * gas::read(1, params.len());
+        return Ok(failure(
+            4,
+            b"sdk",
+            b"invalid number of signer;  expected: 1, got 0: unauthorized",
+            limit,
+            used,
+        ));
+    }
+    Ok(None)
+}

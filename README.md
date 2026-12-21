@@ -704,3 +704,8 @@ one length-prefixed diagnostic per input. Empty diagnostics mean wire
 validation succeeded. The test does not compare re-encoded transactions or
 establish that the ante handler accepts the transaction. The numeric validator
 caps the reported bit length at 321 for larger out-of-range integers.
+
+Run `python3 tests/ante_errors.py` to compare CheckTx and FinalizeBlock for
+23 malformed transactions on each of the v9 and v10 empty networks. These
+cover decoder exceptions, missing fee fields, signer counts, timeouts,
+memo length and early gas exhaustion.
