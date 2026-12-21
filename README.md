@@ -51,6 +51,9 @@ The signature comparison also requires Python cryptography 45 or newer.
 tests/oracle.sh
 python3 tests/signed_check.py
 python3 tests/signed_gas.py
+python3 tests/signed_staking.py
+python3 tests/signed_rewards.py
+python3 tests/signed_fibre.py
 target/celestia-signed abci-signed [journal]
 ```
 
@@ -62,8 +65,9 @@ signature verification, circuit checks, auth indexes, fee transfers,
 MsgSend bank accesses and blob shares. The gas boundary suite compares
 30 signed bank and blob commitments, including failures that retain
 fees and sequence changes but roll back messages. Error logs, gas used
-on failures, CheckTx-specific reads, and handler gas for staking and
-distribution are incomplete. Unsigned simulations skip SDK gas accounting.
+on some failures and CheckTx-specific reads remain incomplete. The
+staking suite checks twelve transactions at, above and below the gas
+limit, including repeated withdrawals in a single transaction. Unsigned simulations skip SDK gas accounting.
 
 Signed journals have a distinct format. Only use trusted genesis and
 isolated test inputs. This experiment lacks the full Cosmos ante chain,
@@ -457,9 +461,8 @@ and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
 pinned recordings, 1,410 empty blocks and 135 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. 138 signed transaction results match byte for byte,
-including errors. For 30 delegation and undelegation transactions
-the comparison excludes gas used.
+effects. All 168 selected signed transaction results match byte for byte,
+including gas, signer addresses, data, events and errors.
 
 ### Fibre
 

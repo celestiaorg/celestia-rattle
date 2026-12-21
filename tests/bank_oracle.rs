@@ -249,6 +249,8 @@ fn main() {
                     }
                 }
                 if staking {
+                    // EndBlock is outside the final transaction gas meter.
+                    ctx.gas = kvstore::GasMeter::infinite();
                     x_staking::end_block(&mut ctx).unwrap();
                 }
                 ms.flush().unwrap();
