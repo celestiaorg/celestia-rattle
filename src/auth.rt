@@ -1,0 +1,211 @@
+// Cosmos auth account layout for a trusted keeper simulation.
+use crate::{
+    Res, address, bank,
+    cache::Cache,
+    json,
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    state::Tree,
+};
+
+fn account_key(addr: &[u8]) -> Vec<u8> {
+    let mut key = vec![1u8];
+    key.extend_from_slice(addr);
+    key
+}
+
+fn number_key(n: usize) -> Vec<u8> {
+    let mut key = b"accountNumber".to_vec();
+    key.extend_from_slice(&n.to_be_bytes());
+    key
+}
+
+fn next(cache: &Cache, tree: &Tree) -> Res<usize> {
+    match cache.read(tree, &[2]) {
+        Some(raw) => Ok(usize::from_be_bytes(
+            raw.try_into().map_err(|_| "bad account number")?,
+        )),
+        None => Ok(0),
+    }
+}
+
+fn write(
+    cache: &mut Cache,
+    tree: &Tree,
+    addr: &[u8],
+    n: usize,
+    seq: usize,
+    module: &[u8],
+) -> Res<()> {
+    let index = number_key(n);
+    if let Some(old) = cache.read(tree, &index) {
+        if old != addr {
+            return Err("duplicate account number");
+        }
+    }
+    let mut base = message(1, &address::encode(addr));
+    integer(&mut base, 3, n);
+    integer(&mut base, 4, seq);
+    let mut any;
+    if module.is_empty() {
+        any = message(1, b"/cosmos.auth.v1beta1.BaseAccount");
+        bytes(&mut any, 2, &base);
+    } else {
+        let mut m = message(1, &base);
+        bytes(&mut m, 2, module);
+        if module == b"mint" {
+            bytes(&mut m, 3, b"minter");
+        }
+        any = message(1, b"/cosmos.auth.v1beta1.ModuleAccount");
+        bytes(&mut any, 2, &m);
+    }
+    cache.set(account_key(addr), Some(any));
+    cache.set(index, Some(addr.to_vec()));
+    if n >= next(cache, tree)? {
+        cache.set(
+            vec![2],
+            Some(
+                n.checked_add(1)
+                    .ok_or("account overflow")?
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn json_number(object: &[u8], k: &[u8]) -> Res<usize> {
+    let Ok(v) = json::get(object, k) else {
+        return Ok(0);
+    };
+    let raw = if v.first() == Some(&34) {
+        json::text(v)?
+    } else {
+        v
+    };
+    std::str::from_utf8(raw)
+        .map_err(|_| "invalid account integer")?
+        .parse::<usize>()
+        .map_err(|_| "invalid account integer")
+}
+
+pub fn init(cache: &mut Cache, tree: &Tree, genesis: &[u8]) -> Res<()> {
+    let mut params = Vec::new();
+    if let Ok(p) = json::get(genesis, b"params") {
+        for (i, key) in [
+            "max_memo_characters",
+            "tx_sig_limit",
+            "tx_size_cost_per_byte",
+            "sig_verify_cost_ed25519",
+            "sig_verify_cost_secp256k1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            integer(&mut params, i + 1, json_number(p, key.as_bytes())?);
+        }
+    }
+    cache.set(vec![0], Some(params));
+    let mut accounts = Vec::new();
+    for raw in json::array(json::get(genesis, b"accounts")?)? {
+        if json::text(json::get(raw, b"@type")?)? != b"/cosmos.auth.v1beta1.BaseAccount"
+            || json::get(raw, b"pub_key").unwrap_or(b"null") != b"null"
+        {
+            return Err("unsupported genesis account");
+        }
+        let addr = bank::account(json::text(json::get(raw, b"address")?)?)?;
+        accounts.push((
+            json_number(raw, b"account_number")?,
+            addr,
+            json_number(raw, b"sequence")?,
+        ));
+    }
+    accounts.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut unused = 0;
+    for (n, addr, seq) in &accounts {
+        if cache.read(tree, &account_key(addr)).is_some() {
+            return Err("duplicate address");
+        }
+        let mut number = *n;
+        if cache.read(tree, &number_key(number)).is_some() {
+            while accounts.iter().any(|x| x.0 == unused) {
+                unused += 1;
+            }
+            number = unused;
+            unused += 1;
+        }
+        write(cache, tree, addr, number, *seq, &[])?;
+    }
+    for name in ["fee_collector", "mint"] {
+        let addr = hash(name.as_bytes().to_vec());
+        if cache.read(tree, &account_key(&addr[..20])).is_some() {
+            return Err("module address collision");
+        }
+        let n = next(cache, tree)?;
+        write(cache, tree, &addr[..20], n, 0, name.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn receive(cache: &mut Cache, tree: &Tree, addr: &[u8]) -> Res<()> {
+    if cache.read(tree, &account_key(addr)).is_none() {
+        let n = next(cache, tree)?;
+        write(cache, tree, addr, n, 0, &[])?;
+    }
+    Ok(())
+}
+
+pub fn sequence(cache: &Cache, tree: &Tree, addr: &[u8]) -> Res<usize> {
+    let Some(raw) = cache.read(tree, &account_key(addr)) else {
+        return Ok(0);
+    };
+    let any = Msg::parse(raw)?;
+    if any.b(1) != b"/cosmos.auth.v1beta1.BaseAccount" {
+        return Ok(0);
+    }
+    Ok(Msg::parse(any.b(2))?.n(4))
+}
+
+// The simulation assumes authentication has already happened. Consume the
+// sequence before messages so a message failure preserves successful ante.
+pub fn ante(cache: &mut Cache, tree: &Tree, tx: &[u8]) -> Res<()> {
+    let raw = Msg::parse(tx)?;
+    let auth = Msg::parse(raw.b(2))?;
+    let signers = auth.many(1);
+    if signers.len() != 1 {
+        return Err("expected one signer");
+    }
+    let signer = Msg::parse(signers[0])?;
+    let body = Msg::parse(raw.b(1))?;
+    let messages = body.many(1);
+    if messages.is_empty() {
+        return Err("empty TxBody");
+    }
+    let mut addr = Vec::new();
+    for item in messages {
+        let any = Msg::parse(item)?;
+        if any.b(1) != b"/cosmos.bank.v1beta1.MsgSend" {
+            return Err("unsupported message");
+        }
+        let sender = bank::account(Msg::parse(any.b(2))?.b(1))?;
+        if !addr.is_empty() && addr != sender {
+            return Err("multiple signers");
+        }
+        addr = sender;
+    }
+    let value = cache
+        .read(tree, &account_key(&addr))
+        .ok_or("unknown signer")?;
+    let any = Msg::parse(value)?;
+    if any.b(1) != b"/cosmos.auth.v1beta1.BaseAccount" {
+        return Err("invalid signer");
+    }
+    let base = Msg::parse(any.b(2))?;
+    if signer.n(3) != base.n(4) {
+        return Err("account sequence mismatch");
+    }
+    let n = base.n(3);
+    let seq = base.n(4).checked_add(1).ok_or("sequence overflow")?;
+    write(cache, tree, &addr, n, seq, &[])
+}

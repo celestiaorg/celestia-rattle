@@ -178,7 +178,7 @@ The tests cover the reference inflation and provision vectors.
 
 `abci-sim` is a trusted, in-memory module test runner. It uses ordinary
 ABCI frames and runs Rattle without the Rust oracle. InitChain expects JSON
-app state restricted to bank and mint, utia balances, plain ASCII account
+app state restricted to bank, mint and optional auth, utia balances, plain ASCII account
 strings and default send settings. The tests in tests/test_bank.py show
 how to construct a complete session.
 
@@ -191,3 +191,14 @@ isolated from networks. Only the simulated stores contribute to its root.
 
 Run `python3 tests/test_bank.py` after tests/oracle.sh to compare the
 bank and mint root at every height against live celestia-rs SDK keepers.
+
+With auth genesis present, the simulation expects BaseAccount entries with
+no public keys and one SignerInfo per transaction. It checks sequence numbers,
+creates recipient accounts, and maintains account-number indexes. CheckTx
+updates a separate speculative sequence cache. A failed bank message keeps
+the accepted ante sequence increment. Commit resets check state. This tests
+state transitions for preauthenticated inputs only.
+
+Run `python3 tests/test_auth.py` for the corresponding three-store
+comparison. The Rust harness uses the reference account keeper to update
+sequences directly and calls x/bank and x/mint. It skips the full ante chain.

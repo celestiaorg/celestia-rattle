@@ -11,6 +11,7 @@ use sdk::{Context, ExecMode, Header, Kind, MultiStore};
 use std::io::{Read, Write};
 
 fn main() {
+    let mut auth = false;
     let mut ms = MultiStore::new();
     for name in ["acc", "bank", "mint", "staking"] {
         ms.mount(name, Kind::Iavl).unwrap();
@@ -31,6 +32,10 @@ fn main() {
                     },
                     ExecMode::Finalize,
                 );
+                auth = gs.get("auth").is_some();
+                if auth {
+                    x_auth::init_genesis(&mut ctx, &gs["auth"]).unwrap();
+                }
                 x_bank::init_genesis(&mut ctx, &gs["bank"]).unwrap();
                 x_mint::init_genesis_json(&mut ctx, &gs["mint"]).unwrap();
             }
@@ -48,6 +53,18 @@ fn main() {
                 for tx in req.txs {
                     let tx = TxRaw::decode(tx.as_slice()).unwrap();
                     let body = TxBody::decode(tx.body_bytes.as_slice()).unwrap();
+                    if auth {
+                        use celestia_proto::cosmos::tx::v1beta1::AuthInfo;
+                        let info = AuthInfo::decode(tx.auth_info_bytes.as_slice()).unwrap();
+                        let first = MsgSend::decode(body.messages[0].value.as_slice()).unwrap();
+                        let addr = x_auth::parse_bech32(&first.from_address).unwrap();
+                        let mut account = x_auth::get_account(&mut ctx, &addr).unwrap().unwrap();
+                        if account.sequence() != info.signer_infos[0].sequence {
+                            continue;
+                        }
+                        account.base_mut().sequence += 1;
+                        x_auth::set_account(&mut ctx, &account).unwrap();
+                    }
                     let cp = ctx.branch();
                     let mut ok = true;
                     for any in body.messages {
@@ -65,8 +82,9 @@ fn main() {
                     }
                 }
                 ms.flush().unwrap();
-                let infos: Vec<_> = ["bank", "mint"]
+                let infos: Vec<_> = ["bank", "mint", "acc"]
                     .into_iter()
+                    .filter(|name| auth || *name != "acc")
                     .map(|name| StoreInfo {
                         name: name.into(),
                         commit_id: CommitId {

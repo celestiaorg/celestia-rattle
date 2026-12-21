@@ -19,7 +19,7 @@ for name in ['app','abci_server','celestia_core_proto','prost']:
 subprocess.run(args,check=True)
 args[2] = "tests/bank_oracle.rs"
 args[4] = "target/bank_oracle"
-for name in ["celestia_proto","sdk","x_bank","x_mint","multistore","serde_json"]:
+for name in ["celestia_proto","sdk","x_auth","x_bank","x_mint","multistore","serde_json"]:
     args.extend(["--extern",name+"="+libs[name]])
 subprocess.run(args,check=True)
 PY

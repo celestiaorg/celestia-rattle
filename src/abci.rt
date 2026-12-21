@@ -30,6 +30,8 @@ fn timeouts() -> Vec<u8> {
 
 struct App {
     simulation: bool,
+    auth: crate::cache::Cache,
+    check: crate::cache::Cache,
     bank: crate::bank::Bank,
     initialized: bool,
     genesis: Vec<u8>,
@@ -45,6 +47,8 @@ impl App {
     fn new() -> Self {
         Self {
             simulation: false,
+            auth: crate::cache::Cache::new(),
+            check: crate::cache::Cache::new(),
             bank: crate::bank::Bank::new(),
             initialized: false,
             genesis: Vec::new(),
@@ -164,6 +168,29 @@ impl App {
         Ok(())
     }
 
+    fn apply_tx(&mut self, tx: &[u8]) -> Res<()> {
+        let has_auth = self.stores.len() == 3;
+        if has_auth {
+            crate::auth::ante(&mut self.auth, &self.stores[2].tree, tx)?;
+        }
+        let start = self.auth.mark();
+        let bank = self.bank.mark();
+        self.bank.transaction(&self.stores[0].tree, tx)?;
+        if has_auth {
+            let body = Msg::parse(Msg::parse(tx)?.b(1))?;
+            for item in body.many(1) {
+                let msg = Msg::parse(Msg::parse(item)?.b(2))?;
+                let addr = crate::bank::account(msg.b(2))?;
+                if let Err(e) = crate::auth::receive(&mut self.auth, &self.stores[2].tree, &addr) {
+                    self.auth.revert(start);
+                    self.bank.revert(bank);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn simulate(&mut self, req: &Msg, out: &mut Vec<u8>) -> Res<()> {
         let v = self.height + 1;
         // The first BeginBlock sees genesis balances before cachekv flush.
@@ -178,7 +205,7 @@ impl App {
         self.bank.issue(tree, minted)?;
         for tx in req.many(1) {
             let mut result = Vec::new();
-            if let Err(err) = self.bank.transaction(tree, tx) {
+            if let Err(err) = self.apply_tx(tx) {
                 integer(
                     &mut result,
                     1,
@@ -189,7 +216,10 @@ impl App {
             }
             bytes(out, 2, &result);
         }
-        self.bank.flush(tree, v)
+        if self.stores.len() == 3 {
+            self.auth.flush(&mut self.stores[2].tree, v)?;
+        }
+        self.bank.flush(&mut self.stores[0].tree, v)
     }
 
     fn finalize(&mut self, req: &Msg, delta: Option<&[u8]>) -> Res<Vec<u8>> {
@@ -199,6 +229,7 @@ impl App {
         let before: Vec<usize> = self.stores.iter().map(|s| s.tree.root).collect();
         let mut out = Vec::new();
         let mark = self.bank.mark();
+        let auth_mark = self.auth.mark();
         let result = if self.simulation {
             self.simulate(req, &mut out)
         } else {
@@ -210,6 +241,7 @@ impl App {
         };
         if let Err(err) = result {
             self.bank.revert(mark);
+            self.auth.revert(auth_mark);
             self.stores.truncate(before.len());
             for (i, s) in self.stores.iter_mut().enumerate() {
                 s.tree.root = before[i];
@@ -243,7 +275,18 @@ impl App {
                 }
                 Msg::parse(req.b(3))?;
                 if self.simulation {
-                    let (bank, stores) = crate::bank::genesis(req.b(5))?;
+                    let (bank, mut stores) = crate::bank::genesis(req.b(5))?;
+                    if let Ok(section) = crate::json::get(crate::json::parse(req.b(5))?, b"auth") {
+                        let mut initial = crate::cache::Cache::new();
+                        let tree = Tree::new();
+                        crate::auth::init(&mut initial, &tree, section)?;
+                        self.check = initial.clone();
+                        self.auth = initial;
+                        stores.push(Store {
+                            name: b"acc".to_vec(),
+                            tree,
+                        });
+                    }
                     self.bank = bank;
                     self.stores = stores;
                 } else if effects.is_none() {
@@ -260,7 +303,23 @@ impl App {
                 if req.b(1).is_empty() {
                     return Err("tx bytes are empty");
                 }
-                return Err("SDK ante handler unavailable");
+                if !self.simulation || self.stores.len() != 3 || !self.pending.is_empty() {
+                    return Err("SDK ante handler unavailable");
+                }
+                if let Err(err) = crate::auth::ante(&mut self.check, &self.stores[2].tree, req.b(1))
+                {
+                    integer(
+                        &mut out,
+                        1,
+                        if err == "account sequence mismatch" {
+                            32
+                        } else {
+                            2
+                        },
+                    );
+                    bytes(&mut out, 3, err.as_bytes());
+                    bytes(&mut out, 8, b"sdk");
+                }
             }
             11 => {
                 if self.pending.is_empty() {
@@ -269,6 +328,8 @@ impl App {
                 self.committed = std::mem::take(&mut self.pending);
                 self.height += 1;
                 self.bank = crate::bank::Bank::new();
+                self.auth = crate::cache::Cache::new();
+                self.check = crate::cache::Cache::new();
                 self.history
                     .push(self.stores.iter().map(|s| s.tree.root).collect());
             }
@@ -287,14 +348,18 @@ impl App {
                 }
                 if self.simulation && self.initialized && self.pending.is_empty() {
                     let mark = self.bank.mark();
+                    let auth_mark = self.auth.mark();
                     let mut accepted = Vec::new();
                     for tx in req.many(if id == 16 { 2 } else { 1 }) {
                         let before = self.bank.mark();
-                        let valid = self.bank.transaction(&self.stores[0].tree, tx).is_ok();
+                        let auth_before = self.auth.mark();
+                        let valid = self.apply_tx(tx).is_ok();
                         if !valid || (id == 16 && accepted.len() + tx.len() > req.n(1)) {
                             self.bank.revert(before);
+                            self.auth.revert(auth_before);
                             if id == 17 {
                                 self.bank.revert(mark);
+                                self.auth.revert(auth_mark);
                                 return Ok(message(18, &[8, 2]));
                             }
                         } else {
@@ -302,6 +367,7 @@ impl App {
                         }
                     }
                     self.bank.revert(mark);
+                    self.auth.revert(auth_mark);
                     stream = accepted;
                 } else if !stream.is_empty() && effects.is_none() {
                     return Err("transaction admission unavailable");
@@ -328,6 +394,14 @@ impl App {
             }
             20 => out = self.finalize(&req, effects)?,
             21 => {
+                if self.simulation && self.stores.len() == 3 && self.pending.is_empty() {
+                    integer(
+                        &mut out,
+                        1,
+                        crate::auth::sequence(&self.check, &self.stores[2].tree, req.b(1))?,
+                    );
+                    return Ok(message(22, &out));
+                }
                 let mut key = vec![1u8];
                 key.extend_from_slice(req.b(1));
                 for (i, s) in self.stores.iter().enumerate() {
