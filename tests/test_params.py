@@ -36,8 +36,8 @@ class Params(unittest.TestCase):
             self.assertEqual([k for k,_ in run([req,init()])],[1,6])
 
 
-if __name__=="__main__":
-    path = Path(os.getenv("CELESTIA_RS","../celestia-rs"))/"conformance/fixtures/devnet/empty/abci.rec"
+def compare(routes,devnet="empty",heights=(1,2,10,20)):
+    path = Path(os.getenv("CELESTIA_RS","../celestia-rs"))/"conformance/fixtures/devnet"/devnet/"abci.rec"
     requests = []
     probes = []
     height = 0
@@ -45,9 +45,9 @@ if __name__=="__main__":
         requests.append(req)
         if next(fields(req))[0]==11:
             height += 1
-            if height in (1,2,10,20):
-                for route in PATHS:
-                    probe=msg(6,msg(2,route)+num(3,height))
+            if height in heights:
+                for route,data in routes:
+                    probe=msg(6,(msg(1,data) if data else b"")+msg(2,route)+num(3,height))
                     probes.append(probe)
                     requests.append(probe)
     inputs=[]
@@ -65,7 +65,11 @@ if __name__=="__main__":
     inputs.extend((req,b"") for req in probes)
     raw=b"".join(frame(req)+frame(delta) for req,delta in inputs)
     actual=list(frames(cli("abci-replay",data=raw)))[-len(expected):]
-    assert len(actual)==len(expected)==16
+    assert len(actual)==len(expected)==len(routes)*len(heights),(len(actual),len(expected),len(probes))
     for p,a,b in zip(probes,actual,expected):
-        assert a==b,(p,a,b)
+        assert a==b and next(fields(a))[0]==7 and not dict(fields(next(fields(a))[1])).get(1),(p,a,b)
+
+
+if __name__=="__main__":
+    compare([(path,b"") for path in PATHS])
     print("Matched 16 historical parameter responses")

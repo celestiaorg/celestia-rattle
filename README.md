@@ -162,6 +162,14 @@ python3 tests/test_abci.py
 python3 tests/replay.py "$CELESTIA_RS"/conformance/fixtures/devnet/*/abci.rec
 ```
 
+The replay also builds the auth params, account indexes and counter, base
+accounts, four vesting types and six module accounts from devnet genesis.
+It assumes the devnet module creation order. The Rust harness supplies
+BaseAccount records with nonzero sequences at height one for genesis
+transactions, then subsequent auth writes. Run `python3 tests/test_accounts.py`
+to compare account lookups by address and number, module lookups, params
+and address conversions against celestia-rs.
+
 Rattle derives the first blob, minfee and consensus stores from InitChain.
 The harness omits their first-height writes. Subsequent parameter changes
 still use reference effects. The consensus codec expects canonical nested
@@ -199,8 +207,9 @@ isolated from networks. Only the simulated stores contribute to its root.
 Run `python3 tests/test_bank.py` after tests/oracle.sh to compare the
 bank and mint root at every height against live celestia-rs SDK keepers.
 
-With auth genesis present, the simulation expects BaseAccount entries with
-no public keys and one SignerInfo per transaction. It checks sequence numbers,
+With auth genesis present, the simulation expects one SignerInfo per transaction.
+It stores optional Ed25519 and secp256k1 key bytes without verifying them.
+Only BaseAccount entries can sign in this simulation. It checks sequence numbers,
 creates recipient accounts, and maintains account-number indexes. CheckTx
 reserves declared utia fees and sequences in a separate cache. The signer
 must pay directly and specify positive gas. The network minimum applies
