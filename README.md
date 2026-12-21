@@ -167,6 +167,7 @@ from genesis records and MsgCreateValidator entries. EndBlock consumes
 changed validator records from the reference, ranks unjailed operators
 by whole TIA, and computes promotions, power changes and removals.
 Rattle encodes genesis staking parameters with whole-second durations.
+It maintains Ed25519 consensus-address indexes and operator rankings.
 It writes last validator powers, total power and validator updates. The harness omits those keys at every height. The reference
 still executes delegation, slashing, bonding and unbonding.
 

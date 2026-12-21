@@ -1,4 +1,5 @@
 """Validator election, stable ordering, power rounding and rollback."""
+import hashlib
 import json
 import unittest
 from protocol import fields, frame, frames, msg, num
@@ -46,6 +47,21 @@ class Staking(unittest.TestCase):
                                   [update(2,0),update(3,0)]])
         clean=run([(start(2),b""),first,commit,second,commit,third,commit])
         self.assertEqual(replies[:3]+replies[4:],clean)
+
+    def test_index_lifecycle(self):
+        def query(key):
+            return msg(6,msg(1,key)+msg(2,b"/store/staking/key")),b""
+        def rank(power):
+            return query(b"\x23"+power.to_bytes(8,"big")+b"\x14"+bytes([254])*20)
+        consensus=query(b"\x22\x14"+hashlib.sha256(key(1)).digest()[:20])
+        addr=bytes([1])*20
+        items=[(start(1),b"")]
+        for h,entry in enumerate((record(1,1500000),record(1,2100000),record(1,2100000,True)),1):
+            items.extend([(msg(20,num(5,h)),batch(b"staking",[entry])),(msg(11),b""),consensus,rank(1),rank(2)])
+        deletion=frame(b"staking")+frame(frame(entry[0])+b"\x00")
+        items.extend([(msg(20,num(5,4)),deletion),(msg(11),b""),consensus])
+        self.assertEqual([dict(fields(v)).get(7) for k,v in run(items) if k==7],
+                         [addr,addr,None,addr,None,addr,addr,None,None,None])
 
     def test_delegation_rounding(self):
         from test_bank import A
