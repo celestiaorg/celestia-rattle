@@ -471,12 +471,9 @@ or cancel software plans. Missing handlers stop block execution, as in
 the v11 halt at height 100 of the upgrade recording.
 
 Run `python3 tests/standalone.py` after building the signed executable and
-Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
-and blob networks, both vesting and staking networks, staking-lifecycle,
-cli, evidence, both governance networks, consensus, v9-exec, both authz-feegrant
-networks, both UTF-8 networks, comet-queries, Fibre, both Hyperlane and zkISM forwarding networks both standard IBC networks and all three upgrade networks.
-It checks 1,887
-commits and 536 transaction results against celestia-rs, including proposal
+Rust oracle. All 32 pinned devnets start from InitChain with no reference
+state or per-block writes supplied to the signed executable. The comparison
+covers 2,295 commits and 841 transaction results, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -490,9 +487,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,454 empty blocks and 792 signed blocks run without
+pinned recordings, 1,454 empty blocks and 808 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 825 selected signed transaction results match byte for byte,
+effects. All 841 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -633,3 +630,11 @@ timeouts, and single-hop packet forwarding. A callback failure on a missing
 outgoing channel rolls back token changes and produces an error acknowledgement.
 Forwarding with retries, forwarded refunds, arbitrary memo escapes, and full
 error handling are incomplete. This runtime is experimental.
+
+
+The edge and upgrade IBC fixtures default to app version 10 when consensus
+parameters omit it. Some of their relayer transactions fail before message
+execution. The routes in `ANTE_ONLY` in `tests/signed_replay.py` recognize
+signers and check rejections. They reject otherwise valid requests before
+fee or sequence changes. Successful execution of those routes remains
+outside this port.

@@ -6,7 +6,25 @@ import sys
 from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
-SUPPORTED = {
+# These handlers only support ante rejections. Any successful execution
+# must fail the differential test until a keeper has been ported.
+ANTE_ONLY = {
+    b"/ibc.applications.interchain_accounts.host.v1.MsgModuleQuerySafe",
+    b"/ibc.core.client.v1.MsgIBCSoftwareUpgrade",
+    b"/ibc.core.connection.v1.MsgConnectionOpenTry",
+    b"/ibc.core.connection.v1.MsgConnectionOpenConfirm",
+    b"/ibc.core.channel.v1.MsgChannelOpenTry",
+    b"/ibc.core.channel.v1.MsgChannelUpgradeOpen",
+    b"/ibc.core.channel.v1.MsgChannelOpenConfirm",
+    b"/ibc.core.channel.v1.MsgChannelCloseConfirm",
+    b"/ibc.core.channel.v1.MsgChannelCloseInit",
+    b"/ibc.core.channel.v1.MsgChannelUpgradeCancel",
+    b"/ibc.core.channel.v1.MsgChannelUpgradeTimeout",
+    b"/ibc.core.channel.v1.MsgTimeoutOnClose",
+    b"/ibc.core.channel.v1.MsgChannelUpgradeConfirm",
+    b"/ibc.core.channel.v1.MsgChannelUpgradeTry",
+}
+SUPPORTED = ANTE_ONLY | {
     b"/ibc.core.channel.v1.MsgRecvPacket",
     b"/ibc.core.channel.v1.MsgAcknowledgement",
     b"/ibc.core.channel.v1.MsgTimeout",
