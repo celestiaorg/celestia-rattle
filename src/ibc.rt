@@ -21,6 +21,8 @@ pub fn signer(url: &[u8]) -> usize {
         CREATE | UPDATE => 3,
         OPEN => 5,
         ACK => 10,
+        CHAN_INIT => 3,
+        CHAN_ACK => 7,
         _ => 0,
     }
 }
@@ -124,6 +126,10 @@ pub fn validate(m: &Msg) -> Res<&'static str> {
 
 pub struct Keeper<'a> {
     pub cache: &'a mut Cache,
+    pub caps: &'a mut Cache,
+    pub cap_tree: &'a Tree,
+    pub transfer: &'a mut Cache,
+    pub transfer_tree: &'a Tree,
     pub tree: &'a Tree,
     pub gas: usize,
     pub failure: Option<(usize, &'static [u8], String)>,
@@ -229,6 +235,8 @@ impl Keeper<'_> {
             UPDATE => self.update(&m, out)?,
             OPEN => self.open(&m, out)?,
             ACK => self.ack(&m, out)?,
+            CHAN_INIT => return self.chan_init(&m, out),
+            CHAN_ACK => self.chan_ack(&m, out)?,
             _ => return Err("unsupported IBC message"),
         }
         out.response(url, &[]);
@@ -753,6 +761,204 @@ impl Keeper<'_> {
             _ => return Err("unsupported solo update"),
         }
         out.emit(b"message", &[(b"module", b"ibc_client")]);
+        Ok(())
+    }
+}
+
+const CHAN_INIT: &[u8] = b"/ibc.core.channel.v1.MsgChannelOpenInit";
+const CHAN_ACK: &[u8] = b"/ibc.core.channel.v1.MsgChannelOpenAck";
+const TRANSFER: &[u8] = b"transfer";
+const VERSION: &[u8] = b"ics20-1";
+fn channel(state: usize, port: &[u8], id: &[u8], connection: &[u8]) -> Vec<u8> {
+    let mut cp = message(1, port);
+    optional(&mut cp, 2, id);
+    let mut v = vec![];
+    integer(&mut v, 1, state);
+    integer(&mut v, 2, 1);
+    bytes(&mut v, 3, &cp);
+    bytes(&mut v, 4, connection);
+    bytes(&mut v, 5, VERSION);
+    v
+}
+fn channel_path(port: &[u8], id: &[u8]) -> Res<String> {
+    for part in [port, id] {
+        if part.is_empty()
+            || part.len() > 128
+            || !part
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || b"._+-#[]<>".contains(c))
+        {
+            return Err("invalid channel identifier");
+        }
+    }
+    Ok(format!("ports/{}/channels/{}", text(port)?, text(id)?))
+}
+impl Keeper<'_> {
+    fn owns(&mut self, name: &[u8]) -> Res<()> {
+        for key in self.caps.prefix_keys(self.cap_tree, b"capability_index") {
+            let v = self
+                .caps
+                .read(self.cap_tree, &key)
+                .ok_or("missing capability")?;
+            let mut ibc = false;
+            let mut transfer = false;
+            for owner in Msg::parse(v)?.many(1) {
+                let o = Msg::parse(owner)?;
+                if o.b(2) == name {
+                    ibc |= o.b(1) == b"ibc";
+                    transfer |= o.b(1) == TRANSFER
+                }
+            }
+            if ibc && transfer {
+                // Two reverse lookups, persistent owners and forward authentication.
+                self.gas += 2 * gas::read(8 + name.len(), 8)
+                    + gas::read(key.len(), v.len())
+                    + gas::read(24, name.len());
+                return Ok(());
+            }
+        }
+        Err("unowned capability")
+    }
+    fn claim(&mut self, name: &[u8]) -> Res<()> {
+        let id = usize::from_be_bytes(
+            self.caps
+                .read(self.cap_tree, b"index")
+                .ok_or("missing index")?
+                .try_into()
+                .map_err(|_| "invalid index")?,
+        );
+        let mut key = b"capability_index".to_vec();
+        key.extend_from_slice(&id.to_be_bytes());
+        if self.caps.read(self.cap_tree, &key).is_some() {
+            return Err("capability already exists");
+        }
+        self.gas += gas::read(8 + name.len(), 0);
+        self.gas += gas::read(5, 8) + gas::write(5, 8);
+        self.caps.set(
+            b"index".to_vec(),
+            Some(
+                id.checked_add(1)
+                    .ok_or("index overflow")?
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
+        );
+        let mut owners = vec![];
+        for module in [&b"ibc"[..], TRANSFER] {
+            self.gas += gas::write(module.len() + 21, name.len())
+                + gas::write(module.len() + 5 + name.len(), 8);
+            self.gas += gas::read(key.len(), owners.len());
+            let mut record = message(1, module);
+            bytes(&mut record, 2, name);
+            bytes(&mut owners, 1, &record);
+            self.gas += gas::write(key.len(), owners.len());
+        }
+        self.caps.set(key, Some(owners));
+        Ok(())
+    }
+    fn chan_init(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        let ch = Msg::parse(m.b(2))?;
+        let cp = Msg::parse(ch.b(3))?;
+        if m.b(1) != TRANSFER
+            || ch.n(1) != 1
+            || ch.n(2) != 1
+            || ch.many(4).len() != 1
+            || !cp.b(2).is_empty()
+            || cp.b(1) != TRANSFER
+            || (!text(ch.b(5))?.trim().is_empty() && ch.b(5) != VERSION)
+            || ch.n(6) != 0
+        {
+            return Err("unsupported transfer channel");
+        }
+        let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let end = Msg::parse(&conn)?;
+        let client = text(end.b(1))?;
+        let raw = self.get(&client_path(client))?;
+        let a = Msg::parse(&raw)?;
+        let c = Msg::parse(a.b(2))?;
+        if a.b(1) == SOLO_STATE && c.n(2) == 0 {
+            self.allowed(SOLO)?
+        } else if a.b(1) == TM_STATE && c.b(6).is_empty() {
+            self.active(client, &c)?
+        } else {
+            return Err("inactive client");
+        }
+        self.owns(b"ports/transfer")?;
+        let seq = self.next(b"nextChannelSequence")?;
+        if seq > u32::MAX as usize {
+            return Err("invalid channel sequence");
+        }
+        let id = format!("channel-{seq}");
+        let path = channel_path(TRANSFER, id.as_bytes())?;
+        if self.transfer.read(self.transfer_tree, &[1]) != Some(TRANSFER) {
+            return Err("unbound port");
+        }
+        self.gas += gas::read(1, TRANSFER.len());
+        self.claim(format!("capabilities/{path}").as_bytes())?;
+        self.set(
+            format!("channelEnds/{path}").as_bytes(),
+            &channel(1, cp.b(1), b"", ch.b(4)),
+        );
+        for kind in ["Send", "Recv", "Ack"] {
+            self.set(
+                format!("nextSequence{kind}/{path}").as_bytes(),
+                &1usize.to_be_bytes(),
+            )
+        }
+        out.emit(
+            b"channel_open_init",
+            &[
+                (b"port_id", TRANSFER),
+                (b"channel_id", id.as_bytes()),
+                (b"counterparty_port_id", cp.b(1)),
+                (b"connection_id", ch.b(4)),
+                (b"version", VERSION),
+            ],
+        );
+        out.emit(b"message", &[(b"module", b"ibc_channel")]);
+        let mut response = message(1, id.as_bytes());
+        bytes(&mut response, 2, VERSION);
+        out.response(CHAN_INIT, &response);
+        Ok(())
+    }
+    fn chan_ack(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        if m.b(1) != TRANSFER || m.b(4) != VERSION {
+            return Err("unsupported transfer version");
+        }
+        let path = channel_path(m.b(1), m.b(2))?;
+        self.owns(format!("capabilities/{path}").as_bytes())?;
+        let key = format!("channelEnds/{path}");
+        let raw = self.get(key.as_bytes())?;
+        let ch = Msg::parse(&raw)?;
+        let cp = Msg::parse(ch.b(3))?;
+        let peer = channel_path(cp.b(1), m.b(3))?;
+        let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let end = Msg::parse(&conn)?;
+        if ch.n(1) != 1 || ch.n(2) != 1 || end.n(3) != 3 {
+            return Err("invalid channel state");
+        }
+        let expected = channel(2, m.b(1), m.b(2), Msg::parse(end.b(4))?.b(2));
+        self.verify(
+            &end,
+            m.b(6),
+            m.b(5),
+            format!("channelEnds/{peer}").as_bytes(),
+            &expected,
+            false,
+        )?;
+        self.get(key.as_bytes())?;
+        self.set(key.as_bytes(), &channel(3, cp.b(1), m.b(3), ch.b(4)));
+        out.emit(
+            b"channel_open_ack",
+            &[
+                (b"port_id", m.b(1)),
+                (b"channel_id", m.b(2)),
+                (b"counterparty_port_id", cp.b(1)),
+                (b"counterparty_channel_id", m.b(3)),
+                (b"connection_id", ch.b(4)),
+            ],
+        );
+        out.emit(b"message", &[(b"module", b"ibc_channel")]);
         Ok(())
     }
 }
