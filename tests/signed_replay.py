@@ -7,6 +7,7 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation",
     b"/cosmos.staking.v1beta1.MsgCreateValidator",
     b"/cosmos.staking.v1beta1.MsgEditValidator",
     b"/cosmos.distribution.v1beta1.MsgFundCommunityPool",

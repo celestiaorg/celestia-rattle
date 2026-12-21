@@ -477,9 +477,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,410 empty blocks and 208 signed blocks run without
+pinned recordings, 1,410 empty blocks and 212 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 241 selected signed transaction results match byte for byte,
+effects. All 245 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -524,3 +524,7 @@ The utf8 and v9-utf8 recordings cover invalid bytes and oversized fields.
 
 MsgCreateValidator supports Ed25519 registration, self-delegation, initial
 reward periods, slashing indexes and promotion into the active set.
+
+MsgCancelUnbondingDelegation restores shares by creation height, adjusts
+both balances on partial cancellation and transfers funds between staking
+pools when the validator is bonded.
