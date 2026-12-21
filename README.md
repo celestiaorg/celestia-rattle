@@ -299,8 +299,8 @@ AllBalances, SpendableBalances, SpendableBalanceByDenom, TotalSupply,
 DenomOwners and DenomsMetadata. The bank, auth, slashing and staking
 query services support offset, cursor and reverse pagination for lists.
 `python3 tests/test_pages.py` compares 436 historical responses against
-celestia-rs. Pagination currently collects the matching IAVL prefix in
-memory before slicing a page. Proposal checks run on a discarded branch.
+celestia-rs. The IAVL iterator seeks to the page cursor and retains one
+pending subtree per level. Counting totals still visits every match. Proposal checks run on a discarded branch.
 This mode **does not authenticate transactions**. Keep it
 isolated from networks. Only the simulated stores contribute to its root.
 
