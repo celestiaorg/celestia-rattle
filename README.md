@@ -260,9 +260,10 @@ strings and default send settings. The tests in tests/test_bank.py show
 how to construct a complete session.
 
 FinalizeBlock runs mint, credits the fee collector, and applies Cosmos TxRaw
-bodies containing MsgSend. It discards the entire message batch on failure.
+bodies containing MsgSend with sorted, unique denominations. Vesting locks
+apply separately to each denomination. It discards the entire message batch on failure.
 Commit publishes the new roots. Queries support versioned store keys,
-Balance and SupplyOf. Proposal checks run on a discarded branch.
+Balance, SupplyOf, Params and DenomMetadata. Proposal checks run on a discarded branch.
 This mode **does not authenticate transactions**. Keep it
 isolated from networks. Only the simulated stores contribute to its root.
 
