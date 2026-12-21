@@ -176,7 +176,12 @@ It writes last validator powers, total power and validator updates. The harness 
 still executes delegation, slashing, bonding and unbonding.
 
 Run `python3 tests/test_staking.py` to compare historical Params, Pool,
-Validator, Delegation and DelegatorValidator queries. The delegation
+Validator, Delegation, DelegatorValidator and HistoricalInfo queries.
+BeginBlock records the prior validator set in consensus-address order
+within each power level and prunes expired entries. The replay uses the
+final token amount for a newly jailed validator with unchanged shares to model the earlier
+slashing step. A simultaneous token change later in the same block
+could make that reconstruction inaccurate. The delegation
 calculation uses integer arithmetic for scaled shares and token amounts
 up to 128 bits. It rounds to 18 decimal places before truncating to utia.
 

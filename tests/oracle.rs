@@ -79,7 +79,10 @@ fn main() {
                         continue;
                     }
                     if name == "staking"
-                        && matches!(key.first(), Some(0x11 | 0x12 | 0x22 | 0x23 | 0x61 | 0x71))
+                        && matches!(
+                            key.first(),
+                            Some(0x11 | 0x12 | 0x22 | 0x23 | 0x50 | 0x61 | 0x71)
+                        )
                     {
                         continue;
                     }

@@ -7,8 +7,8 @@ from test import cli
 from test_proof import batch
 
 
-def start(maximum):
-    app={"staking":{"params":{"max_validators":maximum},"validators":[]},"genutil":{"gen_txs":[]}}
+def start(maximum,history=0):
+    app={"staking":{"params":{"max_validators":maximum,"historical_entries":history},"validators":[]},"genutil":{"gen_txs":[]}}
     return msg(5,msg(5,json.dumps(app).encode()))
 
 
@@ -47,6 +47,41 @@ class Staking(unittest.TestCase):
                                   [update(2,0),update(3,0)]])
         clean=run([(start(2),b""),first,commit,second,commit,third,commit])
         self.assertEqual(replies[:3]+replies[4:],clean)
+
+    def test_history(self):
+        def query(h,at=0):
+            path=b"/cosmos.staking.v1beta1.Query/HistoricalInfo"
+            return msg(6,msg(1,num(1,h))+msg(2,path)+num(3,at)),b""
+        items=[(start(1,2),b"")]
+        for h in range(1,4):
+            block=msg(20,num(5,h)+msg(6,num(1,100+h))+msg(7,b"next")+msg(8,b"proposer"))
+            items.extend([(block,batch(b"staking",[record(h,h*10**6)])),(msg(11),b"")])
+        replies=run(items+[query(1),query(1,2),query(2),query(3)])
+        self.assertEqual([k for k,v in replies[-4:]],[1,7,7,7])
+        for h,(_,body) in enumerate(replies[-3:],1):
+            hist=dict(fields(dict(fields(body))[7]))[1]
+            header=dict(fields(dict(fields(hist))[1]))
+            self.assertEqual((header[3],header[9],header[14]),(h,b"next",b"proposer"))
+            if h>1:
+                self.assertEqual(header[11],dict(fields(replies[2*h-3][1]))[5])
+                self.assertEqual(dict(fields(hist))[2],record(h-1,(h-1)*10**6)[1])
+            else:
+                self.assertNotIn(2,dict(fields(hist)))
+
+    def test_slash_before_history(self):
+        first=record(1,50000000)
+        old=(first[0],first[1]+num(4,3))
+        jailed=record(1,49000000,True)
+        changed=(jailed[0],jailed[1]+num(4,2)+num(8,2))
+        path=b"/cosmos.staking.v1beta1.Query/HistoricalInfo"
+        probe=msg(6,msg(1,num(1,2))+msg(2,path))
+        replies=run([(start(1,3),b""),(msg(20,num(5,1)),batch(b"staking",[old])),
+                     (msg(11),b""),(msg(20,num(5,2)),batch(b"staking",[changed])),
+                     (msg(11),b""),(probe,b"")])
+        info=dict(fields(dict(fields(replies[-1][1]))[7]))[1]
+        validator=dict(fields(dict(fields(info))[2]))
+        self.assertEqual((validator[3],validator[4],validator[5]),(1,3,b"49000000"))
+        self.assertNotIn(8,validator)
 
     def test_index_lifecycle(self):
         def query(key):
@@ -104,6 +139,6 @@ if __name__=="__main__":
         account=app["auth"]["accounts"][0]["address"].encode()
         pair=msg(1,account)+msg(2,validator)
         routes=[(b"Params",b""),(b"Pool",b""),(b"Validator",msg(1,validator)),
-                (b"Delegation",pair),(b"DelegatorValidator",pair)]
+                (b"Delegation",pair),(b"DelegatorValidator",pair),(b"HistoricalInfo",num(1,1))]
         compare([(b"/cosmos.staking.v1beta1.Query/"+k,v) for k,v in routes],devnet)
-        print(f"{devnet}: matched 20 historical staking responses")
+        print(f"{devnet}: matched 24 historical staking responses")
