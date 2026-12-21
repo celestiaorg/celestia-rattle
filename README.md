@@ -478,9 +478,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,412 empty blocks and 219 signed blocks run without
+pinned recordings, 1,412 empty blocks and 223 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 252 selected signed transaction results match byte for byte,
+effects. All 256 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -511,8 +511,10 @@ compare signed escrow execution at, above and below the gas limit.
 The v1 keeper derives empty governance genesis, including the proposal
 counter, constitution and deposit, voting and tally parameters. It handles
 MsgVote and MsgVoteWeighted on active proposals, including replacement
-votes, fixed-point weights and metadata. The replay still supplies proposal
-submission, deposits, cancellation, activation, tallying and execution.
+votes, fixed-point weights and metadata. MsgDeposit tracks utia deposits,
+updates proposal totals, and starts voting when the threshold is reached.
+The replay still supplies proposal
+submission, cancellation, tallying and execution.
 The standalone runner cannot create a voting period yet.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 

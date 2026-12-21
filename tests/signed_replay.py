@@ -7,6 +7,7 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.gov.v1.MsgDeposit",
     b"/cosmos.staking.v1beta1.MsgBeginRedelegate",
     b"/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation",
     b"/cosmos.staking.v1beta1.MsgCreateValidator",
@@ -61,13 +62,15 @@ def eligible(body):
     return count
 
 
-def unrelated_writes(delta):
+def unrelated_writes(delta, request):
     it = frames(delta)
     for store, writes in zip(it, it):
         if not writes or store in STORES:
             continue
         if store != b"gov":
             return True
+        if b"/cosmos.gov.v1.MsgDeposit" in request:
+            continue
         # Proposal deadlines can coincide with votes. Only accept vote sets.
         data = iter(writes)
         while True:
@@ -93,7 +96,7 @@ def run(net):
             pending = (req, answer, eligible(body))
         elif k == 11:
             raw, response, count = pending
-            if unrelated_writes(delta):
+            if unrelated_writes(delta, raw):
                 count = None
             expected.append((len(requests), response, count))
             requests.extend([(raw, b"\0" if count is not None else delta), (req, b"")])

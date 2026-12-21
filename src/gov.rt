@@ -12,7 +12,7 @@ use crate::{
 pub const VOTE: &[u8] = b"/cosmos.gov.v1.MsgVote";
 pub const WEIGHTED: &[u8] = b"/cosmos.gov.v1.MsgVoteWeighted";
 pub fn supports(url: &[u8]) -> bool {
-    url == VOTE || url == WEIGHTED
+    url == VOTE || url == WEIGHTED || url == DEPOSIT
 }
 const ONE: u128 = 1_000_000_000_000_000_000;
 
@@ -283,4 +283,162 @@ pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>
         _ => return Err("unsupported governance query"),
     }
     Ok(out)
+}
+
+pub const DEPOSIT: &[u8] = b"/cosmos.gov.v1.MsgDeposit";
+
+fn deadline(now: &[u8], delta: &[u8]) -> Res<Vec<u8>> {
+    let a = Msg::parse(now)?;
+    let b = Msg::parse(delta)?;
+    let nanos = a
+        .n(2)
+        .checked_add(b.n(2))
+        .ok_or("invalid voting duration")?;
+    let secs = a
+        .n(1)
+        .checked_add(b.n(1))
+        .and_then(|v| v.checked_add(nanos / 1_000_000_000))
+        .ok_or("voting deadline overflow")?;
+    let mut stamp = Vec::new();
+    integer(&mut stamp, 1, secs);
+    integer(&mut stamp, 2, nanos % 1_000_000_000);
+    Ok(stamp)
+}
+fn queue(prefix: u8, time: &[u8], id: usize) -> Res<Vec<u8>> {
+    let t = Msg::parse(time)?;
+    let mut key = vec![prefix];
+    key.extend_from_slice(&crate::unbond::sortable_time(t.n(1) as i128, t.n(2))?);
+    key.extend_from_slice(&id.to_be_bytes());
+    Ok(key)
+}
+fn utia(coins: Vec<&[u8]>) -> Res<u128> {
+    if coins.is_empty() {
+        return Ok(0);
+    }
+    let coin = Msg::parse(coins[0])?;
+    if coins.len() != 1 || coin.b(1) != b"utia" {
+        return Err("expected utia deposit");
+    }
+    amount(coin.b(2))
+}
+fn coin(n: u128) -> Vec<u8> {
+    let mut raw = crate::proto::message(1, b"utia");
+    bytes(&mut raw, 2, n.to_string().as_bytes());
+    raw
+}
+fn proposal(cache: &mut Cache, id: usize, active: bool, raw: Vec<u8>, cost: &mut usize) {
+    let key = id_key(4, id);
+    if active {
+        *cost += gas::write(key.len(), 1);
+        cache.set(key, Some(vec![1]));
+    } else {
+        *cost += gas::DELETE;
+        cache.set(key, None);
+    }
+    *cost += gas::write(9, raw.len());
+    cache.set(id_key(0, id), Some(raw));
+}
+
+fn with_total(p: &Msg, total: u128, start: Option<(&[u8], &[u8])>) -> Vec<u8> {
+    let mut out = Vec::new();
+    integer(&mut out, 1, p.n(1));
+    for value in p.many(2) {
+        bytes(&mut out, 2, value);
+    }
+    integer(&mut out, 3, if start.is_some() { 2 } else { p.n(3) });
+    for i in 4..=6 {
+        for value in p.many(i) {
+            bytes(&mut out, i, value);
+        }
+    }
+    if total != 0 {
+        bytes(&mut out, 7, &coin(total));
+    }
+    if let Some((now, end)) = start {
+        bytes(&mut out, 8, now);
+        bytes(&mut out, 9, end);
+    } else {
+        for i in 8..=9 {
+            for value in p.many(i) {
+                bytes(&mut out, i, value);
+            }
+        }
+    }
+    for i in 10..=13 {
+        if !p.b(i).is_empty() {
+            bytes(&mut out, i, p.b(i));
+        }
+    }
+    integer(&mut out, 14, p.n(14));
+    if !p.b(15).is_empty() {
+        bytes(&mut out, 15, p.b(15));
+    }
+    out
+}
+
+pub fn deposit(
+    cache: &mut Cache,
+    tree: &Tree,
+    id: usize,
+    input: &bank::Payment,
+    now: &[u8],
+    cost: &mut usize,
+) -> Res<Option<bool>> {
+    let raw = cache
+        .read(tree, &id_key(0, id))
+        .ok_or("unknown proposal")?
+        .to_vec();
+    *cost += gas::read(9, raw.len());
+    let p = Msg::parse(&raw)?;
+    if !matches!(p.n(3), 1 | 2) {
+        return Ok(None);
+    }
+    let params = cache
+        .read(tree, &[0x30])
+        .ok_or("missing governance parameters")?
+        .to_vec();
+    let cp = Msg::parse(&params)?;
+    let expedited = p.n(14) != 0;
+    *cost += gas::read(1, params.len());
+    let min = utia(cp.many(if expedited { 12 } else { 1 }))?;
+    if input.coins.len() != 1 || input.coins[0].0 != b"utia" {
+        return Err("invalid governance denomination");
+    }
+    let n = input.coins[0].1;
+    let ratio = amount(&params::decimal(cp.b(16))?)?;
+    if n < crate::staking::mul_div(min, ratio, ONE)?.0 {
+        return Err("deposit too small");
+    }
+    let total = utia(p.many(7))?.checked_add(n).ok_or("deposit overflow")?;
+    proposal(cache, id, p.n(3) == 2, with_total(&p, total, None), cost);
+    let activate = p.n(3) == 1 && total >= min;
+    if activate {
+        *cost += gas::read(1, params.len());
+        let end = deadline(now, cp.b(if expedited { 10 } else { 3 }))?;
+        proposal(
+            cache,
+            id,
+            true,
+            with_total(&p, total, Some((now, &end))),
+            cost,
+        );
+        cache.set(queue(2, p.b(6), id)?, None);
+        let k = queue(1, &end, id)?;
+        *cost += gas::DELETE + gas::write(k.len(), 8);
+        cache.set(k, Some(id.to_be_bytes().to_vec()));
+    }
+    let mut k = vote_key(id, &input.addr);
+    k[0] = 0x10;
+    let old = cache.read(tree, &k).unwrap_or(&[]);
+    *cost += gas::read(k.len(), old.len());
+    let sum = utia(Msg::parse(old)?.many(3))?
+        .checked_add(n)
+        .ok_or("depositor overflow")?;
+    let mut record = Vec::new();
+    integer(&mut record, 1, id);
+    bytes(&mut record, 2, &address::encode(&input.addr));
+    bytes(&mut record, 3, &coin(sum));
+    *cost += gas::write(k.len(), record.len());
+    cache.set(k, Some(record));
+    Ok(Some(activate))
 }
