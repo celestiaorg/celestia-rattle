@@ -474,9 +474,9 @@ Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
 cli, evidence, both governance networks, consensus, v9-exec, both authz-feegrant
-networks, both UTF-8 networks, comet-queries, Fibre, both Hyperlane networks and all three upgrade networks.
-It checks 1,525
-commits and 438 transaction results against celestia-rs, including proposal
+networks, both UTF-8 networks, comet-queries, Fibre, both Hyperlane and zkISM forwarding networks and all three upgrade networks.
+It checks 1,671
+commits and 497 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -490,9 +490,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,454 empty blocks and 453 signed blocks run without
+pinned recordings, 1,454 empty blocks and 482 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 486 selected signed transaction results match byte for byte,
+effects. All 515 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -600,4 +600,13 @@ and fee claims. The collateral path handles enrolled routers, required
 Merkle hooks, default gas payments, inbound message IDs and replay checks.
 The verifier library provides Keccak-256. No-op security modules are for
 test networks only. This subset excludes synthetic tokens, multisig security
-modules and creation of zkISM authorizations.
+modules and custom hook metadata.
+
+Forwarding derives the address from the destination, recipient, token and
+optional hook. The relayer covers quoted gas. The zkISM keeper tracks
+trusted states, membership submissions and single-use message IDs.
+For SP1 proof verification, the signed build includes the celestia-rs
+Groth16 verifier under the MIT license in `verifier/LICENSE-celestia-rs`.
+The source revision and changes are recorded in `verifier/src/groth16.rs`.
+The Rust comparisons share this verifier, so they test integration and
+state transitions without independently checking the underlying library.

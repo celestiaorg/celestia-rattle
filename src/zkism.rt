@@ -1,0 +1,199 @@
+// ZK interchain security module. State transitions and membership proofs
+// use distinct program commitments and the network's SP1 proof format.
+use crate::{
+    Res,
+    events::Results,
+    hyperlane::{Kv, event, hex, id, key, quote},
+    proto::{Msg, bytes, message},
+    wire::Reader,
+};
+pub const CREATE: &[u8] = b"/celestia.zkism.v1.MsgCreateInterchainSecurityModule";
+pub const UPDATE: &[u8] = b"/celestia.zkism.v1.MsgUpdateInterchainSecurityModule";
+pub const SUBMIT: &[u8] = b"/celestia.zkism.v1.MsgSubmitMessages";
+pub fn supports(url: &[u8]) -> bool {
+    [CREATE, UPDATE, SUBMIT].contains(&url)
+}
+
+pub fn validate(url: &[u8], m: &Msg, v9: bool) -> Res<()> {
+    if url == CREATE {
+        let vk = m.b(4);
+        let count = if v9 { 3u32 } else { 6 };
+        if !(32..=2048).contains(&m.b(2).len())
+            || m.b(3).len() != 32
+            || m.b(5).len() != 32
+            || m.b(6).len() != 32
+            || vk.len() != 300 + 32 * count as usize
+            || vk[288..292] != count.to_be_bytes()
+            || vk[vk.len() - 8..] != [0; 8]
+            || (!v9 && [0, 32, 64, 128, 192, 224].iter().any(|i| vk[*i] & 192 == 0))
+            || crate::verify_sp1(vk, &[], &[], &[], &mut []) != 0
+        {
+            return Err("invalid zkism parameters");
+        }
+    } else {
+        id(m.b(1))?;
+        if m.b(1)[2..].iter().all(|b| *b == 48)
+            || m.b(2).len() != if v9 { 260 } else { 356 }
+            || m.b(3).len() > if url == UPDATE { 4112 } else { 32000072 }
+        {
+            return Err("invalid proof layout");
+        }
+    }
+    Ok(())
+}
+
+fn state<'a>(r: &mut Reader<'a>) -> Res<&'a [u8]> {
+    let n = usize::from_le_bytes(r.take(8)?.try_into().unwrap());
+    if !(32..=2048).contains(&n) {
+        return Err("invalid state length");
+    }
+    r.take(n)
+}
+fn compare(
+    expected: &[u8],
+    got: &[u8],
+    code: usize,
+    label: &str,
+    why: &mut Option<(usize, String)>,
+) -> Res<()> {
+    if expected != got {
+        let a = hex(expected);
+        let b = hex(got);
+        *why = Some((
+            code,
+            format!(
+                "expected {}, got {}: invalid {label}",
+                String::from_utf8_lossy(&a[2..]),
+                String::from_utf8_lossy(&b[2..])
+            ),
+        ));
+        return Err("zkism mismatch");
+    }
+    Ok(())
+}
+
+fn verify(
+    zk: &mut Kv,
+    ism: &Msg,
+    m: &Msg,
+    program: usize,
+    why: &mut Option<(usize, String)>,
+) -> Res<()> {
+    zk.gas += 6000;
+    let mut buf = vec![0; 1024];
+    let code = crate::verify_sp1(ism.b(5), m.b(2), ism.b(program), m.b(3), &mut buf);
+    if code == 0 {
+        return Ok(());
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    let mut log = String::from_utf8_lossy(&buf[..end]).into_owned();
+    log.push_str(match code {
+        4 => ": invalid proof",
+        5 => ": invalid proof length",
+        6 => ": invalid proof prefix",
+        _ => "",
+    });
+    *why = Some((code, log));
+    Err("zkism verification failed")
+}
+
+pub fn execute(
+    zk: &mut Kv,
+    core: &mut Kv,
+    url: &[u8],
+    m: &Msg,
+    out: &mut Results,
+    why: &mut Option<(usize, String)>,
+) -> Res<Vec<u8>> {
+    if url == CREATE {
+        let (i, address) = core.next(4, 42)?;
+        let mut raw = message(1, &address);
+        for f in 1..=6 {
+            bytes(&mut raw, f + 1, m.b(f));
+        }
+        zk.set(key(&[0], i), raw);
+        event(
+            out,
+            url,
+            &[
+                (b"groth16_vkey", quote(&hex(m.b(4)))),
+                (b"id", quote(&address)),
+                (b"merkle_tree_address", quote(&hex(m.b(3)))),
+                (b"owner", quote(m.b(1))),
+                (b"state", quote(&hex(m.b(2)))),
+                (b"state_membership_vkey", quote(&hex(m.b(6)))),
+                (b"state_transition_vkey", quote(&hex(m.b(5)))),
+            ],
+        );
+        return Ok(message(1, &address));
+    }
+    let i = id(m.b(1))?;
+    let k = key(&[0], i);
+    let raw = zk.get(&k)?;
+    let ism = Msg::parse(&raw)?;
+    if ism.b(1) != m.b(1) || ism.b(3).len() < 32 {
+        return Err("invalid module id or state");
+    }
+    let mut r = Reader { rest: m.b(3) };
+    let submission = key(&[2], i);
+    if url == UPDATE {
+        let old = state(&mut r)?;
+        let new = state(&mut r)?;
+        compare(ism.b(3), old, 7, "trusted state", why)?;
+        verify(zk, &ism, m, 6, why)?;
+        let mut value = vec![];
+        for f in 1..=7 {
+            bytes(&mut value, f, if f == 3 { new } else { ism.b(f) });
+        }
+        zk.set(k, value);
+        if new[..32] != old[..32] {
+            zk.set(submission, vec![0]);
+        }
+        event(
+            out,
+            url,
+            &[(b"id", quote(ism.b(1))), (b"state", quote(&hex(new)))],
+        );
+        return Ok(message(1, new));
+    }
+    let root = r.take(32)?;
+    let tree = r.take(32)?;
+    let count = usize::from_le_bytes(r.take(8)?.try_into().unwrap());
+    if count > 1000000 || r.rest.len() != 32 * count {
+        return Err("invalid message count");
+    }
+    compare(&ism.b(3)[..32], root, 8, "state root", why)?;
+    if zk.get(&submission).unwrap_or_default() == [1] {
+        *why = Some((
+            10,
+            "message proof already submitted for current state root".into(),
+        ));
+        return Err("duplicate submission");
+    }
+    compare(ism.b(4), tree, 9, "merkle tree address", why)?;
+    verify(zk, &ism, m, 7, why)?;
+    let mut json = vec![91];
+    let mut response = message(1, &hex(root));
+    for (j, mid) in r.rest.chunks(32).enumerate() {
+        let mut index = key(&[1], i);
+        index.extend_from_slice(mid);
+        zk.set(index, vec![]);
+        if j > 0 {
+            json.push(44);
+        }
+        json.extend_from_slice(&quote(&hex(mid)));
+        bytes(&mut response, 2, &hex(mid));
+    }
+    json.push(93);
+    zk.set(submission, vec![1]);
+    event(
+        out,
+        url,
+        &[
+            (b"id", quote(ism.b(1))),
+            (b"messages", json),
+            (b"state_root", quote(&hex(root))),
+        ],
+    );
+    Ok(response)
+}

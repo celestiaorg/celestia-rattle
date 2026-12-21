@@ -7,6 +7,9 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/celestia.zkism.v1.MsgCreateInterchainSecurityModule",
+    b"/celestia.zkism.v1.MsgUpdateInterchainSecurityModule",
+    b"/celestia.zkism.v1.MsgSubmitMessages",
     b"/celestia.forwarding.v1.MsgForward",
     b"/hyperlane.warp.v1.MsgRemoteTransfer",
     b"/hyperlane.core.v1.MsgProcessMessage",
@@ -60,7 +63,7 @@ SUPPORTED = {
     b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
 
 }
-STORES = {b"hyperlane", b"warp", b"signal", b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
+STORES = {b"zkism",b"hyperlane", b"warp", b"signal", b"feegrant", b"authz", b"evidence", b"acc", b"bank", b"distribution", b"staking", b"slashing", b"mint", b"fibre", b"valaddr"}
 
 
 def values(raw, tag):
@@ -157,4 +160,4 @@ if __name__ == "__main__":
     counts = tuple(map(sum, zip(*(run(n) for n in networks))))
     print("Transactions, signed blocks, empty blocks, commits:", counts)
     if all_nets:
-        assert all(n >= minimum for n, minimum in zip(counts, (422, 389, 1454, 2295))), counts
+        assert all(n >= minimum for n, minimum in zip(counts, (515, 482, 1454, 2295))), counts

@@ -104,3 +104,69 @@ pub unsafe extern "C" fn keccak256(data: *const u8, len: usize, out: *mut u8, n:
     out.copy_from_slice(&sha3::Keccak256::digest(data));
     true
 }
+
+mod groth16;
+fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// Verify the SP1 proof format indicated by the registered verifying key.
+/// A call with no proof and no program or values only validates a new key.
+///
+/// # Safety
+/// All inputs are borrowed slices. The caller provides a disjoint writable
+/// error buffer, zero initialized by Rattle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify_sp1(
+    key: *const u8,
+    key_len: usize,
+    proof: *const u8,
+    proof_len: usize,
+    program: *const u8,
+    program_len: usize,
+    values: *const u8,
+    values_len: usize,
+    error: *mut u8,
+    capacity: usize,
+) -> usize {
+    use groth16::VerifyError;
+    if !matches!(key_len, 396 | 492) {
+        return 3;
+    }
+    let key = unsafe { std::slice::from_raw_parts(key, key_len) };
+    let Ok(vk) = groth16::new_verifying_key(key) else {
+        return 3;
+    };
+    if proof_len == 0 && program_len == 0 && values_len == 0 {
+        return 0;
+    }
+    if program_len != 32 || proof_len == 0 || values_len == 0 {
+        return 4;
+    }
+    let (proof, program, values) = unsafe {
+        (
+            std::slice::from_raw_parts(proof, proof_len),
+            std::slice::from_raw_parts(program, program_len),
+            std::slice::from_raw_parts(values, values_len),
+        )
+    };
+    let verify = if key_len == 396 {
+        groth16::sp1_verify_v5
+    } else {
+        groth16::sp1_verify
+    };
+    let (code, log) = match verify(&vk, key, proof, program, values) {
+        Ok(()) => return 0,
+        Err(VerifyError::Length(l)) => (5, l),
+        Err(VerifyError::Prefix(l)) => (6, l),
+        Err(VerifyError::Invalid(l)) => (4, l),
+        Err(VerifyError::Decode(l)) => (1, l),
+    };
+    let n = log.len().min(capacity);
+    if n > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(log.as_ptr(), error, n);
+        }
+    }
+    code
+}
