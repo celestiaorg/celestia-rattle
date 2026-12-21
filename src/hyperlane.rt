@@ -19,9 +19,10 @@ const ENROLL: &[u8] = b"/hyperlane.warp.v1.MsgEnrollRemoteRouter";
 pub const PROCESS: &[u8] = b"/hyperlane.core.v1.MsgProcessMessage";
 const REMOTE: &[u8] = b"/hyperlane.warp.v1.MsgRemoteTransfer";
 const CLAIM: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgClaim";
+const FORWARD: &[u8] = b"/celestia.forwarding.v1.MsgForward";
 pub fn supports(url: &[u8]) -> bool {
     [
-        ISM, NOOP, MERKLE, IGP, CONFIG, CREATE, SET, TOKEN, ENROLL, PROCESS, REMOTE, CLAIM,
+        ISM, NOOP, MERKLE, IGP, CONFIG, CREATE, SET, TOKEN, ENROLL, PROCESS, REMOTE, CLAIM, FORWARD,
     ]
     .contains(&url)
 }
@@ -475,7 +476,9 @@ impl Block {
         out.start(
             url,
             if url == PROCESS { m.b(2) } else { m.b(1) },
-            if url.starts_with(b"/hyperlane.warp.") {
+            if url == FORWARD {
+                b"forwarding"
+            } else if url.starts_with(b"/hyperlane.warp.") {
                 b"warp"
             } else {
                 b"core"
@@ -489,7 +492,18 @@ impl Block {
             now,
         };
         let response = match url {
-            REMOTE => remote(&mut core, &mut warp, &mut funds, &m, out),
+            REMOTE => remote(&mut core, &mut warp, &mut funds, &m, out, None),
+            FORWARD => {
+                let t = &stores
+                    .iter()
+                    .find(|s| s.name == b"consensus")
+                    .ok_or("missing consensus")?
+                    .tree;
+                let version =
+                    Msg::parse(Msg::parse(t.at(t.root, b"Consensus").unwrap_or_default())?.b(4))?
+                        .n(1);
+                forward(&mut core, &mut warp, &mut funds, &m, out, why, version)
+            }
             PROCESS => process(&mut self.zk, &mut core, &mut warp, &mut funds, &m, out, why),
             CLAIM => claim(&mut core, &mut funds, &m, out),
             _ => configure(&mut core, &mut warp, url, &m, out, why),
@@ -717,9 +731,13 @@ fn remote(
     funds: &mut Funds,
     m: &Msg,
     out: &mut Results,
+    known: Option<&[u8]>,
 ) -> Res<Vec<u8>> {
     let i = id(m.b(2))?;
-    let raw = warp.get(&key(&[1], i))?;
+    let raw = match known {
+        Some(v) => v.to_vec(),
+        None => warp.get(&key(&[1], i))?,
+    };
     let token = Msg::parse(&raw)?;
     let n = amount(m.b(5))?;
     let sender = bank::account(m.b(1))?;
@@ -732,7 +750,7 @@ fn remote(
     if limit == 0 {
         limit = amount(router.b(3))?;
     }
-    if !m.b(6).is_empty() || !m.b(9).is_empty() {
+    if !m.b(9).is_empty() {
         return Err("custom hook unsupported");
     }
     id(m.b(4))?;
@@ -773,6 +791,10 @@ fn remote(
         ],
     );
     insert(core, &mb, &hash, out)?;
+    if !m.b(6).is_empty() {
+        check_noop(core, m.b(6))?;
+        return Ok(message(1, &hex(&hash)));
+    }
     let (gas, cost) = quote_gas(core, mb.b(6), dest, limit)?;
     let fee = Msg::parse(m.b(8))?;
     let raw = core.get(&key(&[2, 1], id(mb.b(6))?))?;
@@ -911,4 +933,181 @@ fn process(
         ],
     );
     Ok(vec![])
+}
+
+fn check_noop(core: &mut Kv, hook: &[u8]) -> Res<()> {
+    let i = id(hook)?;
+    if &hook[42..50] != b"00000000" || !core.has(&key(&[2, 5], i)) {
+        return Err("unknown no-op hook");
+    }
+    Ok(())
+}
+
+fn forwarding_address(m: &Msg) -> Res<Vec<u8>> {
+    let mut bound = domain(vec![0; 28], m.n(3))?;
+    for field in [4, 5] {
+        id(m.b(field))?;
+        bound.extend_from_slice(&crate::wire::hex(text(&m.b(field)[2..])?)?);
+    }
+    if !m.b(7).is_empty() {
+        id(m.b(7))?;
+        let hook = crate::wire::hex(text(&m.b(7)[2..])?)?;
+        if hook == [0; 32] {
+            return Err("zero custom hook unsupported");
+        }
+        bound.extend_from_slice(&hook);
+    }
+    if !m.b(8).is_empty() {
+        return Err("hook metadata unsupported");
+    }
+    let mut salt = vec![1];
+    salt.extend_from_slice(&hash(bound));
+    let mut module = hash(b"module".to_vec());
+    module.extend_from_slice(b"forwarding\0");
+    module.extend_from_slice(&hash(salt));
+    Ok(hash(module)[..20].to_vec())
+}
+
+fn balance(funds: &Funds, gas: &mut usize, addr: &[u8], denom: &[u8]) -> Res<u128> {
+    let k = bank::key(addr, denom);
+    let value = funds.bank.read(funds.balances, &k).unwrap_or_default();
+    *gas += read(k.len(), value.len());
+    if value.is_empty() {
+        Ok(0)
+    } else {
+        amount(value)
+    }
+}
+
+fn forward(
+    core: &mut Kv,
+    warp: &mut Kv,
+    funds: &mut Funds,
+    m: &Msg,
+    out: &mut Results,
+    why: &mut Option<String>,
+    version: usize,
+) -> Res<Vec<u8>> {
+    let addr = bank::account(m.b(2))?;
+    let expected = forwarding_address(m)?;
+    if expected != addr {
+        *why = Some(format!(
+            "derived address does not match provided address: provided={} derived={}",
+            text(m.b(2))?,
+            text(&address::encode(&expected))?
+        ));
+        return Err("invalid forwarding address");
+    }
+    let i = id(m.b(5))?;
+    let token_raw = warp.get(&key(&[1], i))?;
+    let t = Msg::parse(&token_raw)?;
+    if t.n(3) != 1 || t.b(1) != m.b(5) {
+        return Err("unsupported forwarding token");
+    }
+    let d = t.b(5);
+    let mut n = balance(funds, &mut warp.gas, &addr, d)?;
+    if version == 0 || version >= 10 {
+        let account = crate::auth::signer_record(funds.auth, funds.accounts, &addr).ok();
+        warp.gas += read(1 + addr.len(), account.unwrap_or_default().len());
+        if let Some(raw) = account {
+            n = n
+                .checked_sub(crate::vesting::locked_for(raw, funds.now, d)?)
+                .ok_or("locked balance")?;
+        }
+    }
+    if n == 0 {
+        *why = Some("no balance at forwarding address".into());
+        return Err("empty forwarding address");
+    }
+    let failure = format!("token forward failed: {}:{n}", text(d)?);
+    let dest = m.n(3);
+    let k = domain(key(&[2], i), dest)?;
+    if !warp.has(&k) {
+        *why = Some(format!("{failure} (no warp route to destination domain)"));
+        return Err("missing route");
+    }
+    let route = warp.get(&k)?;
+    let limit = amount(Msg::parse(&route)?.b(3))?;
+    let raw = core.get(&key(&[0, 1], id(t.b(4))?))?;
+    let mb = Msg::parse(&raw)?;
+    let fee = Msg::parse(m.b(6))?;
+    let cost = if m.b(7).is_empty() {
+        quote_gas(core, mb.b(6), dest, limit)?.1
+    } else {
+        0
+    };
+    if fee.b(1) != b"utia" {
+        return Err("unsupported forwarding fee");
+    }
+    if amount(fee.b(2))? < cost {
+        *why = Some(format!(
+            "{failure} (IGP fee provided is less than required: provided {}utia, required {cost}utia)",
+            text(fee.b(2))?
+        ));
+        return Err("insufficient forwarding fee");
+    }
+    let before = balance(funds, &mut warp.gas, &addr, b"utia")?;
+    if cost > 0 {
+        let sender = bank::account(m.b(1))?;
+        let coin = |a: Vec<u8>| bank::Payment {
+            addr: a,
+            coins: vec![(b"utia", cost)],
+            display: vec![],
+        };
+        let tx = bank::Transfer {
+            input: coin(sender.clone()),
+            outputs: vec![coin(addr.clone())],
+        };
+        let signer = crate::auth::signer_record(funds.auth, funds.accounts, &sender)?;
+        warp.gas +=
+            funds
+                .bank
+                .move_coins(funds.balances, &tx, &mut None, Some(signer), funds.now, 0)?;
+        warp.gas += gas::receive(funds.auth, funds.accounts, &addr)?;
+        out.move_coins(m.b(1), m.b(2), format!("{cost}utia").as_bytes(), true);
+    }
+    let router = warp.get(&k)?;
+    let mut request = message(1, m.b(2));
+    bytes(&mut request, 2, m.b(5));
+    integer(&mut request, 3, dest);
+    bytes(&mut request, 4, m.b(4));
+    let amount_str = n.to_string();
+    bytes(&mut request, 5, amount_str.as_bytes());
+    if !m.b(7).is_empty() {
+        bytes(&mut request, 6, m.b(7));
+    }
+    bytes(&mut request, 7, Msg::parse(&router)?.b(3));
+    let mut quoted = message(1, b"utia");
+    bytes(&mut quoted, 2, cost.to_string().as_bytes());
+    bytes(&mut request, 8, &quoted);
+    let response = remote(
+        core,
+        warp,
+        funds,
+        &Msg::parse(&request)?,
+        out,
+        Some(&token_raw),
+    )?;
+    if cost > 0 {
+        let after = balance(funds, &mut warp.gas, &addr, b"utia")?;
+        if before.checked_sub(if d == b"utia" { n } else { 0 }) != Some(after) {
+            return Err("incorrect gas charge");
+        }
+    }
+    let msg_id = Msg::parse(&response)?.b(1);
+    event(
+        out,
+        b"/celestia.forwarding.v1.MsgTokenForwarded",
+        &[
+            (b"amount", quote(amount_str.as_bytes())),
+            (b"denom", quote(d)),
+            (b"forward_addr", quote(m.b(2))),
+            (b"message_id", quote(msg_id)),
+            (b"token_id", quote(m.b(5))),
+        ],
+    );
+    let mut answer = message(1, d);
+    bytes(&mut answer, 2, amount_str.as_bytes());
+    bytes(&mut answer, 3, msg_id);
+    Ok(answer)
 }
