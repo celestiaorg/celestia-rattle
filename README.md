@@ -463,8 +463,8 @@ custom Hyperlane state and network upgrades are outside its scope.
 Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. It feeds only ABCI requests to Rattle for the complete empty
 and blob networks, both vesting and staking networks, staking-lifecycle,
-cli, evidence, both governance networks, consensus and comet-queries. It checks 692
-commits and 232 transaction results against celestia-rs, including proposal
+cli, evidence, both governance networks, consensus, v9-exec and comet-queries. It checks 722
+commits and 238 transaction results against celestia-rs, including proposal
 responses, validator updates, app hashes and transaction events. It skips
 block-level module events and Query requests.
 
@@ -555,3 +555,12 @@ and ignores missing validators on v10. Handling evidence against unbonding
 validators or slashable redelegations is incomplete. Run
 `python3 tests/signed_evidence.py` to compare 13 historical queries,
 including uppercase and lowercase hashes and reverse pagination.
+
+### Delegated execution
+
+MsgGrant and MsgRevoke manage authorization records and expiration queues.
+MsgExec handles generic grants for supported routes, utia send limits,
+staking limits and validator lists. Nested MsgExec is disallowed. Executed
+messages share the transaction rollback boundary. Indexed nested events
+and empty response values are included in the signed comparisons.
+Fees can include additional sorted denominations alongside utia.

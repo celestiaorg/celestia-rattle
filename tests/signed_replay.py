@@ -7,6 +7,7 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.authz.v1beta1.MsgExec",
     b"/cosmos.authz.v1beta1.MsgGrant",
     b"/cosmos.authz.v1beta1.MsgRevoke",
     b"/cosmos.gov.v1beta1.MsgSubmitProposal",
@@ -59,7 +60,7 @@ def eligible(body):
             if len(signers) != 1 or dict(fields(signers[0])).get(2) != b"\x0a\x02\x08\x01":
                 return None
             fee = dict(fields(tx[2]))[2]
-            if dict(fields(fee)).get(4) or any(dict(fields(c))[1] != b"utia" for c in values(fee, 1)):
+            if dict(fields(fee)).get(4):
                 return None
             count += 1
     except (ValueError, KeyError, StopIteration, RuntimeError):
