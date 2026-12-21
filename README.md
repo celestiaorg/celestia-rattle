@@ -477,9 +477,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,410 empty blocks and 189 signed blocks run without
+pinned recordings, 1,410 empty blocks and 192 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 222 selected signed transaction results match byte for byte,
+effects. All 225 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre

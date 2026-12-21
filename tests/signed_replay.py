@@ -7,6 +7,7 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.distribution.v1beta1.MsgFundCommunityPool",
     b"/cosmos.vesting.v1beta1.MsgCreateVestingAccount",
     b"/cosmos.vesting.v1beta1.MsgCreatePeriodicVestingAccount",
     b"/cosmos.vesting.v1beta1.MsgCreatePermanentLockedAccount",
