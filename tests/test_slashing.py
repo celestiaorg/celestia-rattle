@@ -73,13 +73,62 @@ def differential():
         record = dict(fields(dict(fields(dict(fields(body))[7]))[1]))
         assert record.get(3,0)==h-1
         assert record.get(6,0)==sum(h-4<x<=h for x in (2,3,5,10,11))
-    # Standalone execution must refuse a penalty it cannot yet apply.
-    strict = scenario("1.0")
-    replies = run([subset(strict[0])]+strict[1:10])
-    assert replies[-1][0]==1 and b"downtime" in replies[-1][1],replies[-1]
+
+
+def penalty():
+    from test_bonded import OPERATOR
+    original = scenario("1.0")
+    requests = original[:17]
+    data = dict(fields(dict(fields(requests[0]))[5]))
+    app = json.loads(data[5])
+    app["slashing"]["params"]["slash_fraction_downtime"]="0.02"
+    app["staking"]["params"]["unbonding_time"]="6s"
+    data[5]=json.dumps(app).encode()
+    requests[0]=msg(5,encode(data.items()))
+    probes=[]
+    staking=b"/cosmos.staking.v1beta1.Query/"
+    for h in (4,5,6,8):
+        for path,body in ROUTES+[(staking+b"Validator",msg(1,OPERATOR.encode())),
+                                  (staking+b"Pool",b""),
+                                  (b"/cosmos.bank.v1beta1.Query/SupplyOf",msg(1,b"utia"))]:
+            probes.append(msg(6,msg(1,body)+msg(2,path)+num(3,h)))
+        for k in (b"\x37",b"\x38"+(1).to_bytes(8,"big"),b"\x39"+(1).to_bytes(8,"big")):
+            probes.append(msg(6,msg(1,k)+msg(2,b"/store/staking/key")+num(3,h)))
+    live=[]
+    for i,req in enumerate(requests):
+        live.append(req)
+        if i and i%2==0:
+            live.extend(p for p in probes if dict(fields(dict(fields(p))[6]))[3]==i//2)
+    reference=oracle(b"".join(map(frame,live)))
+    reference.sort(key=lambda row:next(fields(row[0]))[0]==6)
+    staged = []
+    for req,_,delta in reference[:len(requests)]:
+        if next(fields(req))[0]==11:
+            staged[-1]=(staged[-1][0],delta)
+        staged.append((req,b""))
+    raw=b"".join(frame(r)+frame(d) for r,d in staged)
+    replay=list(frames(cli("abci-replay",data=raw)))
+    assert len(replay)==len(requests)
+    for i in range(1,len(requests),2):
+        def root(response):
+            return dict(fields(dict(fields(response))[21]))[5]
+        assert root(replay[i])==root(reference[i][1]),i
+    replies=run([subset(requests[0])]+requests[1:]+probes)
+    assert len(replies)==len(reference)==len(requests)+len(probes)
+    for i,((k,v),(req,resp,_)) in enumerate(zip(replies,reference)):
+        kind,body=next(fields(resp))
+        assert kind==k and k!=1,(i,k,kind,body[:100],v[:100])
+        if k==21:
+            assert [val for tag,val in fields(body) if tag==3]==[val for tag,val in fields(v) if tag==3]
+        if k==7:
+            assert not dict(fields(body)).get(1) and v==body,(i,req,v[-120:],body[-120:])
+    validators=[dict(fields(dict(fields(dict(fields(v))[7]))[1])) for (k,v),req in zip(replies[len(requests):],probes) if b"Query/Validator" in req]
+    assert [record[4] for record in validators]==[3,2,2,1]
+    assert validators[-1][5]==b"4900000000"
 
 
 if __name__=="__main__":
     compare(ROUTES)
     differential()
-    print("Matched eight slashing queries and 20 block hashes with a four-vote window")
+    penalty()
+    print("Matched 40 queries and 28 block hashes across vote windows and downtime slashing")

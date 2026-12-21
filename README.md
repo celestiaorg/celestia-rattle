@@ -310,10 +310,14 @@ With slashing genesis, Rattle builds the Ed25519 consensus key index
 and signing records for newly bonded genesis validators. It counts
 absent votes in a rolling bitmap and skips previously jailed validators
 in replay. Exported signing histories are unsupported. Replay still
-uses the reference for later bonding, penalties and evidence effects.
-Standalone mode rejects a block that needs a downtime penalty. Run
+uses the reference for later bonding, staking and bank effects of
+penalties, and evidence handling. Standalone execution burns the downtime
+penalty, jails the validator, moves the remaining stake to the not-bonded
+pool and processes validator unbonding at maturity. Nonzero slashes while
+undelegations are pending are unsupported. Run
 `python3 tests/test_slashing.py` to compare historical Params and
-SigningInfo and exercise missed votes with a four-block window.
+SigningInfo and exercise missed votes with a four-block window, a 2%
+penalty and validator unbonding.
 
 Base and vesting accounts can combine MsgDelegate to an active validator with MsgSend
 in a single transaction. The message branch covers bank, auth and staking

@@ -75,18 +75,14 @@ fn main() {
                     // Rattle processes regular votes. Keep bonding, unjailing,
                     // and evidence transitions from the SDK hooks.
                     if name == "slashing" {
-                        if height == 1 || (key.first() == Some(&0x12) && value.is_some()) {
+                        if height == 1 || key.first() == Some(&0x12) {
                             continue;
                         }
                         if key.first() == Some(&1)
                             && let Some(data) = value.as_deref()
                         {
                             let info=celestia_proto::cosmos::slashing::v1beta1::ValidatorSigningInfo::decode(data).unwrap();
-                            if info.index_offset > 0
-                                && !info.tombstoned
-                                && info.start_height < height as i64
-                                && info.jailed_until.unwrap_or_default().seconds == 0
-                            {
+                            if !info.tombstoned && info.start_height < height as i64 {
                                 continue;
                             }
                         }
