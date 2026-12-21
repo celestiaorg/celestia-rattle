@@ -1,0 +1,194 @@
+// LegacyAminoPubKey accounts commit to the ordered tree of public keys.
+// ModeInfo.Multi selects a subset of that tree for each transaction.
+use crate::{
+    Res,
+    auth::Verifier,
+    proto::{Msg, bytes, integer},
+    wire,
+};
+
+pub const URL: &[u8] = b"/cosmos.crypto.multisig.LegacyAminoPubKey";
+const SINGLE: &[u8] = b"/cosmos.crypto.secp256k1.PubKey";
+
+fn encode(raw: &[u8], depth: usize, count: &mut usize) -> Res<Vec<u8>> {
+    if depth >= 10 || *count >= 100 {
+        return Err("multisig key limit");
+    }
+    let key = Msg::parse(raw)?;
+    key.check_tags(&[10, 18], &[])?;
+    let body = Msg::parse(key.b(2))?;
+    match key.b(1) {
+        SINGLE => {
+            body.check_tags(&[10], &[])?;
+            if body.b(1).len() != 33 {
+                return Err("invalid multisig key");
+            }
+            *count += 1;
+            let mut out = vec![0xeb, 0x5a, 0xe9, 0x87];
+            wire::frame(&mut out, body.b(1));
+            Ok(out)
+        }
+        URL => {
+            body.check_tags(&[8], &[18])?;
+            let children = body.many(2);
+            if body.n(1) == 0 || body.n(1) > children.len() {
+                return Err("invalid multisig threshold");
+            }
+            let mut out = vec![0x22, 0xc1, 0xf7, 0xe2];
+            integer(&mut out, 1, body.n(1));
+            for child in children {
+                bytes(&mut out, 2, &encode(child, depth + 1, count)?);
+            }
+            Ok(out)
+        }
+        _ => Err("unsupported multisig key"),
+    }
+}
+
+pub fn account(key: &[u8]) -> Res<(Vec<u8>, usize)> {
+    let mut count = 0;
+    let encoded = encode(key, 0, &mut count)?;
+    Ok((crate::sha256::hash(encoded)[..20].to_vec(), count))
+}
+
+struct Leaf<'a> {
+    key: &'a [u8],
+    signature: &'a [u8],
+    amino: bool,
+}
+
+// Compact bit arrays are MSB first. Signature and mode indexes advance
+// only for selected keys, including when a child is itself a multisig.
+fn collect<'a>(
+    key: &'a [u8],
+    mode: &[u8],
+    signature: &'a [u8],
+    depth: usize,
+    leaves: &mut Vec<Leaf<'a>>,
+) -> Res<()> {
+    if depth >= 10 {
+        return Err("multisig depth exceeded");
+    }
+    let pk = Msg::parse(key)?;
+    let body = Msg::parse(pk.b(2))?;
+    if pk.b(1) == SINGLE {
+        if !matches!(mode, [10, 2, 8, 1 | 127]) {
+            return Err("invalid multisig leaf mode");
+        }
+        leaves.push(Leaf {
+            key: body.b(1),
+            signature,
+            amino: mode[3] == 127,
+        });
+        return Ok(());
+    }
+    if pk.b(1) != URL {
+        return Err("unknown multisig key");
+    }
+    let info = Msg::parse(mode)?;
+    info.check_tags(&[18], &[])?;
+    let multi = Msg::parse(info.b(2))?;
+    multi.check_tags(&[10], &[18])?;
+    let array = Msg::parse(multi.b(1))?;
+    array.check_tags(&[8, 18], &[])?;
+    let keys = body.many(2);
+    let last = array.n(1);
+    let bits = array.b(2);
+    if last > 8
+        || bits.is_empty()
+        || 8 * (bits.len() - 1) + if last == 0 { 8 } else { last } != keys.len()
+    {
+        return Err("invalid multisig bit array");
+    }
+    let modes = multi.many(2);
+    let signed = Msg::parse(signature)?;
+    signed.check_tags(&[], &[10])?;
+    let sigs = signed.many(1);
+    if sigs.len() != modes.len() || sigs.len() < body.n(1) || body.n(1) == 0 {
+        return Err("insufficient multisig signatures");
+    }
+    let mut pos = 0;
+    for (i, child) in keys.iter().enumerate() {
+        if bits[i / 8] & (128 >> (i % 8)) != 0 {
+            if pos >= sigs.len() {
+                return Err("missing multisig signature");
+            }
+            collect(child, modes[pos], sigs[pos], depth + 1, leaves)?;
+            pos += 1;
+        }
+    }
+    if pos != sigs.len() {
+        return Err("extra multisig signatures");
+    }
+    Ok(())
+}
+
+pub fn verify(
+    check: Verifier,
+    key: &[u8],
+    address: &[u8],
+    signer: &Msg,
+    raw: &Msg,
+    signature: &[u8],
+    chain: &[u8],
+    number: usize,
+) -> Res<()> {
+    if account(key)?.0 != address {
+        return Err("multisig address mismatch");
+    }
+    let mut leaves = vec![];
+    collect(key, signer.b(2), signature, 0, &mut leaves)?;
+    let mut direct = vec![];
+    bytes(&mut direct, 1, raw.b(1));
+    bytes(&mut direct, 2, raw.b(2));
+    bytes(&mut direct, 3, chain);
+    integer(&mut direct, 4, number);
+    let amino = if leaves.iter().any(|l| l.amino) {
+        crate::amino::document(raw, signer, &Msg::parse(raw.b(1))?, chain, number)?
+    } else {
+        vec![]
+    };
+    for leaf in leaves {
+        let mut child = [0u8; 20];
+        let doc = if leaf.amino { &amino } else { &direct };
+        if !crate::cosmos_address(leaf.key, &mut child)
+            || !check(leaf.key, &child, doc, leaf.signature)
+        {
+            return Err("signature verification failed");
+        }
+    }
+    Ok(())
+}
+
+pub fn signed_count(key: &[u8], mode: &[u8], sig: &[u8]) -> Res<usize> {
+    let mut leaves = vec![];
+    collect(key, mode, sig, 0, &mut leaves)?;
+    Ok(leaves.len())
+}
+
+// Each nested signature event is followed by the aggregate over the events
+// emitted for its children, exactly as in signatureDataToBz.
+pub fn events(mode: &[u8], sig: &[u8], depth: usize) -> Res<Vec<Vec<u8>>> {
+    if depth >= 10 {
+        return Err("multisig depth exceeded");
+    }
+    let m = Msg::parse(mode)?;
+    if m.b(2).is_empty() {
+        return Ok(vec![sig.to_vec()]);
+    }
+    let modes = Msg::parse(m.b(2))?.many(2);
+    let sigs = Msg::parse(sig)?.many(1);
+    if sigs.len() != modes.len() {
+        return Err("multisig mode count mismatch");
+    }
+    let mut out = vec![];
+    for (child, s) in modes.iter().zip(sigs) {
+        out.extend(events(child, s, depth + 1)?);
+    }
+    let mut aggregate = vec![];
+    for s in &out {
+        bytes(&mut aggregate, 1, s);
+    }
+    out.push(aggregate);
+    Ok(out)
+}

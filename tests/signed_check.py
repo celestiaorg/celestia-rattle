@@ -32,6 +32,10 @@ def address(key):
         raw = hashlib.sha256(prefix + public(key)).digest()
     else:
         raw=hashlib.new("ripemd160",hashlib.sha256(public(key)).digest()).digest()
+    return bech32(raw)
+
+
+def bech32(raw):
     path=b"/cosmos.auth.v1beta1.Query/AddressBytesToString"
     response=run([initial(),block(1),msg(11),msg(6,msg(1,msg(1,raw))+msg(2,path))])[-1][1]
     return dict(fields(dict(fields(response))[7]))[1]

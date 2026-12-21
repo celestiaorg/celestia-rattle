@@ -721,3 +721,12 @@ memo length and early gas exhaustion.
 the original valid transaction on seven recorded networks. It compares
 both CheckTx and FinalizeBlock responses, including signer addresses,
 failure gas and the state root after recovery.
+
+### Threshold accounts
+
+The signed application verifies LegacyAminoPubKey accounts with secp256k1
+leaves. It derives the address from the Amino public key tree and checks
+the threshold and bit array at each nested level. Direct and legacy Amino
+leaf signatures can be mixed for supported messages. These transactions
+use one top-level signer. Run `python3 tests/signed_multisig.py` for nested
+thresholds, nonconsecutive keys, aggregate events, gas and rejection tests.
