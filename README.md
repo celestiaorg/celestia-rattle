@@ -636,17 +636,20 @@ those errors does not exercise the successful interop path with raised limits.
 Run `python3 tests/ibc_interop.py` to exercise the successful paths. It uses
 the separate stdio command `abci-signed-ibc-fixture` and sets the equivalent
 10,000-part test override in Rust. Normal servers keep the 2,049-part limit.
-The comparison covers every reply through all 171 heights of ibc-edge and height
-225 of ibc-upgrades, including both ends of the connection handshake, ICS-20
-OpenTry and OpenConfirm, timeout on close, client freezing, packet replay,
-future header rejection and ordered
-ICS-27 host account registration. Ordered packets check the message allowlist
-and account owner before routing sends, community pool funding, delegations
-and transfers. The router also handles basic fee grants and selected safe
-queries for auth, bank, staking and circuit state. Failed callbacks roll back those writes and return an error
-acknowledgement. The host accepts selected proto3 JSON messages after a channel upgrade,
-including sends, staking changes, transfers and module queries. JSON decoding,
-upgrade negotiation and error handling cover a subset of the upstream types.
+The comparison covers all 1,001 replies across the 171 heights of ibc-edge
+and 237 heights of ibc-upgrades. These recordings exercise both ends of the
+connection handshake, channel closure, replay protection, conflicting
+headers, client recovery and ICS-27 host registration.
+
+The host checks the message allowlist and account owner before routing
+sends, community pool funding, staking changes, transfers, fee grants and
+selected queries against staged state. Failed callbacks roll back their
+writes and return an error acknowledgement. The tests exercise a switch
+from ordered protobuf to unordered proto3 JSON, upgrade cancellation,
+timeout, governance circuit resets and the consensus state written before
+a planned software upgrade. The recording ends before that software
+upgrade activates. JSON decoding and upgrade negotiation cover a subset
+of the upstream types.
 
 The two standard IBC networks exercise unordered ICS-20 channel creation,
 native token escrow, voucher mint and burn, proof verification, acknowledgements,
@@ -658,11 +661,8 @@ error handling are incomplete. This runtime is experimental.
 
 
 The edge and upgrade IBC fixtures default to app version 10 when consensus
-parameters omit it. Some of their relayer transactions fail before message
-execution. The routes in `ANTE_ONLY` in `tests/signed_replay.py` recognize
-signers and check rejections. They reject otherwise valid requests before
-fee or sequence changes. Successful execution of those routes remains
-outside this port.
+parameters omit it. The runtime only schedules IBC software upgrades via
+governance. Direct transactions of that type are rejected during ante.
 
 ### Proof retention and query simulation
 

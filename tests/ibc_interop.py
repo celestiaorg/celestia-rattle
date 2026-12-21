@@ -15,9 +15,8 @@ def verify(network, through):
         wanted.append(answer)
         if tag == 20:
             height = dict(fields(body))[5]
-        if tag == 11 and height == through:
-            break
     assert height == through
+    assert sum(next(fields(req))[0] == 11 for req, _, _ in records) == through
     result = subprocess.check_output(
         [TARGET / "celestia-signed", "abci-signed-ibc-fixture"], input=requests)
     events = set()
@@ -29,10 +28,14 @@ def verify(network, through):
                 events.update(dict(fields(event))[1] for event in values(tx, 7))
     assert {b"connection_open_try", b"connection_open_confirm"} <= events
     if network == "ibc-edge":
-        assert {b"channel_open_try", b"channel_open_confirm"} <= events
+        assert {b"channel_open_try", b"channel_open_confirm", b"client_misbehaviour",
+                b"channel_close_confirm", b"timeout_packet"} <= events
+    else:
+        assert {b"channel_upgrade_open", b"channel_upgrade_cancelled",
+                b"channel_upgrade_timeout", b"ics27_packet"} <= events
     print(f"{network} matched through height {height} with {len(wanted)} replies")
 
 
 if __name__ == "__main__":
     verify("ibc-edge", 171)
-    verify("ibc-upgrades", 225)
+    verify("ibc-upgrades", 237)

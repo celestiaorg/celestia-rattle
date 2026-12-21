@@ -1003,12 +1003,16 @@ fn store<'a>(stores: &'a [crate::state::Store], name: &[u8]) -> Res<&'a Tree> {
 // Stage each proposal's writes separately so a later message failure
 // discards its earlier changes while leaving the vote outcome committed.
 fn execute(
+    ibc: &Cache,
+    out: &mut Vec<u8>,
     p: &Msg,
     height: usize,
     stores: &[crate::state::Store],
     bank: &mut Cache,
     updates: &mut Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
 ) -> Res<Option<(usize, Vec<u8>)>> {
+    use crate::events::{END, block};
+    let mut emitted = vec![];
     let mut settings = Vec::new();
     let mut pending: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
     for (index, item) in p.many(2).into_iter().enumerate() {
@@ -1018,11 +1022,225 @@ fn execute(
         let mut disabled = vec![2];
         disabled.extend_from_slice(url);
         if let Ok(tree) = store(stores, b"circuit") {
-            if tree.at(tree.root, &disabled).is_some() {
+            if tree.at(tree.root, &disabled).is_some()
+                && !pending
+                    .iter()
+                    .chain(updates.iter())
+                    .any(|(module, k, v)| module == b"circuit" && k == &disabled && v.is_empty())
+            {
                 let mut reason = b"circuit breaker disables execution of this message: ".to_vec();
                 reason.extend_from_slice(url);
                 return Ok(Some((index, reason)));
             }
+        }
+        if url == b"/cosmos.circuit.v1.MsgResetCircuitBreaker" {
+            if m.n(2) != 0 || m.many(3).is_empty() {
+                return Err("unsupported circuit reset");
+            }
+            for target in m.many(3) {
+                let mut key = vec![2];
+                key.extend_from_slice(target);
+                pending.push((b"circuit".to_vec(), key, vec![]));
+                block(
+                    &mut emitted,
+                    END,
+                    b"reset_circuit_breaker",
+                    &[(b"authority", m.b(1)), (b"msg_url", target)],
+                );
+            }
+            continue;
+        }
+        if url.starts_with(b"/ibc.core.") {
+            let tree = store(stores, b"ibc")?;
+            let key = |path: &str| -> Res<Vec<u8>> {
+                let name = path.as_bytes();
+                let staged = pending
+                    .iter()
+                    .rev()
+                    .chain(updates.iter().rev())
+                    .find(|(module, k, _)| module == b"ibc" && k == name);
+                staged
+                    .map(|(_, _, v)| v.as_slice())
+                    .or_else(|| ibc.read(tree, name))
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.to_vec())
+                    .ok_or("missing IBC record")
+            };
+            match url {
+                b"/ibc.core.channel.v1.MsgChannelUpgradeInit" => {
+                    let port = std::str::from_utf8(m.b(1)).map_err(|_| "bad port")?;
+                    let id = std::str::from_utf8(m.b(2)).map_err(|_| "bad channel")?;
+                    key(&format!("channelEnds/ports/{port}/channels/{id}"))?;
+                    let reason = if m.b(1) == b"icahost" {
+                        format!(
+                            "channel upgrade init callback failed for port ID: {port}, channel ID: {id}: channel upgrade handshake must be initiated by controller chain: invalid message sent to channel end"
+                        )
+                    } else {
+                        format!("upgrade route not found to module: {port}: route not found")
+                    };
+                    return Ok(Some((index, reason.into_bytes())));
+                }
+                b"/ibc.core.channel.v1.MsgChannelUpgradeCancel" => {
+                    let path = crate::ibc::channel_path(m.b(1), m.b(2))?;
+                    let channel = format!("channelEnds/{path}");
+                    let local = format!("channelUpgrades/upgrades/{path}");
+                    let raw = key(&channel)?;
+                    let ch = Msg::parse(&raw)?;
+                    if ch.n(1) != 5 {
+                        return Err("authority cancellation requires flushing channel");
+                    }
+                    let cp = Msg::parse(ch.b(3))?;
+                    let up = key(&local)?;
+                    let f = Msg::parse(Msg::parse(&up)?.b(1))?;
+                    let seq = ch.n(6).to_string();
+                    let open =
+                        crate::ibc::channel_record(3, ch.n(2), ch.b(3), ch.b(4), ch.b(5), ch.n(6));
+                    let mut receipt = vec![];
+                    integer(&mut receipt, 1, ch.n(6));
+                    bytes(
+                        &mut receipt,
+                        2,
+                        b"ABCI code: 28: restored channel to pre-upgrade state",
+                    );
+                    for (k, v) in [
+                        (channel, open),
+                        (local, vec![]),
+                        (
+                            format!("channelUpgrades/counterpartyUpgrade/{path}"),
+                            vec![],
+                        ),
+                        (format!("channelUpgrades/upgradeError/{path}"), receipt),
+                    ] {
+                        pending.push((b"ibc".to_vec(), k.into_bytes(), v));
+                    }
+                    let mut attrs = vec![
+                        (b"port_id".as_slice(), m.b(1)),
+                        (b"channel_id", m.b(2)),
+                        (b"counterparty_port_id", cp.b(1)),
+                        (b"counterparty_channel_id", cp.b(2)),
+                    ];
+                    let mut failure = attrs.clone();
+                    failure.push((b"upgrade_sequence", seq.as_bytes()));
+                    failure.push((b"error_receipt", b"invalid upgrade"));
+                    block(&mut emitted, END, b"channel_upgrade_error", &failure);
+                    block(
+                        &mut emitted,
+                        END,
+                        b"message",
+                        &[(b"module", b"ibc_channel")],
+                    );
+                    attrs.push((b"connection_hops", f.b(2)));
+                    attrs.push((b"version", f.b(3)));
+                    attrs.push((
+                        b"ordering",
+                        if f.n(1) == 1 {
+                            b"ORDER_UNORDERED"
+                        } else {
+                            b"ORDER_ORDERED"
+                        },
+                    ));
+                    attrs.push((b"upgrade_sequence", seq.as_bytes()));
+                    block(&mut emitted, END, b"channel_upgrade_cancelled", &attrs);
+                    block(
+                        &mut emitted,
+                        END,
+                        b"message",
+                        &[(b"module", b"ibc_channel")],
+                    );
+                }
+                b"/ibc.core.client.v1.MsgRecoverClient" => {
+                    let client = |name: &[u8]| -> Res<String> {
+                        let s = std::str::from_utf8(name).map_err(|_| "bad client")?;
+                        s.strip_prefix("06-solomachine-")
+                            .ok_or("unsupported recovery type")?
+                            .parse::<usize>()
+                            .map_err(|_| "invalid client")?;
+                        Ok(format!("clients/{s}/clientState"))
+                    };
+                    let subject = client(m.b(1))?;
+                    let a = key(&subject)?;
+                    let b = key(&client(m.b(2))?)?;
+                    let old = Msg::parse(&a)?;
+                    let new = Msg::parse(&b)?;
+                    if old.b(1) != crate::ibc::SOLO_STATE || new.b(1) != old.b(1) {
+                        return Err("unexpected client type");
+                    }
+                    let old = Msg::parse(old.b(2))?;
+                    let new = Msg::parse(new.b(2))?;
+                    if old.n(2) == 0
+                        || new.n(2) != 0
+                        || new.n(1) <= old.n(1)
+                        || Msg::parse(old.b(3))?.b(1) == Msg::parse(new.b(3))?.b(1)
+                    {
+                        return Err("invalid substitute");
+                    }
+                    pending.push((b"ibc".to_vec(), subject.into_bytes(), b));
+                    block(
+                        &mut emitted,
+                        END,
+                        b"recover_client",
+                        &[
+                            (b"subject_client_id", m.b(1)),
+                            (b"client_type", b"06-solomachine"),
+                        ],
+                    );
+                    block(&mut emitted, END, b"message", &[(b"module", b"ibc_client")]);
+                }
+                crate::ibc::SOFTWARE => {
+                    let plan = Msg::parse(m.b(1))?;
+                    let at = plan.n(3);
+                    let raw = match crate::signal::schedule(
+                        store(stores, b"upgrade")?,
+                        m.b(1),
+                        height,
+                    )? {
+                        Ok(v) => v,
+                        Err(why) => return Ok(Some((index, why))),
+                    };
+                    let any = Msg::parse(m.b(2))?;
+                    if any.b(1) != crate::ibc::TM_STATE {
+                        return Err("unsupported upgrade client");
+                    }
+                    let c = Msg::parse(any.b(2))?;
+                    let mut client = vec![];
+                    for tag in 1..=7 {
+                        bytes(
+                            &mut client,
+                            tag,
+                            if matches!(tag, 1 | 4 | 7) {
+                                c.b(tag)
+                            } else {
+                                b""
+                            },
+                        );
+                    }
+                    for tag in [8, 9] {
+                        for value in c.many(tag) {
+                            bytes(&mut client, tag, value);
+                        }
+                    }
+                    let mut wrapped = crate::proto::message(1, any.b(1));
+                    bytes(&mut wrapped, 2, &client);
+                    pending.push((b"upgrade".to_vec(), vec![0], raw));
+                    pending.push((
+                        b"upgrade".to_vec(),
+                        format!("upgradedIBCState/{at}/upgradedClient").into_bytes(),
+                        wrapped,
+                    ));
+                    block(
+                        &mut emitted,
+                        END,
+                        b"schedule_ibc_software_upgrade",
+                        &[
+                            (b"title", plan.b(1)),
+                            (b"upgrade_plan_height", at.to_string().as_bytes()),
+                        ],
+                    );
+                    block(&mut emitted, END, b"message", &[(b"module", b"ibc_client")]);
+                }
+                _ => return Err("unsupported IBC proposal"),
+            }
+            continue;
         }
         if url == b"/cosmos.upgrade.v1beta1.MsgCancelUpgrade" {
             pending.push((b"upgrade".to_vec(), vec![0], vec![]));
@@ -1092,11 +1310,13 @@ fn execute(
     for (k, v) in settings {
         bank.set(k, v);
     }
+    out.extend_from_slice(&emitted);
     updates.extend(pending);
     Ok(None)
 }
 
 pub fn finish(
+    ibc: &mut Cache,
     cache: &mut Cache,
     stores: &mut [crate::state::Store],
     auth: &Cache,
@@ -1188,7 +1408,7 @@ pub fn finish(
             cache.set(key, None);
             let record = if t.passed {
                 let count = updates.len();
-                let reason = execute(&p, height, stores, bank, &mut updates)?;
+                let reason = execute(ibc, out, &p, height, stores, bank, &mut updates)?;
                 let reason = if let Some((index, why)) = reason {
                     let url = Msg::parse(p.many(2)[index])?.b(1);
                     let mut log = format!("passed, but msg {index} (").into_bytes();
@@ -1240,6 +1460,8 @@ pub fn finish(
     for (target, k, value) in updates {
         if target == b"staking" {
             stake.set(k, Some(value));
+        } else if target == b"ibc" {
+            ibc.set(k, if value.is_empty() { None } else { Some(value) });
         } else if target != b"gov" {
             stores
                 .iter_mut()
@@ -1248,7 +1470,7 @@ pub fn finish(
                 .tree
                 .write(
                     &k,
-                    if target == b"upgrade" && value.is_empty() {
+                    if (target == b"upgrade" || target == b"circuit") && value.is_empty() {
                         None
                     } else {
                         Some(&value)
