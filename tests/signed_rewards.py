@@ -53,16 +53,17 @@ if __name__=="__main__":
         body=dict(fields(block(h,tx)))[20]+msg(2,msg(2,vote))
         items.extend([msg(20,body),msg(11)])
     raw=b"".join(map(frame,items))
-    cmd=[TARGET/"bank_oracle","--signed"]
+    cmd=[TARGET/"bank_oracle","--signed","--gas"]
     rust=subprocess.check_output(cmd,input=raw)
     expected=subprocess.check_output(cmd+["--events"],input=raw)
     replies=execute(items+[query(B)])
     roots=[dict(fields(v))[5] for k,v in replies if k==21]
     results=[r for k,v in replies if k==21 for tag,r in fields(v) if tag==2]
     assert len(results)==3
-    # Distribution handler KV gas is not yet covered by the Rattle meter.
-    assert [list(fields(raw)) for raw in frames(expected)]==[
+    # The commission-only transaction is fully metered.
+    assert next(frames(expected)) == results[0]
+    assert [[(tag,v) for tag,v in fields(raw) if tag!=6] for raw in frames(expected)]==[
         [(tag,v) for tag,v in fields(raw) if tag!=6] for raw in results]
     assert len(roots)==4 and b"".join(roots)==rust
     assert balance(replies[-1][1])>0
-    print("Matched four signed distribution commitments and three ante and router results excluding gas used")
+    print("Matched four signed distribution commitments and three router results including commission gas")

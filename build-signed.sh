@@ -21,4 +21,5 @@ rattle object "${common[@]}" --output "$build/app.rto" "$build/app.rtb" "${expor
 objects+=("$build/app.rto")
 rattle imports --crate-name app --output "$build/imports.o" "${objects[@]}"
 cc "$build/imports.o" target/verify/release/libcelestia_verifier.a -ldl -lpthread -lm -o "$build/image"
-rattle link --unproved --crate-name app --output target/celestia-signed --image "$build/image" "${objects[@]}"
+rattle link --unproved --crate-name app --output "$build/celestia-signed" --image "$build/image" "${objects[@]}"
+mv -f "$build/celestia-signed" target/celestia-signed

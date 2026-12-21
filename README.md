@@ -457,8 +457,8 @@ and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
 pinned recordings, 1,410 empty blocks and 135 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 111 signed bank, blob and Fibre ExecTxResults match byte for byte,
-including errors. For 57 staking, slashing and distribution transactions
+effects. 121 signed transaction results match byte for byte,
+including errors. For 47 delegation and reward transactions
 the comparison excludes gas used.
 
 ### Fibre
