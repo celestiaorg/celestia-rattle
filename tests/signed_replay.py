@@ -7,6 +7,9 @@ from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/hyperlane.warp.v1.MsgRemoteTransfer",
+    b"/hyperlane.core.v1.MsgProcessMessage",
+    b"/hyperlane.core.post_dispatch.v1.MsgClaim",
     b"/hyperlane.core.interchain_security.v1.MsgCreateNoopIsm",
     b"/hyperlane.core.post_dispatch.v1.MsgCreateNoopHook",
     b"/hyperlane.core.post_dispatch.v1.MsgCreateMerkleTreeHook",

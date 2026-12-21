@@ -16,30 +16,42 @@ const CREATE: &[u8] = b"/hyperlane.core.v1.MsgCreateMailbox";
 const SET: &[u8] = b"/hyperlane.core.v1.MsgSetMailbox";
 const TOKEN: &[u8] = b"/hyperlane.warp.v1.MsgCreateCollateralToken";
 const ENROLL: &[u8] = b"/hyperlane.warp.v1.MsgEnrollRemoteRouter";
+pub const PROCESS: &[u8] = b"/hyperlane.core.v1.MsgProcessMessage";
+const REMOTE: &[u8] = b"/hyperlane.warp.v1.MsgRemoteTransfer";
+const CLAIM: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgClaim";
 pub fn supports(url: &[u8]) -> bool {
-    [ISM, NOOP, MERKLE, IGP, CONFIG, CREATE, SET, TOKEN, ENROLL].contains(&url)
+    [
+        ISM, NOOP, MERKLE, IGP, CONFIG, CREATE, SET, TOKEN, ENROLL, PROCESS, REMOTE, CLAIM,
+    ]
+    .contains(&url)
 }
 
 pub struct Block {
     core: Cache,
     warp: Cache,
+    zk: Cache,
 }
 impl Block {
     pub fn new() -> Self {
         Self {
             core: Cache::new(),
             warp: Cache::new(),
+            zk: Cache::new(),
         }
     }
-    pub fn mark(&self) -> (usize, usize) {
-        (self.core.mark(), self.warp.mark())
+    pub fn mark(&self) -> (usize, usize, usize) {
+        (self.core.mark(), self.warp.mark(), self.zk.mark())
     }
-    pub fn revert(&mut self, mark: (usize, usize)) {
+    pub fn revert(&mut self, mark: (usize, usize, usize)) {
         self.core.revert(mark.0);
         self.warp.revert(mark.1);
+        self.zk.revert(mark.2);
     }
     pub fn flush(&self, stores: &mut [Store], height: usize) -> Res<()> {
         for s in stores {
+            if s.name == b"zkism" {
+                self.zk.flush(&mut s.tree, height)?;
+            }
             if s.name == b"hyperlane" {
                 self.core.flush(&mut s.tree, height)?;
             }
@@ -430,6 +442,9 @@ impl Block {
     pub fn execute(
         &mut self,
         stores: &[Store],
+        auth: &mut Cache,
+        bank: &mut Cache,
+        now: usize,
         any: &Msg,
         out: &mut Results,
         used: &mut usize,
@@ -459,16 +474,441 @@ impl Block {
         let m = Msg::parse(any.b(2))?;
         out.start(
             url,
-            m.b(1),
+            if url == PROCESS { m.b(2) } else { m.b(1) },
             if url.starts_with(b"/hyperlane.warp.") {
                 b"warp"
             } else {
                 b"core"
             },
         );
-        let response = configure(&mut core, &mut warp, url, &m, out, why);
+        let mut funds = Funds {
+            bank,
+            auth,
+            accounts: &stores[2].tree,
+            balances: &stores[0].tree,
+            now,
+        };
+        let response = match url {
+            REMOTE => remote(&mut core, &mut warp, &mut funds, &m, out),
+            PROCESS => process(&mut self.zk, &mut core, &mut warp, &mut funds, &m, out, why),
+            CLAIM => claim(&mut core, &mut funds, &m, out),
+            _ => configure(&mut core, &mut warp, url, &m, out, why),
+        };
         *used += core.gas + warp.gas;
         out.response(url, &response?);
         Ok(())
     }
+}
+
+use crate::{address, bank, gas, mint::amount, sha256::hash};
+
+struct Funds<'a> {
+    bank: &'a mut Cache,
+    auth: &'a mut Cache,
+    accounts: &'a Tree,
+    balances: &'a Tree,
+    now: usize,
+}
+impl Funds<'_> {
+    fn send(
+        &mut self,
+        out: &mut Results,
+        gas: &mut usize,
+        module: &[u8],
+        user: &[u8],
+        d: &[u8],
+        n: u128,
+        deposit: bool,
+    ) -> Res<Vec<u8>> {
+        if bank::blocked(user) || n == 0 {
+            return Err("invalid Hyperlane transfer");
+        }
+        let pool = &hash(module.to_vec())[..20];
+        if deposit {
+            *gas += gas::module_account(self.auth, self.accounts, module)?;
+        }
+        let (src, dst) = if deposit { (user, pool) } else { (pool, user) };
+        let coin = |addr: &[u8]| bank::Payment {
+            addr: addr.to_vec(),
+            coins: vec![(d, n)],
+            display: Vec::new(),
+        };
+        let tx = bank::Transfer {
+            input: coin(src),
+            outputs: vec![coin(dst)],
+        };
+        let sender = crate::auth::signer_record(self.auth, self.accounts, src)?;
+        *gas += self
+            .bank
+            .move_coins(self.balances, &tx, &mut None, Some(sender), self.now, 0)?;
+        *gas += gas::receive(self.auth, self.accounts, dst)?;
+        let mut label = n.to_string().into_bytes();
+        label.extend_from_slice(d);
+        out.move_coins(&address::encode(src), &address::encode(dst), &label, true);
+        Ok(label)
+    }
+}
+
+fn store_igp(core: &mut Kv, igp: &Msg, n: u128) -> Res<()> {
+    let mut v = message(1, igp.b(1));
+    bytes(&mut v, 2, igp.b(2));
+    bytes(&mut v, 3, igp.b(3));
+    if n != 0 {
+        let mut coin = message(1, igp.b(3));
+        bytes(&mut coin, 2, n.to_string().as_bytes());
+        bytes(&mut v, 4, &coin);
+    }
+    core.set(key(&[2, 1], id(igp.b(1))?), v);
+    Ok(())
+}
+
+fn claim(core: &mut Kv, funds: &mut Funds, m: &Msg, out: &mut Results) -> Res<Vec<u8>> {
+    let raw = core.get(&key(&[2, 1], id(m.b(2))?))?;
+    let igp = Msg::parse(&raw)?;
+    if igp.b(2) != m.b(1) || igp.many(4).len() != 1 {
+        return Err("invalid IGP claim");
+    }
+    let c = Msg::parse(igp.b(4))?;
+    funds.send(
+        out,
+        &mut core.gas,
+        b"hyperlane",
+        &bank::account(m.b(1))?,
+        c.b(1),
+        amount(c.b(2))?,
+        false,
+    )?;
+    store_igp(core, &igp, 0)?;
+    event(
+        out,
+        b"/hyperlane.core.post_dispatch.v1.MsgClaimIgp",
+        &[
+            (b"amount", quote(&[])),
+            (b"igp_id", quote(m.b(2))),
+            (b"owner", quote(m.b(1))),
+        ],
+    );
+    Ok(vec![])
+}
+
+fn collateral(warp: &mut Kv, t: &Msg, n: u128, deposit: bool) -> Res<()> {
+    if t.n(3) != 1 || !t.b(7).is_empty() {
+        return Err("unsupported Warp token");
+    }
+    let old = amount(t.b(6))?;
+    let next = if deposit {
+        old.checked_add(n)
+    } else {
+        old.checked_sub(n)
+    }
+    .ok_or("invalid collateral balance")?;
+    let mut v = message(1, t.b(1));
+    bytes(&mut v, 2, t.b(2));
+    integer(&mut v, 3, 1);
+    bytes(&mut v, 4, t.b(4));
+    bytes(&mut v, 5, t.b(5));
+    bytes(&mut v, 6, next.to_string().as_bytes());
+    warp.set(key(&[1], id(t.b(1))?), v);
+    Ok(())
+}
+
+fn record(core: &mut Kv, mb: &Msg, hash: &[u8], send: bool, why: &mut Option<String>) -> Res<()> {
+    let i = id(mb.b(1))?;
+    let mut v = message(1, mb.b(1));
+    if !mb.b(2).is_empty() {
+        bytes(&mut v, 2, mb.b(2));
+    }
+    for f in 3..=4 {
+        integer(
+            &mut v,
+            f,
+            (mb.n(f) as u32).wrapping_add(((f == 3) == send) as u32) as usize,
+        );
+    }
+    for f in 5..=7 {
+        if !mb.b(f).is_empty() {
+            bytes(&mut v, f, mb.b(f));
+        }
+    }
+    integer(&mut v, 8, mb.n(8));
+    core.set(key(&[0, 1], i), v);
+    let mut k = key(&[0, 3], i);
+    k.extend_from_slice(hash);
+    if !send && core.has(&k) {
+        *why = Some(format!(
+            "already received messsage with id {}",
+            text(&hex(hash))?
+        ));
+        return Err("message already delivered");
+    }
+    core.set(k, Vec::new());
+    Ok(())
+}
+
+fn insert(core: &mut Kv, mb: &Msg, hash: &[u8], out: &mut Results) -> Res<()> {
+    let k = key(&[2, 4], id(mb.b(7))?);
+    let raw = core.get(&k)?;
+    let hook = Msg::parse(&raw)?;
+    if hook.b(2) != mb.b(1) || hook.b(1) != mb.b(7) {
+        return Err("incorrect Merkle hook");
+    }
+    let tree = Msg::parse(hook.b(4))?;
+    let index = tree.n(2);
+    let mut next = Vec::new();
+    let mut node = hash.to_vec();
+    let mut inserted = false;
+    let branches = tree.many(1);
+    if branches.len() != 32 || index >= u32::MAX as usize {
+        return Err("invalid Hyperlane tree");
+    }
+    for (i, left) in branches.into_iter().enumerate() {
+        if !inserted && (index >> i) & 1 == 0 {
+            bytes(&mut next, 1, &node);
+            inserted = true;
+        } else {
+            bytes(&mut next, 1, left);
+            if !inserted {
+                let mut pair = left.to_vec();
+                pair.extend_from_slice(&node);
+                node = digest(&pair)?;
+            }
+        }
+    }
+    integer(&mut next, 2, index + 1);
+    let mut v = message(1, hook.b(1));
+    bytes(&mut v, 2, hook.b(2));
+    bytes(&mut v, 3, hook.b(3));
+    bytes(&mut v, 4, &next);
+    core.set(k, v);
+    event(
+        out,
+        b"/hyperlane.core.post_dispatch.v1.MsgInsertedIntoTree",
+        &[
+            (b"index", num(index)),
+            (b"merkle_tree_hook_id", quote(hook.b(1))),
+            (b"message_id", quote(&hex(hash))),
+        ],
+    );
+    Ok(())
+}
+
+fn quote_gas(core: &mut Kv, hook: &[u8], dest: usize, limit: u128) -> Res<(u128, u128)> {
+    let i = id(hook)?;
+    let raw = core.get(&key(&[2, 1], i))?;
+    if Msg::parse(&raw)?.b(1) != hook {
+        return Err("wrong gas hook");
+    }
+    let raw = core.get(&domain(key(&[2, 3], i), dest)?)?;
+    let cfg = Msg::parse(&raw)?;
+    let oracle = Msg::parse(cfg.b(2))?;
+    let n = limit.checked_add(amount(cfg.b(3))?).ok_or("gas overflow")?;
+    let cost = n
+        .checked_mul(amount(oracle.b(2))?)
+        .ok_or("gas overflow")?
+        .checked_mul(amount(oracle.b(1))?)
+        .ok_or("gas overflow")?
+        / 10000000000;
+    Ok((n, cost))
+}
+
+fn remote(
+    core: &mut Kv,
+    warp: &mut Kv,
+    funds: &mut Funds,
+    m: &Msg,
+    out: &mut Results,
+) -> Res<Vec<u8>> {
+    let i = id(m.b(2))?;
+    let raw = warp.get(&key(&[1], i))?;
+    let token = Msg::parse(&raw)?;
+    let n = amount(m.b(5))?;
+    let sender = bank::account(m.b(1))?;
+    let label = funds.send(out, &mut warp.gas, b"warp", &sender, token.b(5), n, true)?;
+    collateral(warp, &token, n, true)?;
+    let dest = m.n(3);
+    let raw = warp.get(&domain(key(&[2], i), dest)?)?;
+    let router = Msg::parse(&raw)?;
+    let mut limit = amount(m.b(7))?;
+    if limit == 0 {
+        limit = amount(router.b(3))?;
+    }
+    if !m.b(6).is_empty() || !m.b(9).is_empty() {
+        return Err("custom hook unsupported");
+    }
+    id(m.b(4))?;
+    id(router.b(2))?;
+    event(
+        out,
+        b"/hyperlane.warp.v1.MsgSendRemoteTransfer",
+        &[
+            (b"amount", quote(&label)),
+            (b"destination_domain", num(dest)),
+            (b"recipient", quote(m.b(4))),
+            (b"sender", quote(m.b(1))),
+            (b"token_id", quote(token.b(1))),
+        ],
+    );
+    let raw = core.get(&key(&[0, 1], id(token.b(4))?))?;
+    let mb = Msg::parse(&raw)?;
+    let mut payload = vec![3];
+    payload.extend_from_slice(&(mb.n(3) as u32).to_be_bytes());
+    payload.extend_from_slice(&(mb.n(8) as u32).to_be_bytes());
+    payload.extend_from_slice(&crate::wire::hex(text(&token.b(1)[2..])?)?);
+    payload.extend_from_slice(&(dest as u32).to_be_bytes());
+    payload.extend_from_slice(&crate::wire::hex(text(&router.b(2)[2..])?)?);
+    payload.extend_from_slice(&crate::wire::hex(text(&m.b(4)[2..])?)?);
+    payload.extend_from_slice(&[0; 16]);
+    payload.extend_from_slice(&n.to_be_bytes());
+    let hash = digest(&payload)?;
+    record(core, &mb, &hash, true, &mut None)?;
+    event(
+        out,
+        b"/hyperlane.core.v1.MsgDispatch",
+        &[
+            (b"destination", num(dest)),
+            (b"message", quote(&hex(&payload))),
+            (b"origin_mailbox_id", quote(mb.b(1))),
+            (b"recipient", quote(router.b(2))),
+            (b"sender", quote(token.b(1))),
+        ],
+    );
+    insert(core, &mb, &hash, out)?;
+    let (gas, cost) = quote_gas(core, mb.b(6), dest, limit)?;
+    let fee = Msg::parse(m.b(8))?;
+    let raw = core.get(&key(&[2, 1], id(mb.b(6))?))?;
+    let igp = Msg::parse(&raw)?;
+    if fee.b(1) != igp.b(3) || amount(fee.b(2))? < cost {
+        return Err("gas payment exceeds max fee");
+    }
+    let label = funds.send(
+        out,
+        &mut core.gas,
+        b"hyperlane",
+        &sender,
+        igp.b(3),
+        cost,
+        true,
+    )?;
+    let prior = if igp.b(4).is_empty() {
+        0
+    } else {
+        amount(Msg::parse(igp.b(4))?.b(2))?
+    };
+    store_igp(core, &igp, prior.checked_add(cost).ok_or("fee overflow")?)?;
+    event(
+        out,
+        b"/hyperlane.core.post_dispatch.v1.MsgGasPayment",
+        &[
+            (b"destination", num(dest)),
+            (b"gas_amount", quote(gas.to_string().as_bytes())),
+            (b"igp_id", quote(mb.b(6))),
+            (b"message_id", quote(&hex(&hash))),
+            (b"payment", quote(&label)),
+        ],
+    );
+    Ok(message(1, &hex(&hash)))
+}
+
+fn process(
+    zk: &mut Cache,
+    core: &mut Kv,
+    warp: &mut Kv,
+    funds: &mut Funds,
+    m: &Msg,
+    out: &mut Results,
+    why: &mut Option<String>,
+) -> Res<Vec<u8>> {
+    let b = crate::wire::hex(text(
+        m.b(4).strip_prefix(b"0x").ok_or("invalid message hex")?,
+    )?)?;
+    if b.len() != 141 || b[0] != 3 {
+        return Err("invalid Warp payload");
+    }
+    let origin = u32::from_be_bytes(b[5..9].try_into().unwrap()) as usize;
+    let sender = hex(&b[9..41]);
+    let dest = u32::from_be_bytes(b[41..45].try_into().unwrap()) as usize;
+    let recipient = hex(&b[45..77]);
+    let raw = core.get(&key(&[0, 1], id(m.b(1))?))?;
+    let mb = Msg::parse(&raw)?;
+    if dest != mb.n(8) || mb.b(1) != m.b(1) {
+        return Err("incorrect mailbox");
+    }
+    let hash = digest(&b)?;
+    record(core, &mb, &hash, false, why)?;
+    let tk = key(&[1], id(&recipient)?);
+    let raw = warp.get(&tk)?;
+    let token = Msg::parse(&raw)?;
+    if token.b(1) != recipient || token.b(4) != mb.b(1) || !token.b(7).is_empty() {
+        return Err("invalid Warp receiver");
+    }
+    let raw = core.get(&key(&[0, 1], id(token.b(4))?))?;
+    let ism = Msg::parse(&raw)?.b(5);
+    let i = id(ism)?;
+    core.gas += 10000;
+    if &ism[42..50] == b"0000002a" {
+        let t = core.zkism.ok_or("missing zkism")?;
+        let k = key(&[0], i);
+        let record = zk.read(t, &k).ok_or("missing zkism record")?;
+        if Msg::parse(record)?.b(1) != ism {
+            return Err("invalid zkism id");
+        }
+        core.gas += read(k.len(), record.len()) + HAS;
+        let mut auth = key(&[1], i);
+        auth.extend_from_slice(&hash);
+        if zk.read(t, &auth).is_none() {
+            *why = Some("ism verification failed".into());
+            return Err("unauthorized message");
+        }
+        zk.set(auth, None);
+        core.gas += gas::DELETE;
+    } else {
+        let any = core.get(&key(&[1, 0], i))?;
+        let ism_record = Msg::parse(&any)?;
+        if ism_record.b(1) != b"/hyperlane.core.interchain_security.v1.NoopISM"
+            || Msg::parse(ism_record.b(2))?.b(1) != ism
+        {
+            return Err("unsupported security module");
+        }
+    }
+    let raw = warp.get(&tk)?;
+    let token = Msg::parse(&raw)?;
+    let raw = warp.get(&domain(key(&[2], id(&recipient)?), origin)?)?;
+    if Msg::parse(&raw)?.b(2) != sender {
+        return Err("unregistered remote sender");
+    }
+    let user = if b[77..89] == [0; 12] {
+        &b[89..109]
+    } else {
+        &b[77..109]
+    };
+    if b[109..125] != [0; 16] {
+        return Err("amount overflow");
+    }
+    let n = u128::from_be_bytes(b[125..141].try_into().unwrap());
+    collateral(warp, &token, n, false)?;
+    let label = funds.send(out, &mut warp.gas, b"warp", user, token.b(5), n, false)?;
+    event(
+        out,
+        b"/hyperlane.warp.v1.MsgReceiveRemoteTransfer",
+        &[
+            (b"amount", quote(&label)),
+            (b"origin_domain", num(origin)),
+            (b"recipient", quote(&address::encode(user))),
+            (b"sender", quote(&sender)),
+            (b"token_id", quote(&recipient)),
+        ],
+    );
+    event(
+        out,
+        b"/hyperlane.core.v1.MsgProcess",
+        &[
+            (b"message", quote(&hex(&b))),
+            (b"message_id", quote(&hex(&hash))),
+            (b"origin", num(origin)),
+            (b"origin_mailbox_id", quote(m.b(1))),
+            (b"recipient", quote(&recipient)),
+            (b"sender", quote(&sender)),
+        ],
+    );
+    Ok(vec![])
 }

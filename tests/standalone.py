@@ -9,7 +9,7 @@ from signed_replay import ROOT, values
 NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", "v9-vesting",
             "staking", "v9-staking", "cli", "staking-lifecycle", "evidence", "gov", "v9-gov", "consensus", "v9-exec",
             "authz-feegrant", "v9-authz-feegrant", "utf8", "v9-utf8",
-            "v9-upgrade", "v9-upgrade-boundary", "upgrade", "fibre")
+            "v9-upgrade", "v9-upgrade-boundary", "upgrade", "fibre", "hyperlane", "v9-hyperlane")
 
 
 def run(net):
