@@ -436,3 +436,16 @@ with trusted local clients. Any local process can submit transactions.
 Never forward the port or attach this simulator to a live chain.
 `python3 tests/socket_check.py` starts a temporary instance and checks
 commit visibility across connections, partial frames and reconnects.
+
+### Signed ABCI recordings
+
+After building the Rust oracle and running `./build-signed.sh`, run
+`python3 tests/signed_replay.py --all` or pass individual devnet names.
+The offline `abci-signed-replay` stream reserves a leading zero in the
+mutation batch for native transaction execution. Never accept this stream
+from peers. The harness selects whole blocks by message type, signature
+mode and fee shape before checking any response. It removes account,
+bank and distribution writes for those blocks. The pinned fixtures contain
+99 signed bank and blob transactions across 66 selected blocks. The test
+compares every byte of their ExecTxResults, including errors, and checks
+all 2,295 committed app hashes. Other blocks still use reference effects.

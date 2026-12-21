@@ -313,7 +313,38 @@ impl App {
                 .tree;
             penalties = crate::slashing::begin(&mut votes, tree, req, prior)?;
         }
+        // A leading empty name is reserved for the signed replay harness.
+        // No externally supplied writes may override these module results.
+        let payments = delta.first() == Some(&0);
         let mut r = Reader { rest: delta };
+        if payments {
+            if crate::verifier().is_none()
+                || self.height == 0
+                || !self.has_auth()
+                || !penalties.is_empty()
+            {
+                return Err("invalid signed replay block");
+            }
+            r.number()?;
+            for tx in req.many(1) {
+                let raw = Msg::parse(tx)?;
+                for item in Msg::parse(raw.b(1))?.many(1) {
+                    let url = Msg::parse(item)?.b(1);
+                    if url != crate::bank::MULTI
+                        && url != crate::bank::SEND
+                        && url != crate::payment::URL
+                    {
+                        return Err("unsupported replay message");
+                    }
+                }
+            }
+            self.transactions(
+                req,
+                out,
+                &mut crate::cache::Cache::new(),
+                &mut crate::cache::Cache::new(),
+            )?;
+        }
         let mut last = Vec::new();
         while !r.rest.is_empty() {
             let name = r.bytes()?;
@@ -332,6 +363,12 @@ impl App {
                 }
             };
             let mut writes = Reader { rest: r.bytes()? };
+            if payments
+                && (name == b"acc" || name == b"bank" || name == b"distribution")
+                && !writes.rest.is_empty()
+            {
+                return Err("signed replay received external payment writes");
+            }
             let staking = name == b"staking" && self.validators.is_some();
             let distribution = name == b"distribution"
                 && self
@@ -346,7 +383,8 @@ impl App {
                     .and_then(|v| v.slashing.as_ref())
                     .is_some();
             let native_bank = name == b"bank" && self.bank.mark() > 0;
-            let native_auth = self.height == 0 && name == b"acc" && self.auth.mark() > 0;
+            let native_auth =
+                (payments || self.height == 0) && name == b"acc" && self.auth.mark() > 0;
             let mut merged = if staking && self.height == 0 {
                 self.validators
                     .as_ref()
@@ -454,6 +492,7 @@ impl App {
         &mut self,
         tx: &[u8],
         finalizing: bool,
+        failure: &mut Option<crate::bank::TxFailure>,
         now: usize,
     ) -> Res<(Option<crate::payment::Payment>, usize, usize)> {
         let payment = crate::payment::classify(tx, finalizing)?;
@@ -476,6 +515,7 @@ impl App {
                     .and_then(|s| s.tree.at(s.tree.root, b"params"))
                     .unwrap_or(&[])
                     .len(),
+                failure,
                 self.validators.is_some(),
                 self.stores.iter().any(|s| s.name == b"distribution"),
                 crate::params::minimum(&self.stores, false)?,
@@ -527,6 +567,7 @@ impl App {
         let initial = stake.mark();
         let validators = self.validators.clone();
         let checkpoint = rewards.mark();
+        let mut detail = None;
         let result = self.messages(
             tx,
             now,
@@ -534,6 +575,7 @@ impl App {
             rewards,
             has_auth,
             &mut used,
+            &mut detail,
             ante.as_ref().map(|a| a.gas).unwrap_or(usize::MAX),
         );
         if result.is_err() {
@@ -546,7 +588,15 @@ impl App {
         match ante {
             Some(a) => {
                 let failed = result.is_err();
-                let mut response = execution_result(result);
+                let mut response = if let Some(log) = detail {
+                    let mut error = Vec::new();
+                    integer(&mut error, 1, 5);
+                    bytes(&mut error, 3, &log);
+                    bytes(&mut error, 8, b"sdk");
+                    error
+                } else {
+                    execution_result(result)
+                };
                 if failed {
                     integer(&mut response, 6, used);
                 }
@@ -564,6 +614,7 @@ impl App {
         rewards: &mut crate::cache::Cache,
         has_auth: bool,
         used: &mut usize,
+        detail: &mut Option<Vec<u8>>,
         limit: usize,
     ) -> Res<Vec<u8>> {
         let body = Msg::parse(Msg::parse(tx)?.b(1))?;
@@ -572,7 +623,7 @@ impl App {
             return Err("empty TxBody");
         }
         let mut result = crate::events::Results::default();
-        for item in items {
+        for (index, item) in items.into_iter().enumerate() {
             let any = Msg::parse(item)?;
             if crate::verifier().is_some() {
                 *used += crate::gas::ROUTER;
@@ -675,7 +726,24 @@ impl App {
                 } else {
                     None
                 };
-                let mut gas = self.bank.send(&self.stores[0].tree, &tx, record, now)?;
+                let mut failure = None;
+                let transfer = self
+                    .bank
+                    .send(&self.stores[0].tree, &tx, &mut failure, record, now);
+                if let Some(f) = failure {
+                    *used += f.gas;
+                    if *used > limit {
+                        return Err("out of gas");
+                    }
+                    *detail = Some(
+                        format!(
+                            "failed to execute message; message index: {index}: {}",
+                            f.reason
+                        )
+                        .into_bytes(),
+                    );
+                }
+                let mut gas = transfer?;
                 if has_auth {
                     for output in &tx.outputs {
                         gas += crate::gas::receive(
@@ -697,6 +765,66 @@ impl App {
             }
         }
         Ok(result.finish(*used))
+    }
+
+    fn transactions(
+        &mut self,
+        req: &Msg,
+        out: &mut Vec<u8>,
+        stake: &mut crate::cache::Cache,
+        rewards: &mut crate::cache::Cache,
+    ) -> Res<()> {
+        // SDK v0.52.12 runs all ante handlers before executing any message.
+        // App versions 1..9 deliver each transaction immediately instead.
+        let version = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
+        let phased = version == 0 || version >= 10;
+        let mut prepared = Vec::new();
+        let now = Msg::parse(req.b(6))?.n(1);
+        let txs = req.many(1);
+        for tx in &txs {
+            let mut failure = None;
+            let result = self.prepare_tx(tx, true, &mut failure, now);
+            let error = if let Some(f) = failure {
+                let raw = Msg::parse(tx)?;
+                let a = Msg::parse(raw.b(2))?;
+                let fee = Msg::parse(a.b(2))?;
+                let mut error = Vec::new();
+                integer(&mut error, 1, f.code);
+                bytes(
+                    &mut error,
+                    3,
+                    if f.code == 5 {
+                        format!("{}: insufficient funds", f.reason)
+                    } else {
+                        f.reason
+                    }
+                    .as_bytes(),
+                );
+                integer(&mut error, 5, fee.n(2));
+                integer(&mut error, 6, f.gas);
+                bytes(&mut error, 8, b"sdk");
+                if !Msg::parse(a.b(1))?.b(1).is_empty() {
+                    let first = Msg::parse(Msg::parse(raw.b(1))?.many(1)[0])?;
+                    let sender =
+                        crate::distribution::sender(first.b(1), Msg::parse(first.b(2))?.b(1))?;
+                    bytes(&mut error, 9, &crate::address::encode(&sender));
+                }
+                Some(error)
+            } else {
+                None
+            };
+            if phased {
+                prepared.push((result, error));
+            } else {
+                let response = result.and_then(|p| self.deliver(tx, p, stake, rewards));
+                bytes(out, 2, &error.unwrap_or_else(|| execution_result(response)));
+            }
+        }
+        for (i, (entry, error)) in prepared.into_iter().enumerate() {
+            let response = entry.and_then(|p| self.deliver(txs[i], p, stake, rewards));
+            bytes(out, 2, &error.unwrap_or_else(|| execution_result(response)));
+        }
+        Ok(())
     }
 
     fn simulate(&mut self, req: &Msg, out: &mut Vec<u8>) -> Res<()> {
@@ -787,26 +915,8 @@ impl App {
             }
             set.history(&mut stake, tree, &self.chain, &self.committed, req, &[])?;
         }
-        // SDK v0.52.12 runs all ante handlers before executing any message.
-        // App versions 1..9 deliver each transaction immediately instead.
-        let version = Msg::parse(Msg::parse(&self.params)?.b(4))?.n(1);
-        let phased = version == 0 || version >= 10;
-        let mut prepared = Vec::new();
+        self.transactions(req, out, &mut stake, &mut rewards)?;
         let now = Msg::parse(req.b(6))?.n(1);
-        let txs = req.many(1);
-        for tx in &txs {
-            let result = self.prepare_tx(tx, true, now);
-            if phased {
-                prepared.push(result);
-            } else {
-                let response = result.and_then(|p| self.deliver(tx, p, &mut stake, &mut rewards));
-                bytes(out, 2, &execution_result(response));
-            }
-        }
-        for (i, entry) in prepared.into_iter().enumerate() {
-            let response = entry.and_then(|p| self.deliver(txs[i], p, &mut stake, &mut rewards));
-            bytes(out, 2, &execution_result(response));
-        }
         if let Some(set) = &mut self.validators {
             let tree = &mut self
                 .stores
@@ -871,6 +981,18 @@ impl App {
                 s.tree.root = before[i];
             }
             return Err(err);
+        }
+        if self.height == 0 && !self.simulation && crate::verifier().is_some() {
+            // Establish the same fixed keeper slots as the standalone runner
+            // before saving any historical roots. Hashing sorts by store name.
+            for (i, name) in [&b"bank"[..], &b"mint"[..], &b"acc"[..]].iter().enumerate() {
+                let index = self
+                    .stores
+                    .iter()
+                    .position(|s| s.name.as_slice() == *name)
+                    .ok_or("missing signed replay store")?;
+                self.stores.swap(i, index);
+            }
         }
         self.now = Msg::parse(req.b(6))?.n(1);
         self.pending = app_hash(&mut self.stores);
@@ -1019,6 +1141,7 @@ impl App {
                         .and_then(|s| s.tree.at(s.tree.root, b"params"))
                         .unwrap_or(&[])
                         .len(),
+                    &mut None,
                     self.validators.is_some(),
                     self.stores.iter().any(|s| s.name == b"distribution"),
                     crate::params::minimum(&self.stores, true)?,
@@ -1069,7 +1192,7 @@ impl App {
                         let before = self.bank.mark();
                         let auth_before = self.auth.mark();
                         let valid = self
-                            .prepare_tx(tx, false, Msg::parse(req.b(6))?.n(1))
+                            .prepare_tx(tx, false, &mut None, Msg::parse(req.b(6))?.n(1))
                             .and_then(|p| {
                                 // Authenticated proposals run ante only for ordinary messages.
                                 // In bank-only mode delivery is our sole validity check.

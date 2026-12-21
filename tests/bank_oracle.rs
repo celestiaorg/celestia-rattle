@@ -210,6 +210,17 @@ fn main() {
                             res.gas_used = tx.gas.consumed() as i64;
                         }
                         res.gas_wanted = gas_wanted as i64;
+                        if signed {
+                            let sigs =
+                                x_ante::txview::signatures_v2(tx.tx.as_ref().unwrap()).unwrap();
+                            for sig in sigs {
+                                if let Some(pk) = sig.pub_key {
+                                    res.signers.push(x_ante::txview::bytes_to_bech32(
+                                        &pk.address().unwrap(),
+                                    ));
+                                }
+                            }
+                        }
                         res.events = tx.ante_events;
                         if let Ok(r) = result {
                             res.events = r.events;
