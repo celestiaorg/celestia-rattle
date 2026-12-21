@@ -3,10 +3,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from protocol import fields, frame, frames, oracle, HERE
+from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 SUPPORTED = {
+    b"/cosmos.gov.v1.MsgVote",
+    b"/cosmos.gov.v1.MsgVoteWeighted",
     b"/cosmos.bank.v1beta1.MsgSend",
     b"/cosmos.bank.v1beta1.MsgMultiSend",
     b"/celestia.blob.v1.MsgPayForBlobs",
@@ -53,7 +55,22 @@ def eligible(body):
 
 def unrelated_writes(delta):
     it = frames(delta)
-    return any(writes and store not in STORES for store, writes in zip(it, it))
+    for store, writes in zip(it, it):
+        if not writes or store in STORES:
+            continue
+        if store != b"gov":
+            return True
+        # Proposal deadlines can coincide with votes. Only accept vote sets.
+        data = iter(writes)
+        while True:
+            try:
+                key = read_bytes(data)
+            except StopIteration:
+                break
+            if not key.startswith(b"\x20") or next(data) != 1:
+                return True
+            read_bytes(data)
+    return False
 
 
 def run(net):
@@ -104,4 +121,4 @@ if __name__ == "__main__":
     counts = tuple(map(sum, zip(*(run(n) for n in networks))))
     print("Transactions, signed blocks, empty blocks, commits:", counts)
     if all_nets:
-        assert all(n >= minimum for n, minimum in zip(counts, (168, 135, 1410, 2295))), counts
+        assert all(n >= minimum for n, minimum in zip(counts, (212, 179, 1410, 2295))), counts

@@ -459,9 +459,9 @@ extra writes in that frame. Never accept this stream from peers. The
 harness selects whole blocks by message type, signature mode, fee shape
 and the absence of changes in other modules. It compares all 2,295 app
 hashes, validator updates, consensus parameters and timeouts. In the
-pinned recordings, 1,410 empty blocks and 135 signed blocks run without
+pinned recordings, 1,410 empty blocks and 179 signed blocks run without
 any supplied mutations. State at earlier heights can include reference
-effects. All 168 selected signed transaction results match byte for byte,
+effects. All 212 selected signed transaction results match byte for byte,
 including gas, signer addresses, data, events and errors.
 
 ### Fibre
@@ -486,3 +486,13 @@ to compare historical provider and bonded-provider queries.
 
 Run `python3 tests/signed_fibre.py` after rebuilding the Rust oracle to
 compare signed escrow execution at, above and below the gas limit.
+
+### Governance
+
+The v1 keeper derives empty governance genesis, including the proposal
+counter, constitution and deposit, voting and tally parameters. It handles
+MsgVote and MsgVoteWeighted on active proposals, including replacement
+votes, fixed-point weights and metadata. The replay still supplies proposal
+submission, deposits, cancellation, activation, tallying and execution.
+The standalone runner cannot create a voting period yet.
+Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.

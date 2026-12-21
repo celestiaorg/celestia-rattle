@@ -1,0 +1,286 @@
+// Cosmos SDK v1 governance votes. Proposal activation and tallying are
+// separate keeper operations, supplied by replay until their port lands.
+use crate::{
+    Res, address, bank,
+    cache::Cache,
+    gas,
+    mint::amount,
+    params,
+    proto::{Msg, bytes, integer},
+    state::Tree,
+};
+pub const VOTE: &[u8] = b"/cosmos.gov.v1.MsgVote";
+pub const WEIGHTED: &[u8] = b"/cosmos.gov.v1.MsgVoteWeighted";
+pub fn supports(url: &[u8]) -> bool {
+    url == VOTE || url == WEIGHTED
+}
+const ONE: u128 = 1_000_000_000_000_000_000;
+
+fn id_key(prefix: u8, id: usize) -> Vec<u8> {
+    let mut k = vec![prefix];
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+fn vote_key(id: usize, addr: &[u8]) -> Vec<u8> {
+    let mut k = id_key(0x20, id);
+    k.push(addr.len() as u8);
+    k.extend_from_slice(addr);
+    k
+}
+
+pub struct Vote {
+    pub voter: Vec<u8>,
+    pub id: usize,
+    pub options: String,
+}
+
+pub fn cast(
+    cache: &mut Cache,
+    tree: &Tree,
+    any: &Msg,
+    used: &mut usize,
+    detail: &mut Option<(usize, String)>,
+) -> Res<Vote> {
+    let m = Msg::parse(any.b(2))?;
+    let id = m.n(1);
+    let addr = bank::account(m.b(2))?;
+    let voter = address::encode(&addr);
+    let mut encoded = Vec::new();
+    integer(&mut encoded, 1, id);
+    bytes(&mut encoded, 2, &voter);
+    let mut options = Vec::new();
+    if any.b(1) == VOTE {
+        options.push((m.n(3), &b"1.000000000000000000"[..]));
+    } else {
+        for item in m.many(3) {
+            let option = Msg::parse(item)?;
+            options.push((option.n(1), option.b(2)));
+        }
+    }
+    let mut seen = [false; 5];
+    let mut total = 0u128;
+    let mut labels = Vec::new();
+    for (index, text) in options {
+        let weight = amount(&params::decimal(text)?)?;
+        if !(1..=4).contains(&index) || weight == 0 || weight > ONE {
+            return Err("invalid vote option");
+        }
+        if seen[index] {
+            *detail = Some((7, "duplicated vote option: invalid vote option".to_string()));
+            return Err("duplicate option");
+        }
+        seen[index] = true;
+        total += weight;
+        let mut option = Vec::new();
+        integer(&mut option, 1, index);
+        bytes(&mut option, 2, text);
+        bytes(&mut encoded, 4, &option);
+        let weight = std::str::from_utf8(text).map_err(|_| "invalid weight")?;
+        labels.push(format!(r#"{{"option":{index},"weight":"{weight}"}}"#));
+    }
+    if total != ONE {
+        let reason = if total > ONE {
+            "overflow"
+        } else {
+            "lower than"
+        };
+        *detail = Some((
+            7,
+            format!("total weight {reason} 1.00: invalid vote option"),
+        ));
+        return Err("invalid total weight");
+    }
+    *used += gas::HAS;
+    if cache.read(tree, &id_key(4, id)).is_none() {
+        *detail = Some((3, format!("{id}: inactive proposal")));
+        return Err("inactive proposal");
+    }
+    let metadata = m.b(4);
+    if metadata.len() > 255 {
+        *detail = Some((
+            15,
+            format!(
+                "got metadata with length {}: metadata too long",
+                metadata.len()
+            ),
+        ));
+        return Err("metadata too long");
+    }
+    if !metadata.is_empty() {
+        bytes(&mut encoded, 5, metadata);
+    }
+    let key = vote_key(id, &addr);
+    *used += gas::write(key.len(), encoded.len());
+    cache.set(key, Some(encoded));
+    Ok(Vote {
+        voter,
+        id,
+        options: format!("[{}]", labels.join(",")),
+    })
+}
+
+pub fn genesis(raw: &[u8]) -> Res<crate::state::Store> {
+    use crate::json::{array, get, text};
+    for k in ["votes", "proposals", "deposits"] {
+        if !array(get(raw, k.as_bytes()).unwrap_or(b"[]"))?.is_empty() {
+            return Err("exported governance history unsupported");
+        }
+    }
+    let id = usize::try_from(amount(text(get(raw, b"starting_proposal_id")?)?)?)
+        .map_err(|_| "invalid proposal id")?;
+    let p = get(raw, b"params")?;
+    let mut params = Vec::new();
+    let names = [
+        "min_deposit",
+        "max_deposit_period",
+        "voting_period",
+        "quorum",
+        "threshold",
+        "veto_threshold",
+        "min_initial_deposit_ratio",
+        "proposal_cancel_ratio",
+        "proposal_cancel_dest",
+        "expedited_voting_period",
+        "expedited_threshold",
+        "expedited_min_deposit",
+        "burn_vote_quorum",
+        "burn_proposal_deposit_prevote",
+        "burn_vote_veto",
+        "min_deposit_ratio",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let tag = i + 1;
+        let Ok(value) = get(p, name.as_bytes()) else {
+            continue;
+        };
+        match tag {
+            1 | 12 => {
+                for item in array(value)? {
+                    let mut coin = crate::proto::message(1, text(get(item, b"denom")?)?);
+                    let n = text(get(item, b"amount")?)?;
+                    amount(n)?;
+                    bytes(&mut coin, 2, n);
+                    bytes(&mut params, tag, &coin);
+                }
+            }
+            2 | 3 | 10 => {
+                let n = amount(text(value)?.strip_suffix(b"s").ok_or("expected seconds")?)?;
+                if n > 315576000000 {
+                    return Err("duration out of range");
+                }
+                let mut duration = Vec::new();
+                integer(&mut duration, 1, n as usize);
+                bytes(&mut params, tag, &duration);
+            }
+            13..=15 => integer(&mut params, tag, (value == b"true") as usize),
+            _ => {
+                let v = text(value)?;
+                if !v.is_empty() {
+                    bytes(&mut params, tag, v);
+                }
+            }
+        }
+    }
+    let mut tree = Tree::new();
+    tree.write(&[3], Some(&id.to_be_bytes()), 1)?;
+    tree.write(&[0x30], Some(&params), 1)?;
+    tree.write(
+        &[0x31],
+        Some(text(get(raw, b"constitution").unwrap_or(b"\"\""))?),
+        1,
+    )?;
+    Ok(crate::state::Store {
+        name: b"gov".to_vec(),
+        tree,
+    })
+}
+
+pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>> {
+    let q = Msg::parse(data)?;
+    let mut out = Vec::new();
+    let id = q.n(1);
+    match method {
+        "Constitution" => {
+            let text = tree.at(root, &[0x31]).ok_or("no constitution")?;
+            if !text.is_empty() {
+                bytes(&mut out, 1, text);
+            }
+        }
+        "Params" => {
+            let raw = tree.at(root, &[0x30]).ok_or("no gov params")?;
+            let p = Msg::parse(raw)?;
+            match q.b(1) {
+                b"" => {}
+                b"voting" => bytes(&mut out, 1, &crate::proto::message(1, p.b(3))),
+                b"deposit" => {
+                    let mut deposit = Vec::new();
+                    for c in p.many(1) {
+                        bytes(&mut deposit, 1, c);
+                    }
+                    bytes(&mut deposit, 2, p.b(2));
+                    bytes(&mut out, 2, &deposit);
+                }
+                b"tallying" => {
+                    let mut tally = Vec::new();
+                    for i in 1..=3 {
+                        bytes(&mut tally, i, p.b(i + 3));
+                    }
+                    bytes(&mut out, 3, &tally);
+                }
+                _ => return Err("unknown governance parameter type"),
+            }
+            bytes(&mut out, 4, raw);
+        }
+        "Proposals" => {
+            let (rows, page) =
+                crate::state::filtered_page(tree, root, &[0], q.b(4), true, |raw| {
+                    let proposal = Msg::parse(raw)?;
+                    if (1..=5).contains(&q.n(1)) && proposal.n(3) != q.n(1) {
+                        return Ok(false);
+                    }
+                    for (tag, prefix) in [(2, 0x20), (3, 0x10)] {
+                        if q.b(tag).is_empty() {
+                            continue;
+                        }
+                        let mut k = vote_key(proposal.n(1), &bank::account(q.b(tag))?);
+                        k[0] = prefix;
+                        if tree.at(root, &k).is_none() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?;
+            for (_, v) in rows {
+                bytes(&mut out, 1, v);
+            }
+            bytes(&mut out, 2, &page);
+        }
+        _ if id == 0 => return Err("proposal id cannot be zero"),
+        "Votes" | "Deposits" => {
+            return crate::state::records(
+                tree,
+                root,
+                &id_key(if method == "Votes" { 0x20 } else { 0x10 }, id),
+                q.b(2),
+                true,
+            );
+        }
+        "Vote" | "Deposit" | "Proposal" => {
+            let mut k = if method == "Proposal" {
+                id_key(0, id)
+            } else {
+                vote_key(id, &bank::account(q.b(2))?)
+            };
+            if method == "Deposit" {
+                k[0] = 0x10;
+            }
+            bytes(
+                &mut out,
+                1,
+                tree.at(root, &k).ok_or("missing governance record")?,
+            );
+        }
+        _ => return Err("unsupported governance query"),
+    }
+    Ok(out)
+}

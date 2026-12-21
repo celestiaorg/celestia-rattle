@@ -144,7 +144,7 @@ fn main() {
                     || (height == 1
                         && matches!(
                             name.as_str(),
-                            "blob" | "minfee" | "consensus" | "acc" | "bank"
+                            "blob" | "minfee" | "consensus" | "acc" | "bank" | "gov"
                         ))
                 {
                     fields.clear();
