@@ -175,6 +175,7 @@ pub struct Keeper<'a> {
     pub balances: &'a Tree,
     pub auth: &'a mut Cache,
     pub accounts: &'a Tree,
+    pub execution: Option<Vec<u8>>,
     pub ica: &'a mut Cache,
     pub ica_tree: &'a Tree,
     pub app_hash: &'a [u8],
@@ -1241,9 +1242,23 @@ fn packet_event(out: &mut Results, kind: &[u8], p: &Msg, conn: &[u8], ack: &[u8]
     }
     if kind == b"timeout_packet" {
         attrs.push((b"connection_id", conn));
-        attrs.push((b"packet_channel_ordering", b"ORDER_UNORDERED"));
+        attrs.push((
+            b"packet_channel_ordering",
+            if p.b(4) == HOST {
+                b"ORDER_ORDERED"
+            } else {
+                b"ORDER_UNORDERED"
+            },
+        ));
     } else {
-        attrs.push((b"packet_channel_ordering", b"ORDER_UNORDERED"));
+        attrs.push((
+            b"packet_channel_ordering",
+            if p.b(4) == HOST {
+                b"ORDER_ORDERED"
+            } else {
+                b"ORDER_UNORDERED"
+            },
+        ));
         attrs.push((b"packet_connection", conn));
         attrs.push((b"connection_id", conn));
     }
@@ -1783,10 +1798,13 @@ impl Keeper<'_> {
             self.owns(format!("capabilities/{path}").as_bytes(), false, true)?;
             let ch = Msg::parse(&raw)?;
             let cp = Msg::parse(ch.b(3))?;
-            if p.b(4) != TRANSFER
+            let supported = match p.b(4) {
+                TRANSFER => ch.n(2) == 1 && ch.b(5) == VERSION,
+                HOST => ch.n(2) == 2,
+                _ => false,
+            };
+            if !supported
                 || ch.n(1) != 3
-                || ch.n(2) != 1
-                || ch.b(5) != VERSION
                 || cp.b(1) != p.b(2)
                 || cp.b(2) != p.b(3)
                 || seq == 0
@@ -1863,17 +1881,47 @@ impl Keeper<'_> {
                 return Err("obsolete packet");
             }
         }
-        let key = format!("receipts/{path}/sequences/{seq}");
-        if self.read(key.as_bytes()).is_some() {
+        let duplicate = if p.b(4) == HOST {
+            let key = format!("nextSequenceRecv/{path}");
+            let next = usize::from_be_bytes(
+                self.get(key.as_bytes())?
+                    .try_into()
+                    .map_err(|_| "invalid receive sequence")?,
+            );
+            if seq > next {
+                return Err("out of order packet");
+            }
+            if seq == next {
+                self.set(
+                    key.as_bytes(),
+                    &next
+                        .checked_add(1)
+                        .ok_or("sequence overflow")?
+                        .to_be_bytes(),
+                );
+            }
+            seq < next
+        } else {
+            let key = format!("receipts/{path}/sequences/{seq}");
+            if self.read(key.as_bytes()).is_some() {
+                true
+            } else {
+                self.set(key.as_bytes(), &[1]);
+                false
+            }
+        };
+        if duplicate {
             out.start(RECV, m.b(4), b"core");
             out.response(RECV, &[8, 1]);
             return Ok(());
         }
         out.emit(b"message", &[(b"action", RECV), (b"sender", m.b(4))]);
-        self.set(key.as_bytes(), &[1]);
         packet_event(out, b"recv_packet", &p, Msg::parse(&raw)?.b(4), b"")?;
         if checking {
             return Ok(());
+        }
+        if p.b(4) == HOST {
+            return self.ica_receive(&p, &path, out);
         }
         let mut events = Results::default();
         let bank = self.bank.mark();
@@ -2561,18 +2609,18 @@ impl Keeper<'_> {
 // Bound nested execution before fee deduction. Fresh chains have no ICA
 // channels, so an execute packet without a negotiated encoding uses the
 // SDK's conservative 600-message weight.
-pub fn weight(any: &Msg) -> Res<usize> {
+pub fn weight(any: &Msg, stores: &[crate::state::Store]) -> Res<usize> {
     if any.b(1) == crate::authz::EXEC {
         let mut n = 1;
         for item in Msg::parse(any.b(2))?.many(2) {
-            n += leaf_weight(&Msg::parse(item)?)?;
+            n += leaf_weight(&Msg::parse(item)?, stores)?;
         }
         Ok(n)
     } else {
-        leaf_weight(any)
+        leaf_weight(any, stores)
     }
 }
-fn leaf_weight(any: &Msg) -> Res<usize> {
+fn leaf_weight(any: &Msg, stores: &[crate::state::Store]) -> Res<usize> {
     if any.b(1) == SAFE_QUERY {
         return Ok(1 + Msg::parse(any.b(2))?.many(2).len());
     }
@@ -2584,6 +2632,28 @@ fn leaf_weight(any: &Msg) -> Res<usize> {
                 Ok(b"1" | b"\"TYPE_EXECUTE_TX\"")
             )
         {
+            if let Some(store) = stores.iter().find(|s| s.name == b"ibc") {
+                let key = format!("channelEnds/{}", channel_path(HOST, p.b(5))?);
+                if let Some(raw) = store.tree.at(store.tree.root, key.as_bytes()) {
+                    let ch = Msg::parse(raw)?;
+                    if packet_field(ch.b(5), b"encoding") == Ok(b"proto3") {
+                        if let Ok(data) = packet_field(p.b(6), b"data").and_then(auth::unbase64) {
+                            if let Ok(tx) = Msg::parse(&data) {
+                                let mut n = 1;
+                                for item in tx.many(1) {
+                                    let inner = Msg::parse(item)?;
+                                    n += if inner.b(1) == SAFE_QUERY {
+                                        1 + Msg::parse(inner.b(2))?.many(2).len()
+                                    } else {
+                                        1
+                                    };
+                                }
+                                return Ok(n);
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(601);
         }
     }
@@ -2769,6 +2839,107 @@ impl Keeper<'_> {
             bytes(&mut response, 2, id.as_bytes());
             out.response(CHAN_TRY, &response);
         }
+        Ok(())
+    }
+}
+impl Keeper<'_> {
+    fn ica_receive(&mut self, p: &Msg, path: &str, out: &mut Results) -> Res<()> {
+        self.host_enabled()?;
+        let data = crate::json::parse(p.b(6))?;
+        let raw = auth::unbase64(packet_field(data, b"data")?)?;
+        let key = format!("channelEnds/{path}");
+        let ch = self.get(key.as_bytes())?;
+        if packet_field(Msg::parse(&ch)?.b(5), b"encoding")? != b"proto3" {
+            return Err("unsupported ICA encoding");
+        }
+        if !matches!(
+            crate::json::get(data, b"type"),
+            Ok(b"1" | b"\"TYPE_EXECUTE_TX\"")
+        ) {
+            return self.ica_finish(p, out, Err((2, "unknown data type".to_string())));
+        }
+        let tx = match Msg::parse(&raw) {
+            Ok(tx) => tx,
+            Err(_) => {
+                let wire = raw.first().copied().unwrap_or_default() & 7;
+                return self.ica_finish(p,out,Err((1,format!("failed to deserialize interchain account transaction: cannot unmarshal CosmosTx with protobuf: proto: illegal wireType {wire}"))));
+            }
+        };
+        let ch = self.get(key.as_bytes())?;
+        let hop = text(Msg::parse(&ch)?.b(4))?;
+        let source = text(p.b(2))?;
+        let owner = self
+            .ica_lookup(format!("owner/{source}/{hop}").as_bytes())
+            .ok_or("ICA missing owner")?;
+        let params = self.host_enabled()?;
+        let allow = Msg::parse(&params)?.many(2);
+        let items = tx.many(1);
+        if items.len() > 600 {
+            return Err("ICA message limit");
+        }
+        for item in items {
+            let any = Msg::parse(item)?;
+            let url = any.b(1);
+            if !allow.contains(&url) && allow.as_slice() != [b"*".as_slice()] {
+                return self.ica_finish(p,out,Err((2,format!("failed to execute interchain account transaction: message type not allowed: {}: unauthorized",text(url)?))));
+            }
+            if !matches!(
+                url,
+                bank::SEND | crate::distribution::FUND | crate::staking::DELEGATE | SEND
+            ) {
+                return Err("unsupported ICA message");
+            }
+            let signer = address::encode(&auth::message_sender(&any)?);
+            if signer != owner {
+                return self.ica_finish(p,out,Err((2,format!("failed to execute interchain account transaction: unexpected signer address: expected {}, got {}: unauthorized",text(&owner)?,text(&signer)?))));
+            }
+        }
+        self.execution = Some(raw);
+        Ok(())
+    }
+    pub fn ica_finish(
+        &mut self,
+        p: &Msg,
+        out: &mut Results,
+        execution: Result<&[u8], (usize, String)>,
+    ) -> Res<()> {
+        let mut event = Results::default();
+        let failed = execution.is_err();
+        let ack = match execution {
+            Ok(raw) => {
+                let response = Msg::parse(raw)?;
+                out.ica_events(&response)?;
+                event.emit(
+                    b"ics27_packet",
+                    &[
+                        (b"module", b"interchainaccounts"),
+                        (b"host_channel_id", p.b(5)),
+                        (b"success", b"true"),
+                    ],
+                );
+                format!(
+                    "{{\"result\":\"{}\"}}",
+                    text(&crate::payment::base64(response.b(2)))?
+                )
+            }
+            Err((code, reason)) => {
+                event.emit(
+                    b"ics27_packet",
+                    &[
+                        (b"module", b"interchainaccounts"),
+                        (b"host_channel_id", p.b(5)),
+                        (b"success", b"false"),
+                        (b"error", reason.as_bytes()),
+                    ],
+                );
+                format!(
+                    "{{\"error\":\"ABCI code: {code}: error handling packet: see events for details\"}}"
+                )
+            }
+        };
+        out.callback(event, failed)?;
+        self.write_ack(p, ack.as_bytes(), out)?;
+        out.response(RECV, &[8, 2]);
         Ok(())
     }
 }
