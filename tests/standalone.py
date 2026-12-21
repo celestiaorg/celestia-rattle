@@ -29,8 +29,8 @@ def run(net):
             continue
         assert result == tag == kind, (context, tag, got[:100])
         if kind in (6, 21):
-            # Skip module events. Keep complete ExecTxResults, including tx events.
-            for field in range(2, 5 if kind == 6 else 7):
+            # Keep all block and transaction events in order.
+            for field in range(2 if kind == 6 else 1, 5 if kind == 6 else 7):
                 assert values(got, field) == values(want, field), (context, field)
             if kind == 21:
                 transactions += len(values(got, 2))

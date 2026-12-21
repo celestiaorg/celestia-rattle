@@ -474,8 +474,8 @@ Run `python3 tests/standalone.py` after building the signed executable and
 Rust oracle. All 32 pinned devnets start from InitChain with no reference
 state or per-block writes supplied to the signed executable. The comparison
 covers 2,295 commits and 841 transaction results, including proposal
-responses, validator updates, app hashes and transaction events. It skips
-block-level module events and Query requests.
+responses, validator updates, app hashes, transaction events and all 29,299
+block-level module events. It skips Query and CheckTx requests.
 
 ### Signed ABCI recordings
 
