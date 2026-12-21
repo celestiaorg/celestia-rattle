@@ -216,7 +216,7 @@ The tests cover the reference inflation and provision vectors.
 
 `abci-sim` is a trusted, in-memory module test runner. It uses ordinary
 ABCI frames and runs Rattle without the Rust oracle. InitChain expects JSON
-app state restricted to bank, mint and optional auth, blob and minfee, utia balances, plain ASCII account
+app state restricted to bank, mint and optional auth, blob, minfee and staking with genutil, utia balances, plain ASCII account
 strings and default send settings. The tests in tests/test_bank.py show
 how to construct a complete session.
 
@@ -254,6 +254,16 @@ state transitions for preauthenticated inputs only.
 Run `python3 tests/test_auth.py` for the corresponding three-store
 comparison. The Rust harness uses the reference account keeper to update
 sequences directly and calls x/bank and x/mint. It skips the full ante chain.
+
+### Standalone staking
+
+With auth enabled, the simulator accepts a pre-funded bonded validator
+set with an empty genutil transaction list. It checks both staking pool
+balances and rejects initial unbonding and redelegation queues. It tracks
+the header and validator set for the configured historical window.
+Run `python3 tests/test_bonded.py` to compare auth, bank, mint and staking
+commitments against live Rust keepers with no external state writes.
+That comparison excludes distribution and slashing hooks.
 
 ## Historical queries
 

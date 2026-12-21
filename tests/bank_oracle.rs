@@ -1,5 +1,4 @@
-// Compare a bank/mint projection of live Rust SDK state. Auth and staking
-// are mounted to satisfy keeper dependencies, but excluded from this root.
+// Compare live SDK keepers with optional auth and staking state.
 use celestia_core_proto::abci::{Request, request::Value};
 use celestia_proto::cosmos::{
     bank::v1beta1::MsgSend,
@@ -12,6 +11,12 @@ use std::io::{Read, Write};
 
 fn main() {
     let mut auth = false;
+    let mut staking = false;
+    let mut chain = String::new();
+    let mut last_hash = vec![
+        227, 176, 196, 66, 152, 252, 28, 20, 154, 251, 244, 200, 153, 111, 185, 36, 39, 174, 65,
+        228, 100, 155, 147, 76, 164, 149, 153, 27, 120, 82, 184, 85,
+    ];
     let mut ms = MultiStore::new();
     for name in ["acc", "bank", "mint", "staking"] {
         ms.mount(name, Kind::Iavl).unwrap();
@@ -32,11 +37,16 @@ fn main() {
                     },
                     ExecMode::Finalize,
                 );
+                chain = req.chain_id;
+                staking = gs.get("staking").is_some();
                 auth = gs.get("auth").is_some();
                 if auth {
                     x_auth::init_genesis(&mut ctx, &gs["auth"]).unwrap();
                 }
                 x_bank::init_genesis(&mut ctx, &gs["bank"]).unwrap();
+                if staking {
+                    x_staking::init_genesis(&mut ctx, &gs["staking"]).unwrap();
+                }
                 x_mint::init_genesis_json(&mut ctx, &gs["mint"]).unwrap();
             }
             Value::FinalizeBlock(req) => {
@@ -45,11 +55,18 @@ fn main() {
                     Header {
                         time: req.time.unwrap_or_default(),
                         height: req.height,
+                        chain_id: chain.clone(),
+                        app_hash: last_hash.clone(),
+                        next_validators_hash: req.next_validators_hash,
+                        proposer_address: req.proposer_address,
                         ..Default::default()
                     },
                     ExecMode::Finalize,
                 );
                 x_mint::begin_block(&mut ctx).unwrap();
+                if staking {
+                    x_staking::begin_block(&mut ctx).unwrap();
+                }
                 let mut prepared = Vec::new();
                 for tx in req.txs {
                     let tx = TxRaw::decode(tx.as_slice()).unwrap();
@@ -102,9 +119,13 @@ fn main() {
                         ctx.discard(cp);
                     }
                 }
+                if staking {
+                    x_staking::end_block(&mut ctx).unwrap();
+                }
                 ms.flush().unwrap();
-                let infos: Vec<_> = ["bank", "mint", "acc"]
+                let infos: Vec<_> = ["bank", "mint", "acc", "staking"]
                     .into_iter()
+                    .filter(|name| staking || *name != "staking")
                     .filter(|name| auth || *name != "acc")
                     .map(|name| StoreInfo {
                         name: name.into(),
@@ -114,9 +135,8 @@ fn main() {
                         },
                     })
                     .collect();
-                std::io::stdout()
-                    .write_all(&multistore::commit_info_hash(&infos).unwrap())
-                    .unwrap();
+                last_hash = multistore::commit_info_hash(&infos).unwrap().to_vec();
+                std::io::stdout().write_all(&last_hash).unwrap();
             }
             Value::Commit(_) => {
                 ms.commit().unwrap();
