@@ -1,0 +1,176 @@
+// Persistent SDK KV gas for the single-direct-signer path.
+// Charge encoded lengths, including indexes and zero-balance deletions.
+use crate::{
+    Res, bank,
+    cache::Cache,
+    mint::amount,
+    proto::{Msg, bytes, integer, message},
+    state::Tree,
+};
+
+fn read(key: usize, value: usize) -> usize {
+    1000 + 3 * (key + value)
+}
+fn write(key: usize, value: usize) -> usize {
+    2000 + 30 * (key + value)
+}
+const HAS: usize = 1000;
+// Each routed message repeats the ante circuit breaker lookup.
+pub const ROUTER: usize = HAS;
+const DELETE: usize = 1000;
+fn set_account(addr: usize, old: usize, new: usize) -> usize {
+    read(1 + addr, old)
+        + if old == 0 { 0 } else { DELETE }
+        + HAS
+        + write(21, addr)
+        + write(1 + addr, new)
+}
+fn set_balance(key: usize, n: u128) -> usize {
+    if n == 0 {
+        2 * DELETE
+    } else {
+        write(key + 1, 0) + write(key, n.to_string().len())
+    }
+}
+fn transfer(
+    bank: &Cache,
+    tree: &Tree,
+    from: &[u8],
+    to: &[u8],
+    coins: Vec<&[u8]>,
+    account: usize,
+) -> Res<usize> {
+    let mut gas = read(1 + from.len(), account); // LockedCoins
+    for item in coins {
+        let c = Msg::parse(item)?;
+        let d = c.b(1);
+        let n = amount(c.b(2))?;
+        let src = bank::key(from, d);
+        let dest = bank::key(to, d);
+        let old = bank.read(tree, &src).unwrap_or(&[]);
+        gas += read(src.len(), old.len());
+        let left = amount(old)
+            .unwrap_or(0)
+            .checked_sub(n)
+            .ok_or("insufficient funds")?;
+        gas += set_balance(src.len(), left);
+        let before = bank.read(tree, &dest).unwrap_or(&[]);
+        let received = if from == to {
+            left
+        } else {
+            amount(before).unwrap_or(0)
+        };
+        let size = if from != to {
+            before.len()
+        } else if left == 0 {
+            0
+        } else {
+            left.to_string().len()
+        };
+        gas += read(dest.len(), size)
+            + set_balance(
+                dest.len(),
+                received.checked_add(n).ok_or("balance overflow")?,
+            );
+    }
+    Ok(gas + HAS)
+}
+
+fn account_len(old: &[u8], key: &[u8], seq: usize) -> Res<usize> {
+    let any = Msg::parse(old)?;
+    let base = Msg::parse(crate::vesting::base(old)?)?;
+    let mut next = message(1, base.b(1));
+    bytes(&mut next, 2, key);
+    integer(&mut next, 3, base.n(3));
+    integer(&mut next, 4, seq);
+    if any.b(1) == b"/cosmos.auth.v1beta1.BaseAccount" {
+        let mut value = message(1, any.b(1));
+        bytes(&mut value, 2, &next);
+        Ok(value.len())
+    } else {
+        Ok(crate::vesting::update(old, &next)?.len())
+    }
+}
+
+pub fn ante(
+    cache: &Cache,
+    tree: &Tree,
+    bank: &Cache,
+    funds: &Tree,
+    tx: &[u8],
+    addr: &[u8],
+    old: &[u8],
+    pk: &[u8],
+    seq: usize,
+    network_len: usize,
+    blob_gas: usize,
+) -> Res<usize> {
+    let raw = Msg::parse(tx)?;
+    let body = Msg::parse(raw.b(1))?;
+    let auth = Msg::parse(raw.b(2))?;
+    let fee = Msg::parse(auth.b(2))?;
+    let limit = fee.n(2);
+    let params = cache.read(tree, &[0]).ok_or("missing auth params")?;
+    let p = Msg::parse(params)?;
+    let mut used = body.many(1).len() * HAS;
+    if !body.b(2).is_empty() {
+        used += read(1, params.len());
+        if body.b(2).len() > p.n(1) {
+            return Err("memo too large");
+        }
+    }
+    if p.n(2) == 0 {
+        return Err("too many signatures");
+    }
+    used += 10 * tx.len() + read(6, network_len);
+    let account = read(1 + addr.len(), old.len());
+    used += account;
+    if !fee.b(1).is_empty() {
+        let collector = crate::sha256::hash(b"fee_collector".to_vec());
+        let to = &collector[..20];
+        used += read(21, crate::auth::signer_record(cache, tree, to)?.len());
+        used += transfer(bank, funds, addr, to, fee.many(1), old.len())?;
+    }
+    let signer = Msg::parse(auth.b(1))?;
+    if !signer.b(1).is_empty() {
+        used += account;
+    }
+    let mut len = old.len();
+    if Msg::parse(crate::vesting::base(old)?)?.b(2).is_empty() {
+        len = account_len(old, pk, seq - 1)?;
+        used += set_account(addr.len(), old.len(), len);
+    }
+    used += 2 * read(1, params.len()) + 2 * read(1 + addr.len(), len);
+    used = used.checked_add(p.n(5)).ok_or("out of gas")?;
+    if used > limit {
+        return Err("out of gas");
+    }
+    if blob_gas > limit - used {
+        return Err("insufficient fee");
+    }
+    used += read(1 + addr.len(), len) + set_account(addr.len(), len, account_len(old, pk, seq)?);
+    if used > limit {
+        return Err("out of gas");
+    }
+    Ok(used)
+}
+
+pub fn send(auth: &Cache, accounts: &Tree, bank: &Cache, tree: &Tree, raw: &[u8]) -> Res<usize> {
+    let m = Msg::parse(raw)?;
+    let from = bank::account(m.b(1))?;
+    let to = bank::account(m.b(2))?;
+    let record = crate::auth::signer_record(auth, accounts, &from)?;
+    let mut gas = read(1, bank.read(tree, &[5]).unwrap_or(&[]).len()) + HAS * m.many(3).len();
+    gas += transfer(bank, tree, &from, &to, m.many(3), record.len())?;
+    if crate::auth::signer_record(auth, accounts, &to).is_err() {
+        let mut branch = auth.clone();
+        crate::auth::receive(&mut branch, accounts, &to)?;
+        gas += read(1, auth.read(accounts, &[2]).unwrap_or(&[]).len()) + write(1, 8);
+        gas += set_account(
+            to.len(),
+            0,
+            crate::auth::signer_record(&branch, accounts, &to)?.len(),
+        );
+    }
+    Ok(gas)
+}

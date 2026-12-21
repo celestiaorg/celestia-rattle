@@ -43,11 +43,11 @@ def start(sender):
     return msg(5,msg(1,data[1])+msg(2,data[2])+msg(5,json.dumps(app).encode())+num(6,1))
 
 
-def sign(key,sender,seq=7,chain=b"bank-test",account=12,mode=1,timeout=0,messages=None):
-    body=b"".join(msg(1,m) for m in (messages or [send(sender,B,37)]))+num(3,timeout)
+def sign(key,sender,seq=7,chain=b"bank-test",account=12,mode=1,timeout=0,messages=None,gas=200000,memo=b"",fee_amount=800):
+    body=b"".join(msg(1,m) for m in (messages or [send(sender,B,37)]))+(msg(2,memo) if memo else b"")+num(3,timeout)
     pk=msg(1,b"/cosmos.crypto.secp256k1.PubKey")+msg(2,msg(1,public(key)))
     signer=msg(1,pk)+msg(2,msg(1,num(1,mode)))+num(3,seq)
-    fee=msg(1,msg(1,b"utia")+msg(2,b"800"))+num(2,200000)
+    fee=msg(1,msg(1,b"utia")+msg(2,str(fee_amount).encode()))+num(2,gas)
     auth=msg(1,signer)+msg(2,fee)
     doc=msg(1,body)+msg(2,auth)+msg(3,chain)+num(4,account)
     der=key.sign(doc,ec.ECDSA(hashes.SHA256()))
@@ -98,7 +98,7 @@ if __name__=="__main__":
     rust=subprocess.check_output([TARGET/"bank_oracle","--signed"],input=b"".join(map(frame,items)))
     replies=execute(items)
     roots=[dict(fields(v))[5] for k,v in replies if k==21]
-    events=subprocess.check_output([TARGET/"bank_oracle","--signed","--events"],input=b"".join(map(frame,items)))
+    events=subprocess.check_output([TARGET/"bank_oracle","--signed","--events","--gas"],input=b"".join(map(frame,items)))
     actual=[result for k,v in replies if k==21 for i,result in fields(v) if i==2]
     assert len(actual)==25 and list(frames(events))==actual
     assert len(roots)==25 and len(rust)==800

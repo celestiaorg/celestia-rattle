@@ -39,6 +39,9 @@ fn execution_result(response: Res<Vec<u8>>) -> Vec<u8> {
                 "insufficient funds" => 5,
                 "insufficient fee" => 13,
                 "invalid gas limit" => 41,
+                "out of gas" => 11,
+                "memo too large" => 12,
+                "too many signatures" => 14,
                 "account sequence mismatch" => 32,
                 "unknown signer" => 9,
                 _ => 2,
@@ -452,20 +455,27 @@ impl App {
         tx: &[u8],
         finalizing: bool,
         now: usize,
-    ) -> Res<(Option<crate::payment::Payment>, usize)> {
+    ) -> Res<(Option<crate::payment::Payment>, usize, usize)> {
         let payment = crate::payment::classify(tx, finalizing)?;
         let inner = match &payment {
             Some(p) => p.inner.as_slice(),
             None => tx,
         };
+        let mut used = 0;
         if self.has_auth() {
-            crate::auth::ante(
+            let response = crate::auth::ante(
                 &mut self.auth,
                 &self.stores[2].tree,
                 &mut self.bank,
                 &self.stores[0].tree,
                 inner,
-                payment.is_some(),
+                payment.as_ref().map(|p| p.gas),
+                self.stores
+                    .iter()
+                    .find(|s| s.name == b"minfee")
+                    .and_then(|s| s.tree.at(s.tree.root, b"params"))
+                    .unwrap_or(&[])
+                    .len(),
                 self.validators.is_some(),
                 self.stores.iter().any(|s| s.name == b"distribution"),
                 crate::params::minimum(&self.stores, false)?,
@@ -473,18 +483,19 @@ impl App {
                 &self.chain,
                 self.height + 1,
             )?;
+            used = Msg::parse(&response)?.n(6);
         }
-        Ok((payment, now))
+        Ok((payment, now, used))
     }
 
     fn deliver(
         &mut self,
         tx: &[u8],
-        prepared: (Option<crate::payment::Payment>, usize),
+        prepared: (Option<crate::payment::Payment>, usize, usize),
         stake: &mut crate::cache::Cache,
         rewards: &mut crate::cache::Cache,
     ) -> Res<Vec<u8>> {
-        let (payment, now) = prepared;
+        let (payment, now, mut used) = prepared;
         let ante = if crate::verifier().is_some() {
             let raw = match &payment {
                 Some(p) => p.inner.as_slice(),
@@ -498,7 +509,14 @@ impl App {
         if let Some(p) = payment {
             let mut result = crate::events::Results::default();
             result.blob(&p)?;
-            let body = result.finish(p.gas);
+            if ante.is_some() {
+                used += crate::gas::ROUTER;
+            }
+            let body = if ante.as_ref().is_some_and(|a| used + p.gas > a.gas) {
+                execution_result(Err("out of gas"))
+            } else {
+                result.finish(p.gas + used)
+            };
             return match ante {
                 Some(a) => a.combine(&body),
                 None => Ok(body),
@@ -509,7 +527,15 @@ impl App {
         let initial = stake.mark();
         let validators = self.validators.clone();
         let checkpoint = rewards.mark();
-        let result = self.messages(tx, now, stake, rewards, has_auth);
+        let result = self.messages(
+            tx,
+            now,
+            stake,
+            rewards,
+            has_auth,
+            &mut used,
+            ante.as_ref().map(|a| a.gas).unwrap_or(usize::MAX),
+        );
         if result.is_err() {
             self.auth.revert(start);
             self.bank.revert(bank);
@@ -518,7 +544,14 @@ impl App {
             self.validators = validators;
         }
         match ante {
-            Some(a) => a.combine(&execution_result(result)),
+            Some(a) => {
+                let failed = result.is_err();
+                let mut response = execution_result(result);
+                if failed {
+                    integer(&mut response, 6, used);
+                }
+                a.combine(&response)
+            }
             None => result,
         }
     }
@@ -530,6 +563,8 @@ impl App {
         stake: &mut crate::cache::Cache,
         rewards: &mut crate::cache::Cache,
         has_auth: bool,
+        used: &mut usize,
+        limit: usize,
     ) -> Res<Vec<u8>> {
         let body = Msg::parse(Msg::parse(tx)?.b(1))?;
         let items = body.many(1);
@@ -539,6 +574,12 @@ impl App {
         let mut result = crate::events::Results::default();
         for item in items {
             let any = Msg::parse(item)?;
+            if crate::verifier().is_some() {
+                *used += crate::gas::ROUTER;
+                if *used > limit {
+                    return Err("out of gas");
+                }
+            }
             if (any.b(1) == crate::staking::DELEGATE || any.b(1) == crate::staking::UNDELEGATE)
                 && has_auth
             {
@@ -634,6 +675,18 @@ impl App {
                 } else {
                     None
                 };
+                if crate::verifier().is_some() {
+                    *used += crate::gas::send(
+                        &self.auth,
+                        &self.stores[2].tree,
+                        &self.bank,
+                        &self.stores[0].tree,
+                        any.b(2),
+                    )?;
+                    if *used > limit {
+                        return Err("out of gas");
+                    }
+                }
                 self.bank
                     .send(&self.stores[0].tree, any.b(2), record, now)?;
                 result.send(&any)?;
@@ -645,7 +698,7 @@ impl App {
                 return Err("unsupported message");
             }
         }
-        Ok(result.finish(0))
+        Ok(result.finish(*used))
     }
 
     fn simulate(&mut self, req: &Msg, out: &mut Vec<u8>) -> Res<()> {
@@ -961,7 +1014,13 @@ impl App {
                     &mut self.check_bank,
                     &self.stores[0].tree,
                     inner,
-                    payment.is_some(),
+                    payment.as_ref().map(|p| p.gas),
+                    self.stores
+                        .iter()
+                        .find(|s| s.name == b"minfee")
+                        .and_then(|s| s.tree.at(s.tree.root, b"params"))
+                        .unwrap_or(&[])
+                        .len(),
                     self.validators.is_some(),
                     self.stores.iter().any(|s| s.name == b"distribution"),
                     crate::params::minimum(&self.stores, true)?,

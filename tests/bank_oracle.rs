@@ -11,6 +11,7 @@ use sdk::{Context, ExecMode, Header, Kind, MultiStore};
 use std::io::{Read, Write};
 
 fn main() {
+    let metered = std::env::args().any(|s| s == "--gas");
     let signed = std::env::args().any(|s| s == "--signed");
     let emit = std::env::args().any(|s| s == "--events");
     let mut auth = false;
@@ -123,9 +124,12 @@ fn main() {
                             false,
                             &x_ante::StoreDeps::new(None),
                         ) {
-                            Ok(outcome) => {
-                                prepared.push((raw_tx, ctx.events.take(), outcome.gas_wanted))
-                            }
+                            Ok(outcome) => prepared.push((
+                                raw_tx,
+                                ctx.events.take(),
+                                outcome.gas_wanted,
+                                ctx.gas.clone(),
+                            )),
                             Err(e) => eprintln!("ante rejected: {:?}", e.error),
                         }
                         continue;
@@ -180,19 +184,22 @@ fn main() {
                         account.base_mut().sequence += 1;
                         x_auth::set_account(&mut ctx, &account).unwrap();
                     }
-                    prepared.push((raw_tx, Vec::new(), 0));
+                    prepared.push((raw_tx, Vec::new(), 0, kvstore::GasMeter::infinite()));
                 }
-                for (raw_tx, ante_events, gas_wanted) in prepared {
+                for (raw_tx, ante_events, gas_wanted, gas) in prepared {
                     let mut tx = app::tx::Prepared {
                         tx: Some(app::txpipe::decode_tx(&raw_tx).unwrap()),
                         tx_bytes: raw_tx,
-                        gas: kvstore::GasMeter::infinite(),
+                        gas,
                         gas_wanted,
                         ante_events,
                     };
                     let result = app::tx::run_msgs(&mut ctx, &mut tx, true);
                     if emit {
                         let mut res = celestia_core_proto::abci::ExecTxResult::default();
+                        if metered {
+                            res.gas_used = tx.gas.consumed() as i64;
+                        }
                         res.gas_wanted = gas_wanted as i64;
                         res.events = tx.ante_events;
                         if let Ok(r) = result {

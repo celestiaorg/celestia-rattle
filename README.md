@@ -50,18 +50,24 @@ The signature comparison also requires Python cryptography 45 or newer.
 ./build-signed.sh
 tests/oracle.sh
 python3 tests/signed_check.py
+python3 tests/signed_gas.py
 target/celestia-signed abci-signed [journal]
 ```
 
 The signed comparison runs 25 transfers through the Rust ante handler and
 router and compares commitments across auth, bank, mint, minfee and blob.
-It checks gas wanted, message data, fee transfers, signer events and
-handler events. It excludes gas consumed and does not compare the gas
-meter used by the Rust router.
+It checks gas wanted and consumed, message data, fee transfers, signer
+events and handler events. The signed path charges transaction size,
+signature verification, circuit checks, auth indexes, fee transfers,
+MsgSend bank accesses and blob shares. The gas boundary suite compares
+27 signed bank and blob commitments, including failures that retain
+fees and sequence changes but roll back messages. Error logs, gas used
+on failures, CheckTx-specific reads, and handler gas for staking and
+distribution are incomplete. Unsigned simulations skip SDK gas accounting.
 
 Signed journals have a distinct format. Only use trusted genesis and
 isolated test inputs. This experiment lacks the full Cosmos ante chain,
-gas metering, multisig, other signing modes and complete transaction
+full gas metering, multisig, other signing modes and complete transaction
 validation. The ordinary abci-sim commands continue to accept unsigned
 transactions. Neither executable is suitable for a validator.
 
