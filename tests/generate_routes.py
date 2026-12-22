@@ -1,5 +1,6 @@
 """Generate the module query router from celestia-rs grpc_query."""
 
+import re
 import gzip
 import json
 from pathlib import Path
@@ -56,7 +57,12 @@ app_paths = sorted(
         )
     ]
 )
-names = [services[path] for path in paths + app_paths]
+node_source = (source.parents[1] / "app/src/node_services.rs").read_text()
+node_paths = sorted(
+    re.findall(r'"(/[^"]+)"', node_source.split("const METHODS:")[1].split("];")[0])
+)
+assert len(node_paths) == 15
+names = [services[path] for path in paths + app_paths + node_paths]
 for name in names:
     for f in types[name]:
         if f[5] == 11:
@@ -72,8 +78,12 @@ with Path("src/query_schema.rt").open("w") as out:
     for path in app_paths:
         print(f'    "{path}",', file=out)
     print("];", file=out)
+    print("pub static NODE_PATHS: &[&str] = &[", file=out)
+    for path in node_paths:
+        print(f'    "{path}",', file=out)
+    print("];", file=out)
     print(
-        "// First entries follow routes::PATHS then APP_PATHS. Each field lists number, name, type, repetition and child schema.",
+        "// First entries follow routes::PATHS, APP_PATHS and NODE_PATHS. Each field lists number, name, type, repetition and child schema.",
         file=out,
     )
     print(
@@ -89,6 +99,10 @@ with Path("src/query_schema.rt").open("w") as out:
             entries.append(
                 f'({f[3]},"{f[1].decode()}",{kind},{str(f[4] == 3).lower()},{child})'
             )
-        label = name.split(".")[-1].replace("IDRequest", "IdRequest")
+        label = (
+            name.split(".")[-1]
+            .replace("IDRequest", "IdRequest")
+            .replace("ABCIQuery", "AbciQuery")
+        )
         print(f'("{label}",&[{",".join(entries)}]),', file=out)
     print("];", file=out)

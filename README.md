@@ -2515,6 +2515,16 @@ bytes. `python tests/genesis_rpc.py` checks document bytes against Rust
 GenesisData at the size boundary. `python tests/rpc_http.py` also checks
 Go responses over loopback.
 
+### Node services on ABCI
+
+The application recognizes the reference node service methods for
+Tendermint, transaction lookup, status and gas estimation. Standalone
+ABCI uses offline node behavior. It checks query context and request
+encoding, supports nested ABCIQuery for app, store, p2p and custom paths,
+and rejects transaction broadcasts through ABCI. Methods that require
+an RPC client return the offline status. `python3 tests/node_services.py`
+checks v9 and v10 against the in-memory Rust application.
+
 ### SDK REST gateway
 
 `target/celestia-signed rest-http JOURNAL PORT` serves the SDK REST API
