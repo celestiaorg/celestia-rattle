@@ -2289,3 +2289,7 @@ from the sibling celestia-rs checkout and links its math crate.
 with fees above 128 bits. V9 recovers an integer overflow when scaling
 a fee by one million exceeds the SDK integer bound. V10 gives the same
 fee zero priority and proceeds to the balance check.
+
+`python tests/gov_gas.py` compares complete signed ABCI replies at
+successive gas limits for submission, an overdrawn initial deposit,
+voting period activation and both ordinary and weighted ballots.
