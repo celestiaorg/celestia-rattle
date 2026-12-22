@@ -378,6 +378,10 @@ def synthetic(activate=0, secp=False):
             )
             store_blocks.prune(archive, stored, list(frames(rust_states))[-1])
             store_blocks.recovery(init, blocks, db, states, stream)
+            if activate:
+                from round_rpc import extension
+
+                extension(blocks, db, stream, h[2], last, signature_for)
         assert (
             check_output([exe, "state-chain"], input=frame(init) + raw) == rust_states
         )

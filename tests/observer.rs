@@ -238,3 +238,45 @@ pub fn run(mut data: &[u8]) {
             .unwrap();
     }
 }
+
+// Open a real ConsensusState from a committed archive. Freeze the clock at
+// the latest block time for deterministic offline RPC comparisons.
+pub fn restart(mut data: &[u8]) {
+    let raw = ctypes::proto::state::State::decode_length_delimited(&mut data).unwrap();
+    let state = State::from_proto(&raw).unwrap();
+    let clock = Logical(Arc::new(Mutex::new(state.last_block_time)));
+    let commit =
+        ctypes::Commit::from_proto(&types::Commit::decode_length_delimited(&mut data).unwrap())
+            .unwrap();
+    let ss = StateStore::new(Arc::new(kvdb::MemBackend::new()));
+    let bs = BlockStore::new(Arc::new(kvdb::MemBackend::new())).unwrap();
+    bs.save_seen_commit(state.last_block_height, &commit)
+        .unwrap();
+    let exec = BlockExecutor::new(
+        ss.clone(),
+        bs.clone(),
+        Box::new(App),
+        Arc::new(NopMempool),
+        Box::new(MemEvidencePool::new(ss, bs)),
+    );
+    let cs = ConsensusState::new(
+        ConsensusConfig::default(),
+        state,
+        exec,
+        Box::new(NilWal),
+        Box::new(clock),
+        None,
+    )
+    .unwrap();
+    let rs = cs.round_state();
+    println!("{}/{}/{}", rs.height, rs.round, rs.step.as_u32());
+    println!("{}", rs.start_time.canonical_string());
+    println!("{}", rs.commit_time.canonical_string());
+    println!("{}", rs.votes.prevotes(0).unwrap().bit_array_string());
+    println!("{}", rs.votes.precommits(0).unwrap().bit_array_string());
+    let last = rs.last_commit.as_ref().unwrap();
+    println!("{}", last.bit_array_string());
+    for v in last.vote_strings() {
+        println!("{v}");
+    }
+}

@@ -2402,6 +2402,14 @@ heights and protobuf request errors across module and application services.
 
 ### Archive status
 
+With BLOCKS and STATE, `consensus_state` and `dump_consensus_state` reconstruct
+the initial round after a restart at the archive tip. The logical clock is
+the final block time and the default startup timeout is one second. Both
+methods verify the seen commit, including vote extensions when enabled.
+There are no live votes or peers in this view. Run `tests/nodestore_oracle.sh`
+and `python tests/round_rpc.py` to compare the reconstruction with Rust
+ConsensusState at the same clock.
+
 Append PUBLIC_CONFIG after genesis.json for `rpc`, `rpc-pool` or
 `rpc-http` to enable `status`. Use the same binary Status settings as
 gRPC with both DefaultNodeInfo and the public validator key. The app

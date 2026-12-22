@@ -39,6 +39,10 @@ fn main() {
         ticker::run(data);
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--round") {
+        observer::restart(data);
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--observer") {
         observer::run(data);
         return;
