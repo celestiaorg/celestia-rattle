@@ -1643,7 +1643,9 @@ Rattle handles the SecretConnection exchange and stream, NodeInfo,
 MConnection packets and block lookup. The signed adapter uses
 x25519-dalek, Merlin, HKDF-SHA256, ed25519-dalek and ChaCha20-Poly1305.
 Run `tests/peer_oracle.sh` and `python3 tests/peer_link.py` to exercise
-the connection with the Rust Transport and MConnection implementations.
+the connection with the Rust Transport, MConnection and block-sync reactor.
+The Rust reactor opens the exported block and state stores, advertises
+its current range and serves requested heights, including extended commits.
 
 ### Offline block sync
 

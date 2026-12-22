@@ -4,7 +4,8 @@ from pathlib import Path
 from subprocess import PIPE, Popen, check_output, run
 from tempfile import TemporaryDirectory
 from solo import check, exe
-from protocol import frame, frames
+from protocol import fields, frame, frames
+from peer_link import rust_reactor
 
 
 def sync(path, peer, goal, init):
@@ -16,7 +17,8 @@ def resume(path):
     wire = (path / "log").read_bytes()
     genesis, *rows = frames(wire)
     init = frame(genesis)
-    blocks = next(frames(check_output([exe, "observe-store"], input=wire)))
+    export = check_output([exe, "observe-store"], input=wire)
+    blocks = next(frames(export))
     archive = path / "blocks"
     archive.write_bytes(blocks)
     log = path / "observer"
@@ -40,6 +42,12 @@ def resume(path):
             assert list(frames(actual))[:2] == list(frames(expected))
         finally:
             server.kill()
+    chain = dict(fields(next(fields(genesis))[1]))[2]
+    with rust_reactor(chain, export) as remote:
+        assert (
+            check_output([exe, "sync-fetch", remote, "5"], input=init, timeout=30)
+            == expected
+        )
     saved = log.read_bytes()
     assert sync(log, peer, 5, init) == reply and log.read_bytes() == saved
     check_output([exe, "observe-stream", log], input=init + frame(rows[-1]))

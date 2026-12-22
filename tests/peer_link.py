@@ -2,7 +2,8 @@
 
 from pathlib import Path
 from subprocess import PIPE, Popen, check_output, run
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
+from contextlib import contextmanager
 from rpc_chain import fixture, exe
 from protocol import fields, frame, frames, msg, num
 
@@ -11,7 +12,8 @@ def check(net, path):
     init, data = fixture(net)
     chain = dict(fields(next(fields(next(frames(init))))[1]))[2]
     n = len(list(frames(data))) // 2
-    blocks = next(frames(check_output([exe, "import-blocks"], input=init + data)))
+    archive = check_output([exe, "import-blocks"], input=init + data)
+    blocks = next(frames(archive))
     path.write_bytes(blocks)
     requests = frame(msg(4)) + b"".join(frame(msg(1, num(1, h))) for h in range(n + 2))
     want = check_output([exe, "sync-serve"], input=frame(blocks) + requests)
@@ -56,25 +58,24 @@ def check(net, path):
             print(net, target, "authenticated Rattle blocks replayed")
         finally:
             server.kill()
-    with Popen(
-        ["target/peer_oracle", chain, "serve"], stdin=PIPE, stdout=PIPE
-    ) as server:
-        try:
-            addr = server.stdout.readline().strip()
-            from threading import Thread
+    with rust_reactor(chain, archive) as addr:
+        fetch(addr)
+    print(net, target, "authenticated Rust reactor blocks replayed")
 
-            def feed():
-                server.stdin.write(frame(status) + stream)
-                server.stdin.close()
 
-            writer = Thread(target=feed)
-            writer.start()
-            fetch(addr)
-            writer.join()
-            assert server.wait(timeout=10) == 0
-            print(net, target, "authenticated Rust peer blocks replayed")
-        finally:
-            server.kill()
+@contextmanager
+def rust_reactor(chain, archive):
+    with TemporaryFile() as data:
+        data.write(archive)
+        data.seek(0)
+        with Popen(
+            ["target/peer_oracle", chain, "serve"], stdin=data, stdout=PIPE
+        ) as server:
+            try:
+                yield server.stdout.readline().strip().decode()
+                assert server.wait(timeout=10) == 0
+            finally:
+                server.kill()
 
 
 if __name__ == "__main__":
