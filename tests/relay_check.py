@@ -41,6 +41,27 @@ def run(net):
             for recheck in [0, 1]:
                 yield msg(8, msg(1, raw) + num(2, recheck))
 
+    def expired():
+        # After the upgrade Go zero time is cast to unsigned nanoseconds by IBC.
+        packet = (
+            num(1, 12)
+            + msg(2, b"transfer")
+            + msg(3, b"channel-8")
+            + msg(4, b"transfer")
+            + msg(5, b"channel-0")
+            + msg(6, b"x")
+            + msg(7)
+            + num(8, 1)
+        )
+        item = any_msg(
+            b"/ibc.core.channel.v1.MsgRecvPacket",
+            msg(1, packet) + msg(2, b"x") + msg(3, num(2, 1)) + msg(4, a),
+        )
+        raw = sign(
+            key, a, seq=1, account=0, chain=chain, messages=[item], fee_amount=10000
+        )
+        return msg(8, msg(1, raw))
+
     # Each successful receive recheck reserves one sequence number.
     # BeginBlock repopulates capabilities before Commit replaces the zero header.
     items = [
@@ -50,6 +71,7 @@ def run(net):
         requests[29],
         *packets(b"channel-0", 0),
         requests[30],
+        expired(),
         *packets(b"channel-0", 0, 1),
         requests[31],
         *packets(b"channel-0", 2),
