@@ -2024,3 +2024,8 @@ Run `python tests/state_rpc.py` after rebuilding the Rust RPC oracle.
 It compares every height against reconstructed Rust validator and
 parameter histories, checks ABCI result encoding and exercises startup
 with a mismatched state store.
+
+`tx` also requires BLOCKS and STATE. Pass the transaction hash and
+optionally `prove=true`. It returns the indexed inner transaction and
+its FinalizeBlock result. The inclusion proof uses the original block,
+including the wrapper needed to locate a blob payment's shares.

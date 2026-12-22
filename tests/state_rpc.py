@@ -50,7 +50,7 @@ def test(name, path):
         calls.extend(f"/{method}?height={i + 1}".encode() for method in methods)
     expected = list(frames(check_output(["target/rpc_oracle", "--state"], input=data)))
     assert len(expected) == len(calls)
-    recorded = list(http_cases(name, set(methods)))
+    recorded = list(http_cases(name, set(methods) | {"tx"}))
     for req, resp, *_ in recorded:
         calls.append(req)
         expected.append(resp)
