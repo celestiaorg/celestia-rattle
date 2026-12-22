@@ -50,6 +50,26 @@ def as_json(any_raw):
             timeoutTimestamp=str(values[7]),
             memo=values[8].decode(),
         )
+    elif name == "MsgVoteWeighted":
+        obj.update(
+            proposalId=str(values[1]),
+            voter=values[2].decode(),
+            metadata=values[4].decode(),
+            options=[
+                dict(
+                    option=dict(fields(row)).get(1, 0),
+                    weight=dict(fields(row))[2].decode(),
+                )
+                for k, row in fields(data)
+                if k == 3
+            ],
+        )
+    elif name == "MsgDeposit":
+        obj.update(
+            proposal_id=str(values[1]),
+            depositor=values[2].decode(),
+            amount=[amount(values[3])],
+        )
     elif name == "MsgVote":
         obj.update(
             proposalId=str(values[1]),
@@ -119,9 +139,9 @@ def run(net, mode, as_text=False):
                 "account_address": b.decode(),
             }
         ]
-        if mode == "vote":
+        if mode in ("vote", "weighted"):
             g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
-        if mode in ("wildcard", "multi", "utf8"):
+        if mode in ("wildcard", "multi", "utf8", "weighted"):
             state["params"]["allow_messages"] = ["*"]
 
     def scenario(a, b, keys, tx, legacy):
@@ -266,7 +286,7 @@ def run(net, mode, as_text=False):
                 packet(pay, transfer(b, amount=b"0")),
                 packet(move, move),
             ]
-        if mode == "vote":
+        if mode in ("vote", "weighted"):
             from hashlib import sha256
 
             from signed_check import bech32
@@ -299,6 +319,35 @@ def run(net, mode, as_text=False):
                 packet(vote(0)),
                 packet(vote(2)),
             ]
+            if mode == "weighted":
+
+                def weighted(*pairs, who=b):
+                    items = b"".join(
+                        msg(3, num(1, opt) + msg(2, w)) for opt, w in pairs
+                    )
+                    return any_msg(
+                        b"/cosmos.gov.v1.MsgVoteWeighted",
+                        num(1, 1) + msg(2, who) + items + msg(4, b"weights"),
+                    )
+
+                def deposit(id=1):
+                    return any_msg(
+                        b"/cosmos.gov.v1.MsgDeposit",
+                        num(1, id) + msg(2, b) + msg(3, coin(1000)),
+                    )
+
+                split = weighted((1, b"0.75"), (2, b"0.25"))
+                packets = [
+                    packet(split),
+                    packet(weighted((1, b"1.0")), over),
+                    packet(weighted((1, b"0.50"), (1, b"0.50"))),
+                    packet(weighted((2, b"0.25"))),
+                    packet(weighted((1, b"1"), who=a)),
+                    packet(deposit()),
+                    packet(deposit(99)),
+                    packet(deposit(), over),
+                    packet(weighted((3, b"1.000000000000000000"))),
+                ]
         return (
             [
                 start,
@@ -314,7 +363,20 @@ def run(net, mode, as_text=False):
             ],
         )
 
-    compare(net, scenario, configure)
+    records = compare(net, scenario, configure)
+    if mode == "weighted":
+        acks = [
+            json.loads(dict(fields(attr))[2])
+            for q, r, _ in records
+            if next(fields(q))[0] == 20
+            for tag, result in fields(next(fields(r))[1])
+            if tag == 2
+            for k, event in fields(result)
+            if k == 7 and b"write_acknowledgement" in event
+            for field, attr in fields(event)
+            if field == 2 and dict(fields(attr))[1] == b"packet_ack"
+        ]
+        assert [i for i, ack in enumerate(acks) if "result" in ack] == [0, 5, 8], acks
 
 
 if __name__ == "__main__":
@@ -329,6 +391,7 @@ if __name__ == "__main__":
             "multi",
             "transfer",
             "vote",
+            "weighted",
         ):
             for as_text in (False, True):
                 run(net, mode, as_text)
