@@ -44,7 +44,7 @@ pub fn signer(url: &[u8]) -> usize {
         UTRY => 9,
         UCANCEL | UTIMEOUT => 6,
         UCONFIRM => 8,
-        UOPEN => 7,
+        UOPEN | UACK => 7,
         RECV => 4,
         CHAN_TRY => 7,
         CHAN_CONFIRM => 5,
@@ -293,7 +293,7 @@ impl Keeper<'_> {
         );
         match url {
             UCANCEL | UTIMEOUT => self.cancel_upgrade(&m, out, url == UTIMEOUT)?,
-            UTRY | UCONFIRM | UOPEN => return self.upgrade(url, &m, out),
+            UTRY | UACK | UCONFIRM | UOPEN => return self.upgrade(url, &m, out),
             CREATE => self.create(&m, out)?,
             UPDATE => self.update(&m, out)?,
             OPEN => self.open(&m, out)?,
@@ -3771,6 +3771,7 @@ fn cosmos_wire_error(data: &[u8]) -> Res<String> {
 // ICS-04 channel upgrades on the ICA host. The controller initiates.
 // Bind both proofs to the same peer path and consensus height.
 const UTRY: &[u8] = b"/ibc.core.channel.v1.MsgChannelUpgradeTry";
+const UACK: &[u8] = b"/ibc.core.channel.v1.MsgChannelUpgradeAck";
 const UCONFIRM: &[u8] = b"/ibc.core.channel.v1.MsgChannelUpgradeConfirm";
 const UOPEN: &[u8] = b"/ibc.core.channel.v1.MsgChannelUpgradeOpen";
 pub fn channel_record(
@@ -3823,6 +3824,39 @@ fn upgrade_event(
     out.emit(b"message", &[(b"module", b"ibc_channel")]);
 }
 impl Keeper<'_> {
+    fn start_flushing(
+        &mut self,
+        path: &str,
+        connection: &str,
+        flushing: &[u8],
+        own: &[u8],
+    ) -> Res<Vec<u8>> {
+        let key = format!("channelEnds/{path}");
+        let local = format!("channelUpgrades/upgrades/{path}");
+        self.get(key.as_bytes())?;
+        self.get(connection.as_bytes())?;
+        self.set(key.as_bytes(), flushing);
+        let next = self.get(format!("nextSequenceSend/{path}").as_bytes())?;
+        let params = self.get(b"channelParams")?;
+        let duration = Msg::parse(Msg::parse(&params)?.b(1))?.n(2);
+        let mut timeout = message(1, b"");
+        integer(
+            &mut timeout,
+            2,
+            self.now
+                .checked_add(duration)
+                .ok_or("upgrade timeout overflow")?,
+        );
+        let mut up = message(1, own);
+        bytes(&mut up, 2, &timeout);
+        integer(
+            &mut up,
+            3,
+            usize::from_be_bytes(next.try_into().map_err(|_| "invalid send sequence")?),
+        );
+        self.set(local.as_bytes(), &up);
+        Ok(up)
+    }
     fn upgrade(&mut self, url: &[u8], m: &Msg, out: &mut Results) -> Res<()> {
         let path = channel_path(m.b(1), m.b(2))?;
         self.owns(format!("capabilities/{path}").as_bytes(), false, false)?;
@@ -3845,6 +3879,23 @@ impl Keeper<'_> {
         let cp = Msg::parse(ch.b(3))?;
         let peer = channel_path(cp.b(1), cp.b(2))?;
         let connection = format!("connections/{}", text(ch.b(4))?);
+        if url == UACK && !matches!(ch.n(1), 3 | 5) {
+            let state = match ch.n(1) {
+                1 => "STATE_INIT",
+                2 => "STATE_TRYOPEN",
+                4 => "STATE_CLOSED",
+                6 => "STATE_FLUSHCOMPLETE",
+                _ => "STATE_UNINITIALIZED_UNSPECIFIED",
+            };
+            self.failure = Some((
+                5,
+                b"channel",
+                format!(
+                    "channel upgrade ack failed: expected one of [STATE_OPEN, STATE_FLUSHING], got {state}: invalid channel state"
+                ),
+            ));
+            return Err("unexpected upgrade state");
+        }
         if url == UOPEN && ch.n(1) == 5 {
             self.failure=Some((5,b"channel","channel upgrade open failed: expected STATE_FLUSHCOMPLETE, got STATE_FLUSHING: invalid channel state".to_string()));
             return Err("still flushing");
@@ -3857,17 +3908,45 @@ impl Keeper<'_> {
         }
         let (seq, state, proof, height) = match url {
             UTRY if ch.n(1) == 3 && m.n(5) > ch.n(6) => (m.n(5), 3, m.b(6), m.b(8)),
+            UACK => (ch.n(6), 5, m.b(4), m.b(6)),
             UCONFIRM if ch.n(1) == 5 && matches!(m.n(3), 5 | 6) => {
                 (ch.n(6), m.n(3), m.b(5), m.b(7))
             }
-            UOPEN if ch.n(1) == 6 && m.n(3) == 6 && m.n(4) == ch.n(6) => {
-                (ch.n(6), 6, m.b(5), m.b(6))
-            }
+            UOPEN if ch.n(1) == 6 && matches!(m.n(3), 3 | 6) => (ch.n(6), m.n(3), m.b(5), m.b(6)),
             _ => return Err("unexpected upgrade state"),
         };
         let mut counter = message(1, HOST);
         bytes(&mut counter, 2, m.b(2));
-        let expected = channel_record(state, ch.n(2), &counter, remote, ch.b(5), seq);
+        let expected = if url == UOPEN && state == 3 {
+            let raw = self.get(local.as_bytes())?;
+            let f = Msg::parse(Msg::parse(&raw)?.b(1))?;
+            let upgraded = self.get(format!("connections/{}", text(f.b(2))?).as_bytes())?;
+            let next = Msg::parse(&upgraded)?;
+            if next.n(3) != 3 {
+                return Err("proposed connection closed");
+            }
+            if m.n(4) < seq {
+                self.failure = Some((
+                    29,
+                    b"channel",
+                    format!(
+                        "channel upgrade open failed: counterparty channel upgrade sequence ({}) must be greater than or equal to current upgrade sequence ({seq}): invalid upgrade sequence",
+                        m.n(4)
+                    ),
+                ));
+                return Err("stale upgrade");
+            }
+            channel_record(
+                3,
+                f.n(1),
+                &counter,
+                Msg::parse(next.b(4))?.b(2),
+                f.b(3),
+                m.n(4),
+            )
+        } else {
+            channel_record(state, ch.n(2), &counter, remote, ch.b(5), seq)
+        };
         self.verify(
             &end,
             height,
@@ -3930,28 +4009,7 @@ impl Keeper<'_> {
             if seq > ch.n(6) + 1 {
                 self.set(key.as_bytes(), &channel(3, seq));
             }
-            self.get(key.as_bytes())?;
-            self.get(connection.as_bytes())?;
-            self.set(key.as_bytes(), &channel(5, seq));
-            let next = self.get(format!("nextSequenceSend/{path}").as_bytes())?;
-            let params = self.get(b"channelParams")?;
-            let duration = Msg::parse(Msg::parse(&params)?.b(1))?.n(2);
-            let mut timeout = message(1, b"");
-            integer(
-                &mut timeout,
-                2,
-                self.now
-                    .checked_add(duration)
-                    .ok_or("upgrade timeout overflow")?,
-            );
-            let mut up = message(1, &own);
-            bytes(&mut up, 2, &timeout);
-            integer(
-                &mut up,
-                3,
-                usize::from_be_bytes(next.try_into().map_err(|_| "invalid send sequence")?),
-            );
-            self.set(local.as_bytes(), &up);
+            let up = self.start_flushing(&path, &connection, &channel(5, seq), &own)?;
             self.host_enabled()?;
             self.get(key.as_bytes())?;
             self.get(key.as_bytes())?;
@@ -3990,52 +4048,149 @@ impl Keeper<'_> {
             bytes(&mut response, 1, &up);
             integer(&mut response, 2, seq);
             integer(&mut response, 3, 2);
-        } else if url == UCONFIRM {
-            self.verify(&end, height, m.b(6), peer_upgrade.as_bytes(), m.b(4), false)?;
-            let up = self.get(local.as_bytes())?;
+        } else if matches!(url, UACK | UCONFIRM) {
+            let ack = url == UACK;
+            let tag = if ack { 3 } else { 4 };
+            self.verify(
+                &end,
+                height,
+                m.b(tag + 2),
+                peer_upgrade.as_bytes(),
+                m.b(tag),
+                false,
+            )?;
+            let Some(up) = self.read(local.as_bytes()) else {
+                let phase = if ack { "ack" } else { "confirm" };
+                self.failure = Some((
+                    30,
+                    b"channel",
+                    format!(
+                        "channel upgrade {phase} failed: failed to retrieve channel upgrade: port ID (icahost) channel ID ({}): upgrade not found",
+                        text(m.b(2))?
+                    ),
+                ));
+                return Err("missing channel upgrade");
+            };
             let own = Msg::parse(Msg::parse(&up)?.b(1))?;
-            let cpup = Msg::parse(m.b(4))?;
+            let cpup = Msg::parse(m.b(tag))?;
             let f = Msg::parse(cpup.b(1))?;
-            self.get(connection.as_bytes())?;
-            if f.n(1) != own.n(1) || f.b(2) != remote || f.b(3) != own.b(3) || cpup.n(3) == 0 {
-                return Err("incompatible counterparty upgrade");
+            let negotiate = ack && ch.n(1) == 3;
+            let order = |n: usize| {
+                if n == 1 {
+                    "ORDER_UNORDERED"
+                } else {
+                    "ORDER_ORDERED"
+                }
+            };
+            let conflict = if own.n(1) != f.n(1) {
+                Some(format!(
+                    "expected upgrade ordering ({}) to match counterparty upgrade ordering ({})",
+                    order(own.n(1)),
+                    order(f.n(1))
+                ))
+            } else if !negotiate && own.b(3) != f.b(3) {
+                Some(format!(
+                    "expected upgrade version ({}) to match counterparty upgrade version ({})",
+                    text(own.b(3))?,
+                    text(f.b(3))?
+                ))
+            } else {
+                let proposed = self.get(format!("connections/{}", text(own.b(2))?).as_bytes())?;
+                let proposed = Msg::parse(&proposed)?;
+                if proposed.n(3) != 3 {
+                    return Err("proposed connection closed");
+                }
+                let hop = Msg::parse(proposed.b(4))?.b(2);
+                if f.b(2) != hop {
+                    Some(format!(
+                        "counterparty upgrade connection end is not a counterparty of self proposed connection end ({} != {})",
+                        text(f.b(2))?,
+                        text(hop)?
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = conflict {
+                self.restore_upgrade(
+                    m,
+                    out,
+                    seq,
+                    31,
+                    &format!("{reason}: incompatible counterparty upgrade"),
+                )?;
+                out.response(url, &[8, 3]);
+                return Ok(());
+            }
+            if negotiate {
+                let mut fields = vec![];
+                integer(&mut fields, 1, own.n(1));
+                bytes(&mut fields, 2, own.b(2));
+                bytes(&mut fields, 3, f.b(3));
+                self.start_flushing(&path, &connection, &channel(5, seq), &fields)?;
             }
             let t = Msg::parse(cpup.b(2))?;
-            if elapsed(
-                &Msg::parse(t.b(1))?,
-                t.n(2),
-                (revision(self.chain)?, self.height),
-                self.now,
-            ) {
-                self.restore_upgrade(m,out,seq,40,&format!("counterparty upgrade timeout elapsed: current timestamp: {}, timeout timestamp {}: timeout elapsed",self.now,t.n(2)))?;
+            let h = Msg::parse(t.b(1))?;
+            let current = (revision(self.chain)?, self.height);
+            let target = (h.n(1), h.n(2));
+            let expired = if target != (0, 0) && current >= target {
+                Some(format!(
+                    "current height: {}-{}, timeout height {}-{}",
+                    current.0, current.1, target.0, target.1
+                ))
+            } else if t.n(2) != 0 && self.now >= t.n(2) {
+                Some(format!(
+                    "current timestamp: {}, timeout timestamp {}",
+                    self.now,
+                    t.n(2)
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = expired {
+                self.restore_upgrade(
+                    m,
+                    out,
+                    seq,
+                    40,
+                    &format!("counterparty upgrade timeout elapsed: {reason}: timeout elapsed"),
+                )?;
+                out.response(url, &[8, 3]);
+                return Ok(());
+            }
+            // ICA host callbacks reject controller-side handshake steps.
+            // Keep the verified proof updates and commit an error receipt.
+            if ack {
+                self.get(key.as_bytes())?;
+                self.restore_upgrade(m,out,seq,5,"channel upgrade handshake must be initiated by controller chain: invalid message sent to channel end")?;
                 out.response(url, &[8, 3]);
                 return Ok(());
             }
             self.get(key.as_bytes())?;
             self.gas += 30;
-            if !self
-                .cache
-                .prefix_keys(
-                    self.tree,
-                    format!("commitments/{path}/sequences/").as_bytes(),
-                )
-                .is_empty()
-            {
-                return Err("pending outbound packets");
-            }
-            self.set(key.as_bytes(), &channel(6, seq));
+            let prefix = format!("commitments/{path}/sequences");
+            let pending = self.cache.prefix_keys(self.tree, prefix.as_bytes());
+            let status: &[u8] = if let Some(k) = pending.first() {
+                let value = self
+                    .cache
+                    .read(self.tree, k)
+                    .ok_or("missing packet commitment")?;
+                self.gas += 3 * (k.len() + value.len());
+                b"STATE_FLUSHING"
+            } else {
+                self.set(key.as_bytes(), &channel(6, seq));
+                b"STATE_FLUSHCOMPLETE"
+            };
             self.set(other.as_bytes(), m.b(4));
-            upgrade_event(
-                out,
-                b"channel_upgrade_confirm",
-                m,
-                &cp,
-                b"STATE_FLUSHCOMPLETE",
-                &own,
-                seq,
-            );
+            upgrade_event(out, b"channel_upgrade_confirm", m, &cp, status, &own, seq);
             integer(&mut response, 1, 2);
-        } else {
+            if !pending.is_empty() || state != 6 {
+                out.response(url, &response);
+                return Ok(());
+            }
+        }
+        // Open immediately on Confirm when both ends have finished flushing.
+        if matches!(url, UCONFIRM | UOPEN) {
             self.get(local.as_bytes())?;
             self.get(key.as_bytes())?;
             let up = self.get(local.as_bytes())?;
@@ -4043,13 +4198,15 @@ impl Keeper<'_> {
             let peer = self.get(other.as_bytes())?;
             let start = Msg::parse(&peer)?.n(3);
             if ch.n(2) != own.n(1) {
-                if own.n(1) != 1 {
-                    return Err("unsupported ordering change");
-                }
-                for kind in ["Recv", "Ack"] {
+                let (recv, ack) = match (ch.n(2), own.n(1)) {
+                    (2, 1) => (1, 1),
+                    (1, 2) => (start, Msg::parse(&up)?.n(3)),
+                    _ => return Err("invalid ordering change"),
+                };
+                for (kind, n) in [("Recv", recv), ("Ack", ack)] {
                     self.set(
                         format!("nextSequence{kind}/{path}").as_bytes(),
-                        &1usize.to_be_bytes(),
+                        &n.to_be_bytes(),
                     );
                 }
             }

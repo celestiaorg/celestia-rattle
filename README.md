@@ -1341,3 +1341,9 @@ governance content types. The v1beta1 submission wrapper validates the
 abstract before invoking v1 checks. Like celestia-rs, the application
 has no legacy proposal handlers and reports the missing route after
 checking authority and deposit requirements.
+
+`python tests/signed_upgrade_ack.py` restores ICA host channel states and
+authenticates the channel and upgrade proofs with an ephemeral solo-machine
+key. It compares 34 v9 and v10 histories, including acknowledgement error
+receipts, incompatible upgrades, timeouts, pending sends, ordering changes,
+opening during confirmation and proofs from an already-open peer.
