@@ -10,7 +10,7 @@ from signed_scenario import compare
 from signed_spend import any_msg
 
 
-def run(net, duplicate=False, sweep=False):
+def run(net, duplicate=False, sweep=False, variants=None, disabled=False, codes=None):
     key = Ed25519PrivateKey.generate()
     now = 1750000000000000000
 
@@ -19,13 +19,17 @@ def run(net, duplicate=False, sweep=False):
             g, a, b, key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw), now
         )
 
+        if disabled:
+            g["transfer"]["params"]["receive_enabled"] = False
+
     make = None
 
     def scenario(a, b, keys, tx, legacy):
         nonlocal make
 
-        def recv(n, seq):
-            payload = data(a, b)
+        def recv(n, seq, payload=None):
+            if payload is None:
+                payload = data(a, b)
             deadline = 1900000000000000000
             packet = (
                 num(1, n)
@@ -58,6 +62,14 @@ def run(net, duplicate=False, sweep=False):
                 msg(1, packet) + msg(2, proof) + msg(3, num(2, 1)) + msg(4, a),
             )
 
+        if variants:
+            payloads = variants(a, b)
+            items = [tx(0, i, recv(i + 3, i + 1, v)) for i, v in enumerate(payloads)]
+            return (
+                [[], *[items[i : i + 3] for i in range(0, len(items), 3)]],
+                codes or [0] * len(items),
+                lambda h: [],
+            )
         incoming = recv(3, 1)
         if sweep:
 
@@ -82,6 +94,8 @@ def run(net, duplicate=False, sweep=False):
         )
 
     records = compare(net, scenario, configure)
+    if variants:
+        return records
     if sweep:
         second_block(net, "receive", records, make)
     else:

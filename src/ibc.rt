@@ -3052,8 +3052,67 @@ impl Keeper<'_> {
 }
 
 pub const RECV: &[u8] = b"/ibc.core.channel.v1.MsgRecvPacket";
-const CALLBACK_ERROR: &[u8] =
-    br#"{"error":"ABCI code: 1: error handling packet: see events for details"}"#;
+fn transfer_fields(data: &[u8]) -> Res<[Vec<u8>; 5]> {
+    use crate::json::{first_value, go_unescape, raw_entries};
+    let raw = first_value(data)?;
+    let mut fields: [&[u8]; 5] = [b"null"; 5];
+    if raw == b"null" {
+        return Ok(Default::default());
+    }
+    if raw.first() != Some(&123) {
+        return Err("not a transfer packet");
+    }
+    for (k, v) in raw_entries(raw)? {
+        let i = match go_unescape(k)?.as_slice() {
+            b"sender" => 0,
+            b"receiver" => 1,
+            b"denom" => 2,
+            b"amount" => 3,
+            b"memo" => 4,
+            _ => return Err("unknown packet field"),
+        };
+        fields[i] = v;
+    }
+    let mut values: [Vec<u8>; 5] = Default::default();
+    for (i, raw) in fields.iter().enumerate() {
+        if *raw != b"null" {
+            values[i] = go_unescape(raw)?;
+        }
+    }
+    Ok(values)
+}
+fn transfer_failure(
+    out: &mut Results,
+    attrs: &[(&[u8], &[u8])],
+    code: usize,
+    why: &str,
+) -> Vec<u8> {
+    let mut values = attrs.to_vec();
+    values.push((b"success", b"false"));
+    values.push((b"error", why.as_bytes()));
+    out.emit(b"fungible_token_packet", &values);
+    format!("{{\"error\":\"ABCI code: {code}: error handling packet: see events for details\"}}")
+        .into_bytes()
+}
+fn split_trace(full: &str) -> (&str, &str) {
+    let mut parts = full.split('/');
+    let mut offset = 0;
+    if full.split('/').count() > 2 {
+        while let (Some(port), Some(channel)) = (parts.next(), parts.next()) {
+            if !channel.strip_prefix("channel-").is_some_and(|n| {
+                n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
+            }) {
+                break;
+            }
+            offset += port.len() + 1 + channel.len() + 1;
+        }
+    }
+    if offset == 0 {
+        ("", full)
+    } else {
+        (&full[..offset - 1], &full[offset.min(full.len())..])
+    }
+}
 impl Keeper<'_> {
     fn write_ack(&mut self, p: &Msg, ack: &[u8], out: &mut Results) -> Res<()> {
         let path = channel_path(p.b(4), p.b(5))?;
@@ -3243,14 +3302,15 @@ impl Keeper<'_> {
         Ok(())
     }
     fn receive_tokens(&mut self, p: &Msg, out: &mut Results) -> Res<Vec<u8>> {
-        let data = crate::json::parse(p.b(6))?;
-        let sender = packet_field(data, b"sender")?;
-        let receiver = packet_field(data, b"receiver")?;
-        let d = packet_field(data, b"denom")?;
-        let amount_str = packet_field(data, b"amount")?;
-        let parsed = packet_amount(amount_str)?;
-        let n = parsed.as_str();
-        let decoded = decode_memo(data)?;
+        let fields = transfer_fields(p.b(6));
+        let malformed = fields.is_err();
+        let [sender, receiver, d, amount_str, decoded] = fields.unwrap_or_default();
+        let (sender, receiver, d, amount_str) = (
+            sender.as_slice(),
+            receiver.as_slice(),
+            d.as_slice(),
+            amount_str.as_slice(),
+        );
         let forward = crate::json::parse(&decoded)
             .and_then(|v| crate::json::get(v, b"forward"))
             .ok()
@@ -3273,15 +3333,6 @@ impl Keeper<'_> {
         } else {
             (receiver, &decoded[..])
         };
-        if n == "0" || sender.is_empty() || receiver.is_empty() || d.is_empty() {
-            return Err("invalid packet data");
-        }
-        let params = self
-            .transfer_read(b"params")
-            .ok_or("missing transfer params")?;
-        if Msg::parse(&params)?.n(2) == 0 {
-            return Err("receive disabled");
-        }
         let mut attrs: Vec<(&[u8], &[u8])> = vec![
             (b"module", TRANSFER),
             (b"sender", sender),
@@ -3290,46 +3341,139 @@ impl Keeper<'_> {
             (b"amount", amount_str),
             (b"memo", memo),
         ];
-        let Ok(to) = bank::account(receiver) else {
-            let why = format!(
-                "failed to decode receiver address: {}: decoding bech32 failed: invalid separator index {}",
-                text(receiver)?,
-                text(receiver)?.rfind('1').map(|x| x as i64).unwrap_or(-1)
-            );
-            attrs.push((b"success", b"false"));
-            attrs.push((b"error", why.as_bytes()));
-            out.emit(b"fungible_token_packet", &attrs);
-            return Ok(CALLBACK_ERROR.to_vec());
-        };
-        if bank::blocked(&to) {
-            return Err("blocked recipient");
+        let fail = |out: &mut Results, code, why: &str| transfer_failure(out, &attrs, code, why);
+        if malformed {
+            return Ok(fail(
+                out,
+                12,
+                "cannot unmarshal ICS-20 transfer packet data: invalid type",
+            ));
         }
+        let invalid = |out: &mut Results, code, why: &str| {
+            fail(
+                out,
+                code,
+                &format!("error validating ICS-20 transfer packet data: {why}"),
+            )
+        };
+        let Ok(parsed) = crate::txdecode::canonical_number(amount_str, false) else {
+            return Ok(invalid(
+                out,
+                5,
+                &format!(
+                    "unable to parse transfer amount ({}) into math.Int: invalid token amount",
+                    text(amount_str)?
+                ),
+            ));
+        };
+        let n = text(&parsed)?;
+        if n == "0" || n.starts_with('-') {
+            return Ok(invalid(
+                out,
+                5,
+                &format!("amount must be strictly positive: got {n}: invalid token amount"),
+            ));
+        }
+        for (name, raw) in [("sender", sender), ("receiver", receiver)] {
+            if text(raw)?.trim().is_empty() {
+                return Ok(invalid(
+                    out,
+                    5,
+                    &format!("{name} address cannot be blank: invalid address"),
+                ));
+            }
+        }
+        if text(d)?.rsplit('/').next().unwrap_or("").trim().is_empty() {
+            return Ok(invalid(
+                out,
+                3,
+                "base denomination cannot be blank: invalid denomination for cross-chain transfer",
+            ));
+        }
+        if let Some(why) = invalid_trace_port(split_trace(text(d)?).0) {
+            return Ok(invalid(out, 2, &why));
+        }
+        let params = self
+            .transfer_read(b"params")
+            .ok_or("missing transfer params")?;
+        if Msg::parse(&params)?.n(2) == 0 {
+            return Ok(fail(
+                out,
+                8,
+                "fungible token transfers to this chain are disabled",
+            ));
+        }
+        let to = match address::signer(receiver, "celestia") {
+            Ok(to) => to,
+            Err((code, why)) => {
+                return Ok(fail(
+                    out,
+                    code,
+                    &format!(
+                        "failed to decode receiver address: {}: {why}",
+                        text(receiver)?
+                    ),
+                ));
+            }
+        };
         let prefix = format!("transfer/{}/", text(p.b(3))?);
-        if let Some(local) = d.strip_prefix(prefix.as_bytes()) {
-            let denom = if local.starts_with(b"transfer/channel-") {
+        let denom = if let Some(local) = d.strip_prefix(prefix.as_bytes()) {
+            let denom = if !split_trace(text(local)?).0.is_empty() {
                 voucher(local)
             } else {
-                bank::denom(local)?.to_vec()
+                if bank::denom(local).is_err() {
+                    self.failure = Some((
+                        111222,
+                        b"undefined",
+                        format!("invalid coin {n}{}", text(local)?),
+                    ));
+                    return Err("invalid coin");
+                }
+                local.to_vec()
             };
-            self.move_token(&escrow(p.b(5)), &to, &denom, n, out)?;
+            if bank::blocked(&to) {
+                return Ok(fail(
+                    out,
+                    2,
+                    &format!(
+                        "{} is not allowed to receive funds: unauthorized",
+                        text(&address::encode(&to))?
+                    ),
+                ));
+            }
+            if let Err(error) = self.move_token(&escrow(p.b(5)), &to, &denom, n, out) {
+                if error == "insufficient funds" {
+                    let reason = self.gas.failure.take().ok_or(error)?.reason;
+                    return Ok(fail(
+                        out,
+                        5,
+                        &format!(
+                            "unable to unescrow tokens, this may be caused by a malicious counterparty module or a bug: please open an issue on counterparty module: {reason}"
+                        ),
+                    ));
+                }
+                return Err(error);
+            }
             self.total_escrow(&denom, n, false)?;
+            denom
         } else {
             let path = format!("transfer/{}", text(p.b(5))?);
             let full = format!("{path}/{}", text(d)?);
+            let (path, base) = split_trace(&full);
             let denom = voucher(full.as_bytes());
             let mut key = vec![2];
             key.extend_from_slice(&hash(full.as_bytes().to_vec()));
             self.gas.charge(gas::HAS, "Has")?;
             if self.transfer.read(self.transfer_tree, &key).is_none() {
                 let mut trace = message(1, path.as_bytes());
-                bytes(&mut trace, 2, d);
+                bytes(&mut trace, 2, base.as_bytes());
                 self.transfer_set(key, trace);
             }
             let mut metadata = vec![1];
             metadata.extend_from_slice(&denom);
             self.gas.charge(gas::HAS, "Has")?;
             if self.bank.read(self.balances, &metadata).is_none() {
-                let raw = trace_metadata(&full, d, &denom)?;
+                let raw = trace_metadata(&full, base.as_bytes(), &denom)?;
                 self.gas.write(metadata.len(), raw.len())?;
                 self.bank.set(metadata, Some(raw));
             }
@@ -3338,20 +3482,23 @@ impl Keeper<'_> {
                 &[(b"trace_hash", &denom[4..]), (b"denom", &denom)],
             );
             self.supply(&denom, n, true, out)?;
+            if bank::blocked(&to) {
+                let recipient = address::encode(&to);
+                let recipient = text(&recipient)?;
+                return Ok(fail(
+                    out,
+                    4,
+                    &format!(
+                        "failed to send coins to receiver {recipient}: {recipient} is not allowed to receive funds: unauthorized"
+                    ),
+                ));
+            }
             self.move_token(&hash(TRANSFER.to_vec())[..20], &to, &denom, n, out)?;
-        }
+            denom
+        };
         attrs.push((b"success", b"true"));
         out.emit(b"fungible_token_packet", &attrs);
         if let Some(fwd) = forward {
-            let denom = if let Some(local) = d.strip_prefix(prefix.as_bytes()) {
-                if local.starts_with(b"transfer/channel-") {
-                    voucher(local)
-                } else {
-                    local.to_vec()
-                }
-            } else {
-                voucher(format!("transfer/{}/{}", text(p.b(5))?, text(d)?).as_bytes())
-            };
             return self.forward(p, fwd, sender, receiver, &denom, amount_str, out);
         }
         Ok(SUCCESS.to_vec())
@@ -5655,25 +5802,23 @@ pub fn parameter_bytes(module: &[u8], key: &[u8], m: &Msg) -> Res<Vec<u8>> {
 }
 
 fn invalid_trace(trace: &str) -> Option<String> {
-    let parts: Vec<_> = trace.split('/').collect();
-    let mut i = 0;
-    while parts.len() > 2
-        && i + 1 < parts.len()
-        && parts[i + 1].strip_prefix("channel-").is_some_and(|n| {
-            n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
-        })
-    {
-        i += 2;
-    }
-    if i == 0 && !trace.is_empty() {
+    let (path, base) = split_trace(trace);
+    if path.is_empty() && !trace.is_empty() {
         return None;
     }
-    if parts[i..].join("/").trim().is_empty() {
+    if base.trim().is_empty() {
         return Some("base denomination cannot be blank".into());
     }
-    for j in (0..i).step_by(2) {
-        if let Some(why) = bad_id(parts[j], 2, 128) {
-            return Some(format!("invalid port ID at position {j}: {why}"));
+    invalid_trace_port(path)
+}
+
+fn invalid_trace_port(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    for (position, port) in path.split('/').enumerate().step_by(2) {
+        if let Some(why) = bad_id(port, 2, 128) {
+            return Some(format!("invalid port ID at position {position}: {why}"));
         }
     }
     None
