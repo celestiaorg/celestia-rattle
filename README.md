@@ -2554,6 +2554,11 @@ celestia-rs. Before InitChain, signed CheckTx runs the SDK checks against
 empty stores. PrepareProposal returns the candidates unchanged and
 ProcessProposal rejects the proposal. The tests also reopen both journals.
 
+Run `python tests/simulation_stages.py` to compare both simulation endpoints
+through the first two blocks. The app route reads current CheckTx state
+even when the query specifies a different height. The SDK service applies
+its height checks first. Genesis writes become visible after FinalizeBlock.
+
 Run `python tests/init_chain.py` to compare signed initial heights,
 omitted consensus parameters, module versions and journal restarts.
 Run `python tests/genesis_json.py` for JSON syntax errors, nesting limits,
