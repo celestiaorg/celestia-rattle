@@ -11,7 +11,7 @@ from protocol import fields, frame, frames, msg, num
 from rpc import exe, fixture, gzip, json, root
 
 
-def sdk(path, *options):
+def sdk(path, *options, wire=False):
     history = []
     calls = []
     height = 0
@@ -54,21 +54,33 @@ def sdk(path, *options):
     for method in ("Config", "Status"):
         latest.append((f"/cosmos.base.node.v1beta1.Service/{method}".encode(), 0))
     latest.append((b"/cosmos.bank.v1beta1.Query/Params", 6000))
-    calls += latest
+    cases = [(p, h, b"") for p, h in latest]
+    if wire:
+        from query_wire import probes
+        from service_wire import rows
+
+        cases.extend((p, 0, data) for p, data in probes())
+        cases.extend((p, 0, data) for p, data in rows())
     raw = b"".join(
-        map(frame, history + [msg(6, msg(2, p) + num(3, h)) for p, h in latest])
+        map(
+            frame,
+            history
+            + [msg(6, msg(1, data) + msg(2, p) + num(3, h)) for p, h, data in cases],
+        )
     )
+    cases = [(p, h, b"") for p, h in calls] + cases
     responses = frames(check_output(["target/oracle", "--grpc", *options], input=raw))
     items = []
-    for (p, h), r in zip(calls, responses, strict=True):
+    for (p, h, data), r in zip(cases, responses, strict=True):
         m = dict(fields(r))
         items.append(
             {
                 "grpc": p.decode(),
+                "req": data.hex(),
                 "height": h,
                 "returned": None if m.get(9) == 2**64 - 1 else m.get(9),
                 "code": m.get(1, 0),
-                "message": m.get(3, b"").decode(),
+                "message": m.get(3, b"").decode(errors="replace"),
                 "frames": [m.get(7, b"").hex()],
             }
         )
@@ -96,7 +108,7 @@ def test(n, path):
         )
     )
     options = ["--minimum-gas-price=0.005"] if n == "staking" else []
-    cases += sdk(path, *options)
+    cases += sdk(path, *options, wire=n == "staking")
     cases.extend(
         [
             {

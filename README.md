@@ -2334,7 +2334,8 @@ limited to 4 MiB. Execution is serialized and streaming replies are
 buffered. There is no live subscription or transaction submission here.
 Use `python tests/grpc_server.py` with grpcio installed and the ABCI
 oracle built to compare wire responses with Go recordings and live
-celestia-rs queries, including malformed metadata and missing heights.
+celestia-rs queries. The 5,952 calls cover malformed metadata, missing
+heights and protobuf request errors across module and application services.
 
 ### Archive status
 
