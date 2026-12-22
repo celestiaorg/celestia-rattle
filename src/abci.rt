@@ -4097,12 +4097,28 @@ impl App {
                 if !self.simulation || !self.has_auth() || !self.pending.is_empty() {
                     return Err("SDK ante handler unavailable");
                 }
-                if req.n(2) > 1 {
-                    return Err("unknown RequestCheckTx type");
+                let tx = req.b(1);
+                let version = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
+                let legacy = version != 0 && version <= 9;
+                if tx.len() > 8388608 {
+                    return Ok(message(
+                        9,
+                        &check_error(
+                            11142,
+                            b"app",
+                            &format!(
+                                "tx size {} bytes is larger than the application's configured MaxTxSize of 8388608 bytes for version {}: transaction size exceeds maximum allowed limit",
+                                tx.len(),
+                                if legacy { 9 } else { 10 }
+                            ),
+                            0,
+                            0,
+                        ),
+                    ));
                 }
-                if crate::verifier().is_some() && req.b(1).len() <= 8388608 {
-                    let v = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
-                    if let Err(log) = crate::txdecode::mempool(req.b(1), v != 0 && v <= 9) {
+                let signed = crate::verifier().is_some();
+                if signed {
+                    if let Err(log) = crate::txdecode::mempool(tx, legacy) {
                         if log.starts_with("non-canonical BlobTx encoding")
                             || log == "nested BlobTx wrapper"
                         {
@@ -4120,11 +4136,41 @@ impl App {
                         return Ok(message(1, &message(1, log.as_bytes())));
                     }
                 }
+                let raw = Msg::parse(tx)?;
+                let attached = raw.b(3) == b"BLOB";
+                let inner = if attached {
+                    // ReCheck is only for a previously admitted envelope. Structural
+                    // decoding above and the stateful SDK checks below still apply.
+                    if req.n(2) == 0 || !signed {
+                        if let Err(reason) = crate::payment::validate_wrapper(tx, !legacy) {
+                            if signed {
+                                let log = crate::payment::attachment_error(&raw, reason)?;
+                                return Ok(message(1, &message(1, log.as_bytes())));
+                            }
+                            return Ok(message(9, &execution_result(Err(reason))));
+                        }
+                    }
+                    raw.b(1)
+                } else {
+                    if let Some(error) = self.check_shape(tx, legacy)? {
+                        return Ok(message(9, &error));
+                    }
+                    tx
+                };
+                if req.n(2) > 1 {
+                    return Ok(message(
+                        1,
+                        &message(
+                            1,
+                            format!("unknown RequestCheckTx type: {}", req.n(2) as i32).as_bytes(),
+                        ),
+                    ));
+                }
                 let auth = self.check.mark();
                 let bank = self.check_bank.mark();
                 let grant = self.check_allowances.mark();
                 let changes = self.check_modules.mark();
-                out = execution_result(self.check_tx(req.b(1), req.n(2) != 0));
+                out = execution_result(self.check_tx(inner, req.n(2) != 0, attached));
                 if Msg::parse(&out)?.n(1) != 0 {
                     self.check.revert(auth);
                     self.check_bank.revert(bank);
@@ -4602,41 +4648,7 @@ impl App {
     pub fn restart_pool(&mut self) {
         self.restarted_check = true;
     }
-    fn check_tx(&mut self, tx: &[u8], recheck: bool) -> Res<Vec<u8>> {
-        let version = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
-        let legacy = version != 0 && version <= 9;
-        if tx.len() > 8388608 {
-            return Ok(check_error(
-                11142,
-                b"app",
-                &format!(
-                    "tx size {} bytes is larger than the application's configured MaxTxSize of 8388608 bytes for version {}: transaction size exceeds maximum allowed limit",
-                    tx.len(),
-                    if legacy { 9 } else { 10 }
-                ),
-                0,
-                0,
-            ));
-        }
-        let payment = match crate::payment::classify(tx, false) {
-            Err("payment without blobs") => {
-                return Ok(check_error(11131, b"blob", "no blobs provided", 0, 0));
-            }
-            Err("noncanonical blob wrapper") if legacy => {
-                Some(crate::payment::validate_wrapper(tx, false)?)
-            }
-            Err("noncanonical blob wrapper" | "missing payment message") => {
-                return Ok(check_error(
-                    11147,
-                    b"app",
-                    "blob tx is not canonically encoded",
-                    0,
-                    0,
-                ));
-            }
-            other => other?,
-        };
-        let inner = payment.as_ref().map(|p| p.inner.as_slice()).unwrap_or(tx);
+    fn check_shape(&self, inner: &[u8], legacy: bool) -> Res<Option<Vec<u8>>> {
         let raw = Msg::parse(inner)?;
         let body = Msg::parse(raw.b(1))?;
         let messages = body.many(1);
@@ -4645,8 +4657,8 @@ impl App {
             let any = Msg::parse(item)?;
             // Even a payment after the executable-message limit takes
             // precedence over the count error on both versions.
-            if payment.is_none() && any.b(1) == crate::payment::URL {
-                return Ok(check_error(11131, b"blob", "no blobs provided", 0, 0));
+            if any.b(1) == crate::payment::URL {
+                return Ok(Some(check_error(11131, b"blob", "no blobs provided", 0, 0)));
             }
             if legacy {
                 count += 1
@@ -4655,7 +4667,7 @@ impl App {
             }
         }
         if count > 600 {
-            return Ok(check_error(
+            return Ok(Some(check_error(
                 11143,
                 b"app",
                 &format!(
@@ -4664,13 +4676,19 @@ impl App {
                 ),
                 0,
                 0,
-            ));
+            )));
         }
-        if !legacy && payment.is_none() {
+        if !legacy {
             if let Some(reason) = crate::promise::shape(&messages)? {
-                return Ok(check_error(11146, b"app", &reason, 0, 0));
+                return Ok(Some(check_error(11146, b"app", &reason, 0, 0)));
             }
         }
+        Ok(None)
+    }
+    fn check_tx(&mut self, inner: &[u8], recheck: bool, attached: bool) -> Res<Vec<u8>> {
+        let raw = Msg::parse(inner)?;
+        let body = Msg::parse(raw.b(1))?;
+        let messages = body.many(1);
         if let Some(error) = self.basic(
             inner,
             if recheck {
@@ -4711,7 +4729,11 @@ impl App {
             &mut self.check_bank,
             &self.stores[0].tree,
             inner,
-            payment.as_ref().map(|p| p.gas),
+            if attached {
+                crate::payment::declared_gas(&body)?
+            } else {
+                None
+            },
             self.stores
                 .iter()
                 .find(|s| s.name == b"minfee")
