@@ -744,6 +744,9 @@ signed bounds and invalid timeout metadata.
 unknown keys and errors in the forwarding object.
 `tests/forward_next.py` checks how forwarded memos preserve object key
 order, compact raw JSON and report malformed next-hop payloads.
+The forwarding parser uses an explicit stack. `tests/forward_depth.py`
+checks that 10,000 levels still forward and that deeper memos fall back
+to ordinary transfers, including when the nesting is in a next-hop object.
 Governance proposals can receive ICS-20 packets and acknowledge them in
 the same vote. Receiving an ICA packet through governance still requires
 nested message execution and is unsupported.

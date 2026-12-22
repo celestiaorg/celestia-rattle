@@ -3274,7 +3274,7 @@ impl Keeper<'_> {
                 bytes(
                     &mut transfer,
                     8,
-                    next_memo(crate::json::parse(memo)?)
+                    next_memo(memo)
                         .map_err(|_| "invalid retry memo")?
                         .as_bytes(),
                 );
@@ -3771,61 +3771,74 @@ pub const PFM: &[u8] = b"packetfowardmiddleware";
 pub use crate::json::unescape;
 // Packet Forward Middleware decodes object-valued "next" as an ordered
 // map. Repeated keys take their final position. Numbers round to float64.
-fn ordered(raw: &[u8], depth: usize) -> Res<String> {
-    if depth > 64 {
-        return Err("memo nesting");
+// Replay ordered maps without recursively re-encoding subtrees. Mark the
+// last occurrence of each decoded key before scheduling its children.
+fn ordered(doc: &crate::json_compact::Document) -> Res<String> {
+    enum Work {
+        Value(usize),
+        Key(Vec<u8>),
+        Byte(char),
     }
-    match raw.first() {
-        Some(123) | Some(91) => {
-            let object = raw[0] == 123;
-            let mut parts = Vec::new();
-            let entries = crate::json::raw_entries(raw)?;
-            let mut seen = std::collections::BTreeSet::new();
-            for (k, v) in entries.into_iter().rev() {
-                let name = if object {
-                    crate::json::go_unescape(k)?
-                } else {
-                    vec![]
-                };
-                if object && !seen.insert(name.clone()) {
-                    continue;
+    let mut jobs = vec![Work::Value(0)];
+    let mut out = String::new();
+    while let Some(job) = jobs.pop() {
+        let i = match job {
+            Work::Byte(c) => {
+                out.push(c);
+                continue;
+            }
+            Work::Key(k) => {
+                out.push_str(&quote(&k));
+                out.push(':');
+                continue;
+            }
+            Work::Value(i) => i,
+        };
+        let raw = doc.raw(i);
+        match raw[0] {
+            b'{' | b'[' => {
+                let object = raw[0] == b'{';
+                out.push(raw[0] as char);
+                jobs.push(Work::Byte((raw[0] + 2) as char));
+                let mut seen = std::collections::BTreeSet::new();
+                let mut comma = false;
+                for &j in doc.children(i).iter().rev() {
+                    let key = if object {
+                        crate::json::go_unescape(doc.key(j))?
+                    } else {
+                        vec![]
+                    };
+                    if object && !seen.insert(key.clone()) {
+                        continue;
+                    }
+                    if comma {
+                        jobs.push(Work::Byte(','));
+                    }
+                    jobs.push(Work::Value(j));
+                    if object {
+                        jobs.push(Work::Key(key));
+                    }
+                    comma = true;
                 }
-                let item = ordered(v, depth + 1)?;
-                parts.push(if object {
-                    format!("{}:{item}", quote(&name))
+            }
+            b'"' => out.push_str(&quote(&crate::json::go_unescape(raw)?)),
+            b't' | b'f' | b'n' => out.push_str(text(raw)?),
+            _ => {
+                let n = text(raw)?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid memo number")?;
+                if n.abs() >= 1e21 || (n != 0.0 && n.abs() < 1e-6) {
+                    let repr = format!("{n:e}");
+                    let (mantissa, exponent) = repr.split_once('e').ok_or("float encoding")?;
+                    let sign = if exponent.starts_with('-') { "" } else { "+" };
+                    out.push_str(&format!("{mantissa}e{sign}{exponent}"));
                 } else {
-                    item
-                });
-            }
-            parts.reverse();
-            Ok(format!(
-                "{}{}{}",
-                raw[0] as char,
-                parts.join(","),
-                (raw[0] + 2) as char
-            ))
-        }
-        Some(34) => Ok(quote(&crate::json::go_unescape(raw)?)),
-        _ if matches!(raw, b"true" | b"false" | b"null") => Ok(text(raw)?.to_string()),
-        _ => {
-            let n = text(raw)?
-                .parse::<f64>()
-                .map_err(|_| "invalid memo number")?;
-            if !n.is_finite() {
-                return Err("memo number overflow");
-            }
-            if n.abs() >= 1e21 || (n != 0.0 && n.abs() < 1e-6) {
-                let repr = format!("{n:e}");
-                let (mantissa, exponent) = repr.split_once('e').ok_or("float encoding")?;
-                Ok(format!(
-                    "{mantissa}e{}{exponent}",
-                    if exponent.starts_with('-') { "" } else { "+" }
-                ))
-            } else {
-                Ok(n.to_string())
+                    out.push_str(&n.to_string());
+                }
             }
         }
     }
+    Ok(out)
 }
 fn decode_memo(data: &[u8]) -> Res<Vec<u8>> {
     let Ok(raw) = crate::json::get(data, b"memo") else {
@@ -3988,34 +4001,24 @@ struct ForwardMetadata {
 
 // The first decode targets a map. A number outside float64 range anywhere
 // in that map prevents forwarding, even in an otherwise ignored field.
-fn finite_memo(v: &[u8]) -> bool {
-    match v.first() {
-        Some(b'{' | b'[') => {
-            crate::json::raw_entries(v).is_ok_and(|pairs| pairs.iter().all(|(_, x)| finite_memo(x)))
-        }
-        Some(b'-' | b'0'..=b'9') => {
-            text(v).is_ok_and(|s| s.parse::<f64>().is_ok_and(|n| n.is_finite()))
-        }
-        _ => true,
-    }
-}
 fn forward_metadata(raw: &[u8]) -> Result<Option<ForwardMetadata>, String> {
-    use crate::json::{go_unescape, raw_entries};
-    let Ok(root) = crate::json::parse(raw) else {
+    use crate::json::go_unescape;
+    let Ok(doc) = crate::json_compact::scan(raw) else {
         return Ok(None);
     };
-    if root.first() != Some(&b'{') || !finite_memo(root) {
+    if doc.raw(0).first() != Some(&b'{') || !doc.finite {
         return Ok(None);
     }
     let mut selected = false;
     let mut objects = vec![];
-    for (k, v) in raw_entries(root).map_err(str::to_string)? {
+    for &i in doc.children(0) {
+        let (k, v) = (doc.key(i), doc.raw(i));
         let name = go_unescape(k).map_err(str::to_string)?;
         if name == b"forward" {
             selected = v != b"null";
         }
         if name.eq_ignore_ascii_case(b"forward") {
-            objects.push(v);
+            objects.push(i);
         }
     }
     if !selected {
@@ -4026,7 +4029,8 @@ fn forward_metadata(raw: &[u8]) -> Result<Option<ForwardMetadata>, String> {
     let mut result = None;
     let mut error = None;
     let prefix = "error parsing forward metadata";
-    for obj in objects {
+    for i in objects {
+        let obj = doc.raw(i);
         if obj == b"null" {
             result = None;
             continue;
@@ -4036,7 +4040,8 @@ fn forward_metadata(raw: &[u8]) -> Result<Option<ForwardMetadata>, String> {
             error.get_or_insert_with(||format!("{prefix}: json: cannot unmarshal {} into Go struct field PacketMetadata.forward of type types.ForwardMetadata",json_type(obj)));
             continue;
         }
-        for (k, v) in raw_entries(obj).map_err(str::to_string)? {
+        for &j in doc.children(i) {
+            let (k, v) = (doc.key(j), doc.raw(j));
             let name = go_unescape(k).map_err(str::to_string)?;
             let key = String::from_utf8_lossy(&name)
                 .replace('ſ', "s")
@@ -4131,8 +4136,11 @@ fn metadata_error(md: &ForwardMetadata) -> Res<Option<String>> {
     Ok(None)
 }
 fn next_memo(raw: &[u8]) -> Result<String, String> {
-    if raw.first() == Some(&b'{') && finite_memo(raw) {
-        return ordered(raw, 0).map_err(str::to_string);
+    if raw.first() == Some(&b'{') {
+        let doc = crate::json_compact::scan(raw)?;
+        if doc.finite {
+            return ordered(&doc).map_err(str::to_string);
+        }
     }
     let value = if raw.first() == Some(&34) {
         crate::json::go_unescape(raw).map_err(str::to_string)?

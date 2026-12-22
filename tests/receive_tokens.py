@@ -10,7 +10,15 @@ from signed_scenario import compare
 from signed_spend import any_msg
 
 
-def run(net, duplicate=False, sweep=False, variants=None, disabled=False, codes=None):
+def run(
+    net,
+    duplicate=False,
+    sweep=False,
+    variants=None,
+    disabled=False,
+    codes=None,
+    gas=300000,
+):
     key = Ed25519PrivateKey.generate()
     now = 1750000000000000000
 
@@ -64,7 +72,9 @@ def run(net, duplicate=False, sweep=False, variants=None, disabled=False, codes=
 
         if variants:
             payloads = variants(a, b)
-            items = [tx(0, i, recv(i + 3, i + 1, v)) for i, v in enumerate(payloads)]
+            items = [
+                tx(0, i, recv(i + 3, i + 1, v), gas=gas) for i, v in enumerate(payloads)
+            ]
             return (
                 [[], *[items[i : i + 3] for i in range(0, len(items), 3)]],
                 codes or [0] * len(items),
