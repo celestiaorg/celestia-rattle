@@ -8,39 +8,40 @@ from signed_scenario import compare
 from signed_spend import any_msg
 
 
+def register(
+    who,
+    key,
+    denom=b"utia",
+    amount=b"1000",
+    minimum=b"1",
+    name=b"test",
+    commission=None,
+):
+    kind = b"ed25519" if len(key) == 32 else b"secp256k1"
+    pk = any_msg(b"/cosmos.crypto." + kind + b".PubKey", msg(1, key))
+    rates = (
+        msg(1, b"100000000000000000")
+        + msg(2, b"200000000000000000")
+        + msg(3, b"50000000000000000")
+    )
+    if commission is not None:
+        rates = b"".join(
+            msg(i, str(n * 10**16).encode()) for i, n in enumerate(commission, 1)
+        )
+    return any_msg(
+        b"/cosmos.staking.v1beta1.MsgCreateValidator",
+        msg(1, msg(1, name))
+        + msg(2, rates)
+        + msg(3, minimum)
+        + msg(5, operator(who))
+        + msg(6, pk)
+        + msg(7, msg(1, denom) + msg(2, amount)),
+    )
+
+
 def run(net, allowed):
     ed = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
     secp = public(ec.generate_private_key(ec.SECP256K1()))
-
-    def register(
-        who,
-        key,
-        denom=b"utia",
-        amount=b"1000",
-        minimum=b"1",
-        name=b"test",
-        commission=None,
-    ):
-        kind = b"ed25519" if len(key) == 32 else b"secp256k1"
-        pk = any_msg(b"/cosmos.crypto." + kind + b".PubKey", msg(1, key))
-        rates = (
-            msg(1, b"100000000000000000")
-            + msg(2, b"200000000000000000")
-            + msg(3, b"50000000000000000")
-        )
-        if commission is not None:
-            rates = b"".join(
-                msg(i, str(n * 10**16).encode()) for i, n in enumerate(commission, 1)
-            )
-        return any_msg(
-            b"/cosmos.staking.v1beta1.MsgCreateValidator",
-            msg(1, msg(1, name))
-            + msg(2, rates)
-            + msg(3, minimum)
-            + msg(5, operator(who))
-            + msg(6, pk)
-            + msg(7, msg(1, denom) + msg(2, amount)),
-        )
 
     def scenario(a, b, keys, tx, legacy):
         first = secp if allowed else ed
