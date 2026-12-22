@@ -6,10 +6,12 @@ to Anthropic's [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb756
 The executable uses Rattle's Rust dialect. The build skips proofs. Use trusted
 inputs only. The compiler is a research preview and the code is unaudited.
 
-The CLI can turn a mixed transaction stream into a Celestia data hash.
-It also encodes individual blobs and calculates their share commitments.
-The port is incomplete. Consensus, P2P, validator signing, full SDK module
-execution remain outside this implementation.
+The signed executable runs an ABCI++ application over stdio or loopback TCP,
+including genesis, transaction execution, versioned commits and state sync.
+It also provides offline consensus, evidence, block propagation and light
+client checks. The smaller executable includes data availability tools and
+an unsigned simulator. The port still lacks a live consensus reactor, P2P
+networking, validator signing and full SDK module coverage.
 
 ## Build
 
@@ -1043,3 +1045,17 @@ store height in 7. Supply trusted records in repeated field 8 (height,
 header, commit) and field 9 (height, validator set). Without a chain ID only
 structural validation runs. This tool does not maintain an evidence pool.
 `python tests/evidence.py` checks decisions, hashes, list roots and ABCI bytes.
+
+## Part sets
+
+`target/celestia-signed consensus parts` takes framed requests. Set field 1
+to the part size (1–65,536). With block bytes in field 2 the response gives
+the root in field 1 and repeated protobuf Parts in field 2. Empty blocks
+return an error in field 6.
+
+To assemble, supply the trusted total and root in fields 3 and 4 and repeated
+Parts in field 5. Response field 3 gives each insertion outcome (1 added,
+2 duplicate, 3 rejected). Fields 4 and 5 count accepted parts and bytes.
+Only complete sets return block bytes in field 7. Omitting the total selects
+structural checks alone. Run `python tests/partsets.py` for the differential
+construction, corruption and reconstruction cases.
