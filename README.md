@@ -1385,3 +1385,10 @@ and consensus data before fees. Execution checks the allowlist, frozen or
 expired status and matching solo-machine consensus state. Failures roll
 back the client sequence. BeginBlock advances the localhost client when
 the allowlist includes it explicitly or via the wildcard.
+
+`python tests/signed_transfer_errors.py` checks 56 signed ICS-20 transfers
+against celestia-rs. The maximum SDK integer requests the sender's entire
+balance after fees, including a zero balance. Other amounts larger than a
+local u128 balance fail with the SDK insufficient funds error. Cases include
+invalid trace hashes, both send switches, missing capabilities, packet
+timeouts, closed channels and frozen clients.

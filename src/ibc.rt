@@ -32,6 +32,7 @@ fn client_id_error(m: &Msg) -> Res<Validation> {
 }
 pub fn basic(any: &Msg) -> Res<Option<(usize, &'static [u8], String)>> {
     match any.b(1) {
+        SEND => transfer_error(&Msg::parse(any.b(2))?),
         CREATE => create_error(&Msg::parse(any.b(2))?),
         crate::client_upgrade::URL => {
             let m = Msg::parse(any.b(2))?;
@@ -1696,6 +1697,94 @@ impl Keeper<'_> {
 }
 
 use crate::{address, amino::quote, auth, bank, mint::amount, sha256::hash};
+fn hash_error(s: &str) -> Option<String> {
+    if s.len() % 2 != 0 {
+        return Some("encoding/hex: odd length hex string".into());
+    }
+    if let Some(why) = crate::wire::hex_problem(s) {
+        return Some(why);
+    }
+    if !s.is_empty() && s.len() != 64 {
+        return Some(format!(
+            "expected size to be 32 bytes, got {} bytes",
+            s.len() / 2
+        ));
+    }
+    None
+}
+fn transfer_error(m: &Msg) -> Res<Validation> {
+    for (i, min, label) in [(1, 2, "source port"), (2, 8, "source channel")] {
+        let err = host_error(m.b(i), min, label)?;
+        if err.is_some() {
+            return Ok(err);
+        }
+    }
+    let coin = Msg::parse(m.b(3))?;
+    let denom = text(coin.b(1))?;
+    let raw = coin.b(2);
+    let n = if raw.is_empty() {
+        b"<nil>".to_vec()
+    } else {
+        crate::txdecode::canonical_int(raw)?
+    };
+    if raw.is_empty() || n.starts_with(b"-") || bank::denom(coin.b(1)).is_err() {
+        return Ok(Some((
+            6,
+            b"ibc",
+            format!("{}{denom}: invalid coins", text(&n)?),
+        )));
+    }
+    if n == b"0" {
+        return Ok(Some((3, b"ibc", format!("0{denom}: insufficient funds"))));
+    }
+    if let Err((_, why)) = address::sdk(m.b(4), "celestia") {
+        return Ok(Some((
+            5,
+            b"ibc",
+            format!("string could not be parsed as address: {why}: invalid address"),
+        )));
+    }
+    if String::from_utf8_lossy(m.b(5)).trim().is_empty() {
+        return Ok(Some((
+            5,
+            b"ibc",
+            "missing recipient address: invalid address".into(),
+        )));
+    }
+    if m.b(5).len() > 2048 {
+        return Ok(Some((
+            5,
+            b"ibc",
+            "recipient address must not exceed 2048 bytes: invalid address".into(),
+        )));
+    }
+    if m.b(8).len() > 32768 {
+        return Ok(Some((
+            11,
+            b"transfer",
+            "memo must not exceed 32768 bytes: invalid memo".into(),
+        )));
+    }
+    if matches!(denom, "ibc" | "ibc/") {
+        return Ok(Some((
+            3,
+            b"transfer",
+            format!(
+                r#"denomination should be prefixed with the format 'ibc/{{hash(trace + "/" + {denom})}}': invalid denomination for cross-chain transfer"#
+            ),
+        )));
+    }
+    if let Some(s) = denom.strip_prefix("ibc/") {
+        if let Some(why) = hash_error(s) {
+            return Ok(Some((
+                1,
+                b"undefined",
+                format!("invalid denom trace hash {s}: {why}"),
+            )));
+        }
+    }
+    Ok(None)
+}
 pub const SEND: &[u8] = b"/ibc.applications.transfer.v1.MsgTransfer";
 fn commitment(data: &[u8], height: &Msg, timeout: usize) -> Vec<u8> {
     let mut input = timeout.to_be_bytes().to_vec();
@@ -1806,10 +1895,14 @@ impl Keeper<'_> {
         n: u128,
         out: &mut Results,
     ) -> Res<()> {
-        let display = format!("{n}{}", text(d)?);
+        let display = if n == 0 {
+            String::new()
+        } else {
+            format!("{n}{}", text(d)?)
+        };
         let payment = |addr: &[u8]| bank::Payment {
             addr: addr.to_vec(),
-            coins: vec![(d, n)],
+            coins: if n == 0 { Vec::new() } else { vec![(d, n)] },
             display: display.as_bytes().to_vec(),
         };
         let tx = bank::Transfer {
@@ -1817,14 +1910,20 @@ impl Keeper<'_> {
             outputs: vec![payment(to)],
         };
         let record = auth::signer_record(self.auth, self.accounts, from).ok();
-        self.gas += self.bank.move_coins(
+        let mut failure = None;
+        let cost = self.bank.move_coins(
             self.balances,
             &tx,
-            &mut None,
+            &mut failure,
             record,
             self.now / 1000000000,
             0,
-        )?;
+        );
+        if let Some(err) = failure {
+            self.gas += err.gas;
+            self.failure = Some((err.code, err.space, err.reason));
+        }
+        self.gas += cost?;
         self.gas += gas::receive(self.auth, self.accounts, to)?;
         out.move_coins(
             &address::encode(from),
@@ -1867,46 +1966,131 @@ impl Keeper<'_> {
         let params = self
             .transfer_read(b"params")
             .ok_or("missing transfer params")?;
-        if Msg::parse(&params)?.n(1) == 0
-            || m.b(1) != TRANSFER
-            || text(m.b(5))?.trim().is_empty()
-            || m.b(5).len() > 2048
-            || m.b(8).len() > 32768
-        {
-            return Err("invalid transfer");
+        let disabled = "fungible token transfers from this chain are disabled";
+        if Msg::parse(&params)?.n(1) == 0 {
+            self.failure = Some((7, b"transfer", disabled.into()));
+            return Err("send disabled");
         }
         let from = bank::account(m.b(4))?;
-        if bank::blocked(&from) {
-            return Err("blocked sender");
-        }
         let coin = Msg::parse(m.b(3))?;
         let d = bank::denom(coin.b(1))?;
-        let n = amount(coin.b(2))?;
+        let value = crate::txdecode::canonical_int(coin.b(2))?;
         let h = Msg::parse(m.b(6))?;
-        if n == 0 || n.to_string().as_bytes() != coin.b(2) || (h.n(2) == 0 && m.n(7) == 0) {
-            return Err("invalid packet");
+        let mut failure = None;
+        let cost = self
+            .bank
+            .check_sends(self.balances, &[(d, 0)], &mut failure);
+        if let Some(err) = failure {
+            self.gas += err.gas;
+            self.failure = Some((
+                7,
+                b"transfer",
+                format!("{} transfers are currently disabled: {disabled}", text(d)?),
+            ));
         }
-        self.gas += self.bank.send_enabled(self.balances, &[(d, n)])?;
+        self.gas += cost?;
+        if bank::blocked(&from) {
+            self.failure = Some((
+                2,
+                b"ibc",
+                format!(
+                    "{} is not allowed to send funds: unauthorized",
+                    text(m.b(4))?
+                ),
+            ));
+            return Err("blocked sender");
+        }
         let key = format!("channelEnds/{path}");
-        let raw = self.get(key.as_bytes())?;
+        let Some(raw) = self.read(key.as_bytes()) else {
+            self.failure = Some((
+                3,
+                b"channel",
+                format!(
+                    "port ID ({}) channel ID ({}): channel not found",
+                    text(m.b(1))?,
+                    text(m.b(2))?
+                ),
+            ));
+            return Err("channel not found");
+        };
+        if m.b(1) != TRANSFER {
+            return Err("invalid transfer port");
+        }
         let ch = Msg::parse(&raw)?;
         let cp = Msg::parse(ch.b(3))?;
         if !matches!(ch.n(1), 3 | 4) || ch.n(2) != 1 || ch.b(5) != VERSION {
             return Err("transfer channel closed");
         }
         let name = format!("capabilities/{path}");
-        self.owns(name.as_bytes(), true, ch.n(1) != 4)?;
+        if self.owns(name.as_bytes(), true, false).is_err() {
+            self.gas += gas::read(TRANSFER.len() + 5 + name.len(), 0);
+            self.failure = Some((
+                9,
+                b"channel",
+                "module does not own channel capability: channel capability not found".into(),
+            ));
+            return Err("missing transfer capability");
+        }
 
         let full = if let Some(s) = d.strip_prefix(b"ibc/") {
             let mut key = vec![2];
             key.extend_from_slice(&crate::wire::hex(text(s)?)?);
-            let trace = self.transfer_read(&key).ok_or("unknown voucher")?;
+            let Some(trace) = self.transfer_read(&key) else {
+                self.failure = Some((
+                    6,
+                    b"transfer",
+                    format!("{}: denomination trace not found", text(s)?),
+                ));
+                return Err("unknown voucher");
+            };
             let t = Msg::parse(&trace)?;
             format!("{}/{}", text(t.b(1))?, text(t.b(2))?)
         } else {
             text(d)?.to_string()
         };
-        if full.starts_with(&format!("transfer/{}/", text(m.b(2))?)) {
+        let returning = full.starts_with(&format!("transfer/{}/", text(m.b(2))?));
+        let n = if value == crate::transfer_auth::UNLIMITED {
+            let key = bank::key(&from, d);
+            let balance = self.bank.read(self.balances, &key).unwrap_or_default();
+            self.gas += gas::read(key.len(), balance.len());
+            if balance.is_empty() {
+                0
+            } else {
+                amount(balance)?
+            }
+        } else {
+            // A positive SDK Int wider than a bank balance can never be covered.
+            if let Ok(n) = amount(&value) {
+                n
+            } else {
+                if returning {
+                    self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+                }
+                let record = auth::signer_record(self.auth, self.accounts, &from).ok();
+                self.gas += gas::read(1 + from.len(), record.unwrap_or_default().len());
+                let key = bank::key(&from, d);
+                let raw = self.bank.read(self.balances, &key).unwrap_or_default();
+                self.gas += gas::read(key.len(), raw.len());
+                let balance = if raw.is_empty() { 0 } else { amount(raw)? };
+                let locked = if let Some(r) = record {
+                    crate::vesting::locked_for(r, self.now / 1000000000, d)?
+                } else {
+                    0
+                };
+                let denom = text(d)?;
+                let available = balance.saturating_sub(locked);
+                let due = text(&value)?;
+                self.failure = Some((
+                    5,
+                    b"sdk",
+                    format!(
+                        "spendable balance {available}{denom} is smaller than {due}{denom}: insufficient funds"
+                    ),
+                ));
+                return Err("insufficient funds");
+            }
+        };
+        if returning {
             self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(&from, &hash(TRANSFER.to_vec())[..20], d, n, out)?;
             self.supply(d, n, false, out)?;
@@ -1934,12 +2118,17 @@ impl Keeper<'_> {
             ));
             return Err("channel closed");
         }
+        self.gas += gas::read(24, name.len());
         let seq_key = format!("nextSequenceSend/{path}");
         let seq = usize::from_be_bytes(
             self.get(seq_key.as_bytes())?
                 .try_into()
                 .map_err(|_| "invalid IBC sequence")?,
         );
+        if h.n(1) == 0 && h.n(2) == 0 && m.n(7) == 0 {
+            self.failure=Some((13,b"channel","constructed packet failed basic validation: packet timeout height and packet timeout timestamp cannot both be 0: invalid packet".into()));
+            return Err("missing packet timeout");
+        }
         let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
         let end = Msg::parse(&conn)?;
         if end.n(3) != 3 {
@@ -1949,12 +2138,44 @@ impl Keeper<'_> {
         let raw = self.get(&client_path(id))?;
         let any = Msg::parse(&raw)?;
         let c = Msg::parse(any.b(2))?;
-        let last = if any.b(1) == TM_STATE && c.b(6).is_empty() {
-            self.active(id, &c)?;
+        let inactive = |status: &str| {
+            Some((
+                29usize,
+                b"client".as_slice(),
+                format!(
+                    "cannot send packet using client ({id}) with status {status}: client state is not active"
+                ),
+            ))
+        };
+        let last = if any.b(1) == TM_STATE {
+            let frozen = Msg::parse(c.b(6))?;
+            if frozen.n(1) != 0 || frozen.n(2) != 0 {
+                self.failure = inactive(if self.allowed(TM).is_err() {
+                    "Unauthorized"
+                } else {
+                    "Frozen"
+                });
+                return Err("inactive client");
+            }
+            if let Err(reason) = self.active(id, &c) {
+                self.failure = inactive(if reason == "unauthorized IBC client" {
+                    "Unauthorized"
+                } else {
+                    "Expired"
+                });
+                return Err(reason);
+            }
             let height = Msg::parse(c.b(7))?;
             (height.n(1), height.n(2))
-        } else if any.b(1) == SOLO_STATE && c.n(2) == 0 {
-            self.allowed(SOLO)?;
+        } else if any.b(1) == SOLO_STATE {
+            if self.allowed(SOLO).is_err() {
+                self.failure = inactive("Unauthorized");
+                return Err("unauthorized client");
+            }
+            if c.n(2) != 0 {
+                self.failure = inactive("Frozen");
+                return Err("frozen client");
+            }
             (0, c.n(1))
         } else {
             return Err("inactive client");
@@ -2009,7 +2230,7 @@ impl Keeper<'_> {
             &[
                 (b"sender", m.b(4)),
                 (b"receiver", m.b(5)),
-                (b"amount", coin.b(2)),
+                (b"amount", &value),
                 (b"denom", d),
                 (b"memo", m.b(8)),
             ],
@@ -5098,14 +5319,8 @@ pub fn transfer_query(
                 let s = value.strip_prefix("ibc/").unwrap_or(value);
                 let bad =
                     |why: String| invalid(format!("invalid denom trace hash: , error: {why}"));
-                if let Some(why) = crate::wire::hex_problem(s) {
+                if let Some(why) = hash_error(s) {
                     return Ok(bad(why));
-                }
-                if !s.is_empty() && s.len() != 64 {
-                    return Ok(bad(format!(
-                        "expected size to be 32 bytes, got {} bytes",
-                        s.len() / 2
-                    )));
                 }
                 key.extend_from_slice(&crate::wire::hex(s)?);
             }
