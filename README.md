@@ -2304,3 +2304,6 @@ transfers, including a proposal that funds the governance account and
 then pays two recipients. It checks rollback when a later community
 pool spend fails. `tests/gov_errors.py` compares signed rejection
 responses for malformed deposits, metadata and nested signers.
+`tests/gov_params.py` checks 30 rejected governance parameter changes
+and a successful update under each application version. Rejections
+retain the SDK error wording in the proposal's stored failure reason.
