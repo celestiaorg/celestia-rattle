@@ -46,14 +46,47 @@ fn queue(exp: &[u8], k: &[u8]) -> Res<Vec<u8>> {
     Ok(q)
 }
 use crate::bank::{Limits, limit, put, subtract};
-fn expiration(raw: &[u8], nested: bool) -> Res<Option<&[u8]>> {
+// Gogoproto re-marshals a grant before storage. The periodic message's
+// basic allowance, duration and reset are non-nullable. An inner Any's
+// payload stays byte-for-byte intact until the first use of that grant.
+fn repack(raw: &[u8]) -> Res<Vec<u8>> {
+    let a = Msg::parse(raw)?;
+    let m = Msg::parse(a.b(2))?;
+    let mut body = vec![];
+    if a.b(1) == PERIODIC {
+        bytes(&mut body, 1, m.b(1));
+        bytes(&mut body, 2, m.b(2));
+        for tag in [3, 4] {
+            for c in m.many(tag) {
+                bytes(&mut body, tag, c)
+            }
+        }
+        if m.many(5).is_empty() {
+            let mut zero = vec![];
+            integer(&mut zero, 1, -62135596800i64 as usize);
+            bytes(&mut body, 5, &zero);
+        } else {
+            bytes(&mut body, 5, m.b(5))
+        }
+    } else {
+        body.extend_from_slice(a.b(2))
+    }
+    let value = crate::txdecode::repack(a.b(1), &body)?;
+    let mut result = message(1, a.b(1));
+    if !value.is_empty() {
+        bytes(&mut result, 2, &value)
+    }
+    Ok(result)
+}
+
+fn expiration(raw: &[u8]) -> Res<Option<&[u8]>> {
     let a = Msg::parse(raw)?;
     let data = Msg::parse(a.b(2))?;
     let basic = match a.b(1) {
-        ALLOWED if !nested && !data.many(2).is_empty() => return expiration(data.b(1), true),
+        ALLOWED if !data.many(2).is_empty() => return expiration(data.b(1)),
         BASIC => data,
         PERIODIC => {
-            if time(data.b(2))? <= 0 || limit(data.many(3))?.is_empty() {
+            if time(data.b(2))? < 0 || limit(data.many(3))?.is_empty() {
                 return Err("invalid allowance period");
             }
             limit(data.many(4))?;
@@ -104,6 +137,112 @@ fn revoke(
     Ok(())
 }
 
+fn error(code: usize, space: &'static [u8], log: &str) -> Option<crate::gov::Failure> {
+    Some((code, space, log.as_bytes().to_vec()))
+}
+fn nil() -> Option<crate::gov::Failure> {
+    error(
+        111222,
+        b"undefined",
+        "runtime error: invalid memory address or nil pointer dereference",
+    )
+}
+fn coin_error(raw: Vec<&[u8]>, label: &str) -> Option<crate::gov::Failure> {
+    if raw.is_empty() {
+        return None;
+    }
+    match bank::checked_payment(vec![], raw) {
+        Ok(_) => None,
+        Err((111222, _, _)) => nil(),
+        Err((_, _, reason)) => error(10, b"sdk", &format!("{label} amount is invalid: {reason}")),
+    }
+}
+
+fn validate(mut raw: &[u8]) -> Res<Option<crate::gov::Failure>> {
+    // Check restricted-message wrappers outside in before validating
+    // the base allowance. Nested Any values retain their original bytes.
+    let (kind, data) = loop {
+        let a = Msg::parse(raw)?;
+        let m = Msg::parse(a.b(2))?;
+        if a.b(1) != ALLOWED {
+            break (a.b(1), m);
+        }
+        if m.many(1).is_empty() {
+            return Ok(error(
+                5,
+                b"feegrant",
+                "allowance should not be empty: no allowance",
+            ));
+        }
+        if m.many(2).is_empty() {
+            return Ok(error(
+                6,
+                b"feegrant",
+                "allowed messages shouldn't be empty: allowed messages are empty",
+            ));
+        }
+        raw = m.b(1);
+    };
+    if kind != PERIODIC && kind != BASIC {
+        return Ok(error(
+            5,
+            b"feegrant",
+            "failed to get allowance: no allowance",
+        ));
+    }
+    let basic = Msg::parse(if kind == BASIC {
+        Msg::parse(raw)?.b(2)
+    } else {
+        data.b(1)
+    })?;
+    if let Some(e) = coin_error(basic.many(1), "send") {
+        return Ok(Some(e));
+    }
+    if (Msg::parse(basic.b(2))?.n(1) as i64) < 0 {
+        return Ok(error(
+            4,
+            b"feegrant",
+            "expiration time cannot be negative: invalid duration",
+        ));
+    }
+    if kind == PERIODIC {
+        if let Some(e) = coin_error(data.many(3), "spend") {
+            return Ok(Some(e));
+        }
+        if data.many(3).is_empty() {
+            return Ok(error(
+                10,
+                b"sdk",
+                "spend limit must be positive: invalid coins",
+            ));
+        }
+        if let Some(e) = coin_error(data.many(4), "can spend") {
+            return Ok(Some(e));
+        }
+        let mut total = std::collections::BTreeSet::new();
+        for c in basic.many(1) {
+            total.insert(Msg::parse(c)?.b(1));
+        }
+        for c in data.many(3) {
+            if !total.is_empty() && !total.contains(Msg::parse(c)?.b(1)) {
+                return Ok(error(
+                    10,
+                    b"sdk",
+                    "period spend limit has different currency than basic spend limit: invalid coins",
+                ));
+            }
+        }
+        let d = Msg::parse(data.b(2))?;
+        if (d.n(1) as i64) < 0 || (d.n(2) as i32) < 0 {
+            return Ok(error(
+                4,
+                b"feegrant",
+                "negative clock step: invalid duration",
+            ));
+        }
+    }
+    Ok(None)
+}
 pub fn change(
     cache: &mut Cache,
     tree: &Tree,
@@ -112,42 +251,88 @@ pub fn change(
     any: &Msg,
     now: &[u8],
     gas: &mut usize,
-) -> Res<Option<&'static str>> {
+) -> Res<Option<crate::gov::Failure>> {
     let msg = Msg::parse(any.b(2))?;
     if any.b(1) == PRUNE {
         *gas += prune(cache, tree, now, 75)?;
         return Ok(None);
     }
-    let from = bank::account(msg.b(1))?;
-    let to = bank::account(msg.b(2))?;
-    if from == to {
-        return Err("self feegrant");
+    let grant = any.b(1) == GRANT;
+    if grant && msg.b(1).eq_ignore_ascii_case(msg.b(2)) {
+        return Ok(error(
+            7,
+            b"sdk",
+            "cannot self-grant fee authorization: invalid address",
+        ));
     }
+    if !grant && msg.b(1) == msg.b(2) {
+        return Ok(error(
+            7,
+            b"sdk",
+            "addresses must be different: invalid address",
+        ));
+    }
+    let to = match crate::address::signer(msg.b(2), "celestia") {
+        Ok(v) => v,
+        Err((code, reason)) => {
+            return Ok(error(
+                code,
+                if code == 1 { b"undefined" } else { b"sdk" },
+                &reason,
+            ));
+        }
+    };
+    let from = bank::account(msg.b(1))?;
     let k = crate::unbond::pair_key(0, &to, &from);
     let old = cache.read(tree, &k);
     *gas += read(k.len(), old.unwrap_or(&[]).len());
     if any.b(1) == REVOKE {
-        let grant = Msg::parse(old.ok_or("fee grant not found")?)?;
-        let exp = expiration(grant.b(3), false)?.map(|t| t.to_vec());
+        let Some(old) = old else {
+            return Ok(error(38, b"sdk", "fee-grant not found: not found"));
+        };
+        let grant = Msg::parse(old)?;
+        let exp = expiration(grant.b(3))?.map(|t| t.to_vec());
         revoke(cache, &from, &to, exp.as_deref(), gas)?;
         return Ok(None);
     }
     if old.is_some() {
-        return Ok(Some("fee allowance already exists"));
+        return Ok(error(
+            18,
+            b"sdk",
+            "fee allowance already exists: invalid request",
+        ));
     }
-    let exp = expiration(msg.b(3), false)?;
+    if msg.many(3).is_empty() {
+        return Ok(nil());
+    }
+    if let Some(e) = validate(msg.b(3))? {
+        return Ok(Some(e));
+    }
+    let packed = repack(msg.b(3))?;
+    let exp = expiration(&packed)?;
     *gas += read(k.len(), 0);
     let grantee = auth::signer_record(auth, accounts, &to).ok();
     *gas += read(1 + to.len(), grantee.unwrap_or(&[]).len());
     if grantee.is_none() {
         if bank::blocked(&to) {
-            return Err("blocked grantee");
+            return Ok(error(
+                4,
+                b"sdk",
+                &format!(
+                    "{} is not allowed to receive funds: unauthorized",
+                    String::from_utf8_lossy(msg.b(2))
+                ),
+            ));
         }
         *gas += gas::receive(auth, accounts, &to)? - gas::HAS;
     }
     if let Some(t) = exp {
         if time(t)? < time(now)? {
-            return Ok(Some("expiration is before current block time"));
+            return Ok(error(
+                18,
+                b"sdk",
+                "expiration is before current block time: invalid request",
+            ));
         }
         let q = queue(t, &k[1..])?;
         *gas += write(q.len(), 0);
@@ -155,7 +340,7 @@ pub fn change(
     }
     let mut grant = message(1, msg.b(1));
     bytes(&mut grant, 2, msg.b(2));
-    bytes(&mut grant, 3, msg.b(3));
+    bytes(&mut grant, 3, &packed);
     *gas += write(k.len(), grant.len());
     cache.set(k, Some(grant));
     Ok(None)
@@ -167,12 +352,11 @@ fn accept(
     body: &Msg,
     now: i128,
     gas: &mut usize,
-    nested: bool,
 ) -> Res<Option<Vec<u8>>> {
     let a = Msg::parse(raw)?;
     let data = Msg::parse(a.b(2))?;
     let mut out = Vec::new();
-    if a.b(1) == ALLOWED && !nested {
+    if a.b(1) == ALLOWED {
         let list = data.many(2);
         *gas += 10 * list.len();
         for item in body.many(1) {
@@ -181,7 +365,7 @@ fn accept(
                 return Err("message does not exist in allowed messages: message not allowed");
             }
         }
-        let Some(updated) = accept(data.b(1), fee, body, now, gas, true)? else {
+        let Some(updated) = accept(data.b(1), fee, body, now, gas)? else {
             return Ok(None);
         };
         bytes(&mut out, 1, &updated);
@@ -259,7 +443,7 @@ pub fn rejection(
 ) -> Res<Option<(usize, &'static str)>> {
     let grant = Msg::parse(raw)?;
     let coins = limit(fee.many(1))?;
-    match accept(grant.b(3), &coins, body, now, cost, false) {
+    match accept(grant.b(3), &coins, body, now, cost) {
         Ok(_) => Ok(None),
         Err(
             e @ ("basic allowance: fee limit exceeded"
@@ -285,7 +469,7 @@ pub fn use_fee(
     let k = crate::unbond::pair_key(0, to, from);
     let raw = cache.read(tree, &k).ok_or("fee allowance missing")?;
     let grant = Msg::parse(raw)?;
-    let exp = expiration(grant.b(3), false)?.map(|v| v.to_vec());
+    let exp = expiration(grant.b(3))?.map(|v| v.to_vec());
     if let Some(t) = &exp {
         if time(t)? < now {
             return Err("fee allowance expired");
@@ -293,7 +477,7 @@ pub fn use_fee(
     }
     let mut gas = 2 * read(k.len(), raw.len());
     let coins = limit(fee.many(1))?;
-    let updated = accept(grant.b(3), &coins, body, now, &mut gas, false)?;
+    let updated = accept(grant.b(3), &coins, body, now, &mut gas)?;
     if let Some(a) = updated {
         let mut next = message(1, grant.b(1));
         bytes(&mut next, 2, grant.b(2));
@@ -416,7 +600,7 @@ pub fn genesis(
         );
         let mut any = message(1, GRANT);
         bytes(&mut any, 2, &grant);
-        if let Some(reason) = change(
+        if let Some((_, _, reason)) = change(
             &mut cache,
             tree,
             auth,
@@ -425,7 +609,13 @@ pub fn genesis(
             now,
             &mut 0,
         )? {
-            return Err(reason);
+            return Err(match reason.as_slice() {
+                b"fee allowance already exists: invalid request" => "fee allowance already exists",
+                b"expiration is before current block time: invalid request" => {
+                    "expiration is before current block time"
+                }
+                _ => "invalid genesis fee allowance",
+            });
         }
     }
     cache.flush(tree, 1)
