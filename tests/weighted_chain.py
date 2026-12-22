@@ -4,6 +4,7 @@ import json
 from hashlib import sha256
 from subprocess import check_output, run
 
+import observer_pool
 import observer_stream
 from apply_chain import encode, genesis
 from commit_vectors import exe
@@ -196,6 +197,11 @@ def main():
         final = next(fields(rows[-2][1]))[1]
         states += frame(bid) + frame(header) + frame(final)
     observer_stream.compare(wire, records)
+    observer_pool.compare(
+        init,
+        [frame(t) for t in list(frames(wire))[1:]],
+        [frame(r) for r in frames(records)],
+    )
     print(
         "4 weighted commits matched, exact two-thirds rejected with duplicates and nil votes"
     )

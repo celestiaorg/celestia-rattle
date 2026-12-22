@@ -5,9 +5,10 @@ from base64 import b64encode
 from hashlib import new, sha256
 from subprocess import check_output, run
 
-import store_blocks
 import observe_chain
+import observer_pool
 import observer_stream
+import store_blocks
 from commit_vectors import corpus, exe
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, utils
@@ -400,7 +401,8 @@ def synthetic(activate=0, secp=False):
         actual = check_output([exe, "apply-chain"], input=frame(init) + raw)
         assert actual == b"".join(frame(reply) for _, reply, _ in rows), height
     observe_chain.compare(init, traces, actual)
-    observe_chain.compare_stores(init, traces, stored, states)
+    indexed = observe_chain.compare_stores(init, traces, stored, states)
+    observer_pool.compare(init, traces, indexed)
     observer_stream.compare(frame(init)+b''.join(traces),raw)
     store_blocks.synchronize(init, stored, states, extensions)
     bad = run(

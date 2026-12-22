@@ -162,3 +162,4 @@ def compare_stores(init, traces, stored, states):
     b, s, j = frames(result)
     assert b == blocks and s == state and j
     assert result == expected
+    return records

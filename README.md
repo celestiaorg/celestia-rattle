@@ -1207,7 +1207,7 @@ need the next header to authenticate them. This offline command buffers
 the chain, skips live wall-clock checks and leaves no persistent store.
 
 After building both executables and the ABCI oracle, run
-`tests/nodestore_oracle.sh` and `python tests/apply_chain.py`.
+`tests/nodestore_oracle.sh`, `tests/mempool_oracle.sh` and `python tests/apply_chain.py`.
 The test compares 100 requests from 50 signed blocks with the Rust
 node store and executes six-block chains with fresh Ed25519 and secp256k1 test keys, bank
 sends and a blob payment. It also checks rejection of changed signatures,
@@ -1886,3 +1886,21 @@ startup and requires external repair. The log is a trusted local replay
 file, with no rollback protection. It can also feed `observe-store`.
 The weighted and signed chain tests kill and reopen the process after
 each commit and compare Info and bank parameter queries with Rust.
+
+The stream also accepts three transient mempool operations between
+heights. Each frame contains one of the following fields.
+
+| Field | Input | Output |
+| --- | --- | --- |
+| 2 | Raw signed transaction | CAT admission result as ABCI CheckTx or exception |
+| 4 | Proposal options, optionally containing proposer address (1) and evidence (3) | Three frames with PrepareProposal request, response and unsigned block |
+| 5 | Raw transaction | Pool status in the format of mempool opcode 5 |
+
+Empty proposal options use the elected proposer. The pool selects
+candidates with the consensus gas limit and the Rust block executor's
+25% byte allowance above the data budget. PrepareProposal applies the
+actual budget. Drafting uses previously observed commit extensions
+and leaves the pool intact. Committing removes included transactions
+and rechecks pending ones. Uncommitted transactions are held in memory
+and must be resubmitted after restart. Build both the nodestore and
+mempool test oracles before running the signed or weighted chain tests.
