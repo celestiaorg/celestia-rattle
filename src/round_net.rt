@@ -1,0 +1,204 @@
+// Fixed loopback group, one connection per spoke. The relay forwards the
+// elected proposal and votes. Every node independently runs participate()
+// before signing and validates the full decision before applying it.
+use crate::{
+    Res,
+    peer_link::{self, Link},
+    propagation,
+    proto::{Msg, bytes, integer, message},
+};
+const STATE: usize = 32;
+const DATA: usize = 33;
+const VOTE: usize = 34;
+const SIZE: usize = 65536;
+
+pub struct Network {
+    peers: Vec<Link>,
+    hub: bool,
+    size: usize,
+}
+struct Offer {
+    proposal: Vec<u8>,
+    block: Vec<u8>,
+}
+impl Offer {
+    fn send(&self, peer: &mut Link, h: usize) -> Res<()> {
+        peer.channel(DATA, &message(3, &message(1, &self.proposal)))?;
+        let mut q = vec![];
+        integer(&mut q, 1, SIZE);
+        bytes(&mut q, 2, &self.block);
+        let parts = propagation::parts(&Msg::parse(&q)?)?;
+        for raw in Msg::parse(&parts)?.many(2) {
+            let mut payload = vec![];
+            integer(&mut payload, 1, h);
+            bytes(&mut payload, 3, raw);
+            peer.channel(DATA, &message(5, &payload))?;
+        }
+        Ok(())
+    }
+    fn read(peer: &mut Link, h: usize, packet: &[u8]) -> Res<Self> {
+        let env = Msg::parse(packet)?;
+        env.check_tags(&[26], &[])?;
+        let proposal = Msg::parse(env.b(3))?.b(1);
+        let p = Msg::parse(proposal)?;
+        if p.n(1) != 32 || p.n(2) != h || p.n(3) != 0 {
+            return Err("wrong round proposal");
+        }
+        crate::consensus::id(p.b(5), true)?;
+        let header = Msg::parse(Msg::parse(p.b(5))?.b(2))?;
+        let total = header.n(1);
+        let mut parts = vec![];
+        let mut assembly = propagation::Assembly::new(total, header.b(2), SIZE)?;
+        for _ in 0..total {
+            let (ch, packet) = peer.read_channel(SIZE + 4096)?;
+            if ch != DATA {
+                return Err("expected block part");
+            }
+            parts.push(packet);
+        }
+        for packet in &parts {
+            let env = Msg::parse(packet)?;
+            env.check_tags(&[42], &[])?;
+            let part = Msg::parse(env.b(5))?;
+            if part.n(1) != h || part.n(2) != 0 || !assembly.add(part.b(3))? {
+                return Err("unexpected round part");
+            }
+        }
+        Ok(Self {
+            proposal: proposal.to_vec(),
+            block: assembly.data().ok_or("incomplete round proposal")?,
+        })
+    }
+}
+
+fn step(h: usize) -> Vec<u8> {
+    let mut payload = vec![];
+    integer(&mut payload, 1, h);
+    integer(&mut payload, 3, 3);
+    if h == 1 {
+        integer(&mut payload, 5, usize::MAX);
+    }
+    message(1, &payload)
+}
+fn vote(peer: &mut Link) -> Res<Vec<u8>> {
+    let (ch, raw) = peer.read_channel(2 << 20)?;
+    if ch != VOTE {
+        return Err("expected vote channel");
+    }
+    let packet = Msg::parse(&raw)?;
+    packet.check_tags(&[50], &[])?;
+    Ok(Msg::parse(packet.b(6))?.b(1).to_vec())
+}
+fn send_vote(peer: &mut Link, raw: &[u8]) -> Res<()> {
+    peer.channel(VOTE, &message(6, &message(1, raw)))
+}
+impl Network {
+    pub fn new(chain: &[u8], port: Option<u16>, address: Option<&str>, size: usize) -> Res<Self> {
+        Ok(Self {
+            peers: peer_link::committee(chain, port, address, size)?,
+            hub: port.is_some(),
+            size,
+        })
+    }
+    // All participants must be present. Quorum, signature and block ID
+    // checks happen in the same vote-set path as the stdio validator.
+    fn exchange(&mut self, own: &[u8]) -> Res<Vec<Vec<u8>>> {
+        let mut votes = vec![own.to_vec()];
+        if self.hub {
+            for peer in &mut self.peers {
+                votes.push(vote(peer)?);
+            }
+            for (i, peer) in self.peers.iter_mut().enumerate() {
+                for (j, raw) in votes.iter().enumerate() {
+                    if j != i + 1 {
+                        send_vote(peer, raw)?;
+                    }
+                }
+            }
+        } else {
+            let peer = &mut self.peers[0];
+            send_vote(peer, own)?;
+            for _ in 1..self.size {
+                votes.push(vote(peer)?);
+            }
+        }
+        Ok(votes)
+    }
+    pub fn decide(
+        &mut self,
+        h: usize,
+        size: usize,
+        elected: bool,
+        stamp: &[u8],
+        mut act: impl FnMut(&[u8]) -> Res<Vec<u8>>,
+    ) -> Res<Vec<u8>> {
+        if self.size != size {
+            return Err("round group size changed");
+        }
+        let command = |phase: usize| {
+            let mut q = vec![];
+            integer(&mut q, 1, h);
+            integer(&mut q, 2, phase);
+            bytes(&mut q, 3, stamp);
+            q
+        };
+        let mut offer = None;
+        let mut source = None;
+        if elected {
+            let reply = act(&command(32))?;
+            let r = Msg::parse(&reply)?;
+            offer = Some(Offer {
+                proposal: r.b(1).to_vec(),
+                block: r.b(2).to_vec(),
+            });
+        }
+        if self.hub {
+            for (i, peer) in self.peers.iter_mut().enumerate() {
+                let (ch, raw) = peer.read_channel(4096)?;
+                if ch == DATA && offer.is_none() {
+                    offer = Some(Offer::read(peer, h, &raw)?);
+                    source = Some(i);
+                } else if ch != STATE || raw != step(h) {
+                    return Err("unexpected round step");
+                }
+            }
+        } else {
+            let peer = &mut self.peers[0];
+            if let Some(local) = &offer {
+                local.send(peer, h)?;
+            } else {
+                peer.channel(STATE, &step(h))?;
+                let (ch, raw) = peer.read_channel(4096)?;
+                if ch != DATA {
+                    return Err("expected proposal");
+                }
+                offer = Some(Offer::read(peer, h, &raw)?);
+            }
+        }
+        let offer = offer.ok_or("missing elected proposer")?;
+        let mut previous: Vec<Vec<u8>> = vec![];
+        for phase in 1..=3 {
+            let mut q = command(phase);
+            bytes(&mut q, 4, &offer.block);
+            if phase < 3 {
+                bytes(&mut q, 5, &offer.proposal);
+            }
+            for raw in &previous {
+                bytes(&mut q, 6, raw);
+            }
+            let result = act(&q)?;
+            if phase == 3 {
+                return Ok(message(7, &result));
+            }
+            if self.hub && phase == 1 {
+                for (i, peer) in self.peers.iter_mut().enumerate() {
+                    if Some(i) != source {
+                        offer.send(peer, h)?;
+                    }
+                }
+            }
+            previous = self.exchange(Msg::parse(&result)?.b(1))?;
+        }
+        Err("round incomplete")
+    }
+}

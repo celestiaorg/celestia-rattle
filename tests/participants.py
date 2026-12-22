@@ -12,13 +12,17 @@ from observer_stream import exchange
 from protocol import fields, frame, frames, msg, num, oracle
 
 
-def setup(path, n, enable, public_keys=None):
+def setup(path, n, enable, public_keys=None, make_tx=None):
     chain = dict(fields(next(fields(history("empty")[0]))[1]))[2]
     keys = {}
     signers = []
     for i in range(n):
         home = path / f"key{i}"
-        pub = public_keys[i] if public_keys else check_output([exe, "validator-init", home, chain])
+        pub = (
+            public_keys[i]
+            if public_keys
+            else check_output([exe, "validator-init", home, chain])
+        )
         addr = sha256(pub).digest()[:20]
         keys[pub] = (home, path / f"log{i}")
         sender = ec.generate_private_key(ec.SECP256K1())
@@ -43,9 +47,17 @@ def setup(path, n, enable, public_keys=None):
     cp = dict(fields(obj[3]))
     cp[5] = num(1, enable)
     obj[3] = encode(cp)
-    tx = sign(
-        signers[0], address(signers[0]), seq=0, chain=chain, account=2, fee_amount=1200
-    )
+    if make_tx:
+        tx = make_tx(signers[0], address(signers[0]), chain)
+    else:
+        tx = sign(
+            signers[0],
+            address(signers[0]),
+            seq=0,
+            chain=chain,
+            account=2,
+            fee_amount=1200,
+        )
     return keys, msg(5, encode(obj)), time, tx
 
 

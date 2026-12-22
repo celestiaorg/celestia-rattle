@@ -11,8 +11,8 @@ including genesis, transaction execution, versioned commits and state sync.
 It also provides offline consensus, evidence, block propagation and light
 client checks. The smaller executable includes data availability tools and
 an unsigned simulator. Loopback peers support authenticated block sync and
-CAT transaction gossip. Multi-validator voting still requires an external
-coordinator. Peer discovery, autonomous multi-round consensus and some SDK
+CAT transaction gossip. A fixed validator group can run round zero over
+loopback. Peer discovery, autonomous multi-round consensus and some SDK
 message routes remain incomplete.
 
 ## Build
@@ -1223,9 +1223,39 @@ store and application oracles.
 `target/celestia-signed observe-stream LOG --validator=DIR` runs one
 participant with its own validator-init directory, application, pool and
 synced decision log. Use a separate process, directory and log per key.
-The same flag works with `observe-http PORT LOG`. These modes require a
-trusted coordinator on stdin. They do not implement peer discovery,
-timeouts, nil votes, locking across rounds or proposer failover.
+The same flag works with `observe-http PORT LOG`.
+
+### Networked test group
+
+Start the relay with one validator and an agreed genesis. Each remaining
+validator uses its own key directory and log and the relay address from
+stderr. For example, with two validators and the same genesis file, run
+one command per terminal, substituting the printed ID and port.
+
+```sh
+target/celestia-signed observe-http 26657 first.log --genesis=genesis.json --validator=first --round-port=0
+target/celestia-signed observe-http 26658 second.log --genesis=genesis.json --validator=second --round-peer=ID@127.0.0.1:PORT
+```
+
+The relay waits for one connection from each other validator. All nodes
+must start at the same height and stay connected. Only use trusted local
+peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
+precommits on channels 0x20 through 0x22. Each validator checks the parts,
+committee, signed votes, parent and ProcessProposal before advancing.
+The fixed group waits for every vote and stops on errors. It has no
+proposer failover, nil voting, round changes or peer discovery. A regular
+CometBFT node does not follow this fixed exchange schedule.
+
+Use `--block-ms=1000` for the default delay and `--stop-height=HEIGHT`
+for an inclusive stop after commit. Start every validator again with its
+original log and key and the new relay address. Use the separate CAT
+options for transaction relay. Run `python tests/round_net.py` with the
+nodestore and application oracles to check four validators and restart.
+
+### Coordinated stdin
+
+Without round networking, a trusted coordinator drives the signer over
+stdin.
 
 After InitChain, send a framed message with nested field 9. Its fields are
 height (1), stage (2), vote Timestamp (3), proposed Block (4), signed
