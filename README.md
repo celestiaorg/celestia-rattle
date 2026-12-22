@@ -1107,3 +1107,9 @@ DefaultNodeInfo in field 1 and optional comparison records in repeated
 field 2. Replies give the canonical encoding, validation diagnostic and
 directed compatibility diagnostics. The address parser performs no DNS
 lookups. See `tests/peer.py` for the Go interoperability cases.
+
+Bank genesis accepts per-denomination send overrides. Top-level entries take
+precedence over legacy parameter entries. The historical SendEnabled query
+supports ordered denomination lists and collection pagination in field 99.
+`python tests/send_enabled.py` checks migration, query replies and signed
+disabled sends with the live v9 and v10 Rust application.
