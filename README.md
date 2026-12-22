@@ -1747,6 +1747,8 @@ permissions. The transaction cache exposes earlier writes and discards them
 when a later query fails.
 `python tests/safe_staking.py` compares staking queries with the keeper before
 and after signed delegation, unbonding and redelegation messages.
+`python tests/safe_clients.py` sends ICS23 membership and upgrade queries
+through the same router, including a client upgraded within the transaction.
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
