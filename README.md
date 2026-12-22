@@ -941,3 +941,19 @@ or authenticate the previous block.
 devnet blocks, plus a freshly signed pair with matching and mismatched DA
 roots. The framed `consensus blocks` command reports structural errors,
 hashes, part metadata and transaction byte positions for codec tests.
+
+## Transaction and result proofs
+
+The signed binary provides `consensus txs` and `consensus results` for
+varint-framed requests. Field 1 repeats transactions or ExecTxResult
+messages. Transactions take a maximum encoded size in field 2. Responses
+contain the Merkle root (1) and repeated proofs (2). Transaction responses
+also include transaction hashes and wrapper kinds (3), encoded size (4)
+and a size error when applicable (5). Deterministic results include
+only code, data, gas wanted and gas used.
+
+`consensus tx-proof ROOT_HEX` verifies a single TxProof and emits the
+transaction hash. A transaction list root is distinct from the DA hash
+in a block header. For a valid blob or index wrapper the proof commits
+to the inner transaction, so it cannot authenticate attached blob bytes.
+Run `python3 tests/txproof.py` for the reference corpus.
