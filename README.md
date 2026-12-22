@@ -1729,6 +1729,11 @@ channels and immutable account and connection IDs.
 sequences, signed counterparty timestamps before and after the deadline,
 proof failures, retries and restoration of the original channel.
 
+`python tests/ica_packets.py` delivers ordered packets with signed commitments
+and compares receive sequences and acknowledgements. The cases include
+malformed JSON, duplicate fields, base64 and byte arrays, disabled hosts
+and missing account mappings.
+
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
 key. It compares 34 v9 and v10 histories, including acknowledgement error

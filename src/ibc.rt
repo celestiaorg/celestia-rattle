@@ -2770,26 +2770,9 @@ fn decode_ack(ack: &[u8]) -> Result<Ack, String> {
                     kind(raw)
                 ));
             }
-            let mut encoded = unescape(raw)?;
-            encoded.retain(|c| !matches!(*c, 10 | 13));
-            // Go accepts nonzero padding bits but canonical base64 never has them.
-            let n = encoded
-                .iter()
-                .position(|c| *c == 61)
-                .unwrap_or(encoded.len());
-            if encoded.len() % 4 != 0
-                || encoded.len() - n > 2
-                || !encoded[n..].iter().all(|c| *c == 61)
-                || !encoded[..n]
-                    .iter()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(*c, 43 | 47))
-            {
-                return Err("illegal base64 data".into());
-            }
-            decoded = match auth::unbase64(&encoded) {
-                Ok(v) => Ack::Result(v),
-                Err(_) => Ack::Noncanonical,
-            };
+            let value = auth::go_base64(unescape(raw)?).map_err(|_| "illegal base64 data")?;
+            let encoded = crate::payment::base64(&value);
+            decoded = Ack::Result(value);
             canonical = format!("{{\"result\":\"{}\"}}", text(&encoded)?);
         }
     }
@@ -5325,32 +5308,73 @@ pub fn weight(any: &Msg, stores: &[crate::state::Store]) -> Res<usize> {
         leaf_weight(any, stores)
     }
 }
+// Decode the first jsonpb value. Duplicate fields are resolved before checking
+// their types, including when the earlier occurrence is invalid.
+fn ica_packet(raw: &[u8]) -> Res<(i32, Vec<u8>)> {
+    use crate::json::{array, first_value, go_unescape, raw_entries};
+    let data = first_value(raw)?;
+    if data == b"null" {
+        return Ok((0, vec![]));
+    }
+    if !data.starts_with(b"{") {
+        return Err("invalid ICA packet");
+    }
+    let mut fields = std::collections::BTreeMap::new();
+    for (k, v) in raw_entries(data)? {
+        fields.insert(go_unescape(k)?, v);
+    }
+    let mut kind = 0;
+    let mut payload = vec![];
+    for (k, v) in fields {
+        match k.as_slice() {
+            b"type" => {
+                kind = match v {
+                    b"null" | b"\"TYPE_UNSPECIFIED\"" => 0,
+                    b"\"TYPE_EXECUTE_TX\"" => 1,
+                    _ => text(v)?
+                        .parse::<i32>()
+                        .map_err(|_| "invalid ICA packet type")?,
+                }
+            }
+            b"data" if v == b"null" => {}
+            b"data" if v.starts_with(b"[") => {
+                for byte in array(v)? {
+                    payload.push(if byte == b"null" {
+                        0
+                    } else {
+                        text(byte)?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid ICA data byte")?
+                    });
+                }
+            }
+            b"data" => payload = auth::go_base64(go_unescape(v)?)?,
+            b"memo" if v == b"null" || v.starts_with(b"\"") => {}
+            _ => return Err("invalid ICA packet field"),
+        }
+    }
+    Ok((kind, payload))
+}
 fn leaf_weight(any: &Msg, stores: &[crate::state::Store]) -> Res<usize> {
     if any.b(1) == SAFE_QUERY {
         return Ok(1 + Msg::parse(any.b(2))?.many(2).len());
     }
     if any.b(1) == RECV {
         let p = Msg::parse(Msg::parse(any.b(2))?.b(1))?;
-        if p.b(4) == b"icahost"
-            && matches!(
-                crate::json::get(p.b(6), b"type"),
-                Ok(b"1" | b"\"TYPE_EXECUTE_TX\"")
-            )
-        {
+        if p.b(4) == HOST {
+            let Ok((1, data)) = ica_packet(p.b(6)) else {
+                return Ok(1);
+            };
             if let Some(store) = stores.iter().find(|s| s.name == b"ibc") {
                 let key = format!("channelEnds/{}", channel_path(HOST, p.b(5))?);
                 if let Some(raw) = store.tree.at(store.tree.root, key.as_bytes()) {
                     let ch = Msg::parse(raw)?;
                     if let Ok(md) = ica_metadata(ch.b(5)) {
-                        if let Ok(data) = packet_field(p.b(6), b"data").and_then(auth::unbase64) {
-                            return Ok(1 + match md.encoding.as_slice() {
-                                b"proto3json" => crate::ica_json::count(&data).unwrap_or(600),
-                                b"proto3" => {
-                                    Msg::parse(&data).map(|m| m.many(1).len()).unwrap_or(600)
-                                }
-                                _ => 600,
-                            });
-                        }
+                        return Ok(1 + match md.encoding.as_slice() {
+                            b"proto3json" => crate::ica_json::count(&data).unwrap_or(600),
+                            b"proto3" => Msg::parse(&data).map(|m| m.many(1).len()).unwrap_or(600),
+                            _ => 600,
+                        });
                     }
                 }
             }
@@ -5674,22 +5698,41 @@ impl Keeper<'_> {
 }
 impl Keeper<'_> {
     fn ica_receive(&mut self, p: &Msg, path: &str, out: &mut Results) -> Res<()> {
-        self.host_enabled()?;
-        let data = crate::json::parse(p.b(6))?;
-        let raw = auth::unbase64(packet_field(data, b"data")?)?;
+        if self.host_enabled().is_err() {
+            return self.ica_finish(p, out, Err((2, "host submodule is disabled".into())));
+        }
+        let Ok((kind, raw)) = ica_packet(p.b(6)) else {
+            return self.ica_finish(
+                p,
+                out,
+                Err((
+                    2,
+                    "cannot unmarshal ICS-27 interchain account packet data: unknown data type"
+                        .into(),
+                )),
+            );
+        };
         let key = format!("channelEnds/{path}");
         let ch = self.get(key.as_bytes())?;
-        let json = match ica_metadata(Msg::parse(&ch)?.b(5))?.encoding.as_slice() {
+        let Ok(md) = ica_metadata(Msg::parse(&ch)?.b(5)) else {
+            return self.ica_finish(
+                p,
+                out,
+                Err((
+                    2,
+                    "cannot unmarshal ICS-27 interchain accounts metadata: unknown data type"
+                        .into(),
+                )),
+            );
+        };
+        if kind != 1 {
+            return self.ica_finish(p, out, Err((2, "unknown data type".into())));
+        }
+        let json = match md.encoding.as_slice() {
             b"proto3" => false,
             b"proto3json" => true,
             _ => return Err("unsupported ICA encoding"),
         };
-        if !matches!(
-            crate::json::get(data, b"type"),
-            Ok(b"1" | b"\"TYPE_EXECUTE_TX\"")
-        ) {
-            return self.ica_finish(p, out, Err((2, "unknown data type".to_string())));
-        }
         let raw = if json {
             match crate::ica_json::decode(&raw){
                 Ok(v)=>v,
@@ -5714,9 +5757,9 @@ impl Keeper<'_> {
         let ch = self.get(key.as_bytes())?;
         let hop = text(Msg::parse(&ch)?.b(4))?;
         let source = text(p.b(2))?;
-        let owner = self
-            .ica_lookup(format!("owner/{source}/{hop}").as_bytes())
-            .ok_or("ICA missing owner")?;
+        let Some(owner) = self.ica_lookup(format!("owner/{source}/{hop}").as_bytes()) else {
+            return self.ica_finish(p,out,Err((8,format!("failed to execute interchain account transaction: failed to retrieve interchain account on port {source}: interchain account not found"))));
+        };
         let params = self.host_enabled()?;
         let allow = Msg::parse(&params)?.many(2);
         let items = tx.many(1);
@@ -5809,15 +5852,17 @@ impl Keeper<'_> {
                 )
             }
             Err((code, reason)) => {
-                event.emit(
-                    b"ics27_packet",
-                    &[
-                        (b"module", b"interchainaccounts"),
-                        (b"host_channel_id", p.b(5)),
-                        (b"success", b"false"),
-                        (b"error", reason.as_bytes()),
-                    ],
-                );
+                let mut attrs = [
+                    (b"module".as_slice(), b"interchainaccounts".as_slice()),
+                    (b"host_channel_id", p.b(5)),
+                    (b"success", b"false"),
+                    (b"error", reason.as_bytes()),
+                ];
+                // The disabled-host callback emits the error before the success flag.
+                if reason == "host submodule is disabled" {
+                    attrs.swap(2, 3);
+                }
+                event.emit(b"ics27_packet", &attrs);
                 format!(
                     "{{\"error\":\"ABCI code: {code}: error handling packet: see events for details\"}}"
                 )
