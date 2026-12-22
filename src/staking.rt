@@ -2094,3 +2094,229 @@ impl Set {
         Ok(set)
     }
 }
+
+pub fn delegation_message(url: &[u8]) -> bool {
+    matches!(
+        url,
+        DELEGATE | UNDELEGATE | crate::unbond::CANCEL | crate::redelegate::URL
+    )
+}
+
+// Signed transactions and executed governance proposals update the same
+// validator set, reward periods, pool balances and unbonding queues.
+pub fn execute_delegation(
+    set: &mut Set,
+    stake: &mut Cache,
+    rewards: &mut Cache,
+    stores: &[crate::state::Store],
+    bank: &mut Cache,
+    auth: &mut Cache,
+    any: &Msg,
+    height: usize,
+    now: usize,
+    meter: &mut crate::gas::Meter,
+    result: &mut crate::events::Results,
+) -> Res<()> {
+    let tree = &stores
+        .iter()
+        .find(|s| s.name == b"staking")
+        .ok_or("missing staking store")?
+        .tree;
+    let dist = stores.iter().find(|s| s.name == b"distribution");
+    if any.b(1) == crate::redelegate::URL {
+        let m = Msg::parse(any.b(2))?;
+        let c = crate::redelegate::begin(
+            set,
+            stake,
+            tree,
+            rewards,
+            &dist.ok_or("missing distribution store")?.tree,
+            &m,
+            height,
+            meter,
+            auth,
+            &stores[2].tree,
+            bank,
+            &stores[0].tree,
+        )?;
+        if c.from != c.to {
+            if c.to {
+                bank.rebond(&stores[0].tree, c.amount)?;
+            } else {
+                bank.release(&stores[0].tree, None, c.amount)?;
+            }
+        }
+        result.redelegate(&m, &c);
+        return Ok(());
+    }
+    let withdraw = any.b(1) == UNDELEGATE;
+    let cancel = any.b(1) == crate::unbond::CANCEL;
+    let prior = if crate::verifier().is_some() {
+        Some((stake.clone(), rewards.clone()))
+    } else {
+        None
+    };
+    let op = if prior.is_some() || cancel {
+        check_delegate(
+            stake,
+            tree,
+            &Msg::parse(any.b(2))?,
+            any.b(1),
+            &set.queue,
+            meter,
+        )?
+    } else {
+        crate::address::decode(Msg::parse(any.b(2))?.b(2))?
+    };
+    let paid = if let Some(store) = dist {
+        crate::distribution::before(rewards, &store.tree, stake, tree, any.b(2), height)?
+    } else {
+        false
+    };
+    let DelegationChange {
+        prior_rate,
+        removed,
+        bonded,
+        addr,
+        amount: n,
+        shares,
+        completion,
+    } = set.delegate(stake, tree, any.b(2), withdraw, false)?;
+    if let Some(store) = dist {
+        crate::distribution::after(
+            rewards,
+            &store.tree,
+            stake,
+            tree,
+            any.b(2),
+            height,
+            prior_rate,
+        )?;
+    }
+    if let Some((old, prev)) = prior {
+        let change = |m: &mut crate::gas::Meter| -> Res<()> {
+            if withdraw {
+                return write_unbond(&old, stake, tree, &op, &addr, removed.as_deref(), m, true);
+            }
+            if cancel {
+                if bonded {
+                    m.read(1, old.read(tree, &[0x51]).unwrap_or_default().len())?;
+                    crate::gas::charge_pool(
+                        m,
+                        auth,
+                        &stores[2].tree,
+                        bank,
+                        &stores[0].tree,
+                        n,
+                        true,
+                    )?;
+                }
+            } else {
+                m.read(1, old.read(tree, &[0x51]).unwrap_or_default().len())?;
+                crate::gas::bond(
+                    m,
+                    auth,
+                    &stores[2].tree,
+                    bank,
+                    &stores[0].tree,
+                    &addr,
+                    n,
+                    bonded,
+                    now,
+                )?;
+            }
+            write_delegate(stake, tree, &op, &addr, m)
+        };
+        let charged = if let Some(store) = dist {
+            crate::distribution::stake_steps(
+                &prev,
+                rewards,
+                &store.tree,
+                &old,
+                tree,
+                &op,
+                &addr,
+                height,
+                stake,
+                withdraw,
+                meter,
+                change,
+            )
+        } else {
+            change(meter)
+        };
+        let charged = charged.and_then(|_| {
+            if let Some((time, _)) = &completion {
+                write_unbond(
+                    &old,
+                    stake,
+                    tree,
+                    &op,
+                    &addr,
+                    removed.as_deref(),
+                    meter,
+                    false,
+                )?;
+                if removed.is_some() {
+                    if let Some(store) = dist {
+                        crate::distribution::charge_removal(
+                            meter,
+                            rewards,
+                            &store.tree,
+                            &op,
+                            set.slashing.is_some(),
+                            auth,
+                            &stores[2].tree,
+                            bank,
+                            &stores[0].tree,
+                        )?;
+                    } else if set.slashing.is_some() {
+                        meter.charge(crate::gas::DELETE, "Delete")?;
+                    }
+                }
+                let params = old.read(tree, &[0x51]).unwrap_or_default().len();
+                if bonded {
+                    meter.read(1, params)?;
+                    crate::gas::charge_pool(
+                        meter,
+                        auth,
+                        &stores[2].tree,
+                        bank,
+                        &stores[0].tree,
+                        n,
+                        false,
+                    )?;
+                }
+                meter.read(1, params)?;
+                crate::unbond::charge(meter, &old, stake, tree, &addr, &op, time)?;
+            }
+            if cancel {
+                crate::unbond::finish_cancel(stake, tree, &addr, &op, meter)?;
+            }
+            Ok(())
+        });
+        charged?;
+    }
+    let mut commission = None;
+    if let (Some(_), Some(store)) = (removed, dist) {
+        let (to, coins) = crate::distribution::remove(rewards, &store.tree, &op)?;
+        if bank.payout(&stores[0].tree, &to, &coins)? {
+            commission = Some((to, coins));
+        }
+    }
+    result.staking(any, n, shares, completion, paid, bonded, commission)?;
+    if withdraw {
+        if bonded {
+            bank.release(&stores[0].tree, None, n)?;
+        }
+    } else if cancel {
+        if bonded {
+            bank.rebond(&stores[0].tree, n)?;
+        }
+    } else {
+        bank.bond(&stores[0].tree, &addr, n, bonded)?;
+        crate::auth::track(auth, &stores[2].tree, &addr, now, n, false)?;
+    }
+
+    Ok(())
+}

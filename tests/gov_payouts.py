@@ -76,6 +76,44 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "redelegate":
+            from cryptography.hazmat.primitives.asymmetric import ed25519
+            from signed_registration import register
+            from signed_rewards import operator
+            from delegate_gas import delegate as bond
+            from redelegate_gas import move
+
+            pub = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+            cases[0].append(tx(1, 0, register(b, pub)))
+            dst = operator(b)
+            move_out = move(gov, validator, dst, 50000)
+            move_back = move(gov, dst, validator, 10000)
+            actions = [
+                [spend(gov, coin(200000)), bond(gov, validator, 200000)],
+                [move_out, move_back],
+                [move_out],
+                [move_back],
+                [move(gov, validator, validator, 1)],
+            ]
+        elif kind == "staking":
+            from cancel_gas import cancel
+            from delegate_gas import delegate as bond
+            from undelegate_gas import unbond
+
+            stake = bond(gov, validator, 200000)
+            remove = unbond(gov, validator, 120000)
+            bad = unbond(gov, validator, 300000)
+            claim = any_msg(
+                b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
+                msg(1, gov) + msg(2, validator),
+            )
+            actions = [
+                [spend(gov, coin(200000)), stake, bad],
+                [spend(gov, coin(200000)), stake],
+                [claim, remove, bad],
+                [claim, remove],
+                [cancel(gov, validator, 30000, height=12)],
+            ]
         elif kind == "withdraw":
 
             def change(to):
@@ -187,6 +225,15 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
+        if kind in ("staking", "redelegate"):
+            probes.extend(
+                msg(
+                    6,
+                    msg(1, msg(1, gov) + msg(2, validator))
+                    + msg(2, b"/cosmos.staking.v1beta1.Query/" + method),
+                )
+                for method in [b"Delegation", b"UnbondingDelegation"]
+            )
         if kind == "withdraw":
             probes.append(
                 msg(
@@ -206,7 +253,7 @@ def run(net, kind):
                     b"/cosmos.bank.v1beta1.Query/SpendableBalances",
                 ]
             )
-        return cases, [0] * (len(actions) + 2), lambda h: probes
+        return cases, [0] * (len(actions) + len(cases[0])), lambda h: probes
 
     records = compare(net, scenario, configure)
     events = [
@@ -221,6 +268,8 @@ def run(net, kind):
         passed
         == {
             "bank": [True, True, False],
+            "staking": [False, True, False, True, True],
+            "redelegate": [True, False, True, False, False],
             "withdraw": [True, False, True, False, True],
             "hyperlane": [False, True, False, True, False],
             "community": [True] + [False] * 5,
@@ -239,5 +288,7 @@ if __name__ == "__main__":
             "vesting",
             "hyperlane",
             "withdraw",
+            "staking",
+            "redelegate",
         ):
             run(net, kind)
