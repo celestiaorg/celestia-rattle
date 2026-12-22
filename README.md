@@ -1679,6 +1679,10 @@ when caught up. This mode replaces stdin control and cannot be combined
 with local signing or `--sync-from`. If the connection fails, restart
 with the same log and the producer’s current peer address. Run
 `python3 tests/follow_peer.py` to compare two nodes across restarts.
+Combine `--follow` with `--cat-peer` to submit transactions at the replica
+and wait for verified inclusion. `--stop-height` also caps initial sync.
+A log already at the requested height needs no peer connection. Run
+`python3 tests/replica_commit.py` for transfer and blob examples.
 
 Add `--sync-port=0` to `observe-http` to serve the running observer’s
 committed blocks. Its temporary peer address appears on stderr after the
