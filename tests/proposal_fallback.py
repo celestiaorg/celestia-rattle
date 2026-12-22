@@ -13,7 +13,9 @@ def scenario(a, b, keys, tx, legacy):
     create = any_msg(b"/ibc.core.client.v1.MsgCreateClient", msg(1, client))
     body = msg(1, dict(fields(good))[1])
     fee = msg(2, msg(2))
+    invalid_granter = tx(0, 0, send(a, b, 1), granter=b"bad")
     items = [
+        invalid_granter,
         b"",
         b"abc",
         msg(1),
@@ -36,7 +38,12 @@ def scenario(a, b, keys, tx, legacy):
                     16, num(1, 1_000_000) + b"".join(msg(2, x) for x in seq) + num(5, 2)
                 )
             )
-    return [[], [good]], [0], lambda h: proposals if h == 1 else []
+    proposals.append(msg(8, msg(1, invalid_granter)))
+    return (
+        [[], [invalid_granter, good]],
+        [111222, 0],
+        lambda h: proposals if h == 1 else [],
+    )
 
 
 if __name__ == "__main__":
