@@ -410,7 +410,11 @@ pub fn queue(prefix: u8, time: &[u8], id: usize) -> Res<Vec<u8>> {
     key.extend_from_slice(&id.to_be_bytes());
     Ok(key)
 }
-pub fn payment<'a>(from: &[u8], coins: Vec<&'a [u8]>) -> Res<bank::Transfer<'a, String>> {
+pub fn payment<'a>(
+    from: &[u8],
+    coins: Vec<&'a [u8]>,
+    failure: &mut Option<Failure>,
+) -> Res<bank::Transfer<'a, String>> {
     let addr = bank::account(from)?;
     let input = if coins.is_empty() {
         bank::Payment {
@@ -419,7 +423,10 @@ pub fn payment<'a>(from: &[u8], coins: Vec<&'a [u8]>) -> Res<bank::Transfer<'a, 
             display: vec![],
         }
     } else {
-        bank::checked_payment(addr, coins).map_err(|_| "invalid governance payment")?
+        bank::checked_payment(addr, coins).map_err(|(code, space, reason)| {
+            *failure = Some((code, space, reason.into_bytes()));
+            "invalid governance payment"
+        })?
     };
     Ok(bank::to_module(input, b"gov"))
 }
@@ -800,16 +807,17 @@ pub fn wrap_legacy(m: &Msg, failure: &mut Option<Failure>) -> Res<Vec<u8>> {
     Ok(proposal)
 }
 
-pub fn submit(
+pub fn submit<'a>(
     cache: &mut Cache,
     tree: &Tree,
     auth: &mut Cache,
     accounts: &Tree,
-    m: &Msg,
+    m: &Msg<'a>,
+    cp: &[u8],
     now: &[u8],
     gas: &mut gas::Meter,
     failure: &mut Option<Failure>,
-) -> Res<(usize, Vec<u8>)> {
+) -> Res<(usize, Vec<u8>, bank::Transfer<'a, String>)> {
     for (tag, name) in [(5, "title"), (6, "summary")] {
         if m.b(tag).is_empty() {
             *failure = Some((
@@ -834,7 +842,7 @@ pub fn submit(
         .to_vec();
     let params = Msg::parse(&raw)?;
     gas.read(1, raw.len())?;
-    let payment = payment(m.b(3), m.many(2))?;
+    let payment = payment(m.b(3), m.many(2), failure)?;
     let initial = Value::digits(
         payment
             .input
@@ -861,8 +869,20 @@ pub fn submit(
         return Err("insufficient initial deposit");
     }
     check_deposit(&payment.input, failure)?;
-    if m.b(4).len() > 255 || m.b(5).len() > 255 || m.b(6).len() > 10200 {
-        return Err("proposal metadata too long");
+    for (field, max, code, name) in [
+        (4, 255, 15, "metadata"),
+        (6, 10200, 22, "summary"),
+        (5, 255, 15, "metadata"),
+    ] {
+        let len = m.b(field).len();
+        if len > max {
+            *failure = Some((
+                code,
+                b"gov",
+                format!("got {name} with length {len}: {name} too long").into_bytes(),
+            ));
+            return Err("proposal metadata too long");
+        }
     }
     let gov = crate::sha256::hash(b"gov".to_vec());
     let mut urls = Vec::new();
@@ -870,32 +890,50 @@ pub fn submit(
         let any = Msg::parse(raw)?;
         let body = Msg::parse(any.b(2))?;
         let url = any.b(1);
-        let signer = body.b(authority(url)?);
-        if let Some((_, _, reason)) = crate::ibc::parameter_error(url, &body)? {
+        // ICA host parameters are validated by the governance router too.
+        let invalid = match crate::ibc::parameter(url) {
+            Some((b"icahost", _)) => crate::ibc::parameter_error(url, &body)?,
+            _ => crate::ante::message_error(&any, cp)?,
+        };
+        if let Some((_, _, reason)) = invalid {
             *failure = Some((
                 12,
                 b"gov",
                 format!("{reason}: invalid proposal message").into_bytes(),
             ));
-            return Err("invalid IBC parameters");
+            return Err("invalid proposal message");
         }
-        if url == crate::fibre::UPDATE {
-            if let Some(why) = crate::fibre::parameter_error(body.b(2))? {
-                *failure = Some((
-                    12,
-                    b"gov",
-                    format!("invalid params: {why}: invalid proposal message").into_bytes(),
-                ));
-                return Err("invalid fibre params");
-            }
-        }
+        let field = authority(url);
+        let signer = if let Ok(tag) = field {
+            address::signer(body.b(tag), "celestia")
+        } else if url == bank::MULTI && body.many(1).len() != 1 {
+            *failure = Some((
+                13,
+                b"gov",
+                b"expected gov account as only signer for proposal message".to_vec(),
+            ));
+            return Err("invalid proposal signer count");
+        } else {
+            let mut addresses = vec![];
+            crate::auth::collect_signers(&any, &mut addresses)
+                .and_then(|_| addresses.pop().ok_or((1, "missing signer".to_string())))
+        };
+        let signer = signer.map_err(|(code, reason)| {
+            *failure = Some((
+                if code == 0 { 1 } else { code },
+                if code == 35 { b"sdk" } else { b"undefined" },
+                reason.into_bytes(),
+            ));
+            "invalid proposal signer"
+        })?;
         gas.module_account(auth, accounts, b"gov")?;
-        if bank::account(signer)? != gov[..20] {
-            let mut reason = signer.to_vec();
+        if signer != gov[..20] {
+            let mut reason = address::encode(&signer);
             reason.extend_from_slice(b": expected gov account as only signer for proposal message");
             *failure = Some((13, b"gov", reason));
             return Err("invalid proposal authority");
         }
+        field?;
         if url == EXEC_LEGACY {
             gas.charge(gas::ROUTER, "Has")?;
             gas.module_account(auth, accounts, b"gov")?;
@@ -946,7 +984,7 @@ pub fn submit(
     gas.write(k.len(), 8)?;
     gas.charge(90 * size, "submit proposal")?;
     cache.set(k, Some(id.to_be_bytes().to_vec()));
-    Ok((id, urls))
+    Ok((id, urls, payment))
 }
 
 // gogoproto emits the non-nullable Plan.time even if the caller omitted it.
@@ -1111,7 +1149,7 @@ fn settle(
         if !refund.zero() {
             let to = bank::account(d.b(2))?;
             let amount = coin(&refund);
-            let mut tx = payment(d.b(2), vec![&amount])?;
+            let mut tx = payment(d.b(2), vec![&amount], &mut None)?;
             std::mem::swap(&mut tx.input, &mut tx.outputs[0]);
             bank.move_metered(funds, &tx, Some(module), 0, cost, None)?;
             cost.charge(gas::HAS, "Has")?;
