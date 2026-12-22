@@ -55,7 +55,19 @@ def host(g, addr):
         ch[kind + "_sequences"].append(dict(ids, sequence="8"))
 
 
-def actions(key, signer, addr, mode, bad=0, *, sequence=35, offset=0, reverse=False):
+def actions(
+    key,
+    signer,
+    addr,
+    mode,
+    bad=0,
+    *,
+    sequence=35,
+    offset=0,
+    reverse=False,
+    offered=None,
+    remote=b"connection-4",
+):
     def proof(seq, path, value):
         seq += offset
         time = NOW + seq
@@ -71,12 +83,12 @@ def actions(key, signer, addr, mode, bad=0, *, sequence=35, offset=0, reverse=Fa
         ) + num(2, time)
 
     original = version(addr, "proto3")
-    new = version(addr, "proto3json")
+    new = offered or version(addr, "proto3json")
     if reverse:
         original, new = new, original
     hop = b"connection-4"
     prefix = b"/ibc.core.channel.v1.MsgChannelUpgrade"
-    fields = num(1, 2) + msg(2, hop) + msg(3, new)
+    fields = num(1, 2) + msg(2, remote) + msg(3, new)
     proposal = msg(1, fields) + msg(2, msg(1))
 
     def channel_proof(seq, state):

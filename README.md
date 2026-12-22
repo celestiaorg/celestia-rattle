@@ -1717,6 +1717,10 @@ later proposal action fails. `python tests/ica_upgrade_errors.py` checks
 rejected channel and upgrade proofs, state errors and successful retries.
 `python tests/ica_receipts.py` runs consecutive upgrades to check stale
 sequence receipts, duplicate receipts and retry with the next proof.
+Run `python tests/ica_crossing.py` for simultaneous upgrade offers from both
+channel ends and `python tests/ica_conditions.py` for connection versions,
+feature validation and rollback.
+
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
