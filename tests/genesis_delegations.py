@@ -45,7 +45,20 @@ def cases(sender, recipient, create):
             data += msg(4, str(minimum).encode())
         return obj, any_msg(url.encode(), data)
 
+    unjail_url = "/cosmos.slashing.v1beta1.MsgUnjail"
+    unjail = (
+        {"@type": unjail_url, "validator_addr": op},
+        any_msg(unjail_url.encode(), msg(1, op.encode())),
+    )
+    jailed = [create, edit(minimum=4000000000), withdraw(2000000000)]
     return [
+        ("jailed", [jailed], True),
+        ("unjail missing", [[unjail]], False),
+        ("unjail active", [[create, unjail]], False),
+        ("unjail under", [[*jailed, unjail]], False),
+        ("unjail exit", [[create, withdraw(5000000000), unjail]], False),
+        ("unjail", [jailed, [delegate(1000000000), unjail]], True),
+        ("unjail twice", [jailed, [delegate(1000000000), unjail, unjail]], False),
         ("edit", [[create, edit()]], True),
         ("minimum", [[create], [edit(minimum=42)]], True),
         ("edit missing", [[edit(), create]], False),

@@ -424,7 +424,7 @@ with the SDK's unlimited genesis meter. Run
 `python tests/genesis_validators.py` for fee limits, commission bounds,
 self-delegations, duplicate operators and sequence errors.
 `python tests/genesis_delegations.py` and `python tests/genesis_election.py`
-check validator edits, height-zero unbonding, redelegation, ties and
+check validator edits, height-zero unbonding, unjailing, redelegation, ties and
 power changes before the first block. They include delegated validator
 creation through `MsgExec`, grant failures and nested commission formats.
 The signed application imports
