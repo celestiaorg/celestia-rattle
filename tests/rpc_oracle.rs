@@ -13,6 +13,28 @@ fn main() {
     let mut rd = &data[..];
     let mut out = std::io::stdout().lock();
     let mut id = 0;
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--blocks" | "--evidence")
+    ) {
+        let evidence = std::env::args().nth(1).unwrap() == "--evidence";
+        while !rd.is_empty() {
+            let value = if evidence {
+                let proto =
+                    ctypes::proto::types::Evidence::decode_length_delimited(&mut rd).unwrap();
+                encode::evidence(&ctypes::Evidence::from_proto(&proto).unwrap())
+            } else {
+                let proto = ctypes::proto::types::Block::decode_length_delimited(&mut rd).unwrap();
+                encode::block(&ctypes::Block::from_proto(&proto).unwrap())
+            };
+            let result = value.encode();
+            let mut bytes = vec![];
+            prost::encode_length_delimiter(result.len(), &mut bytes).unwrap();
+            out.write_all(&bytes).unwrap();
+            out.write_all(result.as_bytes()).unwrap();
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--roots") {
         while !rd.is_empty() {
             let n = prost::decode_length_delimiter(&mut rd).unwrap();

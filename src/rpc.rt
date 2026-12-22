@@ -127,6 +127,8 @@ struct Call {
     id: String,
     args: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     uri: bool,
+    param_error: Option<String>,
+    missing: bool,
     unquoted: std::collections::BTreeSet<Vec<u8>>,
 }
 impl Call {
@@ -140,7 +142,12 @@ impl Call {
             c.id = "-1".into();
             for param in query.split('&').filter(|s| !s.is_empty()) {
                 let (k, v) = param.split_once('=').unwrap_or((param, ""));
-                c.args.entry(decode(k)?).or_insert(scalar(&decode(v)?)?);
+                let key = decode(k)?;
+                let value = decode(v)?;
+                if !value.starts_with(b"\"") {
+                    c.unquoted.insert(key.clone());
+                }
+                c.args.entry(key).or_insert(scalar(&value)?);
             }
         } else {
             let obj = json::parse(raw)?;
@@ -162,10 +169,13 @@ impl Call {
                         .to_string();
                 }
             }
+            c.missing = json::get(obj, b"params").is_err();
             if let Ok(params) = json::get(obj, b"params") {
                 if params.starts_with(b"[") {
                     let names: &[&str] = match c.method.as_slice() {
-                        b"tx_status" => &["hash"],
+                        b"tx_status" | b"block_by_hash" | b"header_by_hash" => &["hash"],
+                        b"block" | b"header" | b"commit" => &["height"],
+                        b"blockchain" => &["minHeight", "maxHeight"],
                         b"tx_status_batch" => &["hashes"],
                         b"check_tx" | b"broadcast_tx_sync" | b"broadcast_tx_async" => &["tx"],
                         b"unconfirmed_txs" => &["limit"],
@@ -176,13 +186,36 @@ impl Call {
                         b"data_root_inclusion_proof" => &["height", "start", "end"],
                         _ => &["path", "data", "height", "prove"],
                     };
-                    for (i, v) in json::array(params)?.iter().enumerate() {
+                    let values = json::array(params)?;
+                    if values.len() != names.len()
+                        && matches!(
+                            c.method.as_slice(),
+                            b"block"
+                                | b"header"
+                                | b"commit"
+                                | b"blockchain"
+                                | b"block_by_hash"
+                                | b"header_by_hash"
+                        )
+                    {
+                        c.param_error = Some(format!(
+                            "expected {} parameters ([{}]), got {} ({})",
+                            names.len(),
+                            names.join(" "),
+                            values.len(),
+                            String::from_utf8_lossy(params)
+                        ));
+                        return Ok(c);
+                    }
+                    for (i, v) in values.iter().enumerate() {
                         let name = names.get(i).ok_or("too many parameters")?;
                         if !v.starts_with(b"\"") && v != b"null" {
                             c.unquoted.insert(name.as_bytes().to_vec());
                         }
                         c.args.insert(name.as_bytes().to_vec(), scalar(v)?);
                     }
+                } else if params.starts_with(b"\"") {
+                    c.param_error=Some("unknown type for JSON params: json: cannot unmarshal string into Go value of type []json.RawMessage. Expected map or array".into())
                 } else if params != b"null" {
                     for (k, v) in json::entries(params)? {
                         if !v.starts_with(b"\"") && v != b"null" {
@@ -200,6 +233,46 @@ impl Call {
     }
     fn text(&self, k: &str) -> Res<&str> {
         std::str::from_utf8(self.arg(k)).map_err(|_| "invalid text")
+    }
+    fn signed_number(&self, key: &str) -> Result<Option<i64>, String> {
+        let t = self.text(key)?;
+        if t.is_empty() || t == "null" {
+            return Ok(None);
+        }
+        if self.uri && (t.starts_with("0x") || t.starts_with("0X")) {
+            return Err("got a hex string arg, but expected 'int64'".into());
+        }
+        if self.uri || !self.unquoted.contains(key.as_bytes()) {
+            if let Ok(value) = t.parse::<i64>() {
+                return Ok(Some(value));
+            }
+        }
+        Err(format!(
+            "invalid 64-bit integer encoding {}, expected string",
+            quote(t.as_bytes())
+        ))
+    }
+    fn block_hash(&self) -> Result<Vec<u8>, String> {
+        let raw = self.text("hash")?;
+        if self.uri
+            && self.unquoted.contains(b"hash".as_slice())
+            && !raw.is_empty()
+            && !raw.starts_with("0x")
+            && !raw.starts_with("0X")
+            && self.method == b"block_by_hash"
+        {
+            return Err(format!(
+                "invalid character '{}' looking for beginning of value",
+                raw.chars().next().unwrap()
+            ));
+        }
+        if !self.uri && self.method == b"header_by_hash" {
+            if let Some(e) = wire::hex_problem(raw) {
+                return Err(e);
+            }
+            return Ok(wire::hex(raw)?);
+        }
+        self.binary("hash")
     }
     fn binary(&self, key: &str) -> Result<Vec<u8>, String> {
         let v = self.arg(key);
@@ -300,6 +373,42 @@ fn single(app: &mut App, blocks: Option<&Store>, pool: Option<&mut Pool>, raw: &
     }
     let id = format!(",\"id\":{}", c.id);
     let result = match (blocks, c.method.as_slice()) {
+        (_, _) if c.param_error.is_some() => Err(c.param_error.unwrap()),
+        (
+            Some(store),
+            b"block" | b"header" | b"commit" | b"block_by_hash" | b"header_by_hash" | b"blockchain",
+        ) => {
+            if c.missing {
+                return error(
+                    ",\"id\":-1",
+                    -32603,
+                    "Internal error",
+                    "reflect: Call with too few input arguments",
+                );
+            }
+            let result = if c.method == b"blockchain" {
+                c.signed_number("minHeight").and_then(|min| {
+                    c.signed_number("maxHeight").map(|max| {
+                        crate::block_rpc::range(
+                            store,
+                            min.unwrap_or_default(),
+                            max.unwrap_or_default(),
+                        )
+                    })
+                })
+            } else if c.method.ends_with(b"_by_hash") {
+                c.block_hash()
+                    .map(|hash| crate::block_rpc::query(store, &c.method, None, Some(hash)))
+            } else {
+                c.signed_number("height")
+                    .map(|h| crate::block_rpc::query(store, &c.method, h, None))
+            };
+            match result {
+                Ok(Err(e)) => return error(&id, -32603, "Internal error", &e),
+                Ok(Ok(body)) => Ok(body),
+                Err(e) => Err(e),
+            }
+        }
         (_, b"tx_status" | b"tx_status_batch") if blocks.is_some() || pool.is_some() => {
             match c.hashes() {
                 Ok(hashes) => match tx_rpc::statuses(
@@ -350,7 +459,7 @@ fn single(app: &mut App, blocks: Option<&Store>, pool: Option<&mut Pool>, raw: &
             let shares = c.method.starts_with(b"prove_shares");
             let parse = |name: &str| -> Result<usize, String> {
                 let text = c.text(name)?;
-                if c.unquoted.contains(name.as_bytes()) {
+                if !c.uri && c.unquoted.contains(name.as_bytes()) {
                     return Err(format!(
                         "invalid 64-bit integer encoding {}, expected string",
                         quote(text.as_bytes())

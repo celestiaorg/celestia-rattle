@@ -2001,3 +2001,11 @@ Rust SDK database and checks signatures and RPC results with fresh
 keys. `python tests/tx_rpc.py` replays recorded Go calls in order. It
 uses the upstream normalization for the Go protobuf error separator
 and decoder source location on malformed transactions.
+
+With BLOCKS loaded, `block`, `header` and `commit` default to the
+latest committed height. `block_by_hash` and `header_by_hash` accept a
+0x-prefixed hash in a GET request. `blockchain` returns up to 20 block
+metadata entries in descending order. The tip uses the locally seen
+commit. Earlier heights use the next block's last commit.
+`python tests/block_rpc.py` compares the complete block JSON with the
+Rust encoder and checks both evidence types via `consensus evidence-json`.
