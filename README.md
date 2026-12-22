@@ -1130,3 +1130,8 @@ use the selected staking and bank roots. Completed proposals use the stored
 tally. Legacy votes use integer-scaled weights. Run
 `python tests/governance_queries.py` to compare the v9 and v10 voting,
 deposit, query error and final tally responses.
+
+Genesis imports circuit permission levels and URL lists. Historical reads
+include circuit accounts and disabled URLs, upgrade authority, module
+versions, upgraded consensus state and parameter subspaces. Run
+`python tests/sdk_queries.py` for fresh and upgraded network comparisons.
