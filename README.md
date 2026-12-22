@@ -2515,6 +2515,23 @@ bytes. `python tests/genesis_rpc.py` checks document bytes against Rust
 GenesisData at the size boundary. `python tests/rpc_http.py` also checks
 Go responses over loopback.
 
+### SDK REST gateway
+
+`target/celestia-signed rest JOURNAL` loads the committed application and
+accepts framed requests with method (1), URL path and query (2), optional
+`x-cosmos-block-height` text (3) and optional JSON body (4). Replies
+contain HTTP status (1) and JSON bytes (2). The gateway follows 190
+bindings in declaration order, with nested pagination, named parameters
+and IBC wildcard paths. Calls use the SDK query path. Services requiring
+an external CometBFT client return the Rust offline errors.
+
+Run `tests/oracle.sh`, `tests/rest_oracle.sh` and `python3 tests/rest.py`
+with the reference checkout. The REST oracle compiles the Rust gateway
+source against the in-memory app. `tests/generate_rest.py` regenerates
+the HTTP bindings and message tables. The tests cover all route templates
+on three chains. JSON conversion is partial, especially for arbitrary
+nested transaction bodies, maps, enums and malformed input.
+
 ### Local gRPC server
 
 Run `target/celestia-signed grpc JOURNAL BLOCKS STATE PORT [PUBLIC_CONFIG]`

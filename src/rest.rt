@@ -1,0 +1,413 @@
+// grpc-gateway v1 path selection, parameter conversion and SDK dispatch.
+use crate::{
+    Res,
+    abci::App,
+    amino::json_quote,
+    json,
+    proto::{Msg, bytes, integer, message},
+    rest_schema::{ENUMS, Field, ROUTES, TYPES},
+    wire,
+};
+use std::collections::BTreeMap;
+type ResultText<T> = Result<T, String>;
+
+fn decode(raw: &str, query: bool) -> String {
+    let mut data = raw.as_bytes();
+    let mut result = vec![];
+    while !data.is_empty() {
+        if data[0] == 37 && data.len() >= 3 {
+            if let Ok(n) = u8::from_str_radix(std::str::from_utf8(&data[1..3]).unwrap_or(""), 16) {
+                result.push(n);
+                data = &data[3..];
+                continue;
+            }
+        }
+        result.push(if query && data[0] == 43 { 32 } else { data[0] });
+        data = &data[1..];
+    }
+    String::from_utf8_lossy(&result).into_owned()
+}
+fn captures<'a>(pattern: &'a str, path: &[&str]) -> Option<Vec<(&'a str, String)>> {
+    let parts = pattern
+        .trim_start_matches('/')
+        .split('/')
+        .collect::<Vec<_>>();
+    let mut vars = vec![];
+    let mut i = 0;
+    for (j, part) in parts.iter().enumerate() {
+        let current = *path.get(i)?;
+        if let Some(key) = part.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+            if let Some(name) = key.strip_suffix("=**") {
+                let end = path.len().checked_sub(parts.len() - j - 1)?;
+                if end <= i {
+                    return None;
+                }
+                vars.push((name, path[i..end].join("/")));
+                i = end;
+                continue;
+            }
+            if current.is_empty() || key.contains('=') {
+                return None;
+            }
+            vars.push((key, current.to_string()));
+        } else if current != *part {
+            return None;
+        }
+        i += 1;
+    }
+    (i == path.len()).then_some(vars)
+}
+pub fn schema(name: &str) -> &'static [Field] {
+    TYPES
+        .binary_search_by(|v| v.0.cmp(name))
+        .map(|i| TYPES[i].2)
+        .unwrap_or(&[])
+}
+pub fn variants(name: &str) -> &'static [(usize, &'static str)] {
+    ENUMS
+        .iter()
+        .find(|v| v.0 == name)
+        .map(|v| v.1)
+        .unwrap_or(&[])
+}
+fn base64(value: &str) -> ResultText<Vec<u8>> {
+    if let Ok(out) = crate::auth::unbase64(value.as_bytes()) {
+        return Ok(out);
+    }
+    let bad = |i: usize| format!("illegal base64 data at input byte {i}");
+    let mut data = value.as_bytes().to_vec();
+    for i in 0..data.len() {
+        match data[i] {
+            45 => data[i] = 43,
+            95 => data[i] = 47,
+            61 if i % 4 >= 2 => {
+                let end = i + 4 - i % 4;
+                if i % 4 == 2 && data.get(i + 1) != Some(&61) {
+                    return Err(bad(if i + 1 == data.len() { i + 1 } else { i }));
+                }
+                if end != data.len() {
+                    return Err(bad(end));
+                }
+                break;
+            }
+            n if n.is_ascii_alphanumeric() => {}
+            _ => return Err(bad(i)),
+        }
+    }
+    if data.len() % 4 != 0 {
+        return Err(bad(data.len() / 4 * 4));
+    }
+    crate::auth::unbase64(&data).map_err(|_| bad(data.len().saturating_sub(1)))
+}
+fn scalar(f: &Field, s: &str, path: bool) -> ResultText<usize> {
+    let kind = f.3;
+    let signed = matches!(kind, 3 | 5 | 15..=18);
+    let narrow = matches!(kind, 5 | 7 | 13 | 15 | 17);
+    if path {
+        let digits = if signed {
+            s.strip_prefix('+')
+                .or_else(|| s.strip_prefix('-'))
+                .unwrap_or(s)
+        } else {
+            s
+        };
+        let bits = if narrow { 32 } else { 64 };
+        let why = if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            "invalid syntax"
+        } else {
+            "value out of range"
+        };
+        let valid = if signed {
+            s.parse::<i128>()
+                .is_ok_and(|n| n >= -(1i128 << (bits - 1)) && n < (1i128 << (bits - 1)))
+        } else {
+            s.parse::<u128>().is_ok_and(|n| n < 1u128 << bits)
+        };
+        if !valid {
+            return Err(format!(
+                "strconv.{}: parsing {}: {why}",
+                if signed { "ParseInt" } else { "ParseUint" },
+                json_quote(s.as_bytes())
+            ));
+        }
+    }
+    let n = match (signed, narrow) {
+        (true, true) => s.parse::<i32>().map(|v| v as usize),
+        (true, false) => s.parse::<i64>().map(|v| v as usize),
+        (false, true) => s.parse::<u32>().map(|v| v as usize),
+        _ => s.parse::<usize>(),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(if matches!(kind, 17 | 18) {
+        (n << 1) ^ ((n as i64 >> 63) as usize)
+    } else {
+        n
+    })
+}
+fn value(
+    out: &mut Vec<u8>,
+    name: &str,
+    f: &Field,
+    s: &str,
+    path: bool,
+    body: bool,
+    depth: usize,
+) -> ResultText<()> {
+    let tag = f.2;
+    let present = f.4 || f.6 != 0;
+    if matches!(f.3, 9 | 11 | 12) {
+        let data = match f.3 {
+            9 => s.as_bytes().to_vec(),
+            12 => base64(s)?,
+            _ => encode_body(f.5, s.as_bytes(), depth + 1)?,
+        };
+        if present || !data.is_empty() || f.3 == 11 {
+            bytes(out, tag, &data)
+        }
+        return Ok(());
+    }
+    let n = match f.3 {
+        8 => match s {
+            "true" => 1,
+            "false" => 0,
+            _ => {
+                return Err(format!(
+                    "invalid type: string {}, expected a boolean",
+                    json_quote(s.as_bytes())
+                ));
+            }
+        },
+        14 => {
+            let vars = variants(f.5);
+            if !body && name.starts_with("cosmos.gov.v1beta1.") {
+                s.parse::<i64>()
+                    .map_err(|_| format!("strconv.ParseInt: parsing {s:?}: invalid syntax"))?
+                    as usize
+            } else if let Some((v, _)) = vars.iter().find(|v| v.1 == s) {
+                *v
+            } else if body && s.parse::<i32>().is_ok() {
+                s.parse::<i32>().unwrap_or_default() as usize
+            } else {
+                return Err(format!(
+                    "unknown variant `{s}`, expected one of {}",
+                    vars.iter()
+                        .map(|v| format!("`{}`", v.1))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        _ => scalar(f, s, path)?,
+    };
+    if n != 0 || present {
+        wire::number(out, tag * 8);
+        wire::number(out, n)
+    }
+    Ok(())
+}
+fn encode_body(name: &str, raw: &[u8], depth: usize) -> ResultText<Vec<u8>> {
+    if depth > 64 {
+        return Err("recursion limit exceeded".into());
+    }
+    if name == "google.protobuf.Timestamp" {
+        return Ok(json::utc(raw)?);
+    }
+    if name == "google.protobuf.Duration" {
+        return Ok(crate::proto_json::duration(raw)?);
+    }
+    if name == "google.protobuf.Any" {
+        let url = json::unescape(json::get(raw, b"@type")?)?;
+        let inner = std::str::from_utf8(&url)
+            .map_err(|_| "invalid type URL")?
+            .trim_start_matches('/');
+        let mut out = message(1, &url);
+        let encoded = encode_body(inner, raw, depth + 1)?;
+        if !encoded.is_empty() {
+            bytes(&mut out, 2, &encoded)
+        }
+        return Ok(out);
+    }
+    if raw.first() != Some(&123) {
+        return Err("unexpected request body".into());
+    }
+    let mut obj = BTreeMap::new();
+    for (k, v) in json::raw_entries(raw)? {
+        obj.insert(json::unescape(k)?, v);
+    }
+    let mut out = vec![];
+    for f in schema(name) {
+        let Some(v) = obj.get(f.0.as_bytes()).or_else(|| obj.get(f.1.as_bytes())) else {
+            continue;
+        };
+        if *v == b"null" {
+            continue;
+        }
+        for item in if f.4 { json::array(v)? } else { vec![*v] } {
+            let text = if item.first() == Some(&34) {
+                json::unescape(item)?
+            } else {
+                item.to_vec()
+            };
+            value(
+                &mut out,
+                name,
+                f,
+                std::str::from_utf8(&text).map_err(|_| "invalid UTF-8")?,
+                false,
+                true,
+                depth,
+            )?;
+        }
+    }
+    Ok(out)
+}
+#[derive(Default)]
+struct Params {
+    fields: BTreeMap<usize, Vec<u8>>,
+    nested: BTreeMap<usize, Params>,
+}
+impl Params {
+    fn set(&mut self, name: &str, key: &str, s: &str, path: bool, depth: usize) -> ResultText<()> {
+        if depth > 64 {
+            return Err("recursion limit exceeded".into());
+        }
+        let (first, rest) = key.split_once('.').unwrap_or((key, ""));
+        let Some(f) = schema(name).iter().find(|f| f.0 == first || f.1 == first) else {
+            return Ok(());
+        };
+        if !rest.is_empty() {
+            if f.3 == 11 && !f.4 {
+                self.nested
+                    .entry(f.2)
+                    .or_default()
+                    .set(f.5, rest, s, path, depth + 1)?;
+            }
+            return Ok(());
+        }
+        let out = self.fields.entry(f.2).or_default();
+        if !f.4 || path {
+            out.clear()
+        }
+        if f.4 && path {
+            for item in s.split(',') {
+                value(out, name, f, item, path, false, depth)?;
+            }
+        } else {
+            value(out, name, f, s, path, false, depth)?;
+        }
+        Ok(())
+    }
+    fn encode(mut self) -> Vec<u8> {
+        for (tag, inner) in self.nested {
+            self.fields.insert(tag, message(tag, &inner.encode()));
+        }
+        self.fields.into_values().flatten().collect()
+    }
+}
+fn error(code: usize, why: &str) -> (usize, String) {
+    let status = match code {
+        1 => 408,
+        3 | 9 | 11 => 400,
+        4 => 504,
+        5 => 404,
+        6 | 10 => 409,
+        7 => 403,
+        16 => 401,
+        8 => 429,
+        12 => 501,
+        14 => 503,
+        _ => 500,
+    };
+    (
+        status,
+        format!(
+            r#"{{"code":{code},"details":[],"message":{}}}"#,
+            json_quote(why.as_bytes())
+        ),
+    )
+}
+fn request(
+    input: &str,
+    body: &[u8],
+    vars: &[(&str, String)],
+    query: &str,
+    post: bool,
+) -> ResultText<Vec<u8>> {
+    if post && !body.is_empty() {
+        return encode_body(input, json::parse(body)?, 0);
+    }
+    let mut params = Params::default();
+    for (name, v) in vars {
+        params
+            .set(input, name, v, true, 0)
+            .map_err(|e| format!("type mismatch, parameter: {name}, error: {e}"))?;
+    }
+    if !post {
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode(k, true);
+            if !vars.iter().any(|x| x.0 == key) {
+                params.set(input, &key, &decode(v, true), false, 0)?;
+            }
+        }
+    }
+    Ok(params.encode())
+}
+pub fn handle(app: &mut App, req: &Msg) -> Res<(usize, String)> {
+    let uri = std::str::from_utf8(req.b(2)).map_err(|_| "invalid URI")?;
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let decoded = decode(path, false);
+    let segments = decoded
+        .trim_start_matches('/')
+        .split('/')
+        .collect::<Vec<_>>();
+    for (method, pattern, post, path, input, output) in ROUTES {
+        if req.b(1) != method.as_bytes() {
+            continue;
+        }
+        let Some(vars) = captures(pattern, &segments) else {
+            continue;
+        };
+        let data = match request(input, req.b(4), &vars, query, *post) {
+            Ok(data) => data,
+            Err(e) => return Ok(error(3, &e)),
+        };
+        let mut call = message(1, path.as_bytes());
+        bytes(&mut call, 2, &data);
+        if !req.many(3).is_empty() {
+            bytes(&mut call, 4, req.b(3));
+        }
+        let result = crate::grpc::dispatch(app, None, &call, &[])?;
+        let reply = Msg::parse(&result)?;
+        if reply.n(2) != 0 {
+            let reason = String::from_utf8_lossy(reply.b(3));
+            return Ok(error(reply.n(2), &reason));
+        }
+        return Ok(match crate::rest_json::render(output, reply.b(1), 0) {
+            Ok(s) => (200, s),
+            Err(e) => error(13, e),
+        });
+    }
+    Ok(error(12, "Not Implemented"))
+}
+pub fn run(path: &str, node: &crate::abci::NodeOptions) -> Res<()> {
+    use std::io::Write;
+    let mut app = App::archive();
+    crate::journal::Journal::read_only(path, &mut app, None)?;
+    node.configure(&mut app);
+    let mut input = std::io::stdin();
+    let mut output = std::io::stdout();
+    while let Some(raw) = crate::abci::receive(&mut input)? {
+        let (status, body) = handle(&mut app, &Msg::parse(&raw)?)?;
+        let mut reply = vec![];
+        integer(&mut reply, 1, status);
+        bytes(&mut reply, 2, body.as_bytes());
+        let mut framed = vec![];
+        wire::frame(&mut framed, &reply);
+        output
+            .write_all(&framed)
+            .and_then(|_| output.flush())
+            .map_err(|_| "REST write error")?;
+    }
+    Ok(())
+}
