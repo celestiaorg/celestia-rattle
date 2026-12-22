@@ -504,6 +504,10 @@ is compatible with signed stdio. Local clients control consensus requests,
 so keep the listener isolated even when transaction signatures are checked.
 Run `python3 tests/standalone.py --tcp` to compare every reply over TCP
 with a journal restart after the first commit on each network.
+Run `python3 tests/reopen_check.py` to compare signed sessions with a reopened
+Rust database on v9 and v10. Until the next Commit, CheckTx and simulation
+use an empty header. Latest status and spendable balances reflect that
+reset while committed height and application hash remain available via Info.
 
 `./celestia abci-sim-tcp 0 [JOURNAL]` starts the **unauthenticated
 simulator** on 127.0.0.1 and prints its bound address. Substitute a port

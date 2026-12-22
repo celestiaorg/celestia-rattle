@@ -1,6 +1,7 @@
 """Compare complete devnets without feeding any reference state into Rattle."""
 from contextlib import ExitStack
 from pathlib import Path
+import os
 import select
 import socket
 import tempfile
@@ -57,10 +58,34 @@ def tcp_replies(records, command=("abci-signed-tcp",), journal=None, restart=Tru
         assert restarted
 
 
+def restart_reference(records):
+    """Reopen the SDK at the same boundary for header-sensitive requests."""
+    first, second = [i for i, (req, _, _) in enumerate(records)
+                     if next(fields(req))[0] == 11][:2]
+    if not any(next(fields(req))[0] in (6, 8) for req, _, _ in records[first+1:second]):
+        return records
+    chain = next(dict(fields(body))[2] for req, _, _ in records
+                 for tag, body in fields(req) if tag == 5)
+    with tempfile.TemporaryDirectory() as tmp:
+        def batch(rows):
+            data = b"".join(frame(req) for req, _, _ in rows)
+            it = frames(subprocess.check_output(
+                [TARGET / "oracle", "--sync-chain=" + chain.decode()], input=data,
+                env=dict(os.environ, ORACLE_SNAPSHOT_HOME=tmp)))
+            return list(zip(it, it, it, strict=True))
+        reopened = batch(records[:first+1]) + batch(records[first+1:second+1])
+    for (req, reply, _), (original, want, _) in zip(reopened, records[:second+1], strict=True):
+        assert req == original
+        if next(fields(req))[0] not in (6, 8):
+            assert reply == want
+    return reopened + records[second+1:]
+
+
 def run(net, tcp=False):
     path = ROOT / net / "abci.rec"
     records = oracle(path.read_bytes(), True)
     if tcp:
+        records = restart_reference(records)
         replies = tcp_replies(records)
     else:
         requests = b"".join(frame(req) for req, _, _ in records)

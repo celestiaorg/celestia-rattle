@@ -73,6 +73,7 @@ fn execution_result(response: Res<Vec<u8>>) -> Vec<u8> {
 }
 #[derive(Clone)]
 pub struct IbcBlock {
+    empty_capabilities: bool,
     pub core: crate::cache::Cache,
     caps: crate::cache::Cache,
     pub transfer: crate::cache::Cache,
@@ -92,6 +93,7 @@ impl BlockModules {
     fn new(time: &[u8]) -> Self {
         Self {
             ibc: IbcBlock {
+                empty_capabilities: false,
                 core: crate::cache::Cache::new(),
                 caps: crate::cache::Cache::new(),
                 transfer: crate::cache::Cache::new(),
@@ -435,6 +437,8 @@ impl App {
                     bytes(&mut config, 2, self.keep_recent.to_string().as_bytes());
                     bytes(&mut config, 3, b"1");
                     bytes(&mut out, 7, &config);
+                } else if self.restarted_check && h == self.height {
+                    bytes(&mut out, 7, &Self::reset_header(h));
                 } else {
                     bytes(&mut out, 7, &self.node_status[h - 1 - self.history_base]);
                 }
@@ -1527,7 +1531,11 @@ impl App {
                         method,
                         &query,
                         &addr,
-                        self.times[h - 1 - self.history_base],
+                        if self.restarted_check && h == self.height {
+                            0
+                        } else {
+                            self.times[h - 1 - self.history_base]
+                        },
                     ) {
                         Err("unknown denomination") => {
                             return Ok(error(
@@ -1807,12 +1815,8 @@ impl App {
             .unwrap_or_default();
         crate::ante::basic(
             inner,
-            if checking && self.restarted_check {
-                0
-            } else if checking {
+            if checking || simulation {
                 self.check_height
-            } else if simulation {
-                self.height
             } else {
                 self.delivery_height.unwrap_or(self.height + 1)
             },
@@ -2754,7 +2758,7 @@ impl App {
                 result.start(any.b(1), m.b(1), b"applications");
                 result.response(any.b(1), &raw?);
             } else if has_auth && crate::ibc::signer(any.b(1)) != 0 {
-                let at = crate::promise::timestamp(&Msg::parse(&modules.fibre.time)?)? as usize;
+                let at = crate::promise::timestamp(&Msg::parse(&modules.fibre.time)?)?;
                 let mut ibc_failure = None;
                 let mut keeper = ibc_keeper(
                     &self.committed,
@@ -2764,7 +2768,7 @@ impl App {
                     &mut self.bank,
                     &self.chain,
                     height,
-                    at as i128,
+                    at,
                     crate::gas::Meter {
                         used: *used,
                         limit,
@@ -2850,7 +2854,7 @@ impl App {
                         &mut self.bank,
                         &self.chain,
                         height,
-                        at as i128,
+                        at,
                         crate::gas::Meter {
                             used: *used,
                             limit,
@@ -4277,6 +4281,9 @@ impl Session {
             Some(p) => Some(crate::journal::Journal::open(p, &mut app, chain)?),
             None => None,
         };
+        if app.height > 0 && crate::verifier().is_some() {
+            app.reset_check_header();
+        }
         let sync = chain.map(|c| {
             crate::snapshot::Sync::new(c, node.snapshot_interval, node.snapshot_keep.unwrap_or(2))
         });
@@ -4493,7 +4500,12 @@ impl App {
             );
             return Err("invalid simulated transaction");
         }
-        if let Some(raw) = self.basic(tx, TxMode::Simulate, self.now, self.now_nanos)? {
+        let (now, nanos, height) = if self.restarted_check {
+            (0, 0, 0)
+        } else {
+            (self.now, self.now_nanos, self.check_height)
+        };
+        if let Some(raw) = self.basic(tx, TxMode::Simulate, now, nanos)? {
             let error = Msg::parse(&raw)?;
             *failure = reject(error.n(1), error.b(8), error.b(3), error.n(6));
             return Err("simulation rejected by ante");
@@ -4505,14 +4517,14 @@ impl App {
             .stores
             .iter()
             .find(|s| s.name == b"feegrant")
-            .map(|store| (&mut self.allowances, &store.tree, self.now_nanos));
+            .map(|store| (&mut self.allowances, &store.tree, nanos));
         let ante = crate::auth::estimate(
             tx,
             &mut self.auth,
             &self.stores[2].tree,
             &mut self.bank,
             &self.stores[0].tree,
-            self.now,
+            now,
             crate::gas::Context::checking(&self.stores, false)?,
             version != 0 && version <= 9,
             None,
@@ -4527,16 +4539,25 @@ impl App {
         }
         let (mut gas, _, revoked) = ante?;
         let mut time = vec![];
-        integer(&mut time, 1, self.now);
-        integer(&mut time, 2, self.now_nanos);
+        integer(
+            &mut time,
+            1,
+            if self.restarted_check {
+                ZERO_TIME_SECONDS as usize
+            } else {
+                now
+            },
+        );
+        integer(&mut time, 2, nanos);
         let mut modules = BlockModules::new(&time);
         modules.ibc = self.check_modules.ibc.clone();
+        modules.ibc.empty_capabilities = self.restarted_check && self.pending.is_empty();
 
         let mut detail = None;
         let result = self.messages(
             tx,
-            self.now,
-            self.height,
+            now,
+            height,
             &mut crate::cache::Cache::new(),
             &mut crate::cache::Cache::new(),
             &mut modules,
@@ -4596,7 +4617,7 @@ pub fn ibc_keeper<'a>(
             .ok_or("missing IBC store")
     };
     Ok(crate::ibc::Keeper {
-        empty_capabilities: false,
+        empty_capabilities: modules.empty_capabilities,
         packet_noop: false,
         execution: None,
         mode: crate::ibc::Mode::Deliver,
@@ -4651,8 +4672,7 @@ fn check_error(code: usize, space: &[u8], message: &str, limit: usize, used: usi
 }
 impl App {
     // Opening an existing SDK database creates a new CheckTx header at height zero.
-    // This mode is only for an offline RPC pool, without subsequent block execution.
-    pub fn restart_pool(&mut self) {
+    pub fn reset_check_header(&mut self) {
         self.restarted_check = true;
         self.check_height = 0;
     }
@@ -5009,7 +5029,7 @@ impl App {
         }
         app.validators = Some(crate::staking::Set::restore(stake)?);
         app.height = height;
-        app.check_height = height;
+        app.reset_check_header();
         app.history_base = height - 1;
         app.history
             .push(stores.iter().map(|s| s.tree.root).collect());
