@@ -22,9 +22,18 @@ async fn main() {
         channels: vec![64],
         ..Default::default()
     };
+    let id = key.id();
     let transport = Transport::new(key, info, TransportConfig::default());
-    let remote = NetAddress::parse(&args[2]).unwrap();
-    let conn = transport.dial(&remote).await.unwrap();
+    let serve = args[2] == "serve";
+    let conn = if serve {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        println!("{id}@{}", listener.local_addr().unwrap());
+        let (socket, _) = listener.accept().await.unwrap();
+        transport.accept(socket).await.unwrap()
+    } else {
+        let remote = NetAddress::parse(&args[2]).unwrap();
+        transport.dial(&remote).await.unwrap()
+    };
     let (link, mut rx) = MConnection::start(
         conn.reader,
         conn.writer,
@@ -40,16 +49,28 @@ async fn main() {
         let (req, rest) = input.split_at(n);
         input = rest;
         let req = req.to_vec();
-        assert!(link.send(64, req).await);
+        if !serve {
+            assert!(link.send(64, req.clone()).await);
+        }
         let (ch, payload) = tokio::time::timeout(Duration::from_secs(15), rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(ch, 64);
+        if serve {
+            assert!(link.send(64, req).await);
+            continue;
+        }
         let mut reply = vec![];
         prost::encode_length_delimiter(payload.len(), &mut reply).unwrap();
         reply.extend(payload);
         std::io::stdout().write_all(&reply).unwrap();
     }
-    link.stop();
+    if serve {
+        tokio::time::timeout(Duration::from_secs(15), link.closed())
+            .await
+            .unwrap();
+    } else {
+        link.stop();
+    }
 }

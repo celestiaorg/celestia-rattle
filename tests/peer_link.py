@@ -15,6 +15,25 @@ def check(net, path):
     path.write_bytes(blocks)
     requests = frame(msg(4)) + b"".join(frame(msg(1, num(1, h))) for h in range(n + 2))
     want = check_output([exe, "sync-serve"], input=frame(blocks) + requests)
+    status, absent, *replies = frames(want)
+    replies.pop()
+    target = n - 1
+    stream = b"".join(map(frame, replies))
+    expected = check_output([exe, "block-sync"], input=init + stream)
+
+    def fetch(peer, goal=target, valid=True):
+        got = run(
+            [exe, "sync-fetch", peer, str(goal)],
+            input=init,
+            capture_output=True,
+            timeout=120,
+        )
+        if valid:
+            assert got.returncode == 0, got.stderr
+            assert got.stdout == expected
+        else:
+            assert got.returncode == 2 and not got.stdout
+
     with Popen([exe, "sync-listen", path, "0"], stdout=PIPE) as server:
         try:
             addr = server.stdout.readline().strip()
@@ -31,6 +50,29 @@ def check(net, path):
             )
             assert got == want
             print(net, n + 3, "encrypted sync replies matched")
+            fetch(b"0" * 40 + b"@" + addr.split(b"@")[1], valid=False)
+            fetch(addr, n, False)
+            fetch(addr)
+            print(net, target, "authenticated Rattle blocks replayed")
+        finally:
+            server.kill()
+    with Popen(
+        ["target/peer_oracle", chain, "serve"], stdin=PIPE, stdout=PIPE
+    ) as server:
+        try:
+            addr = server.stdout.readline().strip()
+            from threading import Thread
+
+            def feed():
+                server.stdin.write(frame(status) + stream)
+                server.stdin.close()
+
+            writer = Thread(target=feed)
+            writer.start()
+            fetch(addr)
+            writer.join()
+            assert server.wait(timeout=10) == 0
+            print(net, target, "authenticated Rust peer blocks replayed")
         finally:
             server.kill()
 

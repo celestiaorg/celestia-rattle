@@ -1619,6 +1619,12 @@ validates their node info against the archive chain, answers status
 and block requests, and responds to pings. Any compatible local peer
 can request the archived blocks.
 
+`target/celestia-signed sync-fetch ID@127.0.0.1:PORT HEIGHT` reads a
+framed trusted InitChain request from stdin. It pins the remote identity,
+checks the chain and available range, then downloads through HEIGHT + 1
+to authenticate and execute blocks 1 through HEIGHT. It writes the same
+two framed database exports as `block-sync`.
+
 Rattle handles the SecretConnection exchange and stream, NodeInfo,
 MConnection packets and block lookup. The signed adapter uses
 x25519-dalek, Merlin, HKDF-SHA256, ed25519-dalek and ChaCha20-Poly1305.
