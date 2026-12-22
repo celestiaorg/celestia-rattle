@@ -10,9 +10,9 @@ use crate::{
     state::{Store, Tree},
 };
 
-fn read<'a>(c: &'a Cache, t: &'a Tree, k: &[u8], gas: &mut usize) -> Option<&'a [u8]> {
+fn read<'a>(c: &'a Cache, t: &'a Tree, k: &[u8], gas: &mut gas::Meter<'_>) -> Option<&'a [u8]> {
     let v = c.read(t, k);
-    *gas += gas::read(k.len(), v.unwrap_or_default().len());
+    gas.read(k.len(), v.unwrap_or_default().len()).ok()?;
     v
 }
 fn query_error(why: &mut Option<(usize, String)>, reason: String) -> &'static str {
@@ -35,27 +35,26 @@ fn page(
     tree: &Tree,
     prefix: &[u8],
     raw: &[u8],
-    gas: &mut usize,
+    gas: &mut gas::Meter<'_>,
 ) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
-    page_rows(cache, tree, prefix, raw, gas, None)
-}
-fn stake_page(
-    cache: &Cache,
-    tree: &Tree,
-    prefix: &[u8],
-    raw: &[u8],
-    gas: &mut usize,
-    status: usize,
-) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
-    page_rows(cache, tree, prefix, raw, gas, Some(status))
+    page_rows(
+        cache,
+        tree,
+        prefix,
+        raw,
+        gas,
+        None,
+        |k, _, _| Ok(k.to_vec()),
+    )
 }
 fn page_rows(
     cache: &Cache,
     tree: &Tree,
     prefix: &[u8],
     raw: &[u8],
-    gas: &mut usize,
+    gas: &mut gas::Meter<'_>,
     status: Option<usize>,
+    mut row: impl FnMut(&[u8], &[u8], &mut gas::Meter<'_>) -> Res<Vec<u8>>,
 ) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
     let p = Msg::parse(raw)?;
     let cursor = p.b(1);
@@ -74,7 +73,6 @@ fn page_rows(
     let mut count = 0;
     let mut selected = vec![];
     let mut response = vec![];
-    *gas += 30;
     for key in keys {
         let k = &key[prefix.len()..];
         if !cursor.is_empty()
@@ -89,31 +87,30 @@ fn page_rows(
         let v = cache.read(tree, &key).ok_or("missing query value")?;
         // Opening the iterator charges the first row. Next charges its
         // current row again, except when returning the cursor without advancing.
-        let size = 3 * (key.len() + v.len());
         if first {
             first = false;
-            *gas += size;
+            gas.iterator(key.len(), v.len())?;
         }
         if count == offset.saturating_add(limit) && !totals {
             bytes(&mut response, 1, k);
             break;
         }
-        *gas += 30 + size;
-        if let Some(n) = status {
-            if n != 0 && Msg::parse(v)?.n(4) != n {
-                continue;
+        // Keeper callbacks can read additional records before Next charges
+        // for the current row. Preserve this order at gas boundaries.
+        let filter = status.unwrap_or(0);
+        if filter == 0 || Msg::parse(v)?.n(4) == filter {
+            count += 1;
+            if count == offset.saturating_add(limit).saturating_add(1) {
+                bytes(&mut response, 1, k);
+            }
+            if count > offset && selected.len() < limit {
+                selected.push(row(&key, v, gas)?);
             }
         }
-        count += 1;
-        if count <= offset {
-            continue;
-        }
-        if count == offset.saturating_add(limit).saturating_add(1) {
-            bytes(&mut response, 1, k);
-        }
-        if selected.len() < limit {
-            selected.push(key);
-        }
+        gas.iterator(key.len(), v.len())?;
+    }
+    if first {
+        gas.iterator(0, 0)?;
     }
     if totals && (status.is_some() || offset <= count) {
         integer(&mut response, 2, count);
@@ -125,16 +122,17 @@ fn staking_query(
     q: &Msg,
     stake: &Cache,
     t: &Tree,
-    gas: &mut usize,
+    gas: &mut gas::Meter<'_>,
     why: &mut Option<(usize, String)>,
 ) -> Res<Vec<u8>> {
     use crate::{redelegate, unbond};
     let internal = |s: &str| format!("rpc error: code = Internal desc = {s}");
     let addr = staking::query_addresses(method, q).map_err(|(_, reason)| invalid(why, reason))?;
-    let value = |key: &[u8], cost: &mut usize| read(stake, t, key, cost);
-    let validator =
-        |op: &[u8], cost: &mut usize| value(&redelegate::val(op), cost).ok_or("missing validator");
-    let delegation = |record: &[u8], cost: &mut usize| -> Res<Vec<u8>> {
+    let value = |key: &[u8], cost: &mut gas::Meter<'_>| read(stake, t, key, cost);
+    let validator = |op: &[u8], cost: &mut gas::Meter<'_>| {
+        value(&redelegate::val(op), cost).ok_or("missing validator")
+    };
+    let delegation = |record: &[u8], cost: &mut gas::Meter<'_>| -> Res<Vec<u8>> {
         let op = staking::operator(Msg::parse(record)?.b(2))?;
         let val = validator(&op, cost)?;
         if method == "DelegatorValidator" || method == "DelegatorValidators" {
@@ -146,7 +144,7 @@ fn staking_query(
     let name = |k| String::from_utf8_lossy(q.b(k));
     match method {
         "HistoricalInfo" => {
-            *gas += gas::HAS;
+            gas.charge(gas::HAS, "Has")?;
             let h = q.n(1);
             let raw = value(&staking::historical_key(h), gas).ok_or_else(|| {
                 not_found(why, format!("historical info for height {h} not found"))
@@ -192,7 +190,7 @@ fn staking_query(
     }
     let mut out = vec![];
     if method == "Redelegations" {
-        let response = |raw: &[u8], cost: &mut usize| -> Res<Vec<u8>> {
+        let response = |raw: &[u8], cost: &mut gas::Meter<'_>| -> Res<Vec<u8>> {
             let op = staking::operator(Msg::parse(raw)?.b(3))?;
             redelegate::encode_response(raw, validator(&op, cost)?)
         };
@@ -205,17 +203,18 @@ fn staking_query(
         let a = &addr[source as usize];
         let mut prefix = vec![if source { 0x35 } else { 0x34 }, a.len() as u8];
         prefix.extend_from_slice(a);
-        let (keys, p) = stake_page(stake, t, &prefix, q.b(4), gas, 0)
-            .map_err(|e| query_error(why, internal(e)))?;
-        for k in keys {
-            let raw = if source {
-                let (del, dst) = redelegate::source_parts(&k[prefix.len()..])?;
-                value(&redelegate::triple(0x34, del, a, dst), gas)
-            } else {
-                stake.read(t, &k)
+        let (records, p) = page_rows(stake, t, &prefix, q.b(4), gas, Some(0), |k, v, cost| {
+            if !source {
+                return Ok(v.to_vec());
             }
-            .ok_or("missing redelegation")?;
-            bytes(&mut out, 1, &response(raw, gas)?);
+            let (del, dst) = redelegate::source_parts(&k[prefix.len()..])?;
+            Ok(value(&redelegate::triple(0x34, del, a, dst), cost)
+                .ok_or("missing redelegation")?
+                .to_vec())
+        })
+        .map_err(|e| query_error(why, internal(e)))?;
+        for record in records {
+            bytes(&mut out, 1, &response(&record, gas)?);
         }
         bytes(&mut out, 2, &p);
         return Ok(out);
@@ -250,21 +249,32 @@ fn staking_query(
         prefix.push(addr[0].len() as u8);
         prefix.extend_from_slice(&addr[0]);
     }
-    let (keys, p) = stake_page(stake, t, &prefix, q.b(2), gas, status)
-        .map_err(|e| query_error(why, internal(e)))?;
-    for k in keys {
-        let raw = if matches!(kind, 0x71 | 0x33) {
-            let suffix = &k[prefix.len()..];
-            let primary = staking::delegation_primary(kind, suffix, &prefix);
-            value(&primary, gas)
+    let (records, p) = page_rows(
+        stake,
+        t,
+        &prefix,
+        q.b(2),
+        gas,
+        Some(status),
+        |k, v, cost| {
+            if matches!(kind, 0x71 | 0x33) {
+                let primary = staking::delegation_primary(kind, &k[prefix.len()..], &prefix);
+                return Ok(value(&primary, cost)
+                    .ok_or("missing staking query row")?
+                    .to_vec());
+            }
+            if method == "DelegatorValidators" {
+                return delegation(v, cost);
+            }
+            Ok(v.to_vec())
+        },
+    )
+    .map_err(|e| query_error(why, internal(e)))?;
+    for raw in records {
+        if matches!(kind, 0x71 | 0x31) && method != "DelegatorValidators" {
+            bytes(&mut out, 1, &delegation(&raw, gas)?);
         } else {
-            stake.read(t, &k)
-        }
-        .ok_or("missing staking query row")?;
-        if matches!(kind, 0x71 | 0x31) {
-            bytes(&mut out, 1, &delegation(raw, gas)?);
-        } else {
-            bytes(&mut out, 1, raw);
+            bytes(&mut out, 1, &raw);
         }
     }
     bytes(&mut out, 2, &p);
@@ -282,7 +292,7 @@ pub fn execute(
     height: usize,
     now: usize,
     m: &Msg,
-    gas: &mut usize,
+    gas: &mut gas::Meter<'_>,
     why: &mut Option<(usize, String)>,
 ) -> Res<Vec<u8>> {
     let tree = |name: &[u8]| {
@@ -363,7 +373,7 @@ pub fn execute(
                     {
                         continue;
                     }
-                    *gas += gas::module_account(auth, accounts, name)?;
+                    gas.module_account(auth, accounts, name)?;
                     let raw = auth::signer_record(auth, accounts, &hash(name.to_vec())[..20])?;
                     bytes(&mut reply, 1, raw);
                 }
@@ -389,7 +399,7 @@ pub fn execute(
                 let q = query()?;
                 let method = path.rsplit('/').next().unwrap();
                 let addr = bank::query_address(method, &q).map_err(|(_, e)| invalid(why, e))?;
-                let account = |gas: &mut usize| {
+                let account = |gas: &mut gas::Meter<'_>| {
                     if method.starts_with("Spendable") {
                         read(auth, accounts, &auth::account_key(&addr), gas)
                     } else {
@@ -445,55 +455,69 @@ pub fn execute(
                                 (k, 2)
                             }
                         };
-                        let (keys, resp) =
-                            page(bank, funds, &prefix, q.b(tag), gas).map_err(|e| {
-                                let reason = match method {
-                                    "AllBalances" | "SpendableBalances" => format!(
-                                        "rpc error: code = InvalidArgument desc = paginate: {e}"
-                                    ),
-                                    "DenomOwners" | "DenomOwnersByQuery" => e.to_string(),
-                                    _ => format!("rpc error: code = Internal desc = {e}"),
-                                };
-                                query_error(why, reason)
-                            })?;
+                        let (keys, resp) = page_rows(
+                            bank,
+                            funds,
+                            &prefix,
+                            q.b(tag),
+                            gas,
+                            None,
+                            |key, value, meter| {
+                                let d = &key[prefix.len()..];
+                                match prefix[0] {
+                                    1 => bytes(&mut reply, 1, value),
+                                    3 => {
+                                        let owner = d.get(1..).ok_or("invalid owner index")?;
+                                        let mut row = message(1, &address::encode(owner));
+                                        let amount =
+                                            read(bank, funds, &bank::key(owner, q.b(1)), meter)
+                                                .unwrap_or(b"0");
+                                        bytes(
+                                            &mut row,
+                                            2,
+                                            &bank::coin_response(q.b(1), amount, None, now)?,
+                                        );
+                                        bytes(&mut reply, 1, &row);
+                                    }
+                                    4 => bank::send_entry(&mut reply, d, value),
+                                    _ if method == "SpendableBalances" => return Ok(key.to_vec()),
+                                    _ => {
+                                        let mut display = d;
+                                        if method == "AllBalances" && q.n(3) != 0 {
+                                            if let Some(meta) =
+                                                read(bank, funds, &bank::denom_key(1, d), meter)
+                                            {
+                                                display = Msg::parse(meta)?.b(4);
+                                            }
+                                        }
+                                        bytes(
+                                            &mut reply,
+                                            1,
+                                            &bank::coin_response(display, value, None, now)?,
+                                        );
+                                    }
+                                }
+                                Ok(vec![])
+                            },
+                        )
+                        .map_err(|e| {
+                            let reason = match method {
+                                "AllBalances" | "SpendableBalances" => format!(
+                                    "rpc error: code = InvalidArgument desc = paginate: {e}"
+                                ),
+                                "DenomOwners" | "DenomOwnersByQuery" => e.to_string(),
+                                _ => format!("rpc error: code = Internal desc = {e}"),
+                            };
+                            query_error(why, reason)
+                        })?;
                         if method == "SpendableBalances" {
                             // The keeper separately scans all balances to compute spendable coins.
                             page(bank, funds, &prefix, b"", gas)?;
-                        }
-                        let account = account(gas);
-                        for k in keys {
-                            let d = &k[prefix.len()..];
-                            let v = bank.read(funds, &k).ok_or("missing query value")?;
-                            match prefix[0] {
-                                1 => bytes(&mut reply, 1, v),
-                                3 => {
-                                    let owner = d.get(1..).ok_or("invalid owner index")?;
-                                    let mut row = message(1, &address::encode(owner));
-                                    let amount = read(bank, funds, &bank::key(owner, q.b(1)), gas)
-                                        .unwrap_or(b"0");
-                                    bytes(
-                                        &mut row,
-                                        2,
-                                        &bank::coin_response(q.b(1), amount, None, now)?,
-                                    );
-                                    bytes(&mut reply, 1, &row);
-                                }
-                                4 => bank::send_entry(&mut reply, d, v),
-                                _ => {
-                                    let mut display = d;
-                                    if method == "AllBalances" && q.n(3) != 0 {
-                                        if let Some(meta) =
-                                            read(bank, funds, &bank::denom_key(1, d), gas)
-                                        {
-                                            display = Msg::parse(meta)?.b(4);
-                                        }
-                                    }
-                                    bytes(
-                                        &mut reply,
-                                        1,
-                                        &bank::coin_response(display, v, account, now)?,
-                                    );
-                                }
+                            let record = account(gas);
+                            for k in keys {
+                                let d = &k[prefix.len()..];
+                                let value = bank.read(funds, &k).ok_or("missing balance")?;
+                                bytes(&mut reply, 1, &bank::coin_response(d, value, record, now)?);
                             }
                         }
                         bytes(&mut reply, if tag == 99 { 99 } else { 2 }, &resp);
@@ -547,18 +571,21 @@ pub fn execute(
             }
             "/cosmos.staking.v1beta1.Query/Pool" => {
                 query()?;
-                read(stake, validators, &[0x51], gas).ok_or("missing params")?;
+                let params =
+                    Msg::parse(read(stake, validators, &[0x51], gas).ok_or("missing params")?)?;
+                gas.module_account(auth, accounts, b"bonded_tokens_pool")?;
+                gas.module_account(auth, accounts, b"not_bonded_tokens_pool")?;
                 let mut pool = vec![];
                 for (i, name) in ["not_bonded_tokens_pool", "bonded_tokens_pool"]
                     .iter()
                     .enumerate()
                 {
-                    *gas += gas::module_account(auth, accounts, name.as_bytes())?;
                     let addr = hash(name.as_bytes().to_vec());
                     bytes(
                         &mut pool,
                         i + 1,
-                        read(bank, funds, &bank::balance_key(&addr[..20]), gas).unwrap_or(b"0"),
+                        read(bank, funds, &bank::key(&addr[..20], params.b(5)), gas)
+                            .unwrap_or(b"0"),
                     );
                 }
                 bytes(&mut reply, 1, &pool);
@@ -568,7 +595,7 @@ pub fn execute(
                 let t = tree(b"upgrade")?;
                 let k = format!("upgradedIBCState/{height}/upgradedConsState");
                 let value = t.at(t.root, k.as_bytes()).unwrap_or_default();
-                *gas += gas::read(k.len(), value.len());
+                gas.read(k.len(), value.len())?;
                 if value.is_empty() {
                     return Err(not_found(
                         why,
@@ -616,10 +643,16 @@ pub fn execute(
             "/cosmos.circuit.v1.Query/DisabledList" => {
                 query()?;
                 let t = tree(b"circuit")?;
-                *gas += 30;
-                for (i, k) in circuit.prefix_keys(t, &[2]).iter().enumerate() {
+                let keys = circuit.prefix_keys(t, &[2]);
+                if keys.is_empty() {
+                    gas.iterator(0, 0)?;
+                }
+                for (i, k) in keys.iter().enumerate() {
                     let v = circuit.read(t, k).ok_or("missing disabled entry")?;
-                    *gas += 30 + 3 * (k.len() + v.len()) * if i == 0 { 2 } else { 1 };
+                    if i == 0 {
+                        gas.iterator(k.len(), v.len())?;
+                    }
+                    gas.iterator(k.len(), v.len())?;
                     bytes(&mut reply, 1, &k[1..]);
                 }
             }
