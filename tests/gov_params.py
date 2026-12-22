@@ -28,7 +28,7 @@ def params(tag=0, value=None):
     return b"".join(msg(k, v) for k, v in sorted(values.items()) if v is not None)
 
 
-def run(net):
+def run(net, blob=False):
     validator = None
 
     def configure(g, a, b):
@@ -75,6 +75,19 @@ def run(net):
         (9, b"bad"),
     ]
 
+    url = b"/cosmos.gov.v1.MsgUpdateParams"
+    updates = [params(*pair) for pair in bad + [()]]
+    if blob:
+        url = b"/celestia.blob.v1.MsgUpdateBlobParams"
+        updates = [
+            b"",
+            num(2, 2),
+            num(1, 8),
+            num(1, 8) + num(2, 3),
+            num(1, 8) + num(2, 1024),
+            num(1, 9) + num(2, 512),
+        ]
+
     def scenario(a, b, keys, tx, legacy):
         gov = bech32(hashlib.sha256(b"gov").digest()[:20])
         delegate = any_msg(
@@ -83,7 +96,7 @@ def run(net):
         )
 
         def submit(i, p):
-            action = any_msg(b"/cosmos.gov.v1.MsgUpdateParams", msg(1, gov) + msg(2, p))
+            action = any_msg(url, msg(1, gov) + msg(2, p))
             proposal = any_msg(
                 b"/cosmos.gov.v1.MsgSubmitProposal",
                 msg(1, action)
@@ -95,11 +108,12 @@ def run(net):
             vote = any_msg(b"/cosmos.gov.v1.MsgVote", num(1, i) + msg(2, a) + num(3, 1))
             return tx(0, i, proposal, vote)
 
-        txs = [submit(i, params(*pair)) for i, pair in enumerate(bad + [()], 1)]
+        txs = [submit(i, p) for i, p in enumerate(updates, 1)]
         query = [
             msg(6, msg(2, b"/cosmos.gov.v1.Query/" + name))
             for name in (b"Proposals", b"Params")
         ]
+        query.append(msg(6, msg(2, b"/celestia.blob.v1.Query/Params")))
         return (
             [[tx(0, 0, delegate)], txs] + [[]] * 8,
             [0] * (len(txs) + 1),
@@ -114,7 +128,7 @@ def run(net):
         for tag, event in fields(next(fields(r))[1])
         if tag == 1 and b"active_proposal" in event
     ]
-    assert len(events) == len(bad) + 1
+    assert len(events) == len(updates)
     assert (
         all(b"proposal_failed" in e for e in events[:-1])
         and b"proposal_passed" in events[-1]
@@ -124,3 +138,4 @@ def run(net):
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         run(net)
+        run(net, blob=True)

@@ -2307,3 +2307,6 @@ responses for malformed deposits, metadata and nested signers.
 `tests/gov_params.py` checks 30 rejected governance parameter changes
 and a successful update under each application version. Rejections
 retain the SDK error wording in the proposal's stored failure reason.
+The same suite votes on blob pricing and square size changes. Invalid
+updates fail the proposal while the block commits. `tests/blob_genesis.py`
+checks the corresponding parameter limits and missing fields at InitChain.
