@@ -29,6 +29,7 @@ pub fn ante_only(url: &[u8]) -> usize {
 }
 pub fn basic(any: &Msg) -> Res<Option<(usize, &'static [u8], String)>> {
     match any.b(1) {
+        crate::client_upgrade::URL => crate::client_upgrade::basic(&Msg::parse(any.b(2))?),
         SAFE_QUERY if Msg::parse(any.b(2))?.many(2).is_empty() => Ok(Some((
             8,
             b"ibc",
@@ -58,6 +59,7 @@ pub fn basic(any: &Msg) -> Res<Option<(usize, &'static [u8], String)>> {
 pub fn signer(url: &[u8]) -> usize {
     match url {
         SAFE_QUERY => 1,
+        crate::client_upgrade::URL => 6,
         CREATE | UPDATE | SUBMIT_MISBEHAVIOUR => 3,
         OPEN => 5,
         TRY => 12,
@@ -322,6 +324,7 @@ impl Keeper<'_> {
         match url {
             UCANCEL | UTIMEOUT => self.cancel_upgrade(&m, out, url == UTIMEOUT)?,
             UTRY | UACK | UCONFIRM | UOPEN => return self.upgrade(url, &m, out),
+            crate::client_upgrade::URL => self.upgrade_client(&m, out)?,
             CREATE => self.create(&m, out)?,
             UPDATE | SUBMIT_MISBEHAVIOUR => self.update(&m, out)?,
             OPEN => self.open(&m, out)?,
@@ -431,6 +434,170 @@ impl Keeper<'_> {
                 ],
             );
         }
+        out.emit(b"message", &[(b"module", b"ibc_client")]);
+        Ok(())
+    }
+    fn upgrade_client(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        use crate::client_upgrade;
+        let id = text(m.b(1))?;
+        let key = client_path(id);
+        let Some(raw) = self.read(&key) else {
+            self.failure = Some((
+                4,
+                b"client",
+                format!("cannot update client with ID {id}: light client not found"),
+            ));
+            return Err("missing client");
+        };
+        let state = Msg::parse(&raw)?;
+        let old = Msg::parse(state.b(2))?;
+        let prefix = format!("cannot upgrade client with ID {id}");
+        let unavailable = |status: &str| {
+            (
+                29usize,
+                b"client".as_slice(),
+                format!(
+                    "cannot upgrade client ({id}) with status {status}: client state is not active"
+                ),
+            )
+        };
+        if state.b(1) == b"/ibc.lightclients.localhost.v2.ClientState" {
+            self.failure = Some(if self.allowed("09-localhost").is_err() {
+                unavailable("Unauthorized")
+            } else {
+                (
+                    25,
+                    b"client",
+                    format!("{prefix}: cannot upgrade localhost client: invalid client upgrade"),
+                )
+            });
+            return Err("unsupported localhost upgrade");
+        }
+        if state.b(1) == SOLO_STATE {
+            self.allowed(SOLO)?;
+            self.failure = Some(if old.n(2) != 0 {
+                unavailable("Frozen")
+            } else {
+                (
+                    25,
+                    b"client",
+                    format!("{prefix}: cannot upgrade solomachine client: invalid client upgrade"),
+                )
+            });
+            return Err("unsupported solo upgrade");
+        }
+        if state.b(1) != TM_STATE {
+            return Err("unsupported client type");
+        }
+        if !old.b(6).is_empty() {
+            self.allowed(TM)?;
+            self.failure = Some(unavailable("Frozen"));
+            return Err("frozen client");
+        }
+        if let Err(reason) = self.active(id, &old) {
+            self.failure = Some(unavailable(if reason == "unauthorized IBC client" {
+                "Unauthorized"
+            } else {
+                "Expired"
+            }));
+            return Err("inactive client");
+        }
+        if old.many(9).is_empty() {
+            self.failure = Some((
+                25,
+                b"client",
+                format!(
+                    "{prefix}: cannot upgrade client, no upgrade path set: invalid client upgrade"
+                ),
+            ));
+            return Err("no upgrade path");
+        }
+        let next = Msg::parse(m.b(2))?;
+        let up = Msg::parse(next.b(2))?;
+        let cons = Msg::parse(Msg::parse(m.b(3))?.b(2))?;
+        let last = Msg::parse(old.b(7))?;
+        let h = Msg::parse(up.b(7))?;
+        if (h.n(1), h.n(2)) <= (last.n(1), last.n(2)) {
+            self.failure = Some((
+                9,
+                b"ibc",
+                format!(
+                    "{prefix}: upgraded client height {} must be at greater than current client height {}: invalid height",
+                    latest(&up)?,
+                    latest(&old)?
+                ),
+            ));
+            return Err("stale upgrade");
+        }
+        if next.b(1) != TM_STATE {
+            return Err("not a tendermint upgrade");
+        }
+        let mut proofs = Vec::new();
+        for (tag, kind) in [(4, "client"), (5, "consensus state")] {
+            let proof = client_upgrade::decode(m.b(tag)).map_err(|reason| {
+                self.failure = Some((
+                    2,
+                    b"commitment",
+                    format!(
+                        "{prefix}: could not unmarshal {kind} merkle proof: {reason}: invalid proof"
+                    ),
+                ));
+                "invalid upgrade proof encoding"
+            })?;
+            proofs.push(proof);
+        }
+        let trusted =
+            self.get(format!("clients/{id}/consensusStates/{}", latest(&old)?).as_bytes())?;
+        let root = Msg::parse(Msg::parse(Msg::parse(&trusted)?.b(2))?.b(2))?.b(1);
+        for (tag, name, label, value) in [
+            (
+                4,
+                "upgradedClient",
+                "client",
+                client_upgrade::client(&up, None),
+            ),
+            (
+                5,
+                "upgradedConsState",
+                "consensus",
+                client_upgrade::consensus(&cons, false),
+            ),
+        ] {
+            if let Err((code, reason)) =
+                client_upgrade::verify(&old, root, &proofs[tag - 4], value, name, last.n(2))
+            {
+                self.failure = Some((
+                    code,
+                    b"commitment",
+                    format!("{prefix}: {label} state proof failed: {reason}"),
+                ));
+                return Err("invalid client upgrade proof");
+            }
+        }
+        let client = client_upgrade::client(&up, Some(&old));
+        let consensus = client_upgrade::consensus(&cons, true);
+        // Only the upgraded client is validated here. The consensus
+        // record is a sentinel, not a new initial consensus state.
+        if let Some((code, space, reason)) =
+            client_upgrade::validate(&old, &up, revision(up.b(1))?)?
+        {
+            self.failure = Some((
+                code,
+                space,
+                format!("{prefix}: updated client state failed basic validation: {reason}"),
+            ));
+            return Err("invalid upgraded client state");
+        }
+        self.set(&key, &client);
+        self.consensus(id, &h, &consensus)?;
+        out.emit(
+            b"upgrade_client",
+            &[
+                (b"client_id", m.b(1)),
+                (b"client_type", TM.as_bytes()),
+                (b"consensus_height", latest(&up)?.as_bytes()),
+            ],
+        );
         out.emit(b"message", &[(b"module", b"ibc_client")]);
         Ok(())
     }

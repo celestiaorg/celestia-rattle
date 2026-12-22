@@ -394,3 +394,37 @@ pub unsafe extern "C" fn eth_signer(
     unsafe { std::slice::from_raw_parts_mut(address, a) }.copy_from_slice(&hashed[12..]);
     true
 }
+
+/// Calculate a candidate root for one ICS23 existence proof. The caller
+/// verifies each key/value binding and compares the final root to consensus.
+///
+/// # Safety
+/// Input and output must be disjoint slices valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ics23_subroot(
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    cap: usize,
+) -> bool {
+    use ics23::{HostFunctionsManager, commitment_proof::Proof};
+    use prost::Message;
+    if len == 0 || cap != 32 {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let Ok(proof) = ics23::CommitmentProof::decode(bytes) else {
+        return false;
+    };
+    let Some(Proof::Exist(existence)) = proof.proof else {
+        return false;
+    };
+    let Ok(root) = ics23::calculate_existence_root::<HostFunctionsManager>(&existence) else {
+        return false;
+    };
+    if root.len() != cap {
+        return false;
+    }
+    unsafe { std::slice::from_raw_parts_mut(out, cap) }.copy_from_slice(&root);
+    true
+}

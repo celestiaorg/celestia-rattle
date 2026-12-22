@@ -1352,3 +1352,12 @@ opening during confirmation and proofs from an already-open peer.
 and MsgUpdateClient with signed solo-machine evidence. Basic validation
 precedes the transaction meter. Signature failures leave the client active,
 while valid conflicting messages freeze it and prevent subsequent updates.
+
+`python tests/signed_client_upgrade.py` compares 66 signed v9 and v10
+client upgrade transactions. Rattle builds IAVL and multistore proofs and
+both apps verify them against the trusted consensus root. The signed build
+uses the Rust ics23 library for existence roots and membership checks.
+Rattle verifies both proof paths, retains the previous client's trust
+settings and records the sentinel consensus root. Tests include one-level
+and two-level paths, disabled upgrades, invalid chain parameters, malformed
+proofs and valid proofs for a different root.
