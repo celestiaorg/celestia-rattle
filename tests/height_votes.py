@@ -9,8 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from protocol import fields, frame, frames, msg, num
 
 
-def history(seed, enable, size=4):
-    rng = Random(seed)
+def fixture(enable, size=4):
     chain = b"height-test"
     keys = [Ed25519PrivateKey.generate() for _ in range(size)]
     pub = [k.public_key().public_bytes_raw() for k in keys]
@@ -54,6 +53,33 @@ def history(seed, enable, size=4):
             body += msg(9, ext) + msg(10, signed)
         return num(1, 2) + msg(4, peer) + msg(5, body)
 
+    def propose(r, i, bid=a, pol=-1):
+        ts = num(1, 1712000000 + r)
+        pos = (
+            b"\x11"
+            + (3).to_bytes(8, "little")
+            + (b"\x19" + r.to_bytes(8, "little") if r else b"")
+        )
+        tail = (num(4, pol % (2**64)) if pol else b"") + msg(5, bid) + msg(6, ts)
+        doc = num(1, 32) + pos + tail + msg(7, chain)
+        return (
+            num(1, 32) + num(2, 3) + num(3, r) + tail + msg(7, keys[i].sign(frame(doc)))
+        )
+
+    return (
+        (msg(1, chain) + num(2, 3) + msg(5, vals) + msg(6, root) + num(7, enable)),
+        vote,
+        a,
+        b,
+        nil,
+        propose,
+    )
+
+
+def history(seed, enable, size=4):
+    rng = Random(seed)
+    header, vote, a, b, nil, _ = fixture(enable, size)
+
     def observe(action, r, kind=1, peer=b"a", bid=a):
         return num(1, action) + num(2, r) + num(3, kind) + msg(4, peer) + msg(6, bid)
 
@@ -93,14 +119,7 @@ def history(seed, enable, size=4):
             if action == 2
             else observe(action, r, kind, peer, bid)
         )
-    return (
-        msg(1, chain)
-        + num(2, 3)
-        + msg(5, vals)
-        + msg(6, root)
-        + num(7, enable)
-        + b"".join(msg(8, o) for o in ops)
-    )
+    return header + b"".join(msg(8, o) for o in ops)
 
 
 if __name__ == "__main__":

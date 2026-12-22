@@ -1,4 +1,5 @@
 mod height_votes;
+mod observer;
 mod peer_state;
 mod ticker;
 use ctypes::{
@@ -36,6 +37,10 @@ fn main() {
     let mut data = &input[..];
     if std::env::args().nth(1).as_deref() == Some("--ticker") {
         ticker::run(data);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--observer") {
+        observer::run(data);
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--receive") {

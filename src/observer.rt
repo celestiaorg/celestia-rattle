@@ -1,0 +1,272 @@
+// First-height observer without a local validator or proposal data.
+// A block majority enters Commit and waits for the block.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer},
+    ticker::{Ticker, Timeout},
+    vote_set::Round,
+};
+use std::collections::{BTreeMap, BTreeSet};
+const SECOND: i64 = 1_000_000_000;
+const NEW: usize = 1;
+const PROPOSE: usize = 3;
+const PREVOTE: usize = 4;
+const PREVOTE_WAIT: usize = 5;
+const PRECOMMIT: usize = 6;
+const PRECOMMIT_WAIT: usize = 7;
+const COMMIT: usize = 8;
+struct Observer {
+    height: i64,
+    round: usize,
+    step: usize,
+    triggered: bool,
+    commit: i32,
+    now: i128,
+    start: i128,
+    timeouts: [i64; 8],
+    ticker: Ticker,
+    votes: usize,
+    validators: Vec<u8>,
+    proposer: Vec<u8>,
+    proposal: Vec<u8>,
+}
+impl Observer {
+    fn new(m: &Msg) -> Res<Self> {
+        let now = m.n(3) as i64 as i128 * SECOND as i128;
+        let t = Msg::parse(m.b(4))?;
+        let mut timeouts = [
+            3 * SECOND,
+            SECOND / 2,
+            SECOND,
+            SECOND / 2,
+            SECOND,
+            SECOND / 2,
+            SECOND,
+            0,
+        ];
+        for (i, value) in timeouts.iter_mut().enumerate() {
+            let d = Msg::parse(t.b(i + 1))?;
+            let ns = d.n(2) as i32;
+            if ns < 0 || ns >= 1_000_000_000 {
+                return Err("invalid timeout");
+            }
+            let duration = (d.n(1) as i64)
+                .checked_mul(SECOND)
+                .and_then(|v| v.checked_add(ns as i64))
+                .ok_or("timeout overflow")?;
+            if duration < 0 {
+                return Err("negative timeout");
+            }
+            if duration > 0 {
+                *value = duration;
+            }
+        }
+        let mut o = Self {
+            height: m.n(2) as i64,
+            round: 0,
+            step: NEW,
+            triggered: false,
+            commit: -1,
+            now,
+            start: now + timeouts[6] as i128,
+            timeouts,
+            ticker: Ticker::default(),
+            votes: 0,
+            validators: m.b(5).to_vec(),
+            proposer: Msg::parse(m.b(5))?.b(2).to_vec(),
+            proposal: vec![],
+        };
+        o.schedule(NEW)?;
+        Ok(o)
+    }
+    fn schedule(&mut self, step: usize) -> Res<()> {
+        let i = match step {
+            NEW => 6,
+            PROPOSE => 0,
+            PREVOTE_WAIT => 2,
+            PRECOMMIT_WAIT => 4,
+            _ => return Err("invalid timeout step"),
+        };
+        let duration = self.timeouts[i + 1]
+            .checked_mul(self.round as i64)
+            .and_then(|d| d.checked_add(self.timeouts[i]))
+            .ok_or("round timeout overflow")?;
+        self.ticker.schedule(
+            self.now,
+            Timeout {
+                height: self.height,
+                round: self.round as i32,
+                step,
+                duration,
+            },
+        );
+        self.step = step;
+        Ok(())
+    }
+    fn enter_round(&mut self, r: usize) -> Res<()> {
+        if r > i32::MAX as usize {
+            return Err("round overflow");
+        }
+        if r > self.round || (r == self.round && self.step == NEW) {
+            self.triggered = false;
+            if r > self.round {
+                self.validators =
+                    crate::proposer::Committee::rotate(&self.validators, r - self.round)?;
+                self.proposer = Msg::parse(&self.validators)?.b(2).to_vec();
+                self.proposal.clear();
+            }
+            self.round = r;
+            self.schedule(PROPOSE)?;
+        }
+        Ok(())
+    }
+    fn precommit(&mut self) {
+        if self.step < PRECOMMIT {
+            if self.timeouts[7] > 0 {
+                self.now = self.now.max(self.start + self.timeouts[7] as i128);
+            }
+            self.step = PRECOMMIT;
+        }
+    }
+    fn tick(&mut self) -> Res<()> {
+        let Some(t) = self.ticker.poll(self.now) else {
+            return Ok(());
+        };
+        if t.round as usize != self.round || t.step < self.step {
+            return Ok(());
+        }
+        match t.step {
+            NEW => self.enter_round(0)?,
+            PROPOSE => self.step = PREVOTE,
+            PREVOTE_WAIT => self.precommit(),
+            PRECOMMIT_WAIT => self.enter_round(self.round + 1)?,
+            _ => return Err("invalid deadline"),
+        }
+        Ok(())
+    }
+    fn on_quorum(&mut self, r: usize, kind: usize, id: Option<&[u8]>) -> Res<()> {
+        let nil = id == Some(&[18, 0]);
+        if kind == 1 {
+            if r > self.round {
+                self.enter_round(r)?;
+            } else if r == self.round && self.step >= PREVOTE {
+                if nil {
+                    self.precommit();
+                } else if self.step < PREVOTE_WAIT {
+                    self.schedule(PREVOTE_WAIT)?;
+                }
+            }
+        } else if r >= self.round || id.is_some() {
+            self.enter_round(r)?;
+            if id.is_some() {
+                if r == self.round {
+                    self.precommit();
+                }
+                if !nil {
+                    if self.step < COMMIT {
+                        self.step = COMMIT;
+                        self.commit = r as i32;
+                    }
+                    return Ok(());
+                }
+            }
+            if self.round == r && !self.triggered {
+                self.triggered = true;
+                self.schedule(PRECOMMIT_WAIT)?;
+            }
+        }
+        Ok(())
+    }
+    fn offer(&mut self, chain: &[u8], raw: &[u8]) -> Res<()> {
+        if !self.proposal.is_empty() {
+            return Ok(());
+        }
+        let p = Msg::parse(raw)?;
+        let pol = p.n(4) as i32;
+        if p.n(2) as i64 != self.height
+            || p.n(3) != self.round
+            || pol < -1
+            || pol >= self.round as i32
+        {
+            return Ok(());
+        }
+        let bid = Msg::parse(p.b(5))?;
+        if Msg::parse(bid.b(2))?.n(1) > 2048 {
+            return Ok(());
+        }
+        let mut req = vec![];
+        bytes(&mut req, 1, chain);
+        bytes(&mut req, 2, raw);
+        integer(&mut req, 3, 1);
+        bytes(&mut req, 4, Msg::parse(&self.proposer)?.b(2));
+        let report = crate::votes::report(&Msg::parse(&req)?)?;
+        let checks = Msg::parse(&report)?;
+        if checks.n(4) == 1 && checks.b(1).is_empty() && checks.b(2).is_empty() {
+            self.proposal = p.b(5).to_vec();
+        }
+        Ok(())
+    }
+    fn encode(&self) -> Res<Vec<u8>> {
+        let mut out = vec![];
+        for (i, x) in [
+            self.round,
+            self.step,
+            self.now as usize,
+            self.ticker.deadline().unwrap_or(0) as usize,
+            self.commit as usize,
+            self.triggered as usize,
+            self.votes,
+        ]
+        .iter()
+        .enumerate()
+        {
+            integer(&mut out, i + 1, *x);
+        }
+        bytes(&mut out, 8, Msg::parse(&self.proposer)?.b(1));
+        if !self.proposal.is_empty() {
+            bytes(&mut out, 9, &self.proposal);
+        }
+        Ok(out)
+    }
+}
+pub fn run(m: &Msg) -> Res<Vec<u8>> {
+    let template = Round::at(m, 0, 2)?;
+    let mut o = Observer::new(m)?;
+    let mut sets = BTreeMap::new();
+    let mut peers = BTreeMap::new();
+    let mut catchup = BTreeSet::new();
+    let mut out = vec![];
+    for raw in m.many(8) {
+        let op = Msg::parse(raw)?;
+        o.now += op.n(1) as i64 as i128;
+        if !op.many(4).is_empty() {
+            o.offer(m.b(1), op.b(4))?;
+        } else if op.many(2).is_empty() {
+            o.tick()?;
+        } else {
+            let v = Msg::parse(op.b(2))?;
+            let (r, k) = (v.n(3), v.n(1));
+            let high = if o.step == NEW { 0 } else { o.round + 1 };
+            if v.n(2) == o.height as usize && r <= i32::MAX as usize && matches!(k, 1 | 2) {
+                if r > high && !catchup.contains(&r) {
+                    let n = peers.entry(op.b(3)).or_insert(0);
+                    if *n < 2 {
+                        *n += 1;
+                        catchup.insert(r);
+                    }
+                }
+                if r <= high || catchup.contains(&r) {
+                    let set = sets.entry((r, k)).or_insert_with(|| template.empty(r, k));
+                    if set.observe(op.b(2)).unwrap_or(false) {
+                        o.votes += 1;
+                        if set.quorum() {
+                            o.on_quorum(r, k, set.majority_id())?;
+                        }
+                    }
+                }
+            }
+        }
+        bytes(&mut out, 1, &o.encode()?);
+    }
+    Ok(out)
+}

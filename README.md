@@ -1792,3 +1792,26 @@ requires known fields and rejects duplicate singular fields.
 `python tests/receive.py` compares routing and state after each message
 with a test adapter using Rust's decoder, validation and PeerState.
 The adapter mirrors the private reactor dispatch and runs without sockets.
+
+### Consensus observer
+
+`target/celestia-signed consensus observer` runs a first-height observer
+with a logical clock, no local signer and no block data. The caller
+supplies the trusted validator set including proposer and priorities.
+The validator root authenticates keys and powers only. The observer
+checks proposal signatures, rotates proposers, tracks signed prevotes
+and precommits, enforces vote extension activation and schedules round
+timeouts. A decision on a nonempty block enters Commit and waits for
+the data. This command does not apply a block to the application.
+
+Each input frame contains chain ID, initial height, start Unix second,
+ABCI TimeoutInfo, validator set, trusted root, extension activation and
+repeated events (1–8). Each event advances the clock by nanoseconds (1)
+and optionally supplies a vote (2), peer ID (3) or proposal (4). With
+neither vote nor proposal the event polls the timeout. Input messages
+are expected to have passed structural validation. The block limit is
+128 MiB. Each output step (1) gives round, step, clock and deadline in
+Unix nanoseconds, commit round, precommit timeout flag, cumulative
+accepted votes, proposer address and accepted proposal block ID (1–9).
+Run `tests/nodestore_oracle.sh` then `python tests/observer.py` to compare
+each transition with the Rust ConsensusState on the same logical clock.
