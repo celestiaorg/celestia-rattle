@@ -1962,6 +1962,9 @@ cannot settle the same promise. The proposal state is discarded before
 delivery. The square budget reserves space for share indexes before
 changing account sequences.
 
+Run `python tests/check_ante.py` to compare 12,596 CheckTx and ReCheckTx
+replies against the live Rust app, plus funded timeout and short signer cases.
+
 Run `python tests/proposal_ante.py` to compare PrepareProposal for 3,149
 distinct transactions from the Rust ante fixtures on each version.
 
