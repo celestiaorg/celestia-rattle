@@ -386,7 +386,9 @@ whole-second block time and the existing delegated vesting balance.
 The message router creates continuous and delayed accounts with
 MsgCreateVestingAccount. It rejects duplicate accounts and returns SDK code 18
 for permanent and periodic creation, matching the Celestia fork.
-Negative timestamps are unsupported. Run
+Genesis vesting schedules accept signed Unix seconds. Run
+`python tests/vesting_time.py` to compare spendable balances and signed
+transfers for schedules that start before 1970. Run
 `python3 tests/test_vesting.py` to compare the three keeper roots at
 vesting boundaries. It checks sequence numbers,
 creates recipient accounts, and maintains account-number indexes. CheckTx
