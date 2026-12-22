@@ -68,6 +68,87 @@ def setup(g, a, b, pub, now, amount=17000):
     g["capability"].update(owners=owners, index="3")
 
 
+def settlement(
+    a,
+    b,
+    key,
+    now,
+    timeout,
+    amount=17000,
+    direct_ack=None,
+    on_close=False,
+    alter=None,
+    signer=None,
+):
+    if signer is None:
+        signer = a
+    packet = (
+        num(1, 7)
+        + msg(2, b"transfer")
+        + msg(3, b"channel-0")
+        + msg(4, b"transfer")
+        + msg(5, b"channel-8")
+        + msg(6, data(a, b, amount))
+        + msg(7)
+        + num(8, 1700000000000000000)
+    )
+
+    def proof(seq, path, value=b""):
+        time = now + seq
+        doc = num(1, seq) + num(2, time) + msg(3, b"tester") + msg(4, path)
+        if value:
+            doc += msg(5, value)
+        proof = msg(1, msg(1, num(1, 1) + msg(2, key.sign(doc)))) + num(2, time)
+        return alter(seq, proof) if alter else proof
+
+    channel = b"/ports/transfer/channels/channel-8"
+    suffix = channel + b"/sequences/7"
+    ack = b'{"error":"test failure"}' if direct_ack is None else direct_ack
+    if on_close:
+        assert timeout
+        counterparty = msg(1, b"transfer") + msg(2, b"channel-0")
+        closed = (
+            num(1, 4)
+            + num(2, 1)
+            + msg(3, counterparty)
+            + msg(4, b"connection-4")
+            + msg(5, b"ics20-1")
+            + num(6, 35)
+        )
+        close = proof(1, b"channelEnds" + channel, closed)
+        absence = proof(2, b"receipts" + suffix)
+        body = (
+            msg(2, absence)
+            + msg(3, close)
+            + msg(4, num(2, 1))
+            + num(5, 1)
+            + msg(6, signer)
+            + num(7, 35)
+        )
+        name = b"TimeoutOnClose"
+    elif timeout:
+        absence = proof(1, b"receipts" + suffix)
+        body = msg(2, absence) + msg(3, num(2, 1)) + num(4, 1) + msg(5, signer)
+        name = b"Timeout"
+    else:
+        received = proof(1, b"acks" + suffix, sha256(ack).digest())
+        body = msg(2, ack) + msg(3, received) + msg(4, num(2, 1)) + msg(5, signer)
+        name = b"Acknowledgement"
+    return any_msg(b"/ibc.core.channel.v1.Msg" + name, msg(1, packet) + body)
+
+
+def escrow(g, a, b, pub, now, amount=17000):
+    setup(g, a, b, pub, now, amount)
+    deposit = amount + 33000
+    bank = g["bank"]
+    escrow = bech32(sha256(b"ics20-1\0transfer/channel-0").digest()[:20])
+    bank["balances"].append(
+        dict(address=escrow.decode(), coins=[dict(denom="utia", amount=str(deposit))])
+    )
+    bank["supply"][1]["amount"] = str(int(bank["supply"][1]["amount"]) + deposit)
+    g["transfer"]["total_escrowed"] = [dict(denom="utia", amount=str(deposit))]
+
+
 def run(
     net,
     timeout,
@@ -87,17 +168,7 @@ def run(
     pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
     def configure(g, a, b):
-        setup(g, a, b, pub, now, amount)
-        deposit = amount + 33000
-        bank = g["bank"]
-        escrow = bech32(sha256(b"ics20-1\0transfer/channel-0").digest()[:20])
-        bank["balances"].append(
-            dict(
-                address=escrow.decode(), coins=[dict(denom="utia", amount=str(deposit))]
-            )
-        )
-        bank["supply"][1]["amount"] = str(int(bank["supply"][1]["amount"]) + deposit)
-        g["transfer"]["total_escrowed"] = [dict(denom="utia", amount=str(deposit))]
+        escrow(g, a, b, pub, now, amount)
         if direct_ack is not None:
             return
         original = data(a, b"not-local" if fallback else b, amount)
@@ -123,59 +194,7 @@ def run(
 
     def scenario(a, b, keys, tx, legacy):
         nonlocal make
-        packet = (
-            num(1, 7)
-            + msg(2, b"transfer")
-            + msg(3, b"channel-0")
-            + msg(4, b"transfer")
-            + msg(5, b"channel-8")
-            + msg(6, data(a, b, amount))
-            + msg(7)
-            + num(8, 1700000000000000000)
-        )
-
-        def proof(seq, path, value=b""):
-            time = now + seq
-            doc = num(1, seq) + num(2, time) + msg(3, b"tester") + msg(4, path)
-            if value:
-                doc += msg(5, value)
-            proof = msg(1, msg(1, num(1, 1) + msg(2, key.sign(doc)))) + num(2, time)
-            return alter(seq, proof) if alter else proof
-
-        channel = b"/ports/transfer/channels/channel-8"
-        suffix = channel + b"/sequences/7"
-        ack = b'{"error":"test failure"}' if direct_ack is None else direct_ack
-        if on_close:
-            assert timeout
-            counterparty = msg(1, b"transfer") + msg(2, b"channel-0")
-            closed = (
-                num(1, 4)
-                + num(2, 1)
-                + msg(3, counterparty)
-                + msg(4, b"connection-4")
-                + msg(5, b"ics20-1")
-                + num(6, 35)
-            )
-            close = proof(1, b"channelEnds" + channel, closed)
-            absence = proof(2, b"receipts" + suffix)
-            body = (
-                msg(2, absence)
-                + msg(3, close)
-                + msg(4, num(2, 1))
-                + num(5, 1)
-                + msg(6, a)
-                + num(7, 35)
-            )
-            name = b"TimeoutOnClose"
-        elif timeout:
-            absence = proof(1, b"receipts" + suffix)
-            body = msg(2, absence) + msg(3, num(2, 1)) + num(4, 1) + msg(5, a)
-            name = b"Timeout"
-        else:
-            received = proof(1, b"acks" + suffix, sha256(ack).digest())
-            body = msg(2, ack) + msg(3, received) + msg(4, num(2, 1)) + msg(5, a)
-            name = b"Acknowledgement"
-        item = any_msg(b"/ibc.core.channel.v1.Msg" + name, msg(1, packet) + body)
+        item = settlement(a, b, key, now, timeout, amount, direct_ack, on_close, alter)
 
         if sweep:
 

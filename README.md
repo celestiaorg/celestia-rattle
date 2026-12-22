@@ -712,6 +712,9 @@ Governance can update client, connection, channel, transfer and ICA host
 parameters. Their ABCI queries read the selected committed height.
 Voted messages can also create solo-machine and Tendermint clients,
 initiate connections and transfer channels, and send ICS-20 transfers.
+They can settle packets by acknowledgement, timeout or timeout on close.
+The tests retry each path after an invalid proof and after a later
+message fails, then replay the settled packet to check duplicate handling.
 A failed message rolls back the proposal's packet commitments, sequence
 numbers, capabilities, client records and token movements. The vote tally
 and deposit settlement survive. Run `python3 tests/gov_payouts.py` to

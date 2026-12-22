@@ -11,6 +11,12 @@ from signed_spend import any_msg, coin
 def run(net, kind):
     n = 2**196 + 77
     validator = None
+    if kind in ("ack", "timeout", "close"):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from signed_forwarding import settlement, escrow
+
+        key = Ed25519PrivateKey.generate()
+        now = 1750000000000000000
 
     def configure(g, a, b):
         nonlocal validator
@@ -21,12 +27,16 @@ def run(net, kind):
             from signed_transfer_errors import configure as configure_ibc
 
             configure_ibc(g, a, b)
+        if kind in ("ack", "timeout", "close"):
+            escrow(g, a, b, key.public_key().public_bytes_raw(), now)
         p = g["gov"]["params"]
         p["min_deposit"][0]["amount"] = str(n)
         p["voting_period"] = "2s"
         p["expedited_voting_period"] = "1s"
         p["quorum"] = "0.000001000000000000"
-        g["bank"]["balances"][-2]["coins"][-1]["amount"] = str(10 * n + 1000000)
+        next(row for row in g["bank"]["balances"] if row["address"] == a.decode())[
+            "coins"
+        ][-1]["amount"] = str(10 * n + 1000000)
         supply = next(c for c in g["bank"]["supply"] if c["denom"] == "utia")
         supply["amount"] = str(int(supply["amount"]) + 10 * n)
 
@@ -101,6 +111,28 @@ def run(net, kind):
                 [tm, connect(b"07-tendermint-1")],
                 [connect(b"06-solomachine-0"), frozen],
             ]
+        elif kind in ("ack", "timeout", "close"):
+            from signed_transfer_errors import send as transfer
+
+            relay = settlement(
+                a, b, key, now, kind != "ack", on_close=kind == "close", signer=gov
+            )
+            missing = transfer(gov, chan=b"channel-22")
+            from settlement_proofs import changed
+
+            invalid = settlement(
+                a,
+                b,
+                key,
+                now,
+                kind != "ack",
+                on_close=kind == "close",
+                signer=gov,
+                alter=lambda seq, raw: (
+                    changed(raw) if seq == (2 if kind == "close" else 1) else raw
+                ),
+            )
+            actions = [[invalid], [relay, missing], [relay], [relay]]
         elif kind == "channels":
             from signed_transfer_errors import send as transfer
 
@@ -296,7 +328,7 @@ def run(net, kind):
                     b"channel.v1.Query/Channels",
                 )
             )
-        if kind == "transfer":
+        if kind in ("transfer", "ack", "timeout", "close"):
             probes.extend(
                 [
                     msg(
@@ -356,6 +388,9 @@ def run(net, kind):
     assert (
         passed
         == {
+            "ack": [False, False, True, True],
+            "timeout": [False, False, True, True],
+            "close": [False, False, True, True],
             "transfer": [False, True, False, False, True],
             "clients": [False, True, True, False],
             "channels": [False, True, False, True],
@@ -376,6 +411,9 @@ if __name__ == "__main__":
         for kind in (
             "bank",
             "transfer",
+            "ack",
+            "timeout",
+            "close",
             "clients",
             "channels",
             "community",
