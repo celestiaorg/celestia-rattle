@@ -1275,3 +1275,8 @@ message types can still prevent a governance history from loading.
 existing ICS20 denomination traces, bank metadata, escrow totals, ICA
 host registrations and all four combinations of existing port bindings.
 The controller is ignored as in the Rust app.
+
+`python tests/import_channels.py` checks imported connection paths, client
+metadata, channel ends, packet commitments, acknowledgement hashes, receipts
+and send, receive and acknowledgement sequences. The SDK resets the upgrade
+sequence when rebuilding channel ends.
