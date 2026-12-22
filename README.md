@@ -549,9 +549,9 @@ compare signed escrow execution at, above and below the gas limit.
 
 The v1 keeper derives empty governance genesis, including the proposal
 counter, constitution and deposit, voting and tally parameters. It handles
-MsgVote and MsgVoteWeighted on active proposals, including replacement
-votes, fixed-point weights and metadata. MsgDeposit tracks utia deposits,
-updates proposal totals, and starts voting when the threshold is reached.
+MsgVote and MsgVoteWeighted in v1 and v1beta1 on active proposals, including replacement
+votes, fixed-point weights and metadata. Both versions of MsgDeposit track utia deposits,
+update proposal totals, and start voting when the threshold is reached.
 MsgSubmitProposal verifies authority for known proposal message types, assigns
 proposal IDs, queues deadlines and applies initial utia deposits. Embedded
 message validation is partial. JSON title and summary checks decode

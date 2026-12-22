@@ -132,8 +132,59 @@ def destination(dest):
     return setup
 
 
+def ballots(a, b, keys, tx, legacy):
+    def beta(name, raw, id=1):
+        return msg(1, b"/cosmos.gov.v1beta1.Msg" + name) + msg(
+            2, num(1, id) + msg(2, b) + raw
+        )
+
+    def deposit(n, id=1):
+        return beta(
+            b"Deposit",
+            msg(3, msg(1, b"utia") + msg(2, str(n).encode())) if n else b"",
+            id,
+        )
+
+    def vote(n):
+        return beta(b"Vote", num(3, n))
+
+    def weighted(*items):
+        return beta(
+            b"VoteWeighted",
+            b"".join(msg(3, num(1, x) + msg(2, str(w).encode())) for x, w in items),
+        )
+
+    half = 5 * 10**17
+    entries = [
+        vote(1),
+        deposit(99000),
+        vote(1),
+        vote(0),
+        vote(7),
+        weighted((1, half), (3, half)),
+        weighted((1, half), (1, half)),
+        weighted(),
+        weighted((1, 0)),
+        weighted((1, half)),
+        weighted((2, 2 * half)),
+        weighted((3, 3 * half)),
+        deposit(0),
+        deposit(1000, 99),
+    ]
+    cases = [[tx(0, 0, proposal(a, 1000))]] + [
+        [tx(1, i, m)] for i, m in enumerate(entries)
+    ]
+
+    def queries(h):
+        for name in (b"Votes", b"Deposits"):
+            yield msg(6, msg(1, num(1, 1)) + msg(2, b"/cosmos.gov.v1.Query/" + name))
+
+    return cases, [0, 3, 0, 0, 7, 7, 0, 7, 18, 7, 7, 0, 7, 10, 1], queries
+
+
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
+        compare(net, ballots, configure)
         compare(net, scenario, configure)
         compare(net, minimums, initial)
         compare(net, empty, free)
