@@ -2322,3 +2322,6 @@ walk individual SDK gas charges for circuit permissions, validator
 version signals, upgrade voting power, provider registration and Fibre
 escrow. Tests include partial rollback, pending withdrawals, missing
 accounts and exhausted balances.
+`tests/wide_escrow.py` deposits 245-bit amounts in a second denomination,
+requests two withdrawals and checks their maturity. It also checks
+rollback of mixed-denomination requests against the Rust app.

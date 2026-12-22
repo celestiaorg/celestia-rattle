@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 for suite in \
     blob_genesis blob_basic blob_check check_shapes check_simulation pending_check \
-    provider_basic signal_gas escrow_gas fibre_basic fibre_params bridge_basic admin_routes \
+    provider_basic signal_gas escrow_gas wide_escrow fibre_basic fibre_params bridge_basic admin_routes \
     ibc_admin ibc_software ibc_signers \
     delegate_gas undelegate_gas cancel_gas redelegate_gas validator_exit edit_gas register_gas unjail_gas \
     withdraw_address claim_errors claim_gas validator_deposit community_deposit deposit_gas \

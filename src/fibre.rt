@@ -12,12 +12,9 @@ pub fn genesis(section: &[u8]) -> Res<crate::state::Store> {
     use crate::json::{array, get, text, utc};
     let mut cache = Cache::new();
     cache.set(b"params".to_vec(), Some(parameters(section)?));
-    let balance = |row: &[u8], name: &[u8]| -> Res<u128> {
+    let balance = |row: &[u8], name: &[u8]| -> Res<Coin> {
         let c = get(row, name)?;
-        if text(get(c, b"denom")?)? != b"utia" {
-            return Err("unsupported escrow denomination");
-        }
-        amount(text(get(c, b"amount")?)?)
+        Coin::new(text(get(c, b"denom")?)?, text(get(c, b"amount")?)?)
     };
     for a in array(get(section, b"escrow_accounts").unwrap_or(b"[]"))? {
         let signer = text(get(a, b"signer")?)?;
@@ -33,7 +30,7 @@ pub fn genesis(section: &[u8]) -> Res<crate::state::Store> {
         let requested = utc(get(w, b"requested_timestamp")?)?;
         let ready = utc(get(w, b"available_timestamp")?)?;
         let mut raw = crate::proto::message(1, signer);
-        bytes(&mut raw, 2, &coin(balance(w, b"amount")?));
+        bytes(&mut raw, 2, &balance(w, b"amount")?.encode());
         bytes(&mut raw, 3, &requested);
         bytes(&mut raw, 4, &ready);
         let req = date(timestamp(&Msg::parse(&requested)?)?)?;
@@ -165,34 +162,93 @@ pub fn supports(url: &[u8]) -> bool {
     url == DEPOSIT || url == WITHDRAW
 }
 
-fn value(raw: &[u8]) -> Res<u128> {
-    let c = Msg::parse(raw)?;
-    if c.b(1) != b"utia" {
-        return Err("unsupported escrow denomination");
-    }
-    amount(c.b(2))
+// A Fibre account keeps the denomination of its first deposit, even
+// after a full withdrawal. Payment promises always debit utia.
+#[derive(Clone)]
+pub struct Coin {
+    pub denom: String,
+    pub digits: String,
 }
-pub fn validate(raw: &[u8]) -> Res<u128> {
+impl Coin {
+    fn new(denom: &[u8], n: &[u8]) -> Res<Self> {
+        let denom = std::str::from_utf8(crate::bank::denom(denom)?)
+            .map_err(|_| "invalid escrow denomination")?;
+        let n = crate::txdecode::canonical_int(n)?;
+        if n.starts_with(b"-") {
+            return Err("negative escrow");
+        }
+        Ok(Self {
+            denom: denom.into(),
+            digits: String::from_utf8(n).map_err(|_| "invalid amount")?,
+        })
+    }
+    fn zero(&self) -> Self {
+        Self {
+            denom: self.denom.clone(),
+            digits: "0".into(),
+        }
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut c = crate::proto::message(1, self.denom.as_bytes());
+        bytes(&mut c, 2, self.digits.as_bytes());
+        c
+    }
+    fn same(&self, other: &Self, gas: &mut crate::gas::Meter) -> Res<()> {
+        if self.denom != other.denom {
+            *gas.failure = Some(crate::bank::TxFailure {
+                gas_wanted: true,
+                gas: gas.used,
+                code: 111222,
+                space: b"undefined",
+                reason: format!(
+                    "invalid coin denominations; {}, {}",
+                    self.denom, other.denom
+                ),
+            });
+            return Err("escrow denomination mismatch");
+        }
+        Ok(())
+    }
+    fn add(&self, other: &Self, gas: &mut crate::gas::Meter) -> Res<Self> {
+        self.same(other, gas)?;
+        Self::new(
+            self.denom.as_bytes(),
+            &crate::limits::add(self.digits.as_bytes(), other.digits.as_bytes())?,
+        )
+    }
+    fn subtract(&self, amount: &str) -> Res<Option<Self>> {
+        crate::limits::balance_difference(self.digits.as_bytes(), amount.as_bytes())?
+            .map(|n| Self::new(self.denom.as_bytes(), &n))
+            .transpose()
+    }
+    fn payment(&self, addr: Vec<u8>) -> crate::bank::Payment<'_, String> {
+        crate::bank::Payment {
+            addr,
+            coins: vec![(self.denom.as_bytes(), self.digits.clone())],
+            display: vec![],
+        }
+    }
+}
+fn value(raw: &[u8]) -> Res<Coin> {
+    let c = Msg::parse(raw)?;
+    Coin::new(c.b(1), c.b(2))
+}
+pub fn validate(raw: &[u8]) -> Res<Coin> {
     let n = value(Msg::parse(raw)?.b(2))?;
-    if n == 0 {
+    if n.digits == "0" {
         return Err("zero escrow amount");
     }
     Ok(n)
-}
-fn coin(n: u128) -> Vec<u8> {
-    let mut c = crate::proto::message(1, b"utia");
-    bytes(&mut c, 2, n.to_string().as_bytes());
-    c
 }
 fn key(prefix: u8, signer: &[u8]) -> Vec<u8> {
     let mut k = vec![prefix];
     k.extend_from_slice(signer);
     k
 }
-fn save(cache: &mut Cache, signer: &[u8], total: u128, available: u128) -> usize {
+fn save(cache: &mut Cache, signer: &[u8], total: Coin, available: Coin) -> usize {
     let mut v = crate::proto::message(1, signer);
-    bytes(&mut v, 2, &coin(total));
-    bytes(&mut v, 3, &coin(available));
+    bytes(&mut v, 2, &total.encode());
+    bytes(&mut v, 3, &available.encode());
     let size = v.len();
     cache.set(key(2, signer), Some(v));
     size
@@ -209,7 +265,7 @@ pub struct Block {
     pub time: Vec<u8>,
 }
 pub struct Change {
-    pub amount: u128,
+    pub amount: Coin,
     pub dates: Option<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -234,7 +290,7 @@ impl Block {
             let a = Msg::parse(v)?;
             (value(a.b(2))?, value(a.b(3))?)
         } else if any.b(1) == DEPOSIT {
-            (0, 0)
+            (n.zero(), n.zero())
         } else {
             return Err(gas.reject(
                 38,
@@ -248,14 +304,7 @@ impl Block {
             gas.module_account(auth, accounts, b"fibre")?;
             let from = crate::bank::account(signer)?;
             let record = crate::auth::signer_record(auth, accounts, &from)?;
-            let tx = crate::bank::to_module(
-                crate::bank::Payment {
-                    addr: from,
-                    coins: vec![(&b"utia"[..], n)],
-                    display: vec![],
-                },
-                b"fibre",
-            );
+            let tx = crate::bank::to_module(n.payment(from), b"fibre");
             if let Err(why) = bank.move_metered(funds, &tx, Some(record), now_seconds, gas, None) {
                 if let Some(f) = gas.failure.as_mut()
                     && f.code != 11
@@ -268,8 +317,8 @@ impl Block {
             let size = save(
                 &mut self.cache,
                 signer,
-                total.checked_add(n).ok_or("escrow overflow")?,
-                available.checked_add(n).ok_or("escrow overflow")?,
+                total.add(&n, gas)?,
+                available.add(&n, gas)?,
             );
             gas.write(1 + signer.len(), size)?;
             return Ok(Change {
@@ -277,11 +326,16 @@ impl Block {
                 dates: None,
             });
         }
-        if n > available {
-            return Err(gas.reject(5,format!(
-                "insufficient available balance: have {available}utia, need {n}utia: insufficient funds"
-            )));
-        }
+        available.same(&n, gas)?;
+        let Some(remaining) = available.subtract(&n.digits)? else {
+            return Err(gas.reject(
+                5,
+                format!(
+                    "insufficient available balance: have {}{}, need {}{}: insufficient funds",
+                    available.digits, available.denom, n.digits, n.denom
+                ),
+            ));
+        };
         gas.read(
             6,
             self.cache.read(tree, b"params").unwrap_or_default().len(),
@@ -313,11 +367,11 @@ impl Block {
         integer(&mut timestamp, 1, sec);
         integer(&mut timestamp, 2, nanos % 1000000000);
         let mut w = crate::proto::message(1, signer);
-        bytes(&mut w, 2, &coin(n));
+        bytes(&mut w, 2, &n.encode());
         bytes(&mut w, 3, &self.time);
         bytes(&mut w, 4, &timestamp);
         let index = secondary(signer, &requested, &ready);
-        let size = save(&mut self.cache, signer, total, available - n);
+        let size = save(&mut self.cache, signer, total, remaining);
         gas.write(1 + signer.len(), size)?;
         gas.write(request_key.len(), w.len())?;
         gas.write(index.len(), w.len())?;
@@ -353,17 +407,35 @@ impl Block {
             let total = value(escrow.b(2))?;
             let available = value(escrow.b(3))?;
             let n = value(w.b(2))?;
-            if total < n {
-                continue;
-            }
             let Ok(addr) = crate::bank::account(signer) else {
                 continue;
             };
-            if bank.fibre_transfer(funds, &addr, n, false, 0).is_err() {
+            if total.denom != n.denom {
+                return Err("invalid withdrawal denomination");
+            }
+            let Some(rest) = total.subtract(&n.digits)? else {
+                continue;
+            };
+            if crate::bank::blocked(&addr) {
                 continue;
             }
-            crate::events::withdrawal(out, signer, n);
-            save(&mut self.cache, signer, total - n, available);
+            let mut tx = crate::bank::to_module(n.payment(addr), b"fibre");
+            std::mem::swap(&mut tx.input, &mut tx.outputs[0]);
+            let mark = bank.mark();
+            let mut meter = crate::gas::Meter {
+                used: 0,
+                limit: usize::MAX,
+                failure: &mut None,
+            };
+            if bank
+                .move_metered(funds, &tx, None, 0, &mut meter, None)
+                .is_err()
+            {
+                bank.revert(mark);
+                continue;
+            }
+            crate::events::withdrawal(out, signer, &n);
+            save(&mut self.cache, signer, rest, available);
             self.cache.set(primary(signer, &k[31..60]), None);
             self.cache.set(k.to_vec(), None);
         }
@@ -472,7 +544,15 @@ pub fn check_payment(
     };
     *gas += read(1 + cert.owner.len(), escrow.len());
     let balance = value(Msg::parse(escrow)?.b(2))?;
-    if balance < cert.amount {
+    if balance.denom != "utia" {
+        *why = Some(format!(
+            "invalid coin denominations; {}, utia",
+            balance.denom
+        ));
+        return Err("escrow denomination mismatch");
+    }
+    if balance.subtract(&cert.amount.to_string())?.is_none() {
+        let balance = balance.digits;
         *why = Some(format!(
             "insufficient balance in escrow account. required: {}utia, balance: {balance}utia",
             cert.amount
@@ -506,20 +586,23 @@ impl Block {
                 &date(timestamp(&Msg::parse(w.b(3))?)?)?,
                 &date(timestamp(&Msg::parse(w.b(4))?)?)?,
             );
-            let next = if n > left {
+            let rest = n.subtract(&left.to_string())?;
+            let next = if let Some(remainder) = rest.filter(|r| r.digits != "0") {
+                left = 0;
                 let mut v = crate::proto::message(1, owner);
-                bytes(&mut v, 2, &coin(n - left));
+                bytes(&mut v, 2, &remainder.encode());
                 bytes(&mut v, 3, w.b(3));
                 bytes(&mut v, 4, w.b(4));
                 *gas += write(k.len(), v.len()) + write(secondary.len(), v.len());
                 Some(v)
             } else {
+                left -= amount(n.digits.as_bytes())?;
                 *gas += 2 * DELETE;
                 None
             };
             self.cache.set(k, next.clone());
             self.cache.set(secondary, next);
-            left = left.saturating_sub(n);
+
             if left == 0 {
                 return Ok(());
             }
@@ -549,15 +632,23 @@ impl Block {
         let escrow = Msg::parse(raw)?;
         let total = value(escrow.b(2))?;
         let available = value(escrow.b(3))?;
+        let due = c.amount.to_string();
+        let balance = total.subtract(&due)?.ok_or("insufficient escrow")?;
+        let spendable = available.subtract(&due)?;
+        let deficit = if spendable.is_none() {
+            c.amount - amount(available.digits.as_bytes())?
+        } else {
+            0
+        };
         let size = save(
             &mut self.cache,
             &c.owner,
-            total - c.amount,
-            available.saturating_sub(c.amount),
+            balance,
+            spendable.unwrap_or_else(|| available.zero()),
         );
         *gas += write(1 + c.owner.len(), size);
-        if c.amount > available {
-            self.reduce(tree, &c.owner, c.amount - available, gas)?;
+        if deficit > 0 {
+            self.reduce(tree, &c.owner, deficit, gas)?;
         }
         *gas += processed(&mut self.cache, &c.digest, &self.time)?;
         Ok(())
@@ -677,7 +768,14 @@ pub fn validate_query(
     };
     let available = value(Msg::parse(account)?.b(2))?;
     let required = crate::promise::payment_amount(p.n(4));
-    if available < required {
+    if available.denom != "utia" {
+        return Ok(Err((
+            false,
+            format!("invalid coin denominations; {}, utia", available.denom),
+        )));
+    }
+    if available.subtract(&required.to_string())?.is_none() {
+        let available = available.digits;
         return Ok(Err((
             false,
             format!(
