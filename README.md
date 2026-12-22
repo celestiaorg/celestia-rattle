@@ -524,11 +524,13 @@ commit visibility across connections, partial frames and reconnects.
 
 ### Standalone ABCI recordings
 
-For fresh v9 and v10 genesis with a capability module, `abci-signed` mounts
-the SDK stores and derives the initial state, including the module version
-map, localhost IBC connection, port capabilities and module parameters.
-Genesis accepts authz grants, fee allowances and equivocation records. Imported channels,
-custom Hyperlane state and migrations from before v9 are outside its scope.
+For v9 and v10 genesis with a capability, IBC or interchain accounts
+section, `abci-signed` mounts the SDK stores and derives the initial state.
+Only initialized IBC applications bind ports. Run `python tests/genesis_ports.py`
+to compare the capability indexes and roots after omitting individual
+modules or skipping genesis validator transactions. Genesis also accepts
+authz grants, fee allowances, equivocation records, imported channels
+and Hyperlane state. Migrations from before v9 are outside its scope.
 Validator signals accumulate bonded voting power by version. At the
 threshold, MsgTryUpgrade schedules a version change and a software plan.
 The v10 handler updates evidence limits, replaces the Fibre module account,
