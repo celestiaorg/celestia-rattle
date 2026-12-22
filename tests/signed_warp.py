@@ -73,9 +73,9 @@ def deliver(a, mailbox, packet, metadata=b""):
     )
 
 
-def synthetic(a, b, keys, tx, identifier, call, legacy):
+def synthetic(a, b, keys, tx, identifier, call, legacy, amount=100):
     setup, create, enroll, packet, mailbox, warp = setup_warp(a, keys, identifier, call)
-    receive = deliver(a, mailbox, packet)
+    receive = deliver(a, mailbox, packet[:-32] + amount.to_bytes(32))
     router = b"0x" + packet[9:41].hex().encode()
     hook = identifier(b"router_post_dispatch")
     ism = identifier(b"router_ism")
@@ -108,13 +108,14 @@ def synthetic(a, b, keys, tx, identifier, call, legacy):
         1, b"/hyperlane.core.interchain_security.v1.MsgSetRoutingIsmDomain"
     ) + msg(2, msg(1, low) + route(ism, 6) + msg(3, a))
     unroll = warp(b"UnrollRemoteRouter", num(3, 6), b)
+    first = 40 if amount == 100 else 2**241 + 171
     cases = [
         [tx(0, 0, *setup)],
         [tx(0, 1, create, enroll, register(ism, 5), register(low, 6), assign)],
         [tx(0, 2, receive)],
         [tx(0, 3, enable, receive)],
-        [tx(0, 4, burn(40))],
-        [tx(0, 5, burn(60))],
+        [tx(0, 4, burn(first))],
+        [tx(0, 5, burn(amount - first))],
         [tx(0, 6, assign)],
         [tx(1, 0, unroll, unroll)],
         [tx(1, 1, unroll)],
@@ -238,4 +239,5 @@ if __name__ == "__main__":
     for name in ("empty", "v9-empty"):
         check(name, routing)
         check(name, synthetic)
+        check(name, lambda *args: synthetic(*args, amount=2**256 - 1))
         check(name, payments)

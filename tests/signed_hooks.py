@@ -7,7 +7,7 @@ from signed_warp import setup_warp, deliver, check
 from protocol import msg, num
 
 
-def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False):
+def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False, amount=100):
     setup, create, enroll, packet, mailbox, warp = setup_warp(a, keys, identifier, call)
     noop = identifier(b"router_post_dispatch")
     tree = identifier(b"router_post_dispatch", 3, 1)
@@ -68,7 +68,7 @@ def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False):
         + (1).to_bytes(4, "big")
         + packet[5:77]
         + addr.rjust(32, b"\0")
-        + packet[-32:]
+        + amount.to_bytes(32)
     )
     items = [setup, [create, enroll, register, config], [deliver(a, mailbox, packet)]]
     items.extend(
@@ -131,3 +131,4 @@ if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         check(net, hooks)
     check("empty", partial(hooks, alternate=True))
+    check("empty", partial(hooks, amount=2**253 + 175))
