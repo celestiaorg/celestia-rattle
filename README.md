@@ -88,6 +88,33 @@ full gas metering, multisig, other signing modes and complete transaction
 validation. The ordinary abci-sim commands continue to accept unsigned
 transactions. Neither executable is suitable for a validator.
 
+### Start from genesis JSON
+
+The signed binary reads CometBFT GenesisDoc and Cosmos SDK AppGenesis
+JSON. To initialize a new local signed journal, run this once with a fresh
+journal path.
+
+```sh
+target/celestia-signed genesis-request < genesis.json > init.abci
+target/celestia-signed abci-signed node.wal < init.abci > init.reply
+```
+
+The first command emits a framed ABCI InitChain request. If genesis time
+is missing or the Go zero time, supply fallback Unix seconds as the
+argument after `genesis-request`. This keeps conversion deterministic.
+The converter checks addresses, public keys, voting powers and consensus
+parameters and orders validators by power and address. It validates
+`app_hash` syntax but InitChain has no field for that hash.
+Use canonical SDK JSON numbers and quoted fixed-point decimals. The
+converter preserves numeric spelling in app state. It validates calendar
+dates and zone offsets more strictly than the Rust parser. The offline
+signed chain commands currently require initial height one.
+
+`python tests/genesis_doc.py` checks both layouts for 30 devnets against
+`nodestore::GenesisDoc` and compares application initialization with
+the Rust ABCI oracle. Build both oracles first with `tests/oracle.sh`
+and `tests/nodestore_oracle.sh`.
+
 ## Binary interface
 
 Except for streaming ABCI, commands read stdin to EOF and write binary stdout except for layout.

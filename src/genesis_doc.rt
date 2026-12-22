@@ -1,0 +1,292 @@
+// Convert a CometBFT GenesisDoc or SDK AppGenesis to the first ABCI frame.
+use crate::{
+    Res,
+    amino::json_quote,
+    json,
+    proto::{Msg, bytes, integer, message},
+    wire,
+};
+use std::collections::BTreeMap;
+
+fn get<'a>(obj: &'a [u8], name: &[u8]) -> Res<&'a [u8]> {
+    if obj.first() != Some(&b'{') {
+        return Ok(b"null");
+    }
+    for (k, v) in json::raw_entries(obj)?.into_iter().rev() {
+        if json::unescape(k)? == name {
+            return Ok(v);
+        }
+    }
+    Ok(b"null")
+}
+fn string(s: &[u8]) -> Res<Vec<u8>> {
+    if s.first() == Some(&34) {
+        json::unescape(s)
+    } else {
+        Ok(vec![])
+    }
+}
+fn int(obj: &[u8], name: &[u8]) -> Res<i64> {
+    let raw = get(obj, name)?;
+    if raw == b"null" {
+        return Ok(0);
+    }
+    let value = if raw.first() == Some(&34) {
+        json::unescape(raw)?
+    } else {
+        raw.to_vec()
+    };
+    std::str::from_utf8(&value)
+        .map_err(|_| "bad genesis number")?
+        .parse()
+        .map_err(|_| "expected genesis integer")
+}
+fn compact(raw: &[u8], out: &mut Vec<u8>) -> Res<()> {
+    match raw[0] {
+        b'{' => {
+            let mut ordered = BTreeMap::new();
+            for (k, v) in json::raw_entries(raw)? {
+                ordered.insert(json::unescape(k)?, v);
+            }
+            out.push(b'{');
+            for (i, (k, v)) in ordered.iter().enumerate() {
+                if i != 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(json_quote(k).as_bytes());
+                out.push(b':');
+                compact(v, out)?;
+            }
+            out.push(b'}');
+        }
+        b'[' => {
+            out.push(b'[');
+            for (i, v) in json::array(raw)?.iter().enumerate() {
+                if i != 0 {
+                    out.push(b',');
+                }
+                compact(v, out)?;
+            }
+            out.push(b']');
+        }
+        34 => out.extend_from_slice(json_quote(&json::unescape(raw)?).as_bytes()),
+        _ => out.extend_from_slice(raw),
+    }
+    Ok(())
+}
+fn params(p: &[u8]) -> Res<Vec<u8>> {
+    let b = get(p, b"block")?;
+    let e = get(p, b"evidence")?;
+    let v = get(p, b"validator")?;
+    let mut block = vec![];
+    integer(
+        &mut block,
+        1,
+        if b == b"null" {
+            22020096
+        } else {
+            int(b, b"max_bytes")? as usize
+        },
+    );
+    integer(
+        &mut block,
+        2,
+        if b == b"null" {
+            usize::MAX
+        } else {
+            int(b, b"max_gas")? as usize
+        },
+    );
+    let mut evidence = vec![];
+    integer(
+        &mut evidence,
+        1,
+        if e == b"null" {
+            100000
+        } else {
+            int(e, b"max_age_num_blocks")? as usize
+        },
+    );
+    let ns = if e == b"null" {
+        172800000000000i64
+    } else {
+        int(e, b"max_age_duration")?
+    };
+    if ns <= 0 {
+        return Err("invalid evidence duration");
+    }
+    let mut duration = vec![];
+    integer(&mut duration, 1, (ns / 1000000000) as usize);
+    integer(&mut duration, 2, (ns % 1000000000) as usize);
+    bytes(&mut evidence, 2, &duration);
+    integer(
+        &mut evidence,
+        3,
+        if e == b"null" {
+            1048576
+        } else {
+            int(e, b"max_bytes")? as usize
+        },
+    );
+    let mut validator = vec![];
+    if v == b"null" {
+        bytes(&mut validator, 1, b"ed25519");
+    } else {
+        for t in json::array(get(v, b"pub_key_types")?)? {
+            if t.first() == Some(&34) {
+                bytes(&mut validator, 1, &json::unescape(t)?);
+            }
+        }
+    }
+    let mut version = vec![];
+    integer(
+        &mut version,
+        1,
+        int(get(p, b"version")?, b"app")?.max(0) as usize,
+    );
+    let mut abci = vec![];
+    integer(
+        &mut abci,
+        1,
+        int(get(p, b"abci")?, b"vote_extensions_enable_height")? as usize,
+    );
+    let mut out = message(1, &block);
+    bytes(&mut out, 2, &evidence);
+    bytes(&mut out, 3, &validator);
+    bytes(&mut out, 4, &version);
+    bytes(&mut out, 5, &abci);
+    let report = crate::params::report(&Msg::parse(&message(1, &out))?)?;
+    if !Msg::parse(&report)?.b(2).is_empty() {
+        return Err("invalid genesis consensus parameters");
+    }
+    Ok(out)
+}
+fn time(mut t: Vec<u8>, fallback: Option<i64>) -> Res<Vec<u8>> {
+    if !t.is_empty() {
+        t.make_ascii_uppercase();
+        let mut offset = 0i64;
+        if !t.ends_with(b"Z") {
+            if t.len() < 25 {
+                return Err("invalid genesis time");
+            }
+            let pos = t.len() - 6;
+            let zone = &t[pos..];
+            let pair = |v: &[u8]| -> Res<i64> {
+                if !v.iter().all(|c| c.is_ascii_digit()) {
+                    return Err("invalid zone");
+                }
+                Ok((v[0] - 48) as i64 * 10 + (v[1] - 48) as i64)
+            };
+            let h = pair(&zone[1..3])?;
+            let m = pair(&zone[4..])?;
+            if zone[3] != 58 || h > 23 || m > 59 {
+                return Err("invalid zone");
+            }
+            offset = match zone[0] {
+                43 => 1,
+                45 => -1,
+                _ => return Err("invalid zone"),
+            } * (h * 3600 + m * 60);
+            t.truncate(pos);
+            t.push(b'Z');
+        }
+        let value = json::utc(json_quote(&t).as_bytes())?;
+        let ts = Msg::parse(&value)?;
+        let seconds = ts.n(1) as i64 - offset;
+        if seconds != -62135596800 || ts.n(2) != 0 {
+            let mut out = vec![];
+            integer(&mut out, 1, seconds as usize);
+            integer(&mut out, 2, ts.n(2));
+            return Ok(out);
+        }
+    }
+    let mut out = vec![];
+    integer(
+        &mut out,
+        1,
+        fallback.ok_or("missing genesis time and fallback seconds")? as usize,
+    );
+    Ok(out)
+}
+fn hex(raw: &[u8]) -> Res<Vec<u8>> {
+    wire::hex(std::str::from_utf8(&string(raw)?).map_err(|_| "bad genesis hex")?)
+}
+fn validators(list: &[u8], out: &mut Vec<u8>) -> Res<()> {
+    if list.first() != Some(&91) {
+        return Ok(());
+    }
+    let mut rows = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0i128;
+    for row in json::array(list)? {
+        let pk = get(row, b"pub_key")?;
+        let key = crate::auth::unbase64(&string(get(pk, b"value")?)?)?;
+        let mut addr = vec![0; 20];
+        let tag = match string(get(pk, b"type")?)?.as_slice() {
+            b"tendermint/PubKeyEd25519" if key.len() == 32 => {
+                addr.copy_from_slice(&crate::sha256::hash(key.clone())[..20]);
+                1
+            }
+            b"tendermint/PubKeySecp256k1"
+                if key.len() == 33 && crate::cosmos_address(&key, &mut addr) =>
+            {
+                2
+            }
+            _ => return Err("invalid genesis public key"),
+        };
+        let expected = hex(get(row, b"address")?)?;
+        if !expected.is_empty() && expected != addr || !seen.insert(addr.clone()) {
+            return Err("invalid genesis validator address");
+        }
+        let power = int(row, b"power")?;
+        total += power as i128;
+        if power <= 0 || total > (i64::MAX / 8) as i128 {
+            return Err("invalid genesis power");
+        }
+        let mut update = message(1, &message(tag, &key));
+        integer(&mut update, 2, power as usize);
+        rows.push((-power, addr, update));
+    }
+    rows.sort();
+    for (_, _, v) in rows {
+        bytes(out, 4, &v);
+    }
+    Ok(())
+}
+pub fn request(input: &[u8], args: &[String]) -> Res<Vec<u8>> {
+    let fallback = match args.len() {
+        0 => None,
+        1 => Some(args[0].parse::<i64>().map_err(|_| "bad fallback seconds")?),
+        _ => return Err("usage: genesis-request [UNIX_SECONDS]"),
+    };
+    let g = json::parse(input)?;
+    let chain = string(get(g, b"chain_id")?)?;
+    if chain.is_empty() || chain.len() > 50 {
+        return Err("invalid genesis chain ID");
+    }
+    let height = int(g, b"initial_height")?;
+    if height < 0 {
+        return Err("invalid genesis initial height");
+    }
+    hex(get(g, b"app_hash")?)?;
+    let c = get(g, b"consensus")?;
+    let (p, v) = if c == b"null" {
+        (get(g, b"consensus_params")?, get(g, b"validators")?)
+    } else {
+        (get(c, b"params")?, get(c, b"validators")?)
+    };
+    let mut init = message(1, &time(string(get(g, b"genesis_time")?)?, fallback)?);
+    bytes(&mut init, 2, &chain);
+    bytes(&mut init, 3, &params(p)?);
+    validators(v, &mut init)?;
+    let app = get(g, b"app_state")?;
+    if app != b"null" {
+        let mut encoded = vec![];
+        compact(app, &mut encoded)?;
+        bytes(&mut init, 5, &encoded);
+    }
+    integer(&mut init, 6, height.max(1) as usize);
+    let mut out = vec![];
+    wire::frame(&mut out, &message(5, &init));
+    Ok(out)
+}

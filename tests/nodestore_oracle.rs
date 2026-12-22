@@ -31,6 +31,28 @@ fn main() {
     let mut input = vec![];
     std::io::stdin().read_to_end(&mut input).unwrap();
     let mut data = &input[..];
+    if std::env::args().nth(1).as_deref() == Some("--genesis") {
+        let doc =
+            nodestore::GenesisDoc::from_json(data, ctypes::Time::from_unix(1700000000, 0)).unwrap();
+        let state = nodestore::state::make_genesis_state(&doc).unwrap();
+        let req = ctypes::proto::abci::RequestInitChain {
+            time: Some(doc.genesis_time.to_proto()),
+            chain_id: doc.chain_id,
+            consensus_params: Some(doc.consensus_params.to_proto()),
+            validators: nodestore::state::validator_updates_to_abci(&state.validators),
+            app_state_bytes: doc.app_state,
+            initial_height: doc.initial_height,
+        };
+        std::io::stdout()
+            .write_all(
+                &Request {
+                    value: Some(Value::InitChain(req)),
+                }
+                .encode_length_delimited_to_vec(),
+            )
+            .unwrap();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--state") {
         states(data);
         return;
