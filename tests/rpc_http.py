@@ -3,8 +3,8 @@
 import gzip
 import json
 from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection
-from socket import create_connection
+from http.client import HTTPConnection, HTTPResponse
+from socket import create_connection, SHUT_WR
 from subprocess import PIPE, Popen, check_output
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -41,6 +41,57 @@ def extra(name):
             item.get("content_type"),
             path,
         )
+
+
+def chunks(address):
+    encoding = b"Transfer-Encoding: Chunked"
+    call = b'{"jsonrpc":"2.0","method":"health","id":5}'
+    want = b'{"jsonrpc":"2.0","id":5,"result":{}}'
+    limit = check_output(["target/rpc_oracle", "--body-limit"])
+
+    def check(body, status=400, expected=b"", headers=encoding):
+        with create_connection(address, timeout=10) as conn:
+            conn.sendall(b"POST / HTTP/1.1\r\n" + headers + b"\r\n\r\n" + body)
+            conn.shutdown(SHUT_WR)
+            response = HTTPResponse(conn)
+            response.begin()
+            got = response.read()
+            assert (response.status, got) == (status, expected), (
+                body[:48],
+                response.status,
+                got[:100],
+            )
+
+    def chunk(data):
+        return b"%X;tag=x\r\n" % len(data) + data + b"\r\n"
+
+    check(
+        b"".join(chunk(call[i : i + 1]) for i in range(len(call)))
+        + b"0\r\nX-Test: ok\r\n\r\n",
+        200,
+        want,
+    )
+    check(chunk(call.ljust(1000000)) + b"0\r\n\r\n", 200, want)
+    check(chunk(call) + b"F4240\r\n", expected=limit)
+    check(b"", expected=limit, headers=b"Content-Length: 1000001")
+    for bad in (
+        b"",
+        b"-1\r\n",
+        b"+1\r\n",
+        b"z\r\n",
+        b"1\r\na",
+        b"1\r\na\n\n",
+        b"0\r\nContent-Length: 2\r\n\r\n",
+        b"0\r\n",
+        b"1;" + b"x" * 8190 + b"\r\n",
+    ):
+        check(bad)
+    for bad in (
+        encoding + b"\r\nContent-Length: 0",
+        encoding + b"\r\n" + encoding,
+        b"Transfer-Encoding: gzip",
+    ):
+        check(b"0\r\n\r\n", headers=bad)
 
 
 def check(name, path, store, state):
@@ -121,10 +172,9 @@ def check(name, path, store, state):
             )
             with ThreadPoolExecutor(max_workers=6) as pool:
                 list(pool.map(fetch, cases))
+            chunks(address)
             for header, status in [
-                (b"Content-Length: 1000001", 413),
                 (b"Content-Length: 1\r\nContent-Length: 2", 400),
-                (b"Transfer-Encoding: chunked", 400),
                 (b"Host: localhost", 411),
             ]:
                 with create_connection(address, timeout=5) as conn:

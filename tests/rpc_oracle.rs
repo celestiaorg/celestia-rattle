@@ -15,6 +15,17 @@ fn main() {
         }
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--body-limit") {
+        print!(
+            "{}",
+            RpcResponse::invalid_request(
+                None,
+                "error reading request body: http: request body too large"
+            )
+            .encode()
+        );
+        return;
+    }
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
     let mut rd = &data[..];
