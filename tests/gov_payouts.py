@@ -46,6 +46,10 @@ def run(net, kind):
         validator = g["genutil"]["gen_txs"][0]["body"]["messages"][0][
             "validator_address"
         ].encode()
+        if kind == "evidence":
+            from submit_evidence import configure as evidence
+
+            evidence(g, a, b)
         if kind in ("transfer", "channels"):
             from signed_transfer_errors import configure as configure_ibc
 
@@ -133,7 +137,27 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
-        elif kind == "validator":
+        elif kind == "evidence":
+            from submit_evidence import SUBMIT, EQUIV, record
+
+            def report(data):
+                body = msg(1, gov)
+                if data is not None:
+                    body += msg(2, any_msg(EQUIV, data))
+                return any_msg(SUBMIT, body)
+
+            actions = [
+                [spend(gov, coin(n)), report(entry)]
+                for entry in [
+                    None,
+                    record(height=0),
+                    record(power=0),
+                    record(cons=b""),
+                    record(),
+                    record(height=2),
+                ]
+            ]
+        elif kind in ("validator", "commission"):
             from signed_registration import register
             from signed_rewards import operator
             from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -166,6 +190,23 @@ def run(net, kind):
                 [edit, signal, *provision, attempt],
                 [create],
             ]
+            if kind == "commission":
+                commission = any_msg(
+                    b"/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
+                    msg(1, op),
+                )
+                reward = any_msg(
+                    b"/cosmos.distribution.v1beta1.MsgDepositValidatorRewardsPool",
+                    msg(1, gov) + msg(2, op) + msg(3, coin(100000)),
+                )
+                actions = [
+                    [commission],
+                    [payment, create, reward],
+                    [commission, create],
+                    [commission],
+                    [commission],
+                    [reward, commission],
+                ]
         elif kind == "ica-delivery":
             from base64 import b64encode
             from ica_packets import receive
@@ -625,7 +666,7 @@ def run(net, kind):
                     ),
                 )
             )
-        if kind == "validator":
+        if kind in ("validator", "commission"):
             probes.extend(
                 [
                     msg(6, msg(2, b"/celestia.signal.v1.Query/GetUpgrade")),
@@ -690,6 +731,8 @@ def run(net, kind):
             "clients": [False, True, True, False],
             "channels": [False, True, False, True],
             "bank": [True, True, False],
+            "commission": [False, True, False, True, False, True],
+            "evidence": [False] * 6,
             "validator": [False, False, True, False, True, False],
             "staking": [False, True, False, True, True],
             "redelegate": [True, False, True, False, False],
@@ -708,6 +751,8 @@ if __name__ == "__main__":
         for kind in (
             "bank",
             "validator",
+            "evidence",
+            "commission",
             "transfer",
             "localhost",
             "open-ack",
