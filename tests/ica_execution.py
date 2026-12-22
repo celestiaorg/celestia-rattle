@@ -94,6 +94,33 @@ def as_json(any_raw):
         obj.update(granter=values[1].decode(), grantee=values[2].decode())
         if 3 in values:
             obj["allowance"] = as_json(values[3])
+    elif name == "MsgGrant":
+        grant = dict(fields(values[3]))
+        obj.update(
+            granter=values[1].decode(),
+            grantee=values[2].decode(),
+            grant=dict(authorization=as_json(grant[1])),
+        )
+    elif name == "GenericAuthorization":
+        obj.update(msg=values[1].decode())
+    elif name == "MsgRevoke":
+        obj.update(
+            granter=values[1].decode(),
+            grantee=values[2].decode(),
+            msgTypeUrl=values[3].decode(),
+        )
+    elif name == "AllowedMsgAllowance":
+        obj.update(allowance=as_json(values[1]), allowedMessages=[values[2].decode()])
+    elif name == "PeriodicAllowance":
+        from import_grants import when
+
+        obj.update(
+            basic=dict(spendLimit=[amount(dict(fields(values[1]))[1])]),
+            period="60s",
+            periodSpendLimit=[amount(values[3])],
+            periodCanSpend=[amount(values[4])],
+            periodReset=when(dict(fields(values[5]))[1]),
+        )
     elif name == "BasicAllowance":
         obj.update(spendLimit=[amount(values[1])])
     else:
@@ -141,7 +168,7 @@ def run(net, mode, as_text=False):
         ]
         if mode in ("vote", "weighted"):
             g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
-        if mode in ("wildcard", "multi", "utf8", "weighted"):
+        if mode in ("wildcard", "multi", "utf8", "weighted", "authz", "periodic"):
             state["params"]["allow_messages"] = ["*"]
 
     def scenario(a, b, keys, tx, legacy):
@@ -221,6 +248,49 @@ def run(net, mode, as_text=False):
                 packet(revoke, over),
                 packet(revoke),
                 packet(grant, revoke),
+                packet(revoke),
+            ]
+        if mode == "authz":
+            pair = msg(1, b) + msg(2, a)
+            prefix = b"/cosmos.authz.v1beta1."
+            route = b"/cosmos.bank.v1beta1.MsgSend"
+            generic = any_msg(prefix + b"GenericAuthorization", msg(1, route))
+            grant = any_msg(prefix + b"MsgGrant", pair + msg(3, msg(1, generic)))
+            revoke = any_msg(prefix + b"MsgRevoke", pair + msg(3, route))
+            packets = [
+                packet(revoke),
+                packet(grant, over),
+                packet(revoke),
+                packet(grant),
+                packet(revoke, over),
+                packet(revoke),
+                packet(grant, revoke),
+            ]
+        if mode == "periodic":
+            pair = msg(1, b) + msg(2, a)
+            basic = msg(1, coin(20000))
+            periodic = pack(
+                b"PeriodicAllowance",
+                msg(1, basic)
+                + msg(2, num(1, 60))
+                + msg(3, coin(10000))
+                + msg(4, coin(10000))
+                + msg(5, num(1, 1792048800)),
+            )
+            nested = pack(
+                b"AllowedMsgAllowance",
+                msg(1, periodic) + msg(2, b"/cosmos.bank.v1beta1.MsgSend"),
+            )
+            grant = pack(b"MsgGrantAllowance", pair + msg(3, periodic))
+            wrapped = pack(b"MsgGrantAllowance", pair + msg(3, nested))
+            revoke = pack(b"MsgRevokeAllowance", pair)
+            packets = [
+                packet(grant, over),
+                packet(grant),
+                packet(wrapped),
+                packet(revoke),
+                packet(wrapped),
+                packet(revoke, over),
                 packet(revoke),
             ]
         if mode == "stake":
@@ -357,14 +427,39 @@ def run(net, mode, as_text=False):
                 ],
             ],
             [0] * (len(packets) + len(start)),
-            lambda h: [
-                msg(6, msg(1, HOST) + msg(2, b"/ibc.core.channel.v1.Query/" + name))
-                for name in (b"NextSequenceReceive", b"PacketAcknowledgements")
-            ],
+            lambda h: (
+                [
+                    msg(6, msg(1, HOST) + msg(2, b"/ibc.core.channel.v1.Query/" + name))
+                    for name in (b"NextSequenceReceive", b"PacketAcknowledgements")
+                ]
+                + (
+                    [
+                        msg(
+                            6,
+                            msg(1, msg(1, a))
+                            + msg(2, b"/cosmos.authz.v1beta1.Query/GranteeGrants"),
+                        )
+                    ]
+                    if mode == "authz"
+                    else []
+                )
+                + (
+                    [
+                        msg(
+                            6,
+                            msg(1, msg(1, a))
+                            + msg(2, b"/cosmos.feegrant.v1beta1.Query/Allowances"),
+                        )
+                    ]
+                    if mode == "periodic"
+                    else []
+                )
+            ),
         )
 
     records = compare(net, scenario, configure)
-    if mode == "weighted":
+    successes = {"weighted": [0, 5, 8], "authz": [3, 5, 6], "periodic": [1, 3, 4, 6]}
+    if mode in successes:
         acks = [
             json.loads(dict(fields(attr))[2])
             for q, r, _ in records
@@ -376,7 +471,9 @@ def run(net, mode, as_text=False):
             for field, attr in fields(event)
             if field == 2 and dict(fields(attr))[1] == b"packet_ack"
         ]
-        assert [i for i, ack in enumerate(acks) if "result" in ack] == [0, 5, 8], acks
+        assert [i for i, ack in enumerate(acks) if "result" in ack] == successes[
+            mode
+        ], acks
 
 
 if __name__ == "__main__":
@@ -387,6 +484,8 @@ if __name__ == "__main__":
             "batch",
             "wildcard",
             "allowance",
+            "periodic",
+            "authz",
             "stake",
             "multi",
             "transfer",

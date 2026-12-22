@@ -1973,7 +1973,8 @@ wire types, invalid lengths and the version-specific SDK message registry.
 `python tests/ica_execution.py` runs protobuf and proto3json packets through
 the same scenarios to check signer validation, allow lists and
 rollback of multi-message payments, staking operations, reward withdrawals,
-fee allowances, community pool contributions, transfers, governance deposits
+basic, periodic and message-restricted fee allowances, grant and revoke
+operations, community pool contributions, transfers, governance deposits
 and simple or weighted votes. The wildcard configuration
 also checks all multisend input signers before execution. Batch cases compare
 gas charges when a later invalid payment rolls back earlier writes.
