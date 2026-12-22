@@ -693,7 +693,13 @@ transfer or as a contribution to the distribution community pool.
 EndBlock tallies bonded validator power with delegator overrides, weighted
 options, abstentions, quorum and veto checks. It settles deposits, converts
 unsuccessful expedited proposals to regular voting, and processes blob,
-Fibre, consensus and governance parameter changes. Unsupported passed messages can halt
+Fibre, consensus and governance parameter changes. Parameter events follow
+the order of the messages in a successful proposal. Imported voting
+proposals can deposit into Fibre escrow or request a withdrawal. A failed
+proposal discards the staged balances, parameters, withdrawals and events.
+The ante handler still rejects new proposals that embed those escrow
+operations. Run `python tests/gov_escrow.py` for imported voting deadlines
+and the rollback cases. Unsupported passed messages can halt
 the application. Block-level events and arbitrary SDK routing remain incomplete.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 
