@@ -1216,6 +1216,35 @@ does not implement a multi-validator reactor. `python3 tests/solo.py`
 checks interrupted heights and compares execution with the Rust node
 store and application oracles.
 
+## Independent round-zero validators
+
+`target/celestia-signed observe-stream LOG --validator=DIR` runs one
+participant with its own validator-init directory, application, pool and
+synced decision log. Use a separate process, directory and log per key.
+The same flag works with `observe-http PORT LOG`. These modes require a
+trusted coordinator on stdin. They do not implement peer discovery,
+timeouts, nil votes, locking across rounds or proposer failover.
+
+After InitChain, send a framed message with nested field 9. Its fields are
+height (1), stage (2), vote Timestamp (3), proposed Block (4), signed
+Proposal (5) and repeated signed Votes (6). Each call returns one frame.
+An error in a step returns text in field 15.
+
+| Stage | Input and result |
+| --- | --- |
+| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3). |
+| 32 | Elected proposer prepares a block at this height. Returns signed proposal (1) and block (2). |
+| 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
+| 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
+| 3 | Supply the block and precommits. Return the decision with block (1), commit (2) and extended commit (3) when active. |
+
+For signing, supply a timestamp later than the block time. A restart
+reuses the checkpointed timestamp and block. Stage 3 only assembles a
+decision. Send that decision in outer field 7 to each process to verify,
+execute and commit it. Deliver the same commit to all participants.
+Run `python tests/participants.py` for a four-process example, including
+incomplete quorums, interrupted rounds and Rust ABCI comparisons.
+
 ## Commit verification
 
 `target/celestia-signed verify-commit CHAIN_ID VALIDATOR_ROOT_HEX` accepts

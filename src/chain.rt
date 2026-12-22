@@ -1101,6 +1101,28 @@ impl Applied {
     }
 }
 impl Chain {
+    fn check_link(&self, block: &Msg, h: &Msg, ctx: &Observed) -> Res<()> {
+        if h.b(5) != ctx.prior_id {
+            return Err("invalid observed parent");
+        }
+        if self.height == 1 {
+            if block.b(4) != message(3, &ctx.prior_id) {
+                return Err("unexpected genesis commit");
+            }
+        } else {
+            let voters = self.voters.as_ref().ok_or("missing parent validators")?;
+            check_parent(
+                &block,
+                &self.chain,
+                &ctx.parent,
+                &voters.root(),
+                self.height - 1,
+                &ctx.prior_id,
+                crate::promise::timestamp(&Msg::parse(h.b(4))?)?,
+            )?;
+        }
+        Ok(())
+    }
     fn advance(&mut self, app: &mut App, ctx: &mut Observed, trace: &Msg) -> Res<Applied> {
         // A complete signed decision can follow a height reconstructed
         // from packets (and vice versa). The local committee and extension
@@ -1165,25 +1187,7 @@ impl Chain {
         }
         let block = Msg::parse(r.b(1))?;
         let h = Msg::parse(block.b(1))?;
-        if h.b(5) != ctx.prior_id {
-            return Err("invalid observed parent");
-        }
-        if self.height == 1 {
-            if block.b(4) != message(3, &ctx.prior_id) {
-                return Err("unexpected genesis commit");
-            }
-        } else {
-            let voters = self.voters.as_ref().ok_or("missing parent validators")?;
-            check_parent(
-                &block,
-                &self.chain,
-                &ctx.parent,
-                &voters.root(),
-                self.height - 1,
-                &ctx.prior_id,
-                crate::promise::timestamp(&Msg::parse(h.b(4))?)?,
-            )?;
-        }
+        self.check_link(&block, &h, ctx)?;
         let mut requests = vec![];
         pair(&r, &ctx.parent, &mut requests)?;
         let mut pair = Reader { rest: &requests };
@@ -1253,7 +1257,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         return Err("initialization failed");
     }
     let mut chain = Chain::init(&init, &Msg::parse(reply.b(6))?)?;
-    if node.block_ms.is_some() && node.solo.is_none() {
+    if node.block_ms.is_some() && (node.solo.is_none() || node.participant) {
         return Err("automatic blocks require --solo");
     }
     let mut signer = if let Some(dir) = node.solo.as_ref() {
@@ -1368,8 +1372,18 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         } else if !req.many(4).is_empty() {
             req.check_tags(&[34], &[])?;
             out = chain.draft(app, &ctx, pool, &Msg::parse(req.b(4))?)?;
+        } else if node.participant && !req.many(9).is_empty() {
+            req.check_tags(&[74], &[])?;
+            let key = signer.as_mut().ok_or("missing local validator")?;
+            match chain.participate(app, &ctx, pool, key, &Msg::parse(req.b(9))?) {
+                Ok(reply) => frame(&mut out, &reply),
+                Err(why) => frame(&mut out, &message(15, why.as_bytes())),
+            }
         } else {
-            let raw = if let Some(signer) = &mut signer {
+            let raw = if node.participant {
+                req.check_tags(&[58], &[])?;
+                raw
+            } else if let Some(signer) = &mut signer {
                 req.check_tags(&[66], &[])?;
                 chain.solo(app, &ctx, pool, signer, req.b(8))?
             } else {
@@ -1589,5 +1603,195 @@ impl Chain {
             }
         }
         Ok(trace)
+    }
+}
+
+// Interactive round-zero participant. A local coordinator transports the
+// proposal and votes. Each process reconstructs the block ID and the vote
+// set independently, using its own committed application and committee.
+impl Chain {
+    fn participate(
+        &self,
+        app: &mut App,
+        ctx: &Observed,
+        pool: &crate::mempool::Pool,
+        signer: &mut crate::privval::Signer,
+        q: &Msg,
+    ) -> Res<Vec<u8>> {
+        q.check_tags(&[8, 16, 26, 34, 42], &[50])?;
+        let stage = q.n(2);
+        let set_bytes = self.current.encode();
+        let set = Msg::parse(&set_bytes)?;
+        let proposer = Msg::parse(set.b(2))?;
+        if stage == 0 {
+            let mut out = vec![];
+            integer(&mut out, 1, self.height);
+            bytes(&mut out, 2, &set_bytes);
+            bytes(&mut out, 3, signer.public());
+            return Ok(out);
+        }
+        if q.n(1) != self.height || !matches!(stage, 32 | 1 | 2 | 3) {
+            return Err("unexpected height or step");
+        }
+        let members = set.many(1);
+        let index = members
+            .iter()
+            .position(|v| {
+                Msg::parse(v)
+                    .and_then(|m| Msg::parse(m.b(2)))
+                    .is_ok_and(|k| k.b(1) == signer.public())
+            })
+            .ok_or("not an active validator")?;
+        let addr = Msg::parse(members[index])?.b(1);
+        let saved = signer.load_round()?;
+        let prior = Msg::parse(&saved)?;
+        if prior.n(1) > self.height {
+            return Err("validator ahead of log");
+        }
+        let resume = prior.n(1) == self.height;
+        let mut generated = vec![];
+        let block = if stage == 32 {
+            if addr != proposer.b(1) {
+                return Err("not the current proposer");
+            }
+            if resume {
+                prior.b(2)
+            } else {
+                let draft = self.draft(app, ctx, pool, &Msg::parse(&[])?)?;
+                let mut r = Reader { rest: &draft };
+                r.bytes()?;
+                r.bytes()?;
+                generated.extend_from_slice(r.bytes()?);
+                &generated
+            }
+        } else {
+            q.b(4)
+        };
+        let b = Msg::parse(block)?;
+        let header = Msg::parse(b.b(1))?;
+        if header.b(14) != proposer.b(1) || header.b(5) != ctx.prior_id {
+            return Err("unexpected proposer or parent");
+        }
+        let id = crate::block::candidate(block, &self.chain, &self.current.root(), self.height)?;
+        let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
+        let extensions = enable != 0 && self.height >= enable;
+        if stage == 2 || stage == 3 {
+            let mut envelope = message(1, &self.chain);
+            integer(&mut envelope, 2, self.height);
+            bytes(&mut envelope, 5, &set_bytes);
+            bytes(&mut envelope, 6, &self.current.root());
+            integer(&mut envelope, 7, enable);
+            let mut votes = crate::vote_set::Round::at(&Msg::parse(&envelope)?, 0, stage - 1)?;
+            for vote in q.many(6) {
+                if !votes.observe(vote)? {
+                    return Err("duplicate or conflicting vote");
+                }
+            }
+            if votes.majority_id() != Some(id.as_slice()) {
+                return Err("missing block majority");
+            }
+            if stage == 3 {
+                let mut decision = message(1, block);
+                bytes(&mut decision, 2, &votes.decision(false)?);
+                if extensions {
+                    bytes(&mut decision, 3, &votes.decision(true)?)
+                }
+                return Ok(decision);
+            }
+        }
+        if stage != 32 {
+            let p = Msg::parse(q.b(5))?;
+            if p.n(1) != 32
+                || p.n(2) != self.height
+                || p.n(3) != 0
+                || p.n(4) as i32 != -1
+                || p.b(5) != id
+            {
+                return Err("wrong proposal");
+            }
+            let mut check = message(1, &self.chain);
+            bytes(&mut check, 2, q.b(5));
+            integer(&mut check, 3, 1);
+            bytes(&mut check, 4, proposer.b(2));
+            let report = crate::votes::report(&Msg::parse(&check)?)?;
+            let checks = Msg::parse(&report)?;
+            if checks.n(4) != 1 || !checks.b(1).is_empty() || !checks.b(2).is_empty() {
+                return Err("invalid proposal signature");
+            }
+        }
+        if resume && prior.b(2) != block {
+            return Err("conflicting round checkpoint");
+        }
+        let stamp = if resume { prior.b(3) } else { q.b(3) };
+        let ts = Msg::parse(stamp)?;
+        ts.check_tags(&[8, 16], &[])?;
+        if crate::promise::timestamp(&ts)? <= crate::promise::timestamp(&Msg::parse(header.b(4))?)?
+        {
+            return Err("vote time must follow block time");
+        }
+        self.check_link(&b, &header, ctx)?;
+        let record = message(1, block);
+        let record = Msg::parse(&record)?;
+        let mut calls = vec![];
+        pair(&record, &ctx.parent, &mut calls)?;
+        let mut r = Reader { rest: &calls };
+        let process = r.bytes()?;
+        let req = Msg::parse(Msg::parse(r.bytes()?)?.b(20))?;
+        let now = self.check(&req, &Msg::parse(Msg::parse(process)?.b(17))?)?;
+        let past = ctx
+            .history
+            .iter()
+            .map(|row| Msg::parse(row))
+            .collect::<Res<Vec<_>>>()?;
+        self.validate_block(&record, &past, &mut ctx.seen.clone(), now)?;
+        if Msg::parse(Msg::parse(&app.handle(process, None)?)?.b(18))?.n(1) != 1 {
+            return Err("rejected proposal");
+        }
+        let field = if stage == 32 { 4 } else { 4 + stage };
+        let mut checkpoint = if resume {
+            saved.clone()
+        } else {
+            let mut raw = vec![];
+            integer(&mut raw, 1, self.height);
+            bytes(&mut raw, 2, block);
+            bytes(&mut raw, 3, stamp);
+            raw
+        };
+        let mut signed = if resume {
+            prior.b(field).to_vec()
+        } else {
+            vec![]
+        };
+        if signed.is_empty() {
+            if stage == 2 && (!resume || prior.b(5).is_empty()) {
+                return Err("prevote required");
+            }
+            let mut unsigned = vec![];
+            integer(&mut unsigned, 1, stage);
+            integer(&mut unsigned, 2, self.height);
+            if stage == 32 {
+                integer(&mut unsigned, 4, usize::MAX);
+                bytes(&mut unsigned, 5, &id);
+                bytes(&mut unsigned, 6, stamp);
+            } else {
+                bytes(&mut unsigned, 4, &id);
+                bytes(&mut unsigned, 5, stamp);
+                bytes(&mut unsigned, 6, addr);
+                integer(&mut unsigned, 7, index);
+            }
+            signer.save_round(&checkpoint)?;
+            signed = signer.consensus(&unsigned, stage == 32)?;
+            if stage == 2 && !extensions {
+                bytes(&mut unsigned, 8, Msg::parse(&signed)?.b(8));
+                signed = unsigned;
+            }
+            bytes(&mut checkpoint, field, &signed);
+            signer.save_round(&checkpoint)?;
+        }
+        let mut out = message(1, &signed);
+        if stage == 32 {
+            bytes(&mut out, 2, block)
+        }
+        Ok(out)
     }
 }
