@@ -42,4 +42,8 @@ args[2]="tests/corpus_oracle.rs"
 args[4]="target/corpus_oracle"
 args.extend(["--extern","hex="+libs["hex"]])
 subprocess.run(args,check=True)
+args[2]="tests/snapshot_oracle.rs"
+args[4]="target/snapshot_oracle"
+args.extend(["--extern","snapshots="+libs["snapshots"]])
+subprocess.run(args,check=True)
 PY

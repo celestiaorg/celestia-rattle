@@ -19,12 +19,12 @@ NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", 
             "zkism-forwarding", "v9-zkism-forwarding", "ibc", "v9-ibc", "ibc-edge", "ibc-upgrades")
 
 
-def tcp_replies(records):
+def tcp_replies(records, command=("abci-signed-tcp",), journal=None, restart=True):
     """Use separate ABCI connections and reopen the journal after a commit."""
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         def start():
             process = stack.enter_context(subprocess.Popen(
-                [TARGET / "celestia-signed", "abci-signed-tcp", "0", Path(tmp) / "wal"],
+                [TARGET / "celestia-signed", *command, "0", journal or Path(tmp) / "wal"],
                 stdout=subprocess.PIPE))
             stack.callback(process.terminate)
             assert select.select([process.stdout], [], [], 15)[0]
@@ -45,7 +45,7 @@ def tcp_replies(records):
                 return reply
             return exchange
         exchange = start()
-        restarted = False
+        restarted = not restart
         for req, _, _ in records:
             yield exchange(req)
             if not restarted and next(fields(req))[0] == 11:

@@ -785,3 +785,32 @@ the result. The test checks current SDK acceptance, gas, priority, event
 names and attributes, account records and balances, plus the original v6
 signer sequences and balances. This checks authorization and fee handling
 only. It does not reconstruct historical blocks or compare v6 gas.
+
+## ABCI state sync
+
+Use the signed executable with a trusted chain ID and a fresh optional journal.
+The regular ABCI commands keep snapshot import disabled.
+
+```sh
+target/celestia-signed abci-signed-snapshots CHAIN_ID [JOURNAL]
+target/celestia-signed abci-signed-snapshots-tcp CHAIN_ID PORT [JOURNAL]
+python3 tests/snapshots.py
+python3 tests/snapshots.py --tcp
+```
+
+ListSnapshots builds one format-3 image at the latest committed height.
+LoadSnapshotChunk serves up to 10,000,000 bytes per chunk. The receiver
+requires an empty application and a trusted app hash from the caller.
+It checks chunk digests, the compressed stream digest, IAVL structure,
+the reconstructed multistore root and, when present, the staking history
+header. The signed build uses flate2 for zlib through the verifier library.
+The implementation buffers the image in memory, limits compressed and
+uncompressed data to roughly 128 MiB each and supports up to 1,024 chunks,
+128 stores and a million nodes. This targets small devnets.
+
+Only a completed restore enters the chain-specific journal. Restarting
+during transfer requires a fresh offer. The restored height is the oldest
+available state. After building the Rust oracles with tests/oracle.sh,
+the snapshot tests round-trip each devnet through the celestia-rs importer,
+recompress and split the stream, exercise retries and restarts, and compare
+the remaining FinalizeBlock and Commit replies byte for byte.
