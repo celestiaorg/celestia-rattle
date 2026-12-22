@@ -76,6 +76,24 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "vesting":
+
+            def vest(recipient, x, start=1791955755):
+                return any_msg(
+                    b"/cosmos.vesting.v1beta1.MsgCreateVestingAccount",
+                    msg(1, gov)
+                    + msg(2, recipient)
+                    + msg(3, coin(x))
+                    + num(4, 1792155755)
+                    + num(6, start),
+                )
+
+            actions = [
+                [spend(gov, coin(n)), vest(other, n // 3), vest(b, n // 3)],
+                [spend(gov, coin(n)), vest(other, n // 3)],
+                [vest(other, n // 3)],
+                [vest(b, n, 1792155756)],
+            ]
         elif kind == "funding":
 
             def community(amount):
@@ -123,6 +141,14 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
+        if kind == "vesting":
+            probes.extend(
+                msg(6, msg(1, msg(1, other)) + msg(2, path))
+                for path in [
+                    b"/cosmos.auth.v1beta1.Query/Account",
+                    b"/cosmos.bank.v1beta1.Query/SpendableBalances",
+                ]
+            )
         return cases, [0] * (len(actions) + 2), lambda h: probes
 
     records = compare(net, scenario, configure)
@@ -139,6 +165,7 @@ def run(net, kind):
         == {
             "bank": [True, True, False],
             "community": [True] + [False] * 5,
+            "vesting": [False, True, False, False],
             "funding": [True, False, False, False, True],
         }[kind]
     ), passed
@@ -146,5 +173,5 @@ def run(net, kind):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for kind in ("bank", "community", "funding"):
+        for kind in ("bank", "community", "funding", "vesting"):
             run(net, kind)
