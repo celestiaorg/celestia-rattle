@@ -21,6 +21,10 @@ def run(net):
     info = msg(3)
     bad = at(second, 1, 0)
     cases = [
+        [init, first, second, commit, info],
+        [init, first, second, third, commit, info, fourth, commit, info],
+        [init, first, commit, second, third, commit, info, fourth, commit, info],
+        [init, first, commit, second, bad, commit, info],
         [first, commit, info],
         [init, init, first, commit, info],
         [init, first, commit, init, info],
@@ -88,7 +92,39 @@ def run_tx(net):
     print(net, "timeout checks at headers 10 and 11, store version 3")
 
 
+def batch(net):
+    def scenario(a, b, keys, tx, legacy):
+        return (
+            [
+                [tx(0, 0, send(a, b, 50))],
+                [tx(1, 0, send(b, a, 23))],
+                [tx(0, 1, send(a, b, 2))],
+            ],
+            [0] * 3,
+            lambda h: [],
+        )
+
+    records = compare(net, scenario)
+    init, first, commit, second, _, third, _ = [
+        q for q, _, _ in records if next(fields(q))[0] in (5, 20, 11)
+    ][:7]
+    requests = [init, first, second, commit, msg(3), third, commit, msg(3)]
+    expected = [next(fields(r)) for _, r, _ in oracle(b"".join(map(frame, requests)))]
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "app"
+        actual = execute(requests[:5], path) + execute(requests[5:], path)
+        assert actual == expected, [
+            (i, x[0], y[0]) for i, (x, y) in enumerate(zip(actual, expected)) if x != y
+        ]
+
+        # Uncommitted groups must disappear on restart.
+        path = Path(tmp) / "uncommitted"
+        execute([init, first, second], path)
+        assert execute([first, second, commit, msg(3)], path) == expected[1:5]
+
+
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         run(net)
         run_tx(net)
+        batch(net)

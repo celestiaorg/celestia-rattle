@@ -2325,3 +2325,34 @@ accounts and exhausted balances.
 `tests/wide_escrow.py` deposits 245-bit amounts in a second denomination,
 requests two withdrawals and checks their maturity. It also checks
 rollback of mixed-denomination requests against the Rust app.
+
+### ABCI execution and recovery checks
+
+The signed ABCI server uses the request header height for transaction
+timeouts, validator updates, IBC and upgrade processing. Store versions
+advance once per successful Commit. The verified chain commands still
+require contiguous signed blocks. Run `python tests/abci_heights.py`
+to compare skipped and repeated heights, a failed block followed by a
+later header, CheckTx timeouts and journal recovery against celestia-rs.
+
+If multiple FinalizeBlock requests succeed before Commit, their writes
+share a single working version. The journal saves the requests together
+in one checksummed record at Commit. Restarting before Commit discards
+the entire group. The existing record format still applies to a single
+FinalizeBlock. Older readers cannot open journals containing grouped
+records. The 128 MiB record limit applies to the whole group.
+A repeated InitChain returns an error and leaves the running application
+unchanged. The Rust reference can retain partial changes after this
+invalid request, so later replies can differ.
+
+`python tests/gov_payouts.py` exercises voting, execution and rollback
+for distribution withdrawals, delegations, unbonding, cancellation,
+redelegation, vesting creation and Hyperlane configuration. The test
+checks proposal events and queries as well as the resulting app hashes.
+
+`python tests/ibc_gas.py` and `python tests/hyper_gas.py` resubmit
+signed transactions at each successive failing gas charge. These tests
+cover IBC clients, channel initialization, native and voucher transfers,
+Warp collateral, gas payments and claims. The signed delivery tests in
+`tests/signed_process.py` and `tests/collateral_receive.py` also exercise
+the v9 and v10 differences in payload length and recipient handling.
