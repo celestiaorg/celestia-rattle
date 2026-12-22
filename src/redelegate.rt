@@ -3,7 +3,7 @@
 use crate::{
     Res, bank,
     cache::Cache,
-    gas::{read, write},
+    gas::Meter,
     proto::{Msg, bytes, integer, message},
     staking::{self, operator},
     state::Tree,
@@ -40,14 +40,15 @@ fn schedule(
     time: &[u8],
     amount: u128,
     shares: u128,
-    gas: &mut usize,
+    gas: &mut Meter,
 ) -> Res<Vec<u8>> {
     let [k, src, dst] = keys(msg)?;
     let mut addresses = message(1, msg.b(1));
     bytes(&mut addresses, 2, msg.b(2));
     bytes(&mut addresses, 3, msg.b(3));
     let last = cache.read(tree, &[0x37]).unwrap_or(&[]);
-    *gas += read(1, last.len()) + write(1, 8) + write(9, k.len()) + write(9, 8);
+    gas.read(1, last.len())?;
+    gas.write(1, 8)?;
     let id = if last.is_empty() {
         1
     } else {
@@ -62,10 +63,14 @@ fn schedule(
     bytes(&mut entry, 4, shares.to_string().as_bytes());
     integer(&mut entry, 5, id);
     let old = cache.read(tree, &k);
-    *gas += read(k.len(), old.unwrap_or(&[]).len());
+    gas.read(k.len(), old.unwrap_or(&[]).len())?;
     let mut record = old.unwrap_or(&addresses).to_vec();
     bytes(&mut record, 4, &entry);
-    *gas += write(k.len(), record.len()) + write(src.len(), 0) + write(dst.len(), 0);
+    gas.write(k.len(), record.len())?;
+    gas.write(src.len(), 0)?;
+    gas.write(dst.len(), 0)?;
+    gas.write(9, k.len())?;
+    gas.write(9, 8)?;
     cache.set(vec![0x37], Some(id.to_be_bytes().to_vec()));
     cache.set(id_key(0x38, id), Some(k.clone()));
     cache.set(id_key(0x39, id), Some(2usize.to_be_bytes().to_vec()));
@@ -76,9 +81,9 @@ fn schedule(
     let mut q = vec![0x42];
     q.extend_from_slice(&sortable_time(t.n(1) as i128, t.n(2))?);
     let mut slice = cache.read(tree, &q).unwrap_or(&[]).to_vec();
-    *gas += read(q.len(), slice.len());
+    gas.read(q.len(), slice.len())?;
     bytes(&mut slice, 1, &addresses);
-    *gas += write(q.len(), slice.len());
+    gas.write(q.len(), slice.len())?;
     let mut stamp = q[1..20].to_vec();
     stamp.push(90);
     cache.set(q, Some(slice));
@@ -164,34 +169,76 @@ pub fn begin(
     dist: &Tree,
     msg: &Msg,
     height: usize,
-    gas: &mut usize,
-) -> Res<Option<Change>> {
+    gas: &mut Meter,
+    mut pool: impl FnMut(&mut Meter, u128, bool) -> Res<()>,
+) -> Res<Change> {
+    let reject = |m: &mut Meter, code, reason: &str| {
+        *m.failure = Some(bank::TxFailure {
+            space: b"staking",
+            code,
+            reason: reason.into(),
+            gas_wanted: true,
+            gas: m.used,
+        });
+        "redelegation rejected"
+    };
+    let mut parse = |field, role: &str| {
+        crate::address::signer(msg.b(field), "celestiavaloper").map_err(|(_, why)| {
+            gas.reject(
+                7,
+                format!("invalid {role} validator address: {why}: invalid address"),
+            )
+        })
+    };
+    let src = parse(2, "source")?;
+    let dst = parse(3, "destination")?;
     let del = bank::account(msg.b(1))?;
-    let src = operator(msg.b(2))?;
-    let dst = operator(msg.b(3))?;
+    let mut request = message(1, msg.b(1));
+    bytes(&mut request, 2, msg.b(2));
+    bytes(&mut request, 3, msg.b(4));
+    staking::check_delegate(stake, tree, &Msg::parse(&request)?, URL, &set.queue, gas)?;
     if src == dst {
-        return Err("self redelegation");
+        return Err(reject(gas, 29, "cannot redelegate to the same validator"));
     }
     let params = stake.read(tree, &[0x51]).ok_or("missing params")?.to_vec();
     let p = Msg::parse(&params)?;
     let source = val(&src);
     let dest = val(&dst);
-    let d = pair_key(0x31, &del, &src);
-    let cost = |k: &[u8]| read(k.len(), stake.read(tree, k).unwrap_or(&[]).len());
-    let check = 2 * cost(&source) + cost(&dest) + cost(&d) + read(1, params.len());
-    // Prefix iterator initialization costs one step even when empty.
-    *gas += 30;
+    let target = stake.read(tree, &dest);
+    gas.read(dest.len(), target.unwrap_or_default().len())?;
+    if target.is_none() {
+        return Err(reject(
+            gas,
+            31,
+            "redelegation destination validator not found",
+        ));
+    }
+    gas.read(
+        source.len(),
+        stake.read(tree, &source).unwrap_or_default().len(),
+    )?;
     let incoming = stake.prefix_keys(tree, &pair_key(0x36, &src, &del));
     if let Some(k) = incoming.first() {
-        *gas += check + 3 * k.len();
-        return Ok(None);
+        gas.charge(3 * k.len(), "ValuePerByte")?;
+        gas.charge(30, "IterNextFlat")?;
+        return Err(reject(
+            gas,
+            32,
+            "redelegation to this validator already in progress; first redelegation to this validator must complete before next redelegation",
+        ));
     }
+    gas.charge(30, "IterNextFlat")?;
     let key = triple(0x34, &del, &src, &dst);
-    *gas += cost(&key);
-    if let Some(raw) = stake.read(tree, &key) {
-        *gas += read(1, params.len());
+    let pending = stake.read(tree, &key);
+    gas.read(key.len(), pending.unwrap_or_default().len())?;
+    if let Some(raw) = pending {
+        gas.read(1, params.len())?;
         if Msg::parse(raw)?.many(4).len() >= p.n(3) {
-            return Err("redelegation entry limit");
+            return Err(reject(
+                gas,
+                33,
+                "too many redelegation entries for (delegator, src-validator, dst-validator) tuple",
+            ));
         }
     }
     let mut paid = [false; 2];
@@ -208,30 +255,73 @@ pub fn begin(
             bytes(&mut coin, 2, n.to_string().as_bytes());
             bytes(&mut body, 3, &coin);
         }
+        let d = pair_key(0x31, &del, op);
+        gas.read(d.len(), stake.read(tree, &d).unwrap_or_default().len())?;
         let old = stake.clone();
         let prev = rewards.clone();
         paid[i] = crate::distribution::before(rewards, dist, stake, tree, &body, height)?;
         let change = set.delegate(stake, tree, &body, i == 0, true)?;
-        if change.removed.is_some() || change.amount == 0 {
-            return Err("invalid redelegation source");
-        }
         n = change.amount;
         issued = change.shares;
         bonded[i] = change.bonded;
         crate::distribution::after(rewards, dist, stake, tree, &body, height, change.prior_rate)?;
-        *gas += crate::distribution::staking_cost(
-            &prev, rewards, dist, &old, tree, op, &del, height, stake,
+        crate::distribution::stake_steps(
+            &prev,
+            rewards,
+            dist,
+            &old,
+            tree,
+            op,
+            &del,
+            height,
+            stake,
+            i == 0,
+            gas,
+            |meter| {
+                if i == 0 {
+                    staking::write_unbond(
+                        &old,
+                        stake,
+                        tree,
+                        op,
+                        &del,
+                        change.removed.as_deref(),
+                        meter,
+                        true,
+                    )
+                } else {
+                    if bonded[0] != bonded[1] {
+                        meter.read(1, params.len())?;
+                        pool(meter, n, bonded[1])?;
+                    }
+                    staking::write_delegate(stake, tree, op, &del, meter)
+                }
+            },
         )?;
         if i == 0 {
-            *gas += staking::undelegate_cost(&old, stake, tree, op, &del)?;
-        } else {
-            *gas +=
-                staking::delegate_cost(&old, stake, tree, op, &del)? - 2 * read(1, params.len());
+            staking::write_unbond(
+                &old,
+                stake,
+                tree,
+                op,
+                &del,
+                change.removed.as_deref(),
+                gas,
+                false,
+            )?;
+            if n == 0 {
+                return Err(reject(
+                    gas,
+                    30,
+                    "too few tokens to redelegate (truncates to zero tokens)",
+                ));
+            }
         }
     }
-    let raw = stake.read(tree, &source).ok_or("missing source")?;
-    *gas += read(source.len(), raw.len())
-        + (2 + usize::from(bonded[0] != bonded[1])) * read(1, params.len());
+    let raw = stake.read(tree, &source);
+    gas.read(source.len(), raw.unwrap_or_default().len())?;
+    let raw = raw.ok_or_else(|| reject(gas, 3, "validator does not exist"))?;
+    gas.read(1, params.len())?;
     let v = Msg::parse(raw)?;
     let mut time = Vec::new();
     let stamp = if v.n(4) == 1 {
@@ -252,16 +342,28 @@ pub fn begin(
             integer(&mut time, 2, now.1);
             height
         };
-        schedule(stake, tree, msg, h, &time, n, issued, gas)?
+        let mut canonical = message(1, &crate::address::encode(&del));
+        bytes(&mut canonical, 2, &msg.b(2).to_ascii_lowercase());
+        bytes(&mut canonical, 3, &msg.b(3).to_ascii_lowercase());
+        schedule(
+            stake,
+            tree,
+            &Msg::parse(&canonical)?,
+            h,
+            &time,
+            n,
+            issued,
+            gas,
+        )?
     };
-    Ok(Some(Change {
+    Ok(Change {
         from: bonded[0],
         to: bonded[1],
         paid,
         amount: n,
         time,
         stamp,
-    }))
+    })
 }
 
 // Evidence follows stake through the source-validator index. The source
