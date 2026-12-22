@@ -138,9 +138,19 @@ fn states(mut data: &[u8]) {
         app_hash: res.app_hash,
         timeouts: Timeouts::from_abci(res.timeout_info.as_ref()).unwrap(),
     };
+    let mode = std::env::args().nth(2);
+    let db = std::sync::Arc::new(kvdb::MemBackend::new());
+    let mut store = nodestore::StateStore::new(db.clone());
+    store.discard_abci_responses = mode.as_deref() == Some("discard");
     loop {
-        out.write_all(&state.to_proto().unwrap().encode_length_delimited_to_vec())
-            .unwrap();
+        if mode.is_some() {
+            if mode.as_deref() != Some("bootstrap") {
+                store.save(&state).unwrap();
+            }
+        } else {
+            out.write_all(&state.to_proto().unwrap().encode_length_delimited_to_vec())
+                .unwrap();
+        }
         if data.is_empty() {
             break;
         }
@@ -151,12 +161,40 @@ fn states(mut data: &[u8]) {
         let response = abci::ResponseFinalizeBlock::decode_length_delimited(&mut data).unwrap();
         let updates = validator_updates_from_abci(&response.validator_updates).unwrap();
         state = update_state(&state, id, &h, &response, &updates).unwrap();
+        if mode.is_some() && mode.as_deref() != Some("bootstrap") {
+            store
+                .save_finalize_block_response(h.height, &response)
+                .unwrap();
+        }
         state.app_hash = response.app_hash;
+    }
+    if let Some(mode) = mode {
+        if mode == "bootstrap" {
+            store.bootstrap(&state).unwrap();
+        }
+        if mode == "prune" {
+            store
+                .prune_states(1, state.last_block_height, state.last_block_height / 2)
+                .unwrap();
+        }
+        if mode == "read" {
+            for height in 1..=state.last_block_height + 2 {
+                let vals = store.load_validators(height).unwrap().to_proto().unwrap();
+                out.write_all(&vals.encode_length_delimited_to_vec())
+                    .unwrap();
+                if height <= state.last_block_height + 1 {
+                    let p = store.load_consensus_params(height).unwrap().to_proto();
+                    out.write_all(&p.encode_length_delimited_to_vec()).unwrap();
+                }
+            }
+        } else {
+            export(&*db, &mut out);
+        }
     }
 }
 
 fn store(mut data: &[u8]) {
-    use kvdb::{KvBackend, MemBackend};
+    use kvdb::MemBackend;
     use std::sync::Arc;
     let db = Arc::new(MemBackend::new());
     let store = nodestore::BlockStore::new(db.clone()).unwrap();
@@ -185,6 +223,10 @@ fn store(mut data: &[u8]) {
     if op.as_deref() == Some("rollback") {
         store.delete_latest_block().unwrap();
     }
+    export(&*db, &mut output);
+}
+
+fn export(db: &dyn kvdb::KvBackend, output: &mut impl Write) {
     for pair in db.range(None, None, false).unwrap() {
         let (k, v) = pair.unwrap();
         for b in [k, v] {

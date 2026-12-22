@@ -36,7 +36,10 @@ def compare(net, records):
             for updates, error in [
                 (msg(4, msg(1)), b"consensus parameter"),
                 (msg(4, msg(5, num(1, 1))), b"activation"),
-                (msg(3, msg(1, msg(1, bytes(32))) + num(2, 2**64 - 1)), b"invalid validator change"),
+                (
+                    msg(3, msg(1, msg(1, bytes(32))) + num(2, 2**64 - 1)),
+                    b"invalid validator change",
+                ),
             ]:
                 bad = run(
                     [exe, "consensus", "state"],
@@ -64,7 +67,41 @@ def compare(net, records):
                     ],
                 )
             )
+    compare_store(data, list(frames(actual)), finals)
     return len(finals) + 1
+
+
+def compare_store(data, states, finals):
+    tip = len(finals)
+    saves = b"".join(
+        frame(num(1, 1) + msg(2, state) + msg(3, result))
+        for state, (_, result) in zip(states[1:], finals, strict=True)
+    )
+    for mode in ["save", "read", "discard", "bootstrap", "prune"]:
+        expected = check_output(
+            ["target/nodestore_oracle", "--state", mode], input=data
+        )
+        boot = mode == "bootstrap"
+        req = frame(num(1, int(mode == "discard")) + num(2, int(boot)))
+        req += frame(states[-1]) if boot else frame(states[0]) + saves
+        if mode == "prune":
+            req += frame(num(1, 5) + num(2, 1) + num(3, tip) + num(4, tip // 2))
+        if mode == "read":
+            req += b"".join(
+                frame(num(1, k) + num(2, h))
+                for h in range(1, tip + 3)
+                for k in [2, 3]
+                if k == 2 or h <= tip + 1
+            )
+        else:
+            req += frame(num(1, 6))
+        replies = frames(check_output([exe, "state-store"], input=req))
+        results = [dict(fields(r))[1] for r in replies if r]
+        if mode == "read":
+            for i, (a, b) in enumerate(zip(results, frames(expected), strict=True)):
+                assert a == b, (mode, i, len(a), len(b))
+        else:
+            assert results == [expected], (mode, len(results[0]), len(expected))
 
 
 if __name__ == "__main__":

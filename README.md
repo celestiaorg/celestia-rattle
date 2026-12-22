@@ -1225,6 +1225,36 @@ transaction indexes intact. It does not roll back the application.
 and hash, checks corrupted parts and compares rollback and evidence
 retention against the Rust BlockStore.
 
+### Consensus state database
+
+`target/celestia-signed node-store` replays the `apply-chain` input
+and emits two frames, the block database followed by the consensus state
+database. Each contains sorted alternating key and value frames. The
+latter includes the tip State, sparse validator and consensus parameter
+indexes, per-height FinalizeBlock responses and the last response record.
+The application journal and SDK stores remain separate.
+
+`target/celestia-signed state-store` exercises these indexes with trusted
+records. Start with a framed options message (integer field 1 discards
+per-height responses, field 2 enables bootstrap), then the framed initial
+State. Each subsequent frame selects an operation in integer field 1.
+
+| Operation | Remaining fields |
+|---|---|
+| 1 | State (2) and corresponding ResponseFinalizeBlock (3) |
+| 2 | Validator height (2), reconstructed from the nearest change or 100,000-height checkpoint |
+| 3 | Consensus parameters at height (2) |
+| 4 | Database key (2) |
+| 5 | Prune from height (2) up to exclusive height (3) with evidence threshold (4) |
+| 6 | Export the database |
+
+Each operation returns a framed message with the result in bytes field 1,
+or an empty message on mutation or missing key. The bootstrap operation
+matches Rust's sparse parameter references, which can require older
+records when the change predates the supplied State.
+`tests/node_state.py` compares all five modes of the Rust StateStore
+test adapter, including lookups at every recorded height.
+
 ## Historical state reads
 
 `./celestia state-query` takes one frame containing the existing `state`

@@ -342,6 +342,12 @@ def synthetic(activate=0):
         states += frame(bid) + frame(encode(h)) + frame(final)
         rust_states = check_output(["target/nodestore_oracle", "--state"], input=states)
         if height == 6:
+            blocks, db = frames(
+                check_output([exe, "node-store"], input=frame(init) + raw)
+            )
+            assert blocks == archive and db == check_output(
+                ["target/nodestore_oracle", "--state", "save"], input=states
+            )
             store_blocks.prune(archive, stored, list(frames(rust_states))[-1])
         assert (
             check_output([exe, "state-chain"], input=frame(init) + raw) == rust_states

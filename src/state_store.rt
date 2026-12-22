@@ -1,0 +1,183 @@
+// Sparse consensus-state indexes. Reconstruct proposer priorities from the
+// last validator change or the most recent 100,000-height checkpoint.
+use crate::{
+    Res,
+    proposer::Committee,
+    proto::{Msg, bytes, integer, message},
+    wire::{Reader, frame},
+};
+use std::collections::BTreeMap;
+const INTERVAL: usize = 100_000;
+const VAL: &str = "validatorsKey";
+const PARAM: &str = "consensusParamsKey";
+const RESP: &str = "abciResponsesKey";
+
+fn checkpoint(height: usize, changed: usize) -> usize {
+    (height - height % INTERVAL).max(changed)
+}
+#[derive(Default)]
+pub struct Store {
+    entries: BTreeMap<String, Vec<u8>>,
+    discard: bool,
+    tip: usize,
+}
+impl Store {
+    fn index(&mut self, kind: &str, h: usize, changed: usize, value: &[u8]) -> Res<()> {
+        if changed > h {
+            return Err("change height exceeds index height");
+        }
+        let mut info = vec![];
+        if h == changed || kind == VAL && h % INTERVAL == 0 {
+            bytes(&mut info, 1, value);
+        }
+        integer(&mut info, 2, changed);
+        self.entries.insert(format!("{kind}:{h}"), info);
+        Ok(())
+    }
+    pub fn save(&mut self, raw: &[u8], resp: Option<&[u8]>, bootstrap: bool) -> Res<()> {
+        let s = Msg::parse(raw)?;
+        let height = s.n(3);
+        if height > i64::MAX as usize - 2
+            || s.n(14) != 1
+            || !bootstrap && height != self.tip + resp.is_some() as usize
+        {
+            return Err("invalid state height");
+        }
+        let next = height + 1;
+        if let Some(result) = resp {
+            let r = Msg::parse(result)?;
+            if s.b(13) != r.b(5) {
+                return Err("inconsistent application root");
+            }
+            if !self.discard {
+                self.entries
+                    .insert(format!("{RESP}:{height}"), result.to_vec());
+            }
+            let mut info = vec![];
+            integer(&mut info, 2, height);
+            bytes(&mut info, 3, result);
+            self.entries.insert("lastABCIResponseKey".into(), info);
+        }
+        if bootstrap && height > 0 && !s.b(8).is_empty() {
+            self.index(VAL, height, height, s.b(8))?;
+        }
+        if bootstrap || height == 0 {
+            self.index(VAL, next, next, s.b(7))?;
+        }
+        self.index(
+            VAL,
+            next + 1,
+            if bootstrap { next + 1 } else { s.n(9) },
+            s.b(6),
+        )?;
+        self.index(PARAM, next, s.n(11), s.b(10))?;
+        self.entries.insert("stateKey".into(), raw.to_vec());
+        self.tip = height;
+        Ok(())
+    }
+    fn info(&self, kind: &str, h: usize) -> Res<Msg<'_>> {
+        Msg::parse(
+            self.entries
+                .get(&format!("{kind}:{h}"))
+                .ok_or("missing state index")?,
+        )
+    }
+    fn load(&self, kind: &str, h: usize) -> Res<Vec<u8>> {
+        let info = self.info(kind, h)?;
+        if !info.b(1).is_empty() {
+            return Ok(info.b(1).to_vec());
+        }
+        let from = if kind == VAL {
+            checkpoint(h, info.n(2))
+        } else {
+            info.n(2)
+        };
+        let value = self.info(kind, from)?.b(1);
+        if value.is_empty() || from >= h {
+            return Err("missing state checkpoint");
+        }
+        if kind == VAL {
+            return Committee::rotate(value, h - from);
+        }
+        Ok(value.to_vec())
+    }
+    fn prune(&mut self, from: usize, to: usize, evidence: usize) -> Res<()> {
+        if from == 0 || from >= to || to > self.tip + 1 || to - from > self.entries.len() {
+            return Err("invalid state pruning range");
+        }
+        let vals = self.info(VAL, to.min(evidence))?;
+        let params = self.info(PARAM, to)?;
+        let changed = vals.n(2);
+        let keep = if vals.b(1).is_empty() {
+            [changed, checkpoint(to, changed)]
+        } else {
+            [0, 0]
+        };
+        let p = if params.b(1).is_empty() {
+            params.n(2)
+        } else {
+            0
+        };
+        for h in (from..to).rev() {
+            for (kind, retain, remove) in [
+                (VAL, keep.contains(&h), h < evidence),
+                (PARAM, p == h, true),
+            ] {
+                if retain {
+                    if self.info(kind, h)?.b(1).is_empty() {
+                        let value = self.load(kind, h)?;
+                        self.index(kind, h, h, &value)?;
+                    }
+                } else if remove {
+                    self.entries.remove(&format!("{kind}:{h}"));
+                }
+            }
+            self.entries.remove(&format!("{RESP}:{h}"));
+        }
+        Ok(())
+    }
+    pub fn export(&self) -> Vec<u8> {
+        let mut out = vec![];
+        for (key, value) in &self.entries {
+            frame(&mut out, key.as_bytes());
+            frame(&mut out, value);
+        }
+        out
+    }
+}
+
+pub fn run(input: &[u8]) -> Res<Vec<u8>> {
+    let mut rd = Reader { rest: input };
+    let options = Msg::parse(rd.bytes()?)?;
+    let mut store = Store {
+        entries: BTreeMap::new(),
+        discard: options.n(1) != 0,
+        tip: 0,
+    };
+    store.save(rd.bytes()?, None, options.n(2) != 0)?;
+    let mut out = vec![];
+    while !rd.rest.is_empty() {
+        let q = Msg::parse(rd.bytes()?)?;
+        let mut reply = vec![];
+        match q.n(1) {
+            1 => store.save(q.b(2), Some(q.b(3)), false)?,
+            2 | 3 => {
+                let kind = if q.n(1) == 2 { VAL } else { PARAM };
+                if store.entries.contains_key(&format!("{kind}:{}", q.n(2))) {
+                    reply = message(1, &store.load(kind, q.n(2))?);
+                }
+            }
+            4 => {
+                let key = std::str::from_utf8(q.b(2)).map_err(|_| "invalid state key")?;
+                if let Some(value) = store.entries.get(key) {
+                    reply = message(1, value);
+                }
+            }
+            5 => store.prune(q.n(2), q.n(3), q.n(4))?,
+            6 => reply = message(1, &store.export()),
+            _ => return Err("unknown state store operation"),
+        }
+        frame(&mut out, &reply);
+    }
+    Ok(out)
+}
