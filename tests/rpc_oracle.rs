@@ -13,6 +13,58 @@ fn main() {
     let mut rd = &data[..];
     let mut out = std::io::stdout().lock();
     let mut id = 0;
+    if std::env::args().nth(1).as_deref() == Some("--state") {
+        use ctypes::proto::{abci, types as pb};
+        while !rd.is_empty() {
+            let block =
+                ctypes::Block::from_proto(&pb::Block::decode_length_delimited(&mut rd).unwrap())
+                    .unwrap();
+            let seen =
+                ctypes::Commit::from_proto(&pb::Commit::decode_length_delimited(&mut rd).unwrap())
+                    .unwrap();
+            let set = ctypes::ValidatorSet::from_proto(
+                &pb::ValidatorSet::decode_length_delimited(&mut rd).unwrap(),
+            )
+            .unwrap();
+            let params = ctypes::params::ConsensusParams::from_proto(
+                &pb::ConsensusParams::decode_length_delimited(&mut rd).unwrap(),
+            )
+            .unwrap();
+            let result = abci::ResponseFinalizeBlock::decode_length_delimited(&mut rd).unwrap();
+            let height = block.header.height;
+            let n = set.validators.len() as i64;
+            let results = [
+                encode::block_results(height, &result),
+                J::obj([
+                    ("block_height", J::i64s(height)),
+                    ("consensus_params", encode::consensus_params(&params)),
+                ]),
+                J::obj([
+                    ("header", encode::header(&block.header)),
+                    ("commit", encode::commit(&seen)),
+                    ("data", encode::data(&block.data)),
+                    ("validator_set", encode::validator_set(&set)),
+                ]),
+                J::obj([
+                    ("block_height", J::i64s(height)),
+                    (
+                        "validators",
+                        J::Arr(set.validators.iter().map(encode::validator).collect()),
+                    ),
+                    ("count", J::i64s(n)),
+                    ("total", J::i64s(n)),
+                ]),
+            ];
+            for value in results {
+                let result = RpcResponse::ok(Some(Id::Int(-1)), &value).encode();
+                let mut buf = vec![];
+                prost::encode_length_delimiter(result.len(), &mut buf).unwrap();
+                out.write_all(&buf).unwrap();
+                out.write_all(result.as_bytes()).unwrap();
+            }
+        }
+        return;
+    }
     if matches!(
         std::env::args().nth(1).as_deref(),
         Some("--blocks" | "--evidence")

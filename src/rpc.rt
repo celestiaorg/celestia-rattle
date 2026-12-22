@@ -1,5 +1,6 @@
 // CometBFT JSON-RPC over framed stdio. Keep field order, stringified int64
 // and nil/empty bytes distinct so responses match cmtjson and jsonpb.
+use crate::state_store::Store as State;
 use crate::{
     Res,
     abci::{App, receive},
@@ -174,7 +175,9 @@ impl Call {
                 if params.starts_with(b"[") {
                     let names: &[&str] = match c.method.as_slice() {
                         b"tx_status" | b"block_by_hash" | b"header_by_hash" => &["hash"],
-                        b"block" | b"header" | b"commit" => &["height"],
+                        b"block" | b"header" | b"commit" | b"block_results"
+                        | b"consensus_params" | b"signed_block" => &["height"],
+                        b"validators" => &["height", "page", "per_page"],
                         b"blockchain" => &["minHeight", "maxHeight"],
                         b"tx_status_batch" => &["hashes"],
                         b"check_tx" | b"broadcast_tx_sync" | b"broadcast_tx_async" => &["tx"],
@@ -355,7 +358,13 @@ fn error(id: &str, code: i32, description: &str, data: &str) -> String {
         "{{\"jsonrpc\":\"2.0\"{id},\"error\":{{\"code\":{code},\"message\":\"{description}\"{extra}}}}}"
     )
 }
-fn single(app: &mut App, blocks: Option<&Store>, pool: Option<&mut Pool>, raw: &[u8]) -> String {
+fn single(
+    app: &mut App,
+    blocks: Option<&Store>,
+    state: Option<&State>,
+    pool: Option<&mut Pool>,
+    raw: &[u8],
+) -> String {
     let c = match Call::parse(raw) {
         Ok(c) => c,
         Err(e @ ("true" | "false")) => {
@@ -374,6 +383,27 @@ fn single(app: &mut App, blocks: Option<&Store>, pool: Option<&mut Pool>, raw: &
     let id = format!(",\"id\":{}", c.id);
     let result = match (blocks, c.method.as_slice()) {
         (_, _) if c.param_error.is_some() => Err(c.param_error.unwrap()),
+        (Some(db), b"validators" | b"consensus_params" | b"signed_block" | b"block_results")
+            if state.is_some() =>
+        {
+            let args = (|| -> Result<_, String> {
+                let h = c.signed_number("height")?;
+                if c.method == b"validators" {
+                    Ok((h, c.signed_number("page")?, c.signed_number("per_page")?))
+                } else {
+                    Ok((h, None, None))
+                }
+            })();
+            match args {
+                Ok((h, p, size)) => {
+                    match crate::state_rpc::query(db, state.unwrap(), &c.method, h, p, size) {
+                        Ok(body) => Ok(body),
+                        Err(e) => return error(&id, -32603, "Internal error", &e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
         (
             Some(store),
             b"block" | b"header" | b"commit" | b"block_by_hash" | b"header_by_hash" | b"blockchain",
@@ -529,6 +559,7 @@ fn single(app: &mut App, blocks: Option<&Store>, pool: Option<&mut Pool>, raw: &
 pub fn reply(
     app: &mut App,
     blocks: Option<&Store>,
+    state: Option<&State>,
     mut pool: Option<&mut Pool>,
     raw: &[u8],
 ) -> Vec<u8> {
@@ -536,7 +567,7 @@ pub fn reply(
         if let Ok(calls) = json::array(raw) {
             let output = calls
                 .iter()
-                .map(|c| single(app, blocks, pool.as_deref_mut(), c))
+                .map(|c| single(app, blocks, state, pool.as_deref_mut(), c))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>();
             if output.len() > 1 {
@@ -545,15 +576,16 @@ pub fn reply(
             return output.join("").into_bytes();
         }
     }
-    single(app, blocks, pool, raw).into_bytes()
+    single(app, blocks, state, pool, raw).into_bytes()
 }
 pub struct Server {
     app: App,
     blocks: Option<Store>,
     pool: Option<Pool>,
+    state: Option<State>,
 }
 impl Server {
-    pub fn open(path: &str, block_path: Option<&str>) -> Res<Self> {
+    pub fn open(path: &str, block_path: Option<&str>, state_path: Option<&str>) -> Res<Self> {
         let mut app = App::sync_node();
         crate::journal::Journal::read_only(path, &mut app, None)?;
         let blocks = if let Some(file) = block_path {
@@ -566,18 +598,47 @@ impl Server {
         } else {
             None
         };
+        let state = if let Some(path) = state_path {
+            let store =
+                State::open(&std::fs::read(path).map_err(|_| "cannot read consensus store")?)?;
+            let db = blocks.as_ref().ok_or("missing block store")?;
+            let h = db.tip();
+            let tip = store.latest()?;
+            let info = app.handle(&message(3, &[]), None)?;
+            if store.height() != h
+                || tip.b(4) != db.meta(h)?.b(1)
+                || tip.b(13) != Msg::parse(Msg::parse(&info)?.b(4))?.b(5)
+            {
+                return Err("consensus state disagrees with block store or application");
+            }
+            Some(store)
+        } else {
+            None
+        };
         Ok(Self {
+            state,
             app,
             blocks,
             pool: None,
         })
     }
     pub fn response(&mut self, raw: &[u8]) -> Vec<u8> {
-        reply(&mut self.app, self.blocks.as_ref(), self.pool.as_mut(), raw)
+        reply(
+            &mut self.app,
+            self.blocks.as_ref(),
+            self.state.as_ref(),
+            self.pool.as_mut(),
+            raw,
+        )
     }
 }
-pub fn run(path: &str, block_path: Option<&str>, admission: bool) -> Res<()> {
-    let mut server = Server::open(path, block_path)?;
+pub fn run(
+    path: &str,
+    block_path: Option<&str>,
+    state_path: Option<&str>,
+    admission: bool,
+) -> Res<()> {
+    let mut server = Server::open(path, block_path, state_path)?;
     if admission {
         server.app.restart_pool();
         server.pool = Some(Pool::new(&[])?)

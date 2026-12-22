@@ -2009,3 +2009,18 @@ metadata entries in descending order. The tip uses the locally seen
 commit. Earlier heights use the next block's last commit.
 `python tests/block_rpc.py` compares the complete block JSON with the
 Rust encoder and checks both evidence types via `consensus evidence-json`.
+
+### Historical consensus and execution results
+
+Supply the second frame from `import-blocks` as STATE after BLOCKS, e.g.
+`target/celestia-signed rpc-http JOURNAL 0 BLOCKS STATE`. This enables
+`validators`, `consensus_params`, `signed_block` and `block_results` on
+all three RPC commands. Closed archives default to their last committed
+height. Startup checks the state's height, block ID and application hash.
+Validator pagination supports `page` and `per_page`. The signed block
+uses the locally seen commit even on historical heights.
+
+Run `python tests/state_rpc.py` after rebuilding the Rust RPC oracle.
+It compares every height against reconstructed Rust validator and
+parameter histories, checks ABCI result encoding and exercises startup
+with a mismatched state store.

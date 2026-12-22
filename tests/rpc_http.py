@@ -10,9 +10,9 @@ from pathlib import Path
 from rpc import http_cases, exe, fixture, frames
 
 
-def check(name, path, store):
+def check(name, path, store, state):
     before = path.read_bytes()
-    with Popen([exe, "rpc-http", path, "0", store], stdout=PIPE) as proc:
+    with Popen([exe, "rpc-http", path, "0", store, state], stdout=PIPE) as proc:
         try:
             host, port = proc.stdout.readline().decode().strip().split(":")
             assert host == "127.0.0.1"
@@ -54,6 +54,16 @@ def check(name, path, store):
                         "data_root_inclusion_proof",
                         "prove_shares",
                         "prove_shares_v2",
+                        "block_results",
+                        "consensus_params",
+                        "validators",
+                        "signed_block",
+                        "block",
+                        "blockchain",
+                        "header",
+                        "commit",
+                        "block_by_hash",
+                        "header_by_hash",
                     },
                 )
             )
@@ -80,9 +90,11 @@ if __name__ == "__main__":
         for name in ("staking", "ibc", "blob"):
             path = Path(tmp) / name
             store = path.with_suffix(".blocks")
-            blocks, _, journal = frames(
+            blocks, consensus, journal = frames(
                 check_output([exe, "import-blocks"], input=b"".join(fixture(name)))
             )
             store.write_bytes(blocks)
             path.write_bytes(journal)
-            check(name, path, store)
+            state = path.with_suffix(".state")
+            state.write_bytes(consensus)
+            check(name, path, store, state)
