@@ -11,7 +11,7 @@ pub struct Node<'a> {
     pub blocks: &'a block_store::Store,
     pub state: &'a state_store::Store,
     pub archive: &'a crate::search::Archive,
-    pub pool: &'a Pool,
+    pub pool: &'a mut Pool,
     pub config: &'a [u8],
 }
 fn consensus(raw: &[u8]) -> Vec<u8> {
@@ -56,6 +56,60 @@ fn logs(out: &mut Vec<u8>, raw: &[u8]) {
         }
         bytes(out, 7, &log)
     }
+}
+// When the pool is busy, price the highest-paying transactions that fit
+// in the next square. Use the full wrapper size for space, and inner fees.
+fn estimate_prices(
+    items: Vec<&[u8]>,
+    mut space: usize,
+    legacy: bool,
+    priority: i32,
+) -> Result<f64, String> {
+    let mut candidates = vec![];
+    for tx in items {
+        let raw = crate::txdecode::blob(tx, legacy).unwrap_or(tx);
+        let decoded = decode_tx(raw, legacy)?;
+        let fee = Msg::parse(Msg::parse(Msg::parse(&decoded)?.b(2))?.b(2))?;
+        let mut amount = 0u64;
+        for raw in fee.many(1) {
+            let coin = Msg::parse(raw)?;
+            if coin.b(1) == b"utia" {
+                amount = String::from_utf8_lossy(coin.b(2)).parse().unwrap_or(0);
+                break;
+            }
+        }
+        candidates.push((amount as f64 / fee.n(2) as f64, tx.len()))
+    }
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut prices = vec![];
+    for (price, size) in candidates {
+        if size <= space {
+            space -= size;
+            prices.push(price)
+        }
+    }
+    prices.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = prices.len();
+    if n == 0 {
+        return Err("empty gas prices list".into());
+    }
+    let mean = prices.iter().sum::<f64>() / n as f64;
+    let narrow = n < 2
+        || (prices.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n as f64).sqrt() < 0.001;
+    let median = |p: &[f64]| {
+        let i = p.len() / 2;
+        if p.len() % 2 == 1 {
+            p[i]
+        } else {
+            (p[i - 1] + p[i]) / 2.0
+        }
+    };
+    Ok(match priority {
+        0 | 2 => median(&prices) * if narrow { 1.1 } else { 1.0 },
+        1 => median(&prices[..(n / 10).max(1)]),
+        3 => median(&prices[n * 9 / 10..]) * if narrow { 1.3 } else { 1.0 },
+        _ => return Err(format!("unknown priority: {priority}")),
+    })
 }
 impl Node<'_> {
     fn validators(&self, h: usize, raw: &[u8]) -> Res<Vec<u8>> {
@@ -292,9 +346,119 @@ impl Node<'_> {
         integer(&mut out, 4, total);
         Ok(message(1, &out))
     }
-    pub fn query(&self, height: usize, path: &str, q: &Msg) -> Res<Option<Vec<u8>>> {
+    fn broadcast(&mut self, app: &mut crate::abci::App, tx: &[u8], mode: usize) -> Res<Vec<u8>> {
+        let response = self.pool.admit(app, tx)?;
+        let msg = Msg::parse(&response)?;
+        let mut out = vec![];
+        if !msg.b(1).is_empty() {
+            let why = String::from_utf8_lossy(Msg::parse(msg.b(1))?.b(1));
+            let lower = why.to_lowercase();
+            let code = if lower.contains("tx already exists in cache") {
+                19
+            } else if lower.contains("mempool is full") {
+                20
+            } else if lower.contains("tx too large") {
+                21
+            } else {
+                return Ok(rpc_error(&why));
+            };
+            bytes(
+                &mut out,
+                2,
+                crate::block::hex(&crate::sha256::hash(tx.to_vec())).as_bytes(),
+            );
+            bytes(&mut out, 3, b"sdk");
+            integer(&mut out, 4, code);
+        } else {
+            bytes(
+                &mut out,
+                2,
+                crate::block::hex(&crate::block::tx_hash(tx)).as_bytes(),
+            );
+            if mode == 2 {
+                let r = Msg::parse(msg.b(9))?;
+                wire::field(&mut out, 26, r.b(8));
+                integer(&mut out, 4, r.n(1));
+                wire::field(&mut out, 42, crate::block::hex(r.b(2)).as_bytes());
+                wire::field(&mut out, 50, r.b(3));
+                logs(&mut out, r.b(3));
+            }
+        }
+        Ok(message(1, &message(1, &out)))
+    }
+    fn gas(&self, app: &mut crate::abci::App, q: &Msg, usage: bool) -> Res<Vec<u8>> {
+        let (max, minimum, legacy) = app.gas_inputs()?;
+        let (_, size, items) = self.pool.pending(usize::MAX);
+        let price = if (size as f64) < max as f64 * 0.70 {
+            0.004f64.max(minimum)
+        } else {
+            match estimate_prices(items, max, legacy, q.n(1) as i32) {
+                Ok(price) => price.max(minimum),
+                Err(e) => return Ok(failure(2, &e)),
+            }
+        };
+        let mut out = vec![];
+        if price != 0.0 {
+            out.push(9);
+            out.extend_from_slice(&price.to_le_bytes());
+        }
+        if usage {
+            let tx = match crate::txdecode::blob(q.b(2), false) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    // This SDK method uses Debug for BlobTxError.
+                    let reason = match e.as_str() {
+                        "nested BlobTx wrapper" => "Nested".to_string(),
+                        "non-canonical BlobTx encoding" => "NonCanonical".to_string(),
+                        other => match other.strip_prefix("non-canonical BlobTx encoding: blob ") {
+                            Some(i) => format!("NonCanonicalBlob({i})"),
+                            None => format!("Invalid({other:?})"),
+                        },
+                    };
+                    return Ok(failure(2, &reason));
+                }
+            };
+            let mut failed = None;
+            let value = app.simulate_checked(tx, &mut failed);
+            if let Some(e) = failed {
+                let text = String::from_utf8_lossy(&e.reason);
+                if e.space == b"undefined" {
+                    return Ok(failure(if e.code == 111222 { 13 } else { 2 }, &text));
+                }
+                let detail = match text.rsplit_once(": ") {
+                    Some((why, desc)) => format!("{desc}: {why}"),
+                    None => text.into_owned(),
+                };
+                return Ok(failure(
+                    2,
+                    &format!(
+                        "codespace {} code {}: {detail}",
+                        String::from_utf8_lossy(&e.space),
+                        e.code
+                    ),
+                ));
+            }
+            let value = value?;
+            let used = Msg::parse(Msg::parse(&value)?.b(1))?.n(2);
+            integer(&mut out, 2, (used as f64 * 1.1).round() as usize);
+        }
+        Ok(message(1, &out))
+    }
+    pub fn query(
+        &mut self,
+        app: &mut crate::abci::App,
+        height: usize,
+        path: &str,
+        q: &Msg,
+    ) -> Res<Option<Vec<u8>>> {
         let method = path.rsplit('/').next().unwrap_or("");
         let result = match method {
+            "BroadcastTx" if !q.b(1).is_empty() && matches!(q.n(2), 2 | 3) => {
+                self.broadcast(app, q.b(1), q.n(2))?
+            }
+            "EstimateGasPrice" | "EstimateGasPriceAndUsage" => {
+                self.gas(app, q, method == "EstimateGasPriceAndUsage")?
+            }
             "GetBlockWithTxs" if q.n(1) > 0 && q.n(1) <= height => self.block_txs(q.n(1), q)?,
             "GetTxsEvent" if !q.b(6).is_empty() => self.search(q)?,
             "GetTx" if !q.b(1).is_empty() => {

@@ -48,6 +48,24 @@ fn main() {
         }
         let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
         let mut reply = Reply::default();
+        if r.method == "GRPC" {
+            match app.grpc_query(
+                path,
+                &r.body,
+                r.height.as_deref().unwrap_or("0").parse().unwrap(),
+            ) {
+                Ok((value, _)) => reply.value = value,
+                Err(e) => {
+                    let (code, why) = grpc_error_status(path, e);
+                    reply.status = code as u32;
+                    reply.body = why.into_bytes();
+                }
+            }
+            std::io::stdout()
+                .write_all(&reply.encode_length_delimited_to_vec())
+                .unwrap();
+            continue;
+        }
         let out = rest::handle(
             &rest::Request {
                 method: &r.method,

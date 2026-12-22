@@ -2536,6 +2536,15 @@ as in Rust's JSON-RPC conversion. The CometBFT BlockAPI stream retains
 the original bytes. Run `python3 tests/live_services.py` with grpcio to
 compare against Rust's SDK client reading the same loopback RPC server.
 
+The live SDK BroadcastTx method accepts sync and async modes over gRPC
+and POST `/cosmos/tx/v1beta1/txs` after the first commit. Both share the
+local JSON-RPC admission queue. The gas estimator uses the network and
+node price floors, samples pending transactions at 70% square occupancy
+and simulates usage on a reversible CheckTx branch. Run
+`python3 tests/live_admission.py` with grpcio to compare the Rust SDK
+and Rattle on independent observers, including a one-share square,
+a pending transfer, duplicate submissions and a blob transaction.
+
 ### SDK REST gateway
 
 `target/celestia-signed rest-http JOURNAL PORT` serves the SDK REST API
