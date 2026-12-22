@@ -1347,3 +1347,8 @@ authenticates the channel and upgrade proofs with an ephemeral solo-machine
 key. It compares 34 v9 and v10 histories, including acknowledgement error
 receipts, incompatible upgrades, timeouts, pending sends, ordering changes,
 opening during confirmation and proofs from an already-open peer.
+
+`python tests/signed_misbehaviour.py` checks both MsgSubmitMisbehaviour
+and MsgUpdateClient with signed solo-machine evidence. Basic validation
+precedes the transaction meter. Signature failures leave the client active,
+while valid conflicting messages freeze it and prevent subsequent updates.
