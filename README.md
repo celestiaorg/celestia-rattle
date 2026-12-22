@@ -1286,3 +1286,10 @@ sequence when rebuilding channel ends.
 clients, consensus heights, nested public keys and ICS23 proof specifications.
 It compares linked channel and connection queries, client expiry and rejection
 of invalid allowlists and upgrade timeouts against the Rust app.
+
+`python tests/import_hyper.py` imports mailboxes, delivery receipts, validator
+locations, gas configurations, Merkle and noop hooks, Warp assets, routers
+and zkISM authorizations. The test signs a mailbox creation against an
+imported zkISM and compares 14 rejection cases. The pinned Rust app's
+JSON registry rejects expanded NoopIsm, RoutingIsm and both multisig ISM
+state types at genesis. Rattle preserves those errors.

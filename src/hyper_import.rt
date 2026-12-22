@@ -1,0 +1,250 @@
+// Restore Hyperlane's module-local maps. Router sequences are independent
+// from the mailbox counter, which the keeper derives from the list length.
+use crate::{
+    Res,
+    cache::Cache,
+    hyperlane::{domain, hex, id, key, text},
+    json::{enumeration, get, rows, string, unescape, unsigned},
+    proto::{bytes, integer, message},
+    state::Tree,
+};
+
+fn field<'a>(raw: &'a [u8], name: &[u8]) -> Res<&'a [u8]> {
+    crate::json::text(get(raw, name).unwrap_or(b"\"\""))
+}
+fn number(raw: &[u8], name: &[u8]) -> Res<usize> {
+    unsigned(get(raw, name).unwrap_or(b"0"))
+}
+fn decoded(value: &[u8]) -> Res<Vec<u8>> {
+    crate::wire::hex(text(value.strip_prefix(b"0x").unwrap_or(value))?)
+}
+fn address(raw: &[u8], name: &[u8]) -> Res<Vec<u8>> {
+    let v = field(raw, name)?;
+    if v.is_empty() {
+        return Ok(hex(&[0; 32]));
+    }
+    let value = decoded(v)?;
+    if value.len() != 32 {
+        return Err("invalid hex address length");
+    }
+    Ok(hex(&value))
+}
+fn optional(out: &mut Vec<u8>, tag: usize, raw: &[u8], name: &[u8]) -> Res<()> {
+    if !field(raw, name)?.is_empty() {
+        bytes(out, tag, &address(raw, name)?);
+    }
+    Ok(())
+}
+fn start(row: &[u8]) -> Res<(usize, Vec<u8>)> {
+    let a = address(row, b"id")?;
+    let mut value = message(1, &a);
+    string(&mut value, 2, row, b"owner")?;
+    Ok((id(&a)?, value))
+}
+fn amount(out: &mut Vec<u8>, tag: usize, row: &[u8], name: &[u8]) -> Res<()> {
+    let n = field(row, name)?;
+    let n = if n.is_empty() {
+        0
+    } else {
+        crate::mint::amount(n)?
+    };
+    bytes(out, tag, n.to_string().as_bytes());
+    Ok(())
+}
+pub fn warp(section: &[u8]) -> Res<Cache> {
+    let mut cache = Cache::new();
+    cache.set(vec![0], Some(vec![]));
+    for row in rows(section, b"tokens")? {
+        let (i, mut token) = start(row)?;
+        let kind = enumeration(
+            get(row, b"token_type").unwrap_or(b"0"),
+            &[
+                b"HYP_TOKEN_TYPE_UNSPECIFIED",
+                b"HYP_TOKEN_TYPE_COLLATERAL",
+                b"HYP_TOKEN_TYPE_SYNTHETIC",
+            ],
+        )?;
+        integer(&mut token, 3, kind);
+        bytes(&mut token, 4, &address(row, b"origin_mailbox")?);
+        string(&mut token, 5, row, b"origin_denom")?;
+        amount(&mut token, 6, row, b"collateral_balance")?;
+        optional(&mut token, 7, row, b"ism_id")?;
+        cache.set(key(&[1], i), Some(token));
+    }
+    for row in rows(section, b"remote_routers")? {
+        let router = get(row, b"remote_router")?;
+        let dest = number(router, b"receiver_domain")?;
+        let mut value = vec![];
+        integer(&mut value, 1, dest);
+        string(&mut value, 2, router, b"receiver_contract")?;
+        amount(&mut value, 3, router, b"gas")?;
+        cache.set(
+            domain(key(&[2], number(row, b"token_id")?), dest)?,
+            Some(value),
+        );
+    }
+    Ok(cache)
+}
+pub fn zk(section: &[u8], err: &mut String) -> Res<Cache> {
+    let mut cache = Cache::new();
+    let tree = Tree::new();
+    for row in rows(section, b"isms")? {
+        let (i, mut v) = start(row)?;
+        for (j, k) in [
+            "state",
+            "merkle_tree_address",
+            "groth16_vkey",
+            "state_transition_vkey",
+            "state_membership_vkey",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let data = crate::auth::unbase64(field(row, k.as_bytes())?)?;
+            if !data.is_empty() {
+                bytes(&mut v, 3 + j, &data);
+            }
+        }
+        cache.set(key(&[0], i), Some(v));
+    }
+    for name in ["messages", "submissions"] {
+        for row in rows(section, name.as_bytes())? {
+            let a = address(row, b"id")?;
+            let i = id(&a)?;
+            if cache.read(&tree, &key(&[0], i)).is_none() {
+                let reason = if name == "messages" {
+                    "messages defined for unknown ism"
+                } else {
+                    "message proof submitted entry for unknown ism"
+                };
+                *err = format!("{reason} {}: ism not found", text(&a)?);
+                return Err("genesis error");
+            }
+            if name == "messages" {
+                for v in rows(row, b"messages")? {
+                    let mut k = key(&[1], i);
+                    k.extend_from_slice(&decoded(crate::json::text(v)?)?);
+                    cache.set(k, Some(vec![]));
+                }
+            } else {
+                cache.set(
+                    key(&[2], i),
+                    Some(vec![(get(row, b"submitted") == Ok(b"true")) as u8]),
+                );
+            }
+        }
+    }
+    Ok(cache)
+}
+fn isms(cache: &mut Cache, section: &[u8], err: &mut String) -> Res<()> {
+    if matches!(get(section, b"isms"), Err(_) | Ok(b"null")) {
+        return Ok(());
+    }
+    // The reference genesis JSON registry does not include the four
+    // concrete ISM state types, even though their creation messages exist.
+    if let Some(row) = rows(section, b"isms")?.first() {
+        let url = text(field(row, b"@type")?)?;
+        *err = format!("unknown Any type {url}: failed to unmarshal JSON bytes");
+        return Err("genesis error");
+    }
+    for row in rows(section, b"validator_storage_locations")? {
+        let validator = decoded(field(row, b"validator_address")?)?;
+        let prefix = crate::checkpoint::locations(number(row, b"mailbox_id")?, &validator);
+        cache.set(
+            key(&prefix, number(row, b"index")?),
+            Some(unescape(get(row, b"storage_location")?)?),
+        );
+    }
+    Ok(())
+}
+fn hooks(cache: &mut Cache, section: &[u8]) -> Res<()> {
+    for row in rows(section, b"noop_hooks")? {
+        let (i, v) = start(row)?;
+        cache.set(key(&[2, 5], i), Some(v));
+    }
+    for row in rows(section, b"igps")? {
+        let (i, mut v) = start(row)?;
+        string(&mut v, 3, row, b"denom")?;
+        for coin in rows(row, b"claimable_fees")? {
+            let mut c = message(1, field(coin, b"denom")?);
+            amount(&mut c, 2, coin, b"amount")?;
+            bytes(&mut v, 4, &c);
+        }
+        cache.set(key(&[2, 1], i), Some(v));
+    }
+    for row in rows(section, b"igp_gas_configs")? {
+        let dest = number(row, b"remote_domain")?;
+        let mut v = vec![];
+        integer(&mut v, 1, dest);
+        if let Ok(o) = get(row, b"gas_oracle") {
+            if o != b"null" {
+                let mut oracle = vec![];
+                amount(&mut oracle, 1, o, b"token_exchange_rate")?;
+                amount(&mut oracle, 2, o, b"gas_price")?;
+                bytes(&mut v, 2, &oracle);
+            }
+        }
+        amount(&mut v, 3, row, b"gas_overhead")?;
+        cache.set(
+            domain(key(&[2, 3], number(row, b"igp_id")?), dest)?,
+            Some(v),
+        );
+    }
+    for row in rows(section, b"merkle_tree_hooks")? {
+        let a = address(row, b"id")?;
+        let mut v = message(1, &a);
+        bytes(&mut v, 2, &address(row, b"mailbox_id")?);
+        string(&mut v, 3, row, b"owner")?;
+        if let Ok(t) = get(row, b"tree") {
+            if t != b"null" {
+                let mut raw = vec![];
+                for b in rows(t, b"branch")? {
+                    bytes(&mut raw, 1, &crate::auth::unbase64(crate::json::text(b)?)?);
+                }
+                integer(&mut raw, 2, number(t, b"count")?);
+                bytes(&mut v, 4, &raw);
+            }
+        }
+        cache.set(key(&[2, 4], id(&a)?), Some(v));
+    }
+    Ok(())
+}
+pub fn core(section: &[u8], err: &mut String) -> Res<Cache> {
+    let mut cache = Cache::new();
+    let boxes = rows(section, b"mailboxes")?;
+    cache.set(vec![0, 2], Some(boxes.len().to_be_bytes().to_vec()));
+    for (i, name) in [
+        (4, "ism_sequence"),
+        (5, "post_dispatch_sequence"),
+        (6, "app_sequence"),
+    ] {
+        cache.set(
+            vec![0, i],
+            Some(number(section, name.as_bytes())?.to_be_bytes().to_vec()),
+        );
+    }
+    for row in boxes {
+        let (i, mut v) = start(row)?;
+        integer(&mut v, 3, number(row, b"message_sent")?);
+        integer(&mut v, 4, number(row, b"message_received")?);
+        bytes(&mut v, 5, &address(row, b"default_ism")?);
+        optional(&mut v, 6, row, b"default_hook")?;
+        optional(&mut v, 7, row, b"required_hook")?;
+        integer(&mut v, 8, number(row, b"local_domain")?);
+        cache.set(key(&[0, 1], i), Some(v));
+    }
+    for row in rows(section, b"messages")? {
+        let mut k = key(&[0, 3], number(row, b"mailbox_id")?);
+        k.extend_from_slice(&decoded(&address(row, b"message_id")?)?);
+        cache.set(k, Some(vec![]));
+    }
+    isms(&mut cache, get(section, b"ism_genesis")?, err)?;
+    let pd = get(section, b"post_dispatch_genesis").unwrap_or(b"{}");
+    for name in ["noop_hooks", "igps", "merkle_tree_hooks", "igp_gas_configs"] {
+        if matches!(get(pd, name.as_bytes()), Err(_) | Ok(b"null")) {
+            return Err("cannot init genesis state, some data not available");
+        }
+    }
+    hooks(&mut cache, pd)?;
+    Ok(cache)
+}
