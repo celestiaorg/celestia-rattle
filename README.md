@@ -1962,6 +1962,9 @@ cannot settle the same promise. The proposal state is discarded before
 delivery. The square budget reserves space for share indexes before
 changing account sequences.
 
+Run `python tests/block_gas.py` to compare finite v9 block gas, ante charges,
+message rollback, exact exhaustion and unlimited execution with celestia-rs.
+
 Run `python tests/simulation_decoder.py` for 19,872 JSON and protobuf
 simulations on the wire corpus, including blob and index envelopes.
 
