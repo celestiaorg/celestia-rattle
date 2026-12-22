@@ -9,7 +9,7 @@ from signed_rewards import operator
 from signed_scenario import compare
 
 
-def run(net, start, held, fresh=False):
+def run(net, start, held, fresh=False, remove=False, commission=False):
     def configure(g, a, b):
         original = g["genutil"]["gen_txs"].pop()["body"]["messages"][0]
         op = operator(a).decode()
@@ -91,6 +91,39 @@ def run(net, start, held, fresh=False):
             ],
             outstanding_rewards=[dict(validator_address=op, outstanding_rewards=[])],
         )
+        if remove:
+            g["staking"]["validators"][1].update(
+                tokens="0", delegator_shares="0.000000000000000000"
+            )
+            g["bank"]["balances"].pop()
+            coin["amount"] = str(int(coin["amount"]) - 2000000)
+            if commission:
+                other_op = operator(b).decode()
+                g["distribution"]["outstanding_rewards"].append(
+                    dict(
+                        validator_address=other_op,
+                        outstanding_rewards=[
+                            dict(denom="utia", amount="9.000000000000000000")
+                        ],
+                    )
+                )
+                g["distribution"]["validator_accumulated_commissions"].append(
+                    dict(
+                        validator_address=other_op,
+                        accumulated=dict(
+                            commission=[
+                                dict(denom="utia", amount="5.500000000000000000")
+                            ]
+                        ),
+                    )
+                )
+                g["bank"]["balances"].append(
+                    dict(
+                        address=bech32(sha256(b"distribution").digest()[:20]).decode(),
+                        coins=[dict(amount="9", denom="utia")],
+                    )
+                )
+                coin["amount"] = str(int(coin["amount"]) + 9)
         if fresh:
             g["staking"].update(
                 exported=False, last_total_power="0", last_validator_powers=[]
@@ -114,6 +147,18 @@ def run(net, start, held, fresh=False):
         return [[], [], [], []], [], queries
 
     records = compare(net, scenario, configure)
+    if remove:
+        replies = [
+            dict(fields(next(fields(r))[1]))
+            for q, r, _ in records
+            if next(fields(q))[0] == 6
+        ]
+        assert [r.get(1, 0) != 0 for r in replies] == [False] * 5 + [
+            not held,
+            False,
+            not held,
+        ]
+        return
     states = [
         dict(fields(dict(fields(dict(fields(next(fields(r))[1]))[7]))[1]))[4]
         for q, r, _ in records
@@ -142,3 +187,5 @@ if __name__ == "__main__":
         run(net, start, False, True)
         for held in [False, True]:
             run(net, start, held)
+            run(net, start, held, remove=True)
+        run(net, start, False, remove=True, commission=True)
