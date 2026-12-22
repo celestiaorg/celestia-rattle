@@ -7,6 +7,7 @@ from subprocess import check_output, run
 
 import store_blocks
 import observe_chain
+import observer_stream
 from commit_vectors import corpus, exe
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, utils
@@ -400,6 +401,7 @@ def synthetic(activate=0, secp=False):
         assert actual == b"".join(frame(reply) for _, reply, _ in rows), height
     observe_chain.compare(init, traces, actual)
     observe_chain.compare_stores(init, traces, stored, states)
+    observer_stream.compare(frame(init)+b''.join(traces),raw)
     store_blocks.synchronize(init, stored, states, extensions)
     bad = run(
         [exe, "apply-chain"],

@@ -4,6 +4,7 @@ import json
 from hashlib import sha256
 from subprocess import check_output, run
 
+import observer_stream
 from apply_chain import encode, genesis
 from commit_vectors import exe
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
@@ -194,6 +195,7 @@ def main():
             assert check_output([exe, "observe-chain"], input=data) == expected, height
         final = next(fields(rows[-2][1]))[1]
         states += frame(bid) + frame(header) + frame(final)
+    observer_stream.compare(wire, records)
     print(
         "4 weighted commits matched, exact two-thirds rejected with duplicates and nil votes"
     )

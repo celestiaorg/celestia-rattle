@@ -1867,3 +1867,22 @@ state store and ABCI application journal, in the same order as
 `node-recover`. The command writes no files. The signed-chain test
 compares both stores with Rust and the journal with recovery from those
 stores, including secp256k1 extension signatures.
+
+### Streaming observed heights
+
+`target/celestia-signed observe-stream [LOG]` reads framed InitChain
+and height transcripts from stdin. It flushes the genesis response and
+each height's three ABCI replies without waiting for EOF. Between heights,
+send a frame containing a single field 1 with an ABCI Echo, Flush, Info or
+Query request to receive one framed reply. All fragmented messages must
+finish within their height.
+
+An optional exclusive append log stores the original InitChain and
+validated height transcripts. Each append is synced before replying.
+Restart with the same InitChain bytes. The command replays the whole
+log, returns the original InitChain reply, then accepts queries or the
+next height. Queries are transient. A malformed or truncated log stops
+startup and requires external repair. The log is a trusted local replay
+file, with no rollback protection. It can also feed `observe-store`.
+The weighted and signed chain tests kill and reopen the process after
+each commit and compare Info and bank parameter queries with Rust.
