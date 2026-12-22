@@ -1,0 +1,305 @@
+// CometBFT event query grammar. Positions in diagnostics count UTF-8 bytes.
+use std::cmp::Ordering;
+pub struct Condition<'a> {
+    pub tag: &'a str,
+    pub op: &'a str,
+    pub value: &'a str,
+    pub numeric: bool,
+}
+struct Token<'a> {
+    pos: usize,
+    kind: &'static str,
+    raw: &'a str,
+}
+impl Token<'_> {
+    fn label(&self) -> String {
+        if self.kind == "operator" {
+            format!("{} operator", self.raw)
+        } else {
+            self.kind.into()
+        }
+    }
+    fn require(&self, allowed: &[&str], wanted: &str) -> Result<(), String> {
+        if allowed.contains(&self.kind) {
+            return Ok(());
+        }
+        Err(format!(
+            "offset {}: got {}, wanted {wanted}",
+            self.pos,
+            self.label()
+        ))
+    }
+}
+struct Scanner<'a> {
+    text: &'a str,
+    at: usize,
+}
+impl<'a> Scanner<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+    fn consume(&mut self, f: impl Fn(char) -> bool) {
+        while let Some(c) = self.rest().chars().next() {
+            if !f(c) {
+                break;
+            }
+            self.at += c.len_utf8()
+        }
+    }
+    fn next(&mut self) -> Result<Token<'a>, String> {
+        self.consume(|c| c.is_whitespace());
+        let pos = self.at;
+        let eof = || format!("offset {pos}: EOF");
+        let c = self.rest().chars().next().ok_or_else(eof)?;
+        self.at += c.len_utf8();
+        let mut start = pos;
+        let kind = match c {
+            '\'' => {
+                let len = self.rest().find('\'').ok_or_else(eof)?;
+                self.at += len + 1;
+                return Ok(Token {
+                    pos,
+                    kind: "string",
+                    raw: &self.text[pos + 1..self.at - 1],
+                });
+            }
+            '>' | '<' | '=' => {
+                if c != '=' && self.rest().starts_with('=') {
+                    self.at += 1
+                }
+                "operator"
+            }
+            '0'..='9' => {
+                self.consume(|c| c.is_ascii_digit());
+                if self.rest().starts_with('.') {
+                    self.at += 1;
+                    self.consume(|c| c.is_ascii_digit())
+                }
+                "number"
+            }
+            c if c == '_' || c.is_alphanumeric() => {
+                self.consume(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+                match &self.text[pos..self.at] {
+                    "AND" | "EXISTS" | "CONTAINS" => "operator",
+                    key @ ("DATE" | "TIME") if self.rest().starts_with(' ') => {
+                        self.at += 1;
+                        start = self.at;
+                        self.consume(|c| {
+                            c.is_ascii_digit() || c == '-' || key == "TIME" && "T:+Z".contains(c)
+                        });
+                        let raw = &self.text[start..self.at];
+                        let name = if key == "TIME" {
+                            "timestamp"
+                        } else {
+                            "datestamp"
+                        };
+                        let stamp = if key == "DATE" {
+                            format!("\"{raw}T00:00:00Z\"")
+                        } else {
+                            format!("\"{raw}\"")
+                        };
+                        if raw
+                            .get(5..7)
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .is_some_and(|v| v == 0 || v > 12)
+                            || crate::json::utc(stamp.as_bytes()).is_err()
+                        {
+                            let why = if raw
+                                .get(5..7)
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .is_some_and(|v| v == 0 || v > 12)
+                            {
+                                "month out of range"
+                            } else {
+                                "invalid date or time"
+                            };
+                            return Err(format!(
+                                "offset {pos}: invalid {key} value: parsing time \"{raw}\": {why}"
+                            ));
+                        }
+                        let year = raw[..4].parse::<usize>().unwrap_or(0);
+                        if !(1900..=2999).contains(&year) {
+                            return Err(format!("offset {pos}: {name} year {year} out of range"));
+                        }
+                        name
+                    }
+                    _ => "tag",
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "offset {pos}: invalid input {c} at offset {}",
+                    self.at
+                ));
+            }
+        };
+        Ok(Token {
+            pos,
+            kind,
+            raw: &self.text[start..self.at],
+        })
+    }
+}
+pub fn parse(text: &str) -> Result<Vec<Condition<'_>>, String> {
+    if text.len() > 512 {
+        return Err("maximum query length exceeded".into());
+    }
+    let mut scan = Scanner { text, at: 0 };
+    let mut conditions = vec![];
+    loop {
+        let field = scan.next()?;
+        field.require(&["tag"], "tag")?;
+        let op = scan.next()?;
+        if op.kind != "operator" || op.raw == "AND" {
+            return Err(format!(
+                "offset {}: got {}, wanted <= operator, >= operator, < operator, > operator, = operator, CONTAINS operator or EXISTS operator",
+                op.pos,
+                op.label()
+            ));
+        }
+        let mut value = "";
+        let mut numeric = false;
+        if op.raw != "EXISTS" {
+            let token = scan.next()?;
+            match op.raw {
+                "CONTAINS" => token.require(&["string"], "string")?,
+                "=" => token.require(
+                    &["number", "timestamp", "datestamp", "string"],
+                    "number, timestamp, datestamp or string",
+                )?,
+                _ => token.require(
+                    &["number", "timestamp", "datestamp"],
+                    "number, timestamp or datestamp",
+                )?,
+            }
+            value = token.raw;
+            numeric = token.kind == "number";
+        }
+        conditions.push(Condition {
+            tag: field.raw,
+            op: op.raw,
+            value,
+            numeric,
+        });
+        if scan.rest().trim().is_empty() {
+            return Ok(combine(conditions));
+        }
+        let join = scan.next()?;
+        if join.kind != "operator" || join.raw != "AND" {
+            return Err(format!("offset {}: got {}, want 6", join.pos, join.label()));
+        }
+    }
+}
+// Decimal event attributes can exceed machine integer precision.
+fn decimal(s: &str) -> Option<(&str, &str)> {
+    let (n, f) = s.split_once('.').unwrap_or((s, ""));
+    if n.is_empty() && f.is_empty() || !n.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((n.trim_start_matches('0'), f.trim_end_matches('0')))
+}
+impl Condition<'_> {
+    pub fn matches(&self, text: &str) -> bool {
+        match self.op {
+            "EXISTS" => return true,
+            "CONTAINS" => return text.contains(self.value),
+            "=" => return text == self.value,
+            _ => {}
+        }
+        if !self.numeric {
+            return false;
+        }
+        let Some((a, b)) = decimal(text) else {
+            return false;
+        };
+        let Some((x, y)) = decimal(self.value) else {
+            return false;
+        };
+        let cmp = a.len().cmp(&x.len()).then(a.cmp(x)).then(b.cmp(y));
+        match self.op {
+            ">" => cmp == Ordering::Greater,
+            "<" => cmp == Ordering::Less,
+            ">=" => cmp != Ordering::Less,
+            "<=" => cmp != Ordering::Greater,
+            _ => false,
+        }
+    }
+}
+// URI string arguments are JSON strings. Diagnose a stray closing quote
+// before unescaping the rest of the parameter.
+pub fn uri_error(value: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(value);
+    if !text.starts_with('"') {
+        if text.starts_with('t') && text.len() > 1 {
+            return Some(format!(
+                "invalid character '{}' in literal true (expecting 'r')",
+                text.chars().nth(1)?
+            ));
+        }
+        return Some(format!(
+            "invalid character '{}' looking for beginning of value",
+            text.chars().next()?
+        ));
+    }
+    let mut escape = false;
+    for (i, c) in text.char_indices().skip(1) {
+        if c < ' ' {
+            return Some(format!(
+                "invalid character '\\x{:02x}' in string literal",
+                c as u32
+            ));
+        }
+        if escape {
+            escape = false;
+            continue;
+        }
+        if c == '\\' {
+            escape = true;
+            continue;
+        }
+        if c == '"' {
+            let extra = text[i + 1..].trim_start().chars().next()?;
+            let symbol = if extra == '\\' {
+                "\\\\".into()
+            } else {
+                extra.to_string()
+            };
+            return Some(format!(
+                "invalid character '{symbol}' after top-level value"
+            ));
+        }
+    }
+    Some("unexpected end of JSON input".into())
+}
+
+// Each range has one lower and one upper bound. The indexer replaces
+// repeated values while retaining the inclusive flag on each side.
+fn combine(conditions: Vec<Condition<'_>>) -> Vec<Condition<'_>> {
+    let mut merged: Vec<Condition> = vec![];
+    for mut c in conditions {
+        if c.op.starts_with('<') || c.op.starts_with('>') {
+            if let Some(prev) = merged
+                .iter_mut()
+                .find(|other| other.tag == c.tag && other.op.as_bytes()[0] == c.op.as_bytes()[0])
+            {
+                if prev.op.ends_with('=') {
+                    c.op = prev.op
+                }
+                *prev = c;
+                continue;
+            }
+        }
+        merged.push(c)
+    }
+    merged
+}
+impl Condition<'_> {
+    pub fn height(&self) -> Option<usize> {
+        let (integer, _) = decimal(self.value)?;
+        if integer.is_empty() {
+            Some(0)
+        } else {
+            integer.parse::<usize>().ok()
+        }
+    }
+}

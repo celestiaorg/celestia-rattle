@@ -13,6 +13,63 @@ fn main() {
     let mut rd = &data[..];
     let mut out = std::io::stdout().lock();
     let mut id = 0;
+    if std::env::args().nth(1).as_deref() == Some("--search") {
+        use ctypes::proto::{abci, types};
+        use std::sync::Arc;
+        let db = Arc::new(kvdb::MemBackend::new());
+        let tx = rpc::TxIndexer::new(db.clone());
+        let block = rpc::BlockIndexer::new(db);
+        let count = prost::decode_length_delimiter(&mut rd).unwrap();
+        for height in 1..=count as i64 {
+            let b = types::Block::decode_length_delimited(&mut rd).unwrap();
+            let response = abci::ResponseFinalizeBlock::decode_length_delimited(&mut rd).unwrap();
+            let txs = b
+                .data
+                .unwrap()
+                .txs
+                .into_iter()
+                .zip(response.tx_results)
+                .enumerate()
+                .map(|(i, (tx, r))| abci::TxResult {
+                    height,
+                    index: i as u32,
+                    tx,
+                    result: Some(r),
+                })
+                .collect::<Vec<_>>();
+            block.index(height, &response.events).unwrap();
+            tx.add_batch(&txs).unwrap();
+        }
+        while !rd.is_empty() {
+            let n = prost::decode_length_delimiter(&mut rd).unwrap();
+            let expr = std::str::from_utf8(&rd[1..n]).unwrap();
+            let query = rpc::query::Query::new(expr);
+            let result = if rd[0] == 1 {
+                query
+                    .and_then(|q| tx.search_paged(&q, "asc", 0, 10000))
+                    .map(|(rows, _)| {
+                        rows.into_iter()
+                            .map(|r| format!("{}:{}", r.height, r.index))
+                            .collect::<Vec<_>>()
+                    })
+            } else {
+                query.and_then(|q| block.search(&q)).map(|mut heights| {
+                    heights.sort_unstable();
+                    heights.iter().map(|h| h.to_string()).collect::<Vec<_>>()
+                })
+            };
+            rd = &rd[n..];
+            let text = match result {
+                Ok(rows) => rows.join(","),
+                Err(e) => format!("!{e}"),
+            };
+            let mut buf = vec![];
+            prost::encode_length_delimiter(text.len(), &mut buf).unwrap();
+            out.write_all(&buf).unwrap();
+            out.write_all(text.as_bytes()).unwrap();
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--state") {
         use ctypes::proto::{abci, types as pb};
         while !rd.is_empty() {

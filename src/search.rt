@@ -1,0 +1,201 @@
+// Build a local event index from committed ABCI records. Conditions on
+// different attributes must match the same event occurrence.
+use crate::{
+    Res, block_rpc,
+    block_store::Store,
+    proto::Msg,
+    search_query::{Condition, parse},
+    state_rpc, state_store, tx_rpc, wire,
+};
+use std::{collections::BTreeMap, sync::Mutex};
+
+type Attributes = Vec<(String, String)>;
+struct Entry {
+    h: usize,
+    hash: Vec<u8>,
+    events: Vec<Attributes>,
+}
+fn attributes(raw: Vec<&[u8]>) -> Res<Vec<Attributes>> {
+    let mut events = vec![];
+    for bytes in raw {
+        let e = Msg::parse(bytes)?;
+        if e.b(1).is_empty() {
+            continue;
+        }
+        let mut attrs = vec![];
+        for item in e.many(2) {
+            let a = Msg::parse(item)?;
+            if a.n(3) == 0 || a.b(1).is_empty() {
+                continue;
+            }
+            let key = format!(
+                "{}.{}",
+                String::from_utf8_lossy(e.b(1)),
+                String::from_utf8_lossy(a.b(1))
+            );
+            attrs.push((key, String::from_utf8_lossy(a.b(2)).into_owned()))
+        }
+        if !attrs.is_empty() {
+            events.push(attrs)
+        }
+    }
+    Ok(events)
+}
+#[derive(Default)]
+struct Cache {
+    size: usize,
+    entries: BTreeMap<(bool, usize, bool), String>,
+}
+pub struct Archive {
+    pub db: state_store::Store,
+    txs: Vec<Entry>,
+    blocks: Vec<Entry>,
+    cache: Mutex<Cache>,
+}
+impl Archive {
+    pub fn open(store: &Store, db: state_store::Store) -> Res<Self> {
+        let mut blocks = vec![];
+        let mut txs = vec![];
+        let mut keys = store.transaction_keys()?;
+        for h in store.base()?..=store.tip() {
+            let Some(raw) = db.response(h) else { continue };
+            let m = Msg::parse(raw)?;
+            blocks.push(Entry {
+                h,
+                hash: vec![],
+                events: attributes(m.many(1))?,
+            });
+            for (i, tx) in m.many(2).iter().enumerate() {
+                if let Some(hash) = keys.remove(&(h, i)) {
+                    txs.push(Entry {
+                        h,
+                        hash,
+                        events: attributes(Msg::parse(tx)?.many(7))?,
+                    })
+                }
+            }
+        }
+        Ok(Self {
+            db,
+            blocks,
+            txs,
+            cache: Mutex::new(Cache::default()),
+        })
+    }
+    fn item(&self, store: &Store, tx: bool, i: usize, prove: bool) -> Result<String, String> {
+        let key = (tx, i, prove);
+        let mut cache = self.cache.lock().map_err(|_| "event cache unavailable")?;
+        if let Some(body) = cache.entries.get(&key) {
+            return Ok(body.clone());
+        }
+        let result = if tx {
+            tx_rpc::indexed(store, &self.db, &self.txs[i].hash, prove)?
+        } else {
+            block_rpc::query(store, b"block", Some(self.blocks[i].h as i64), None)?
+        };
+        const LIMIT: usize = 32 * 1024 * 1024;
+        if result.len() <= LIMIT {
+            if result.len() + cache.size > LIMIT {
+                cache.entries.clear();
+                cache.size = 0
+            }
+            cache.size += result.len();
+            cache.entries.insert(key, result.clone());
+        }
+        Ok(result)
+    }
+    pub fn query(
+        &self,
+        store: &Store,
+        tx: bool,
+        expr: &str,
+        prove: bool,
+        page: Option<i64>,
+        size: Option<i64>,
+        order: &str,
+    ) -> Result<String, String> {
+        let conditions = parse(expr)?;
+        if !matches!(order, "" | "asc" | "desc") {
+            return Err("expected order_by to be either `asc` or `desc` or empty".into());
+        }
+        let entries = if tx { &self.txs } else { &self.blocks };
+        let mut found = vec![];
+        if let Some(key) = conditions.iter().find(|c| tx && c.tag == "tx.hash") {
+            if let Some(e) = wire::hex_problem(key.value) {
+                return Err(format!(
+                    "error during searching for a hash in the query: {e}"
+                ));
+            }
+            if key.value.is_empty() {
+                return Err(
+                    "error while retrieving the result: transaction hash cannot be empty".into(),
+                );
+            }
+            let hash = wire::hex(key.value)?;
+            if let Some(i) = entries.iter().position(|r| r.hash == hash) {
+                found.push(i)
+            }
+        } else {
+            let field = if tx { "tx.height" } else { "block.height" };
+            let (heights, attrs): (Vec<&Condition>, Vec<&Condition>) =
+                conditions.iter().partition(|c| c.tag == field);
+            let has_range = heights.iter().any(|c| c.op != "=");
+            for (i, r) in entries.iter().enumerate() {
+                if !heights.is_empty() {
+                    let s = r.h.to_string();
+                    if has_range {
+                        if !tx
+                            && heights
+                                .iter()
+                                .any(|c| matches!(c.op, "EXISTS" | "CONTAINS"))
+                        {
+                            continue;
+                        }
+                        if !heights
+                            .iter()
+                            .filter(|c| c.op != "=")
+                            .all(|c| c.matches(&s))
+                        {
+                            continue;
+                        }
+                    } else {
+                        let eq = heights.iter().find(|c| c.height().is_some());
+                        if tx && attrs.is_empty() {
+                            if eq.is_none_or(|c| c.value != s) {
+                                continue;
+                            }
+                        } else {
+                            let wanted = eq.and_then(|c| c.height()).unwrap_or(0);
+                            if (wanted > 0 || attrs.is_empty()) && wanted != r.h {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if attrs.is_empty()
+                    || r.events.iter().any(|ev| {
+                        attrs
+                            .iter()
+                            .all(|c| ev.iter().any(|(k, v)| k == c.tag && c.matches(v)))
+                    })
+                {
+                    found.push(i)
+                }
+            }
+        }
+        if order == "desc" || (!tx && order.is_empty()) {
+            found.reverse()
+        }
+        let total = found.len();
+        let (a, b) = state_rpc::page(total, page, size)?;
+        let mut results = vec![];
+        for i in &found[a..b] {
+            results.push(self.item(store, tx, *i, prove)?)
+        }
+        let name = if tx { "txs" } else { "blocks" };
+        Ok(format!(
+            r#"{{"{name}":[{}],"total_count":"{total}"}}"#,
+            results.join(",")
+        ))
+    }
+}

@@ -2029,3 +2029,20 @@ with a mismatched state store.
 optionally `prove=true`. It returns the indexed inner transaction and
 its FinalizeBlock result. The inclusion proof uses the original block,
 including the wrapper needed to locate a blob payment's shares.
+
+### Event searches
+
+With BLOCKS and STATE, the server builds a local index of transaction
+and block events on startup. `tx_search` and `block_search` accept
+CometBFT query strings, `page`, `per_page` and `order_by`. Transaction
+search also accepts `prove`. For example, use JSON-RPC parameters
+`{"query":"message.sender EXISTS AND tx.height>=2","per_page":"5"}`.
+The server scans the in-memory index and caches up to 32 MiB of encoded
+results. This design targets small local archives. It needs memory for
+the index as well as the stores. Numeric matching handles ordinary
+nonnegative decimals. Timezone offsets, scientific notation and
+unusual timestamp syntax have incomplete coverage.
+
+After rebuilding the RPC oracle, run `python tests/search_rpc.py` for
+recorded Go replies and live Rust index comparisons. The live checks
+compare ordered transaction positions and block heights with counts.

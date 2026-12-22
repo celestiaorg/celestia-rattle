@@ -56,6 +56,8 @@ def check(name, path, store, state):
                         "prove_shares_v2",
                         "block_results",
                         "tx",
+                        "tx_search",
+                        "block_search",
                         "consensus_params",
                         "validators",
                         "signed_block",
