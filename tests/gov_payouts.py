@@ -137,6 +137,23 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "queries":
+            from safe_queries import request
+
+            account = b"/cosmos.auth.v1beta1.Query/Account"
+            balance = b"/cosmos.bank.v1beta1.Query/Balance"
+            good = request(
+                gov, (account, msg(1, gov)), (balance, msg(1, gov) + msg(2, b"utia"))
+            )
+            missing = request(gov, (account, msg(1, other)))
+            actions = [
+                [missing],
+                [good],
+                [spend(other, coin(10000)), missing],
+                [request(gov, (b"/unknown", b""))],
+                [request(gov, (balance, b"bad"))],
+                [missing, good],
+            ]
         elif kind == "evidence":
             from submit_evidence import SUBMIT, EQUIV, record
 
@@ -732,6 +749,7 @@ def run(net, kind):
             "channels": [False, True, False, True],
             "bank": [True, True, False],
             "commission": [False, True, False, True, False, True],
+            "queries": [False, True, True, False, False, True],
             "evidence": [False] * 6,
             "validator": [False, False, True, False, True, False],
             "staking": [False, True, False, True, True],
@@ -752,6 +770,7 @@ if __name__ == "__main__":
             "bank",
             "validator",
             "evidence",
+            "queries",
             "commission",
             "transfer",
             "localhost",
