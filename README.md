@@ -818,3 +818,21 @@ available state. After building the Rust oracles with tests/oracle.sh,
 the snapshot tests round-trip each devnet through the celestia-rs importer,
 recompress and split the stream, exercise retries and restarts, and compare
 the remaining FinalizeBlock and Commit replies byte for byte.
+
+## Consensus write-ahead log tools
+
+These offline commands use the CometBFT consensus WAL format, separate
+from the signed ABCI journal. They read stdin and never edit log files.
+
+- `wal-encode` adds big-endian CRC32C and length headers to varint-framed
+  TimedWALMessage protobufs.
+- `wal-prefix` extracts complete records up to the first damaged record.
+- `wal-search HEIGHT [SIZE_LIMIT]` takes varint-framed segments, oldest
+  first, ending with the active head. A positive limit models repeated
+  pruning without deleting files. Its protobuf response contains a found
+  flag (1), raw following records (2), corruption text (3), number of
+  discarded segments (4), and retained bytes (5).
+
+Run `python3 tests/wal.py` for the celestia-rs corpus. These tools check
+framing and message envelopes. Full consensus message validation and
+replay into a running consensus engine are still outstanding.

@@ -1,0 +1,180 @@
+// CometBFT consensus WAL. Independent of the application's replay journal.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer},
+    wire::Reader,
+};
+const MAX: usize = 512 * 1024 + 24;
+
+fn crc(data: &[u8]) -> u32 {
+    let mut sum = !0u32;
+    for &byte in data {
+        sum ^= byte as u32;
+        for _ in 0..8 {
+            sum = (sum >> 1) ^ if sum & 1 != 0 { 0x82f63b78 } else { 0 };
+        }
+    }
+    !sum
+}
+
+fn classify(raw: &[u8]) -> Res<Option<i64>> {
+    let timed = Msg::parse(raw)?;
+    let time = Msg::parse(timed.b(1))?;
+    if time.n(2) >= 1_000_000_000 {
+        return Err("invalid timestamp");
+    }
+    let envelope = Msg::parse(timed.b(2))?;
+    for kind in 1..=4 {
+        if envelope.many(kind).is_empty() {
+            continue;
+        }
+        let value = Msg::parse(envelope.b(kind))?;
+        if kind == 4 {
+            return Ok(Some(value.n(1) as i64));
+        }
+        if kind == 2 {
+            if value.b(1).is_empty() {
+                return Err("nil msg");
+            }
+            Msg::parse(value.b(1))?;
+        }
+        if kind == 3 {
+            Msg::parse(value.b(1))?;
+        }
+        return Ok(None);
+    }
+    Err("nil WAL message")
+}
+
+pub fn encode(data: &[u8]) -> Res<Vec<u8>> {
+    let mut rd = Reader { rest: data };
+    let mut out = vec![];
+    while !rd.rest.is_empty() {
+        let raw = rd.bytes()?;
+        if raw.len() > MAX {
+            return Err("oversized WAL message");
+        }
+        classify(raw)?;
+        out.extend_from_slice(&crc(raw).to_be_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        out.extend_from_slice(raw);
+    }
+    Ok(out)
+}
+
+struct Decoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+impl Decoder<'_> {
+    fn word(&mut self) -> Option<usize> {
+        let i = self.pos;
+        self.pos = (i + 4).min(self.data.len());
+        if self.pos - i < 4 {
+            return None;
+        }
+        Some(u32::from_be_bytes(self.data[i..i + 4].try_into().unwrap()) as usize)
+    }
+    // A short checksum is a clean stop. All other errors advance past
+    // the bytes already consumed, so a marker search can continue.
+    fn next(&mut self) -> Result<Option<Option<i64>>, String> {
+        let Some(sum) = self.word() else {
+            return Ok(None);
+        };
+        let len = self
+            .word()
+            .ok_or("failed to read length: EOF".to_string())?;
+        if len > MAX {
+            return Err(format!(
+                "length {len} exceeded maximum possible value of {MAX} bytes"
+            ));
+        }
+        if len == 0 {
+            return Err("failed to read data: given empty slice (read: 0, wanted: 0)".to_string());
+        }
+        let start = self.pos;
+        self.pos = (start + len).min(self.data.len());
+        let raw = &self.data[start..self.pos];
+        if raw.len() != len {
+            return Err(format!(
+                "failed to read data: EOF (read: {}, wanted: {len})",
+                raw.len()
+            ));
+        }
+        let actual = crc(raw);
+        if actual as usize != sum {
+            return Err(format!(
+                "checksums do not match: read: {sum}, actual: {actual}"
+            ));
+        }
+        classify(raw)
+            .map(Some)
+            .map_err(|e| format!("failed to convert from proto: {e}"))
+    }
+}
+
+pub fn prefix(data: &[u8]) -> Res<Vec<u8>> {
+    let mut d = Decoder { data, pos: 0 };
+    let mut good = 0;
+    while let Ok(Some(_)) = d.next() {
+        good = d.pos;
+    }
+    Ok(data[..good].to_vec())
+}
+
+pub fn search(data: &[u8], height: &str, limit: usize) -> Res<Vec<u8>> {
+    let height = height.parse::<i64>().map_err(|_| "invalid WAL height")?;
+    let mut reader = Reader { rest: data };
+    let mut segments = vec![];
+    let mut offsets = vec![];
+    while !reader.rest.is_empty() {
+        offsets.push(segments.len());
+        segments.extend_from_slice(reader.bytes()?);
+    }
+    if offsets.is_empty() {
+        return Err("expected WAL segments");
+    }
+    let mut first = 0;
+    while limit > 0 && first + 1 < offsets.len() && segments.len() - offsets[first] >= limit {
+        first += 1;
+    }
+    let mut out = vec![];
+    integer(&mut out, 4, first);
+    integer(&mut out, 5, segments.len() - offsets[first]);
+    let mut last = -1;
+    for &pos in offsets[first..].iter().rev() {
+        let mut d = Decoder {
+            data: &segments,
+            pos,
+        };
+        loop {
+            match d.next() {
+                Ok(None) => break,
+                Ok(Some(Some(h))) => last = h,
+                _ => continue,
+            }
+            if last != height {
+                continue;
+            }
+            integer(&mut out, 1, 1);
+            let start = d.pos;
+            loop {
+                let end = d.pos;
+                match d.next() {
+                    Ok(Some(_)) => continue,
+                    result => {
+                        bytes(&mut out, 2, &segments[start..end]);
+                        if let Err(e) = result {
+                            bytes(&mut out, 3, format!("DataCorruptionError[{e}]").as_bytes());
+                        }
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        if last > 0 && last < height {
+            break;
+        }
+    }
+    Ok(out)
+}
