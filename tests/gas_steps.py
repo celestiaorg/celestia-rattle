@@ -141,3 +141,16 @@ def second_block(net, kind, records, make, limit=60000):
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         run(net)
+
+
+def walk(net, title, check, *items):
+    limit = 55000
+    for i in range(320):
+        r = check(title, items, limit)
+        if r.get(1) != 11:
+            assert not r.get(1), r.get(3)
+            print(net, title, i + 1, limit)
+            return
+        assert limit < r[6]
+        limit = r[6]
+    raise AssertionError("no success")

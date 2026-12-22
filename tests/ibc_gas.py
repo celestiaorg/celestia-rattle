@@ -1,24 +1,11 @@
 """Compare the first failing IBC operation at every signed gas boundary."""
 
-from gas_steps import isolated
+from gas_steps import isolated, walk
 from protocol import msg, num
 from signed_client_errors import execution
 from signed_spend import any_msg
 from signed_transfer_errors import configure, send
 from wide_ibc import VOUCHER, N, setup
-
-
-def walk(net, title, check, item):
-    limit = 55000
-    for i in range(160):
-        r = check(title, [item], limit)
-        if r.get(1) != 11:
-            assert not r.get(1), r.get(3)
-            print(net, title, i + 1, limit)
-            return
-        assert limit < r[6]
-        limit = r[6]
-    raise AssertionError("no success")
 
 
 def transfers(net):

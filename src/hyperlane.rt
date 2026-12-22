@@ -3,7 +3,7 @@ use crate::{
     Res,
     cache::Cache,
     events::Results,
-    gas::{HAS, read, write},
+    gas::{HAS, Meter},
     proto::{Msg, bytes, integer, message},
     state::{Store, Tree},
 };
@@ -140,42 +140,53 @@ fn empty_tree() -> Res<Vec<u8>> {
     Ok(result)
 }
 
-pub struct Kv<'a> {
+use std::cell::RefCell;
+
+// Core, Warp and zkISM interleave accesses to a single transaction meter.
+pub struct Kv<'a, 'b> {
     cache: &'a mut Cache,
     tree: &'a Tree,
     zkism: Option<&'a Tree>,
-    pub gas: usize,
+    pub gas: &'a RefCell<Meter<'b>>,
 }
-impl Kv<'_> {
+impl Kv<'_, '_> {
     pub fn get(&mut self, k: &[u8]) -> Res<Vec<u8>> {
         let v = self.cache.read(self.tree, k);
-        self.gas += read(k.len(), v.unwrap_or_default().len());
+        self.gas
+            .borrow_mut()
+            .read(k.len(), v.unwrap_or_default().len())?;
         v.map(|v| v.to_vec()).ok_or("missing Hyperlane record")
     }
     pub fn values(&mut self, prefix: &[u8]) -> Res<Vec<Vec<u8>>> {
         let mut items = vec![];
-        self.gas += 30;
+        let mut gas = self.gas.borrow_mut();
         for k in self.cache.prefix_keys(self.tree, prefix) {
             let value = self
                 .cache
                 .read(self.tree, &k)
                 .ok_or("missing storage location")?;
             // First key/value is charged on both initial seek and Next.
-            let bytes = 3 * (k.len() + value.len());
-            self.gas += 30 + bytes;
             if items.is_empty() {
-                self.gas += bytes;
+                gas.iterator(k.len(), value.len())?;
             }
+            gas.iterator(k.len(), value.len())?;
             items.push(value.to_vec());
+        }
+        if items.is_empty() {
+            gas.iterator(0, 0)?;
         }
         Ok(items)
     }
     pub fn has(&mut self, k: &[u8]) -> bool {
-        self.gas += HAS;
+        if self.gas.borrow_mut().charge(HAS, "Has").is_err() {
+            return false;
+        }
         self.cache.read(self.tree, k).is_some()
     }
     pub fn set(&mut self, k: Vec<u8>, v: Vec<u8>) {
-        self.gas += write(k.len(), v.len());
+        if self.gas.borrow_mut().write(k.len(), v.len()).is_err() {
+            return;
+        }
         self.cache.set(k, Some(v));
     }
     pub fn next(&mut self, seq: u8, kind: u32) -> Res<(usize, Vec<u8>)> {
@@ -388,7 +399,7 @@ fn manage(
             return Err("unknown Warp router");
         }
         warp.cache.set(router, None);
-        warp.gas += gas::DELETE;
+        warp.gas.borrow_mut().charge(gas::DELETE, "Delete")?;
         event(
             out,
             url,
@@ -438,7 +449,7 @@ fn manage(
 pub fn ism_exists(core: &mut Kv, v: &[u8]) -> Res<bool> {
     let number = id(v)?;
     if &v[42..50] == b"0000002a" {
-        core.gas += HAS;
+        core.gas.borrow_mut().charge(HAS, "Has")?;
         Ok(core
             .zkism
             .is_some_and(|t| t.at(t.root, &key(&[0], number)).is_some()))
@@ -618,7 +629,7 @@ impl Block {
         now: usize,
         any: &Msg,
         out: &mut Results,
-        used: &mut usize,
+        meter: &RefCell<Meter>,
         why: &mut Option<String>,
         code: &mut usize,
     ) -> Res<()> {
@@ -630,7 +641,7 @@ impl Block {
                 .ok_or("missing Hyperlane")?
                 .tree,
             zkism: stores.iter().find(|s| s.name == b"zkism").map(|s| &s.tree),
-            gas: 0,
+            gas: meter,
         };
         let mut warp = Kv {
             cache: &mut self.warp,
@@ -640,7 +651,7 @@ impl Block {
                 .ok_or("missing Warp")?
                 .tree,
             zkism: stores.iter().find(|s| s.name == b"zkism").map(|s| &s.tree),
-            gas: 0,
+            gas: meter,
         };
         let url = any.b(1);
         let m = Msg::parse(any.b(2))?;
@@ -649,7 +660,7 @@ impl Block {
                 tree: core.zkism.ok_or("missing zkism")?,
                 cache: &mut self.zk,
                 zkism: None,
-                gas: 0,
+                gas: meter,
             };
             out.start(
                 url,
@@ -662,7 +673,7 @@ impl Block {
             );
             let mut error = None;
             let response = crate::zkism::execute(&mut zk, &mut core, url, &m, out, &mut error);
-            *used += core.gas + zk.gas;
+
             if let Some((n, msg)) = error {
                 *code = n;
                 *why = Some(msg);
@@ -683,7 +694,7 @@ impl Block {
             out.start(url, m.b(signer), b"core");
             let response =
                 crate::routing::execute(&mut core, url, &m, out, version()? == 9, why, code);
-            *used += core.gas;
+
             out.response(url, &response?);
             return Ok(());
         }
@@ -714,7 +725,7 @@ impl Block {
                 ));
                 return Err("invalid Warp authority");
             }
-            *used += HAS;
+            meter.borrow_mut().charge(HAS, "Has")?;
             if bank
                 .read(&stores[0].tree, &[&[0u8][..], m.b(3)].concat())
                 .is_some()
@@ -761,7 +772,7 @@ impl Block {
             MOVE_IGP => move_igp(&mut core, &m, out, why, code),
             _ => configure(&mut core, &mut warp, url, &m, out, why),
         };
-        *used += core.gas + warp.gas;
+
         out.response(url, &response?);
         Ok(())
     }
@@ -780,7 +791,7 @@ impl Funds<'_> {
     fn send<T: ToString + Clone>(
         &mut self,
         out: &mut Results,
-        gas: &mut usize,
+        gas: &mut Meter,
         module: &[u8],
         user: &[u8],
         d: &[u8],
@@ -792,7 +803,7 @@ impl Funds<'_> {
     fn send_many<T: ToString + Clone>(
         &mut self,
         out: &mut Results,
-        gas: &mut usize,
+        gas: &mut Meter,
         module: &[u8],
         user: &[u8],
         coins: &[(&[u8], T)],
@@ -806,7 +817,7 @@ impl Funds<'_> {
         }
         let pool = &hash(module.to_vec())[..20];
         if deposit {
-            *gas += gas::module_account(self.auth, self.accounts, module)?;
+            gas.module_account(self.auth, self.accounts, module)?;
         }
         let (src, dst) = if deposit { (user, pool) } else { (pool, user) };
         let coin = |addr: &[u8]| bank::Payment {
@@ -819,10 +830,9 @@ impl Funds<'_> {
             outputs: vec![coin(dst)],
         };
         let sender = crate::auth::signer_record(self.auth, self.accounts, src)?;
-        *gas += self
-            .bank
-            .move_coins(self.balances, &tx, &mut None, Some(sender), self.now, 0)?;
-        *gas += gas::receive(self.auth, self.accounts, dst)?;
+        self.bank
+            .move_metered(self.balances, &tx, Some(sender), self.now, gas, None)?;
+        gas.receive(self.auth, self.accounts, dst)?;
         let mut label = Vec::new();
         for (d, n) in coins {
             if !label.is_empty() {
@@ -1012,7 +1022,7 @@ fn claim(
     }
     funds.send_many(
         out,
-        &mut core.gas,
+        &mut core.gas.borrow_mut(),
         b"hyperlane",
         &bank::account(m.b(1))?,
         &claimable(&igp)?,
@@ -1065,10 +1075,17 @@ fn record(core: &mut Kv, mb: &Msg, hash: &[u8], send: bool, why: &mut Option<Str
         }
     }
     integer(&mut v, 8, mb.n(8));
-    core.set(key(&[0, 1], i), v);
     let mut k = key(&[0, 3], i);
+    // Dispatch indexes the message before updating the nonce. Receipt
+    // writes the new count before checking for duplicate delivery.
     k.extend_from_slice(hash);
-    if !send && core.has(&k) {
+    if send {
+        core.set(k, Vec::new());
+        core.set(key(&[0, 1], i), v);
+        return Ok(());
+    }
+    core.set(key(&[0, 1], i), v);
+    if core.has(&k) {
         *why = Some(format!(
             "already received messsage with id {}",
             text(&hex(hash))?
@@ -1171,7 +1188,7 @@ fn collect(
     let cost = cost.text(false);
     let label = funds.send(
         out,
-        &mut core.gas,
+        &mut core.gas.borrow_mut(),
         b"hyperlane",
         sender,
         denom,
@@ -1228,15 +1245,23 @@ fn remote(
     let digits = amount_value.text(false);
     let n = digits.as_str();
     let sender = bank::account(m.b(1))?;
-    let label = funds.send(out, &mut warp.gas, b"warp", &sender, token.b(5), n, true)?;
+    let label = funds.send(
+        out,
+        &mut warp.gas.borrow_mut(),
+        b"warp",
+        &sender,
+        token.b(5),
+        n,
+        true,
+    )?;
     match token.n(3) {
         1 => collateral(warp, &token, n, true)?,
-        2 => bank::voucher(
+        2 => bank::voucher_metered(
             funds.bank,
             funds.balances,
             funds.auth,
             funds.accounts,
-            &mut warp.gas,
+            &mut warp.gas.borrow_mut(),
             b"warp",
             token.b(5),
             n,
@@ -1402,12 +1427,12 @@ fn process(
     let n = digits.as_str();
     match token.n(3) {
         1 => collateral(warp, &token, n, false)?,
-        2 => bank::voucher(
+        2 => bank::voucher_metered(
             funds.bank,
             funds.balances,
             funds.auth,
             funds.accounts,
-            &mut warp.gas,
+            &mut warp.gas.borrow_mut(),
             b"warp",
             token.b(5),
             n,
@@ -1416,7 +1441,15 @@ fn process(
         )?,
         _ => return Err("unsupported warp token"),
     }
-    let label = funds.send(out, &mut warp.gas, b"warp", user, token.b(5), n, false)?;
+    let label = funds.send(
+        out,
+        &mut warp.gas.borrow_mut(),
+        b"warp",
+        user,
+        token.b(5),
+        n,
+        false,
+    )?;
     event(
         out,
         b"/hyperlane.warp.v1.MsgReceiveRemoteTransfer",
@@ -1508,10 +1541,10 @@ pub fn derive(
     Ok(hash(module)[..20].to_vec())
 }
 
-fn balance(funds: &Funds, gas: &mut usize, addr: &[u8], denom: &[u8]) -> Res<Vec<u8>> {
+fn balance(funds: &Funds, gas: &mut Meter, addr: &[u8], denom: &[u8]) -> Res<Vec<u8>> {
     let k = bank::key(addr, denom);
     let value = funds.bank.read(funds.balances, &k).unwrap_or_default();
-    *gas += read(k.len(), value.len());
+    gas.read(k.len(), value.len())?;
     if value.is_empty() {
         Ok(vec![48])
     } else {
@@ -1587,10 +1620,12 @@ fn forward(
         return Err("unsupported forwarding token");
     }
     let d = t.b(5);
-    let mut n = balance(funds, &mut warp.gas, &addr, d)?;
+    let mut n = balance(funds, &mut warp.gas.borrow_mut(), &addr, d)?;
     if version == 0 || version >= 10 {
         let account = crate::auth::signer_record(funds.auth, funds.accounts, &addr).ok();
-        warp.gas += read(1 + addr.len(), account.unwrap_or_default().len());
+        warp.gas
+            .borrow_mut()
+            .read(1 + addr.len(), account.unwrap_or_default().len())?;
         if let Some(raw) = account {
             n = crate::limits::balance_difference(
                 &n,
@@ -1653,7 +1688,7 @@ fn forward(
         ));
         return Err("insufficient forwarding fee");
     }
-    let before = balance(funds, &mut warp.gas, &addr, &denom)?;
+    let before = balance(funds, &mut warp.gas.borrow_mut(), &addr, &denom)?;
     if !cost.zero() {
         let sender = bank::account(m.b(1))?;
         let coin = |a: Vec<u8>| bank::Payment {
@@ -1666,11 +1701,17 @@ fn forward(
             outputs: vec![coin(addr.clone())],
         };
         let signer = crate::auth::signer_record(funds.auth, funds.accounts, &sender)?;
-        warp.gas +=
-            funds
-                .bank
-                .move_coins(funds.balances, &tx, &mut None, Some(signer), funds.now, 0)?;
-        warp.gas += gas::receive(funds.auth, funds.accounts, &addr)?;
+        funds.bank.move_metered(
+            funds.balances,
+            &tx,
+            Some(signer),
+            funds.now,
+            &mut warp.gas.borrow_mut(),
+            None,
+        )?;
+        warp.gas
+            .borrow_mut()
+            .receive(funds.auth, funds.accounts, &addr)?;
         out.move_coins(m.b(1), m.b(2), format!("{price}{unit}").as_bytes(), true);
     }
     let router = warp.get(&k)?;
@@ -1696,7 +1737,7 @@ fn forward(
         why,
     )?;
     if !cost.zero() {
-        let after = balance(funds, &mut warp.gas, &addr, &denom)?;
+        let after = balance(funds, &mut warp.gas.borrow_mut(), &addr, &denom)?;
         if crate::limits::balance_difference(&before, if d == denom { &n } else { b"0" })?
             != Some(after)
         {
@@ -1743,21 +1784,22 @@ fn verify_message(
         if Msg::parse(record)?.b(1) != ism {
             return Err("invalid zkism id");
         }
-        core.gas += read(k.len(), record.len()) + HAS;
+        core.gas.borrow_mut().read(k.len(), record.len())?;
+        core.gas.borrow_mut().charge(HAS, "Has")?;
         let mut auth = key(&[1], i);
         auth.extend_from_slice(&hash);
         if zk.read(t, &auth).is_none() {
             return Ok(false);
         }
         zk.set(auth, None);
-        core.gas += gas::DELETE;
+        core.gas.borrow_mut().charge(gas::DELETE, "Delete")?;
     } else {
         let any = core.get(&key(&[1, 0], i))?;
         let ism_record = Msg::parse(&any)?;
         if Msg::parse(ism_record.b(2))?.b(1) != ism {
             return Err("incorrect security module");
         }
-        if core.gas > limit {
+        if core.gas.borrow().used > limit {
             return Err("out of gas");
         }
         let verified = crate::checkpoint::verify(
@@ -1766,10 +1808,10 @@ fn verify_message(
             &hash,
             metadata,
             legacy,
-            &mut core.gas,
+            &mut core.gas.borrow_mut(),
             why,
         )?;
-        if core.gas > limit {
+        if core.gas.borrow().used > limit {
             return Err("ism signature verification");
         }
         return Ok(verified);
@@ -1817,10 +1859,15 @@ pub fn dry_run(
     let origin = u32::from_be_bytes(b[5..9].try_into().unwrap()) as usize;
     let hash = digest(&b).map_err(invalid)?;
     let mut cache = Cache::historical(hyper.1);
+    let mut failure = None;
     let mut core = Kv {
         tree: hyper.0,
         cache: &mut cache,
-        gas: 0,
+        gas: &RefCell::new(Meter {
+            used: 0,
+            limit: usize::MAX,
+            failure: &mut failure,
+        }),
         zkism: Some(zk.0),
     };
     let mut code = 1;
@@ -1838,7 +1885,7 @@ pub fn dry_run(
         &mut code,
         limit,
     );
-    if core.gas > limit {
+    if core.gas.borrow().used > limit {
         let reason = match result {
             Err("ism verification") => "ism verification: ",
             Err("ism signature verification") => "ism signature verification: ",
