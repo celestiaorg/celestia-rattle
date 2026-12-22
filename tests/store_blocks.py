@@ -80,3 +80,73 @@ def prune(archive, stored, state):
             check=False,
         )
         assert bad.returncode == 2 and not bad.stdout
+
+
+def recovery(init, blocks, db, states, stream):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    def database(skip):
+        data = b"".join(map(frame, list(frames(states))[: -skip * 3]))
+        return check_output(["target/nodestore_oracle", "--state", "save"], input=data)
+
+    prior = database(1)
+    cmd = [exe, "node-recover"]
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "journal"
+        check_output([exe, "abci-signed", path], input=stream)
+        expected = path.read_bytes()
+        info = check_output([exe, "abci-signed", path], input=frame(msg(3)))
+        for state in [db, prior]:
+            restored = check_output(
+                cmd, input=frame(init) + frame(blocks) + frame(state)
+            )
+            rebuilt, consensus, journal = frames(restored)
+            assert rebuilt == blocks and consensus == db and journal == expected
+            other = Path(tmp) / "restored"
+            other.write_bytes(journal)
+            assert (
+                check_output([exe, "abci-signed", other], input=frame(msg(3))) == info
+            )
+
+    def reject(blocks, state, reason):
+        result = run(
+            cmd,
+            input=frame(init) + frame(blocks) + frame(state),
+            capture_output=True,
+            check=False,
+        )
+        assert (
+            result.returncode == 2 and not result.stdout and reason in result.stderr
+        ), result.stderr
+
+    reject(blocks, database(2), b"database heights")
+    shortened = read(blocks, [msg(5), msg(6)])[1]
+    reject(shortened, db, b"database heights")
+    it = frames(db)
+    entries = dict(zip(it, it))
+    result = entries[b"abciResponsesKey:5"]
+    reject(
+        blocks,
+        db.replace(frame(result), frame(result + b"\x08\x01")),
+        b"replayed block response mismatch",
+    )
+    tip = entries[b"stateKey"]
+    changed = dict(fields(tip))[13]
+    reject(
+        blocks,
+        db.replace(frame(tip), frame(tip.replace(changed, bytes(32)))),
+        b"consensus state mismatch",
+    )
+    reject(
+        blocks,
+        db.replace(b"abciResponsesKey:5", b"abciResponsesKey:4"),
+        b"duplicate database key",
+    )
+    it = frames(blocks)
+    part = dict(zip(it, it))[b"P:3:0"]
+    reject(
+        blocks.replace(frame(part), frame(part[:-1] + bytes([part[-1] ^ 1]))),
+        db,
+        b"invalid stored block parts",
+    )

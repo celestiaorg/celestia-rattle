@@ -1255,6 +1255,24 @@ records when the change predates the supplied State.
 `tests/node_state.py` compares all five modes of the Rust StateStore
 test adapter, including lookups at every recorded height.
 
+### Rebuild a journal from node databases
+
+`target/celestia-signed node-recover` takes a framed trusted InitChain
+request followed by the two frames from `node-store`. The block store
+may be one height ahead if a write was interrupted. The command requires
+the full history from genesis, checks stored part proofs, reconstructs
+validator sets and re-executes the signed blocks. It compares the saved
+consensus tip and available FinalizeBlock responses before returning
+rebuilt block and state exports followed by a third frame containing
+a signed ABCI journal. Extract the journal payload without its length
+prefix to use with `abci-signed`. No input files are changed.
+
+This is offline recovery from complete block history. A pruned block
+store needs a snapshot. The command does not reconcile a live app or
+repair a database in place. The signed chain tests compare journal bytes
+with normal ABCI execution, reopen the journal and check rejection of
+corrupted data and incompatible heights.
+
 ## Historical state reads
 
 `./celestia state-query` takes one frame containing the existing `state`

@@ -349,6 +349,7 @@ def synthetic(activate=0):
                 ["target/nodestore_oracle", "--state", "save"], input=states
             )
             store_blocks.prune(archive, stored, list(frames(rust_states))[-1])
+            store_blocks.recovery(init, blocks, db, states, stream)
         assert (
             check_output([exe, "state-chain"], input=frame(init) + raw) == rust_states
         )
