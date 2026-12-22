@@ -760,7 +760,7 @@ fn verify_tx(
                             .unwrap_or_default(),
                     )?;
                     match Msg::parse(first.b(1))?.n(1) {
-                        2 => "unsuppored sign mode SIGN_MODE_TEXTUAL".to_string(),
+                        2 => "unsupported sign mode SIGN_MODE_TEXTUAL".to_string(),
                         3 => format!(
                             "fee payer {} cannot sign with SIGN_MODE_DIRECT_AUX: unauthorized",
                             String::from_utf8_lossy(&crate::address::encode(addr))
@@ -789,7 +789,7 @@ fn verify_tx(
         let mode = Msg::parse(Msg::parse(signer.b(2))?.b(1))?.n(1);
         let reason = match mode {
             0 => "unsupported sign mode SIGN_MODE_UNSPECIFIED".to_string(),
-            2 => "unsuppored sign mode SIGN_MODE_TEXTUAL".to_string(),
+            2 => "unsupported sign mode SIGN_MODE_TEXTUAL".to_string(),
             3 => format!(
                 "fee payer {} cannot sign with SIGN_MODE_DIRECT_AUX: unauthorized",
                 String::from_utf8_lossy(&crate::address::encode(addr))
@@ -868,14 +868,78 @@ fn verify_tx(
     Ok((key.to_vec(), invalid))
 }
 
-// The replay oracle already executed the genesis transactions. Reconstruct
-// the key installation and sequence change from the trusted InitChain JSON.
-pub fn genesis_signers(cache: &mut Cache, app: &[u8]) -> Res<()> {
+pub fn key_error(public: &[u8], expected: &[u8], index: usize) -> Res<Option<String>> {
+    let pk = Msg::parse(public)?;
+    let key = Msg::parse(pk.b(2))?.b(1);
+    let matches = match pk.b(1) {
+        P256 => p256_address(key) == expected,
+        ED25519 => &hash(key.to_vec())[..20] == expected,
+        crate::multisig::URL => crate::multisig::account(public)?.0 == expected,
+        _ => {
+            let mut addr = [0u8; 20];
+            crate::cosmos_address(key, &mut addr) && addr == expected
+        }
+    };
+    if matches {
+        return Ok(None);
+    }
+    let address = String::from_utf8(address::encode(expected)).map_err(|_| "invalid signer")?;
+    Ok(Some(format!(
+        "pubKey does not match signer address {address} with signer index: {index}: invalid pubkey"
+    )))
+}
+
+// Genesis signatures bind the chain ID and use account number zero,
+// even for signers whose persistent account number is nonzero.
+pub fn genesis_signers(
+    cache: &mut Cache,
+    app: &[u8],
+    chain: &[u8],
+    detail: &mut String,
+) -> Res<()> {
     let tree = Tree::new();
     for tx in crate::genesis::gen_txs(app)? {
-        let signers = json::array(json::get(json::get(tx, b"auth_info")?, b"signer_infos")?)?;
+        let mut reject = |reason: String| {
+            *detail = format!("failed to deliver gentx (ante): {reason}");
+            "genesis error"
+        };
+        let signers =
+            json::array(json::get(json::get(tx, b"auth_info")?, b"signer_infos").unwrap_or(b"[]"))?;
+        let wire = if crate::verifier().is_some() {
+            crate::proto_json::gentx(tx)?
+        } else {
+            vec![]
+        };
+        let raw = Msg::parse(&wire)?;
+        if crate::verifier().is_some() {
+            let body = Msg::parse(raw.b(1))?;
+            if body.many(1).is_empty() {
+                return Err(reject(
+                    "must contain at least one message: invalid request".into(),
+                ));
+            }
+            let count = raw.many(3).len();
+            if count == 0 {
+                return Err(reject("no signatures supplied".into()));
+            }
+            if count != 1 {
+                return Err(reject(format!(
+                    "wrong number of signers; expected 1, got {count}: unauthorized"
+                )));
+            }
+            let max = Msg::parse(cache.read(&tree, &[0]).unwrap_or_default())?.n(1);
+            let len = body.b(2).len();
+            if len > max {
+                return Err(reject(format!(
+                    "maximum number of characters is {max} but received {len} characters: memo too large"
+                )));
+            }
+        }
         if signers.len() != 1 {
-            return Err("expected one genesis signer");
+            return Err(reject(format!(
+                "invalid number of signer;  expected: 1, got {}: unauthorized",
+                signers.len()
+            )));
         }
         let signer = signers[0];
         let messages = json::array(json::get(json::get(tx, b"body")?, b"messages")?)?;
@@ -899,14 +963,51 @@ pub fn genesis_signers(cache: &mut Cache, app: &[u8]) -> Res<()> {
             return Err("expected base account signer");
         }
         let base = Msg::parse(any.b(2))?;
-        let pk = public_key(json::get(signer, b"public_key")?)?;
-        if pk.is_empty() || (!base.b(2).is_empty() && base.b(2) != pk) {
-            return Err("genesis signer key mismatch");
-        }
         let seq = json_number(signer, b"sequence")?;
         if seq != base.n(4) {
-            return Err("genesis sequence mismatch");
+            return Err(reject(format!(
+                "account sequence mismatch, expected {}, got {seq}: incorrect account sequence",
+                base.n(4)
+            )));
         }
+        let pk = if let Some(verify) = crate::verifier() {
+            let info = Msg::parse(raw.b(2))?;
+            let signer = Msg::parse(info.b(1))?;
+            if signer.b(1).is_empty() && base.b(2).is_empty() {
+                return Err(reject(
+                    "unrecognized public key type: <nil>: invalid pubkey".into(),
+                ));
+            }
+            if !signer.b(1).is_empty() {
+                if let Some(reason) = key_error(signer.b(1), &addr, 0)? {
+                    return Err(reject(reason));
+                }
+            }
+            if signer.b(2).is_empty() {
+                return Err(reject("got empty SignatureData".into()));
+            }
+            let (pk, error) = verify_tx(
+                verify,
+                &raw,
+                raw.b(3),
+                true,
+                &signer,
+                &base,
+                &addr,
+                chain,
+                0,
+            )?;
+            if let Some(reason) = error {
+                return Err(reject(reason));
+            }
+            pk
+        } else {
+            let pk = public_key(json::get(signer, b"public_key")?)?;
+            if pk.is_empty() || (!base.b(2).is_empty() && base.b(2) != pk) {
+                return Err("genesis signer key mismatch");
+            }
+            pk
+        };
         let number = base.n(3);
         write(
             cache,

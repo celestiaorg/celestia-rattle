@@ -409,9 +409,16 @@ sequences directly and calls x/bank and x/mint. It skips the full ante chain.
 ### Standalone staking
 
 With auth enabled, the simulator accepts a pre-funded bonded validator
-set or trusted genutil MsgCreateValidator transactions. Genesis signatures
-are not verified. It checks both staking pool
-balances and rejects initial unbonding and redelegation queues. It tracks
+set or genutil MsgCreateValidator transactions. The unsigned simulator
+trusts these transactions. The signed binary reconstructs the protobuf
+sign bytes from genesis JSON, checks the operator address, sequence and
+signature, and uses account number zero at height zero. It supports a
+single genesis signer per transaction. Genesis still needs to come from
+a trusted source. Run `python tests/genesis_signatures.py` to compare
+freshly signed validator registrations, modified transactions and
+journal recovery against celestia-rs.
+
+The simulator checks both staking pool balances and rejects initial unbonding and redelegation queues. It tracks
 the header and validator set for the configured historical window.
 Run `python3 tests/test_bonded.py` to compare auth, bank, mint and staking
 commitments against live Rust keepers with no external state writes.
@@ -930,7 +937,9 @@ promise checks still aggregate some charges.
 The Celestia vectors exercise genesis account numbers, transaction wrapper
 sizes, rechecking blob shares against governance limits, nested messages,
 and parameter restrictions. The fixture runner models the SDK harness's
-outer panic reports separately from the ABCI server. Rechecking a transaction
+outer panic reports separately from the ABCI server. It also preserves
+the Go spelling of the unsupported textual signing mode error. The
+signed ABCI server reports the celestia-rs wording. Rechecking a transaction
 still requires a valid signature in the server.
 
 The same command runs 184 basic SDK cases. The Go-generated fixtures
