@@ -1754,6 +1754,8 @@ including iterator advances, keeper reads and module account creation.
 
 `python tests/ica_handshake.py` compares controller-only callbacks, channel
 ordering, permission checks and signed proof retries on the ICA host.
+`python tests/ica_reopen.py` verifies account reuse on closed channels and
+errors for inconsistent owner or channel mappings.
 `python tests/ica_close.py` compares host channel closure before and during
 upgrades, including proof retries and repeated close confirmations.
 
