@@ -1,0 +1,305 @@
+// CometBFT proposer rotation over a power-ordered consensus validator set.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    square::merkle,
+    wire,
+};
+const MAX: i64 = i64::MAX / 8;
+
+#[derive(Clone)]
+struct Val {
+    addr: Vec<u8>,
+    key: Vec<u8>,
+    power: i64,
+    priority: i64,
+}
+impl Val {
+    fn parse(raw: &[u8]) -> Res<Self> {
+        let m = Msg::parse(raw)?;
+        Ok(Self {
+            addr: m.b(1).to_vec(),
+            key: m.b(2).to_vec(),
+            power: m.n(3) as i64,
+            priority: m.n(4) as i64,
+        })
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut v = message(1, &self.addr);
+        bytes(&mut v, 2, &self.key);
+        integer(&mut v, 3, self.power as usize);
+        integer(&mut v, 4, self.priority as usize);
+        v
+    }
+    fn wins(&self, other: &Self) -> bool {
+        self.priority > other.priority || self.priority == other.priority && self.addr <= other.addr
+    }
+}
+#[derive(Clone)]
+struct Set {
+    vals: Vec<Val>,
+    // A proposer attached to a member tracks changes to its priority. A
+    // copied set retains an independent snapshot until the next election.
+    proposer: Option<Val>,
+    attached: bool,
+}
+impl Set {
+    fn power(&self) -> i64 {
+        self.vals.iter().map(|v| v.power).sum()
+    }
+    fn total(&self) -> Res<i64> {
+        let mut sum = 0i128;
+        for v in &self.vals {
+            if v.power < 0 {
+                return Err("negative power");
+            }
+            sum += v.power as i128;
+        }
+        if sum > MAX as i128 {
+            return Err("excessive total power");
+        }
+        Ok(sum as i64)
+    }
+    fn sort(&mut self) {
+        self.vals
+            .sort_by(|a, b| b.power.cmp(&a.power).then(a.addr.cmp(&b.addr)));
+    }
+    fn refresh(&mut self) {
+        if self.attached {
+            if let Some(p) = &self.proposer {
+                self.proposer = self.vals.iter().find(|v| v.addr == p.addr).cloned();
+            }
+        }
+    }
+    fn validate(&self) -> Res<()> {
+        self.total()?;
+        for v in &self.vals {
+            crate::consensus::validator_bytes(&Msg::parse(&v.encode())?)?;
+        }
+        let p = self.proposer.as_ref().ok_or("missing proposer")?;
+        crate::consensus::validator_bytes(&Msg::parse(&p.encode())?)?;
+        if !self.vals.iter().any(|v| v.addr == p.addr) {
+            return Err("proposer not in validator set");
+        }
+        Ok(())
+    }
+    fn rescale(&mut self, max: i64) -> Res<()> {
+        if self.vals.is_empty() {
+            return Err("empty set");
+        }
+        if max <= 0 {
+            return Ok(());
+        }
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for v in &self.vals {
+            lo = lo.min(v.priority);
+            hi = hi.max(v.priority);
+        }
+        let diff = hi.wrapping_sub(lo).wrapping_abs();
+        if diff > max {
+            let ratio = diff.wrapping_add(max).wrapping_sub(1) / max;
+            if ratio == 0 {
+                return Err("zero priority ratio");
+            }
+            for v in &mut self.vals {
+                v.priority = v.priority.wrapping_div(ratio);
+            }
+            self.refresh();
+        }
+        Ok(())
+    }
+    fn center(&mut self) -> Res<()> {
+        self.rescale(2 * self.power())?;
+        let sum: i128 = self.vals.iter().map(|v| v.priority as i128).sum();
+        let avg = sum.div_euclid(self.vals.len() as i128) as i64;
+        for v in &mut self.vals {
+            v.priority = v.priority.saturating_sub(avg);
+        }
+        self.refresh();
+        Ok(())
+    }
+    fn increment(&mut self, times: i32) -> Res<()> {
+        if times <= 0 || times > 1_000_000 {
+            return Err("invalid increment count");
+        }
+        self.center()?;
+        let total = self.power();
+        for _ in 0..times {
+            let mut best = 0;
+            for i in 0..self.vals.len() {
+                let v = &mut self.vals[i];
+                v.priority = v.priority.saturating_add(v.power);
+                if self.vals[i].wins(&self.vals[best]) {
+                    best = i;
+                }
+            }
+            let chosen = &mut self.vals[best];
+            chosen.priority = chosen.priority.saturating_sub(total);
+            self.proposer = Some(chosen.clone());
+            self.attached = true;
+        }
+        Ok(())
+    }
+    fn update(&mut self, changes: Vec<Val>, initial: bool) -> Res<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut seen = vec![];
+        let mut removed = 0;
+        let mut next = self.clone();
+        for mut v in changes {
+            if v.addr.is_empty() || seen.contains(&v.addr) || v.power < 0 || v.power > MAX {
+                return Err("invalid validator change");
+            }
+            seen.push(v.addr.clone());
+            if next.proposer.as_ref().is_some_and(|p| p.addr == v.addr) {
+                next.attached = false;
+            }
+            if let Some(i) = next.vals.iter().position(|item| item.addr == v.addr) {
+                let old = next.vals.remove(i);
+                v.priority = old.priority;
+                if v.power == 0 && !initial {
+                    removed += old.power;
+                    continue;
+                }
+            }
+            if v.power == 0 {
+                return Err("invalid validator removal");
+            }
+            next.vals.push(v);
+        }
+        let before = next.total()? + removed;
+        for v in &mut next.vals {
+            if !self.vals.iter().any(|old| old.addr == v.addr) {
+                v.priority = -(before + (before >> 3));
+            }
+        }
+        next.center()?;
+        next.sort();
+        *self = next;
+        Ok(())
+    }
+    fn restore(&mut self) -> Res<()> {
+        if self.vals.is_empty() {
+            return Err("empty set");
+        }
+        let mut index = 0;
+        for i in 0..self.vals.len() {
+            crate::consensus::validator_bytes(&Msg::parse(&self.vals[i].encode())?)?;
+            if self.vals[index].wins(&self.vals[i]) {
+                index = i;
+            }
+        }
+        self.proposer = Some(self.vals[index].clone());
+        self.attached = true;
+        self.sort();
+        Ok(())
+    }
+    fn apply(&mut self, op: &Msg) -> Res<()> {
+        match op.n(1) {
+            1 | 2 => self.increment(op.n(2) as i32)?,
+            3 => self.update(
+                op.many(4)
+                    .into_iter()
+                    .map(Val::parse)
+                    .collect::<Res<Vec<_>>>()?,
+                false,
+            )?,
+            4 => {
+                if self.proposer.is_none() && !self.vals.is_empty() {
+                    self.proposer = Some(self.vals[0].clone());
+                    self.attached = true;
+                }
+            }
+            5 => self.attached = false,
+            6 => self.rescale(op.n(3) as i64)?,
+            7 => {
+                self.validate()?;
+                self.attached = false;
+            }
+            8 => self.restore()?,
+            0 => {}
+            _ => return Err("unknown validator operation"),
+        }
+        Ok(())
+    }
+    fn snapshot(&self, got: bool) -> Vec<u8> {
+        let mut raw = vec![];
+        let mut priorities = vec![];
+        let mut leaves = vec![];
+        for v in &self.vals {
+            bytes(&mut raw, 1, &v.encode());
+            let mut leaf = message(1, &v.key);
+            integer(&mut leaf, 2, v.power as usize);
+            leaves.push(leaf);
+            wire::number(
+                &mut priorities,
+                ((v.priority as usize) << 1) ^ ((v.priority >> 63) as usize),
+            );
+        }
+        let mut out = vec![];
+        if let Some(v) = &self.proposer {
+            bytes(&mut raw, 2, &v.encode());
+            bytes(&mut out, 3, &v.addr);
+            if got {
+                integer(&mut out, 7, v.priority as usize);
+            }
+        }
+        bytes(&mut out, 2, &hash(raw));
+        integer(&mut out, 4, self.power() as usize);
+        if !priorities.is_empty() {
+            bytes(&mut out, 5, &hash(priorities));
+        }
+        bytes(
+            &mut out,
+            6,
+            &if leaves.is_empty() {
+                hash(vec![])
+            } else {
+                merkle(&leaves)
+            },
+        );
+        out
+    }
+}
+
+fn init(req: &Msg) -> Res<Set> {
+    let vals = req
+        .many(1)
+        .into_iter()
+        .map(Val::parse)
+        .collect::<Res<Vec<_>>>()?;
+    let mut set = Set {
+        vals: vec![],
+        proposer: None,
+        attached: false,
+    };
+    if req.n(3) != 0 {
+        set.vals = vals;
+        set.proposer = Some(Val::parse(req.b(2))?);
+        set.validate()?;
+    } else if !vals.is_empty() {
+        set.update(vals, true)?;
+        set.increment(1)?;
+    }
+    Ok(set)
+}
+pub fn run(req: &Msg) -> Res<Vec<u8>> {
+    let mut set = match init(req) {
+        Ok(s) => s,
+        Err(e) => return Ok(message(1, e.as_bytes())),
+    };
+    let mut out = vec![];
+    for raw in req.many(4) {
+        let op = Msg::parse(raw)?;
+        let error = set.apply(&op).err();
+        let mut snapshot = set.snapshot(op.n(1) == 4);
+        if let Some(e) = error {
+            bytes(&mut snapshot, 1, e.as_bytes());
+        }
+        bytes(&mut out, 2, &snapshot);
+    }
+    Ok(out)
+}

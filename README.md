@@ -970,3 +970,19 @@ The signed binary's `consensus client` reads the framed scenario schema
 in that test. Provider replies, clock values and preloaded trusted blocks
 are supplied locally. There is no network transport, persistent client
 store, timed witness retry or external evidence broadcast.
+
+## Proposer rotation and consensus parameters
+
+Run `python3 tests/proposer.py` for the recorded validator-set operations.
+The weighted scheduler applies changes atomically, tracks the previous
+proposer across copies, rescales and centers priorities, and breaks ties
+by address. The replay compares full serialized state hashes, proposer,
+power and priority commitments at each step. The signed executable takes
+framed scenarios via `consensus valsets`. The diagnostic caps a single
+increment operation at one million rounds.
+
+`python3 tests/parameters.py` covers parameter validation, section updates
+and vote-extension activation. The governance handler shares consensus
+validation and activation-height transition rules while retaining the SDK
+restrictions on changing block gas limits. The `consensus parameters`
+command takes framed requests as encoded by the test.
