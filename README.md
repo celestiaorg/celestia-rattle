@@ -1282,7 +1282,9 @@ response or supported nested ABCI message, returning its kind or a
 validation error. It checks selected semantics separately from server
 dispatch, including vote extension messages. The application does not
 generate vote extensions. Run `python3 tests/abci_types.py` for the
-69 reference cases.
+69 reference cases. `python tests/vote_requests.py` compares the full
+exceptions returned by celestia-rs for both disabled vote extension methods
+and verifies subsequent commits and journal restarts.
 
 ## Evidence verification
 
