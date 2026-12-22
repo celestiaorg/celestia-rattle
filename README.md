@@ -2279,3 +2279,8 @@ Run `python tests/sdk_math.py` against the 12,446 Go-generated vectors.
 After `tests/oracle.sh`, run `python tests/math_reference.py` for 6,906
 additional deterministic inputs. The latter compiles the evaluator
 from the sibling celestia-rs checkout and links its math crate.
+
+`python tests/wide_fees.py` compares simulation, CheckTx and delivery
+with fees above 128 bits. V9 recovers an integer overflow when scaling
+a fee by one million exceeds the SDK integer bound. V10 gives the same
+fee zero priority and proceeds to the balance check.
