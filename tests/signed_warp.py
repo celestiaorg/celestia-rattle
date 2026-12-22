@@ -7,12 +7,13 @@ from signed_check import public
 from signed_scenario import compare
 
 
+def identifier(prefix, kind=0, index=0):
+    raw = prefix.ljust(20, b"\0") + kind.to_bytes(4) + index.to_bytes(8)
+    return b"0x" + raw.hex().encode()
+
+
 def check(net, scenario):
     def run(a, b, keys, tx, legacy):
-        def identifier(prefix, kind=0, index=0):
-            raw = prefix.ljust(20, b"\0") + kind.to_bytes(4) + index.to_bytes(8)
-            return b"0x" + raw.hex().encode()
-
         def call(name, data, who=a):
             return msg(1, b"/hyperlane." + name + b".v1.Msg" + data[0]) + msg(
                 2, msg(1, who) + data[1]

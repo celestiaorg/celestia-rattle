@@ -629,8 +629,10 @@ and fee claims. The collateral path handles enrolled routers, required
 Merkle hooks, default gas payments, inbound message IDs and replay checks.
 The verifier library provides Keccak-256. No-op security modules are for
 test networks only. Message ID and Merkle Root multisig ISMs check ordered
-checkpoint signatures with RustCrypto k256. Governance-created native
-synthetic tokens and execution with custom hook metadata remain unsupported.
+checkpoint signatures with RustCrypto k256. Version 10 governance can create
+native synthetic tokens and enroll remote routers. Failed proposals revert
+Warp data and shared router counters. Version 9 rejects the native token
+message during decoding. Execution with custom hook metadata remains unsupported.
 
 Forwarding derives the address from the destination, recipient, token and
 optional hook. The relayer covers quoted gas. The zkISM keeper tracks

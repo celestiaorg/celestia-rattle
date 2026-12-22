@@ -6,6 +6,7 @@ from protocol import fields, msg, num
 from signed_check import bech32
 from signed_scenario import compare
 from test_bank import send
+from signed_warp import identifier
 
 
 def coin(n):
@@ -80,6 +81,44 @@ def check(net, parameters="spend"):
             propose(disable, send(gov, b, 1)),
             propose(spend(1)),
         ]
+        if parameters == "warp":
+            mailbox = identifier(b"hyperlane")
+
+            def call(url, data=b""):
+                return any_msg(b"/hyperlane.core." + url, msg(1, b) + data)
+
+            setup = [
+                call(b"interchain_security.v1.MsgCreateNoopIsm"),
+                call(b"post_dispatch.v1.MsgCreateNoopHook"),
+                call(
+                    b"v1.MsgCreateMailbox",
+                    num(2, 5)
+                    + msg(3, identifier(b"router_ism"))
+                    + msg(4, identifier(b"router_post_dispatch")),
+                ),
+            ]
+
+            def native(d, owner=gov, box=mailbox):
+                return any_msg(
+                    b"/hyperlane.warp.v1.MsgCreateNativeSyntheticToken",
+                    msg(1, owner) + msg(2, box) + msg(3, d),
+                )
+
+            cases = [
+                [tx(0, 0, delegate), tx(1, 0, *setup), tx(1, 1, native(b"ugold", b))]
+            ]
+            enroll = any_msg(
+                b"/hyperlane.warp.v1.MsgEnrollRemoteRouter",
+                msg(1, gov)
+                + msg(2, identifier(b"router_app", 2))
+                + msg(3, num(1, 6) + msg(2, b"0x" + b"ab" * 32) + msg(3, b"1000")),
+            )
+            proposals = [
+                propose(native(b"usilver"), native(b"utia")),
+                propose(native(b"ugold"), enroll),
+                propose(native(b"ugold", box=identifier(b"hyperlane", 0, 7))),
+                propose(native(b"ubronze")),
+            ]
         if parameters == "keepers":
 
             def update(module, raw):
@@ -133,6 +172,11 @@ def check(net, parameters="spend"):
                 b"/cosmos.distribution.v1beta1.Query/CommunityPool",
             )
         ]
+        if parameters == "warp":
+            queries.append(msg(6, msg(2, b"/hyperlane.warp.v1.Query/Tokens")))
+            if legacy:
+                return cases, [0, 0] + [2] * (len(proposals) + 1), lambda h: queries
+            return cases, [0, 0, 1] + [0] * len(proposals), lambda h: queries
         codes = [0] * (len(proposals) + 2)
         if parameters == "minfee":
             codes.append(13)
@@ -146,6 +190,15 @@ def check(net, parameters="spend"):
         for k, data in fields(next(fields(r))[1])
         if k == 1 and b"active_proposal" in data
     ]
+    if parameters == "warp":
+        if net.startswith("v9-"):
+            assert not events
+            return
+        assert len(events) == 4
+        assert b"denom utia already exists" in events[0]
+        assert b"proposal_passed" in events[1] and b"proposal_passed" in events[3]
+        assert b"failed to find mailbox" in events[2]
+        return
     if parameters == "minfee":
         assert len(events) == 3 and all(b"proposal_passed" in x for x in events)
         return
@@ -185,6 +238,7 @@ def unauthorized(a, b, keys, tx, legacy):
 if __name__ == "__main__":
     for name in ("empty", "v9-empty"):
         compare(name, unauthorized)
+        check(name, "warp")
         check(name, "minfee")
         check(name, "keepers")
         check(name)
