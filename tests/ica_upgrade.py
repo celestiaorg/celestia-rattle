@@ -67,11 +67,12 @@ def actions(
     reverse=False,
     offered=None,
     current=None,
+    proof_time=NOW,
     remote=b"connection-4",
 ):
     def proof(seq, path, value):
         seq += offset
-        time = NOW + seq
+        time = proof_time + seq
         doc = (
             num(1, seq)
             + num(2, time)

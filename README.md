@@ -1725,6 +1725,9 @@ feature validation and rollback.
 signed ICA registrations and upgrades. They cover protobuf and proto3json,
 fallback on malformed registration metadata, disabled hosts, existing active
 channels and immutable account and connection IDs.
+`python tests/ica_cancel.py` and `python tests/ica_timeout.py` compare receipt
+sequences, signed counterparty timestamps before and after the deadline,
+proof failures, retries and restoration of the original channel.
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
