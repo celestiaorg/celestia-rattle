@@ -109,7 +109,7 @@ def check(net, scenario):
     assert codes == want
 
 
-def synthetic(a, b, keys, tx, identifier, call, legacy):
+def setup_warp(a, keys, identifier, call):
     ism = identifier(b"router_ism")
     mailbox = identifier(b"hyperlane")
     hook = identifier(b"router_post_dispatch")
@@ -145,13 +145,26 @@ def synthetic(a, b, keys, tx, identifier, call, legacy):
         + user.rjust(32, b"\0")
         + (100).to_bytes(32)
     )
-    receive = msg(1, b"/hyperlane.core.v1.MsgProcessMessage") + msg(
+    return setup, create, enroll, packet, mailbox, warp
+
+
+def deliver(a, mailbox, packet, metadata=b""):
+    return msg(1, b"/hyperlane.core.v1.MsgProcessMessage") + msg(
         2,
         msg(1, mailbox)
         + msg(2, a)
-        + msg(3, b"0x")
+        + msg(3, b"0x" + metadata.hex().encode())
         + msg(4, b"0x" + packet.hex().encode()),
     )
+
+
+def synthetic(a, b, keys, tx, identifier, call, legacy):
+    setup, create, enroll, packet, mailbox, warp = setup_warp(a, keys, identifier, call)
+    receive = deliver(a, mailbox, packet)
+    router = b"0x" + packet[9:41].hex().encode()
+    hook = identifier(b"router_post_dispatch")
+    ism = identifier(b"router_ism")
+    token = identifier(b"router_app", 2)
 
     def burn(n):
         return warp(

@@ -625,8 +625,9 @@ no-op and routing security modules, no-op and Merkle hooks, gas paymasters
 and fee claims. The collateral path handles enrolled routers, required
 Merkle hooks, default gas payments, inbound message IDs and replay checks.
 The verifier library provides Keccak-256. No-op security modules are for
-test networks only. This subset excludes governance-created native synthetic tokens, multisig security
-modules and custom hook metadata.
+test networks only. Message ID and Merkle Root multisig ISMs check ordered
+checkpoint signatures with RustCrypto k256. Governance-created native
+synthetic tokens and execution with custom hook metadata remain unsupported.
 
 Forwarding derives the address from the destination, recipient, token and
 optional hook. The relayer covers quoted gas. The zkISM keeper tracks
@@ -1179,3 +1180,8 @@ Routing ISMs support nested origin-domain selection, route edits and
 ownership changes. A cycle stops verification. The signed Warp suite checks
 v9 and v10 domain replacement, failed authorization and a missing nested
 route followed by a successful retry of the same inbound message.
+
+`python tests/signed_checkpoints.py` also requires `coincurve` and
+`pycryptodome`. It builds both checkpoint formats with fresh keys and a
+32-level Merkle branch, compares failed registrations and deliveries, and
+checks successful delivery with two of three validators in order.

@@ -1,0 +1,211 @@
+// Hyperlane checkpoint formats share the same EIP-191 signing domain.
+use crate::{
+    Res,
+    events::Results,
+    hyperlane::{Kv, digest, event, hex, key, num, quote, text},
+    proto::{Msg, bytes, integer, message},
+    wire,
+};
+const MERKLE: &[u8] = b"/hyperlane.core.interchain_security.v1.MsgCreateMerkleRootMultisigIsm";
+const MESSAGE: &[u8] = b"/hyperlane.core.interchain_security.v1.MsgCreateMessageIdMultisigIsm";
+const MERKLE_TYPE: &[u8] = b"/hyperlane.core.interchain_security.v1.MerkleRootMultisigISM";
+const MESSAGE_TYPE: &[u8] = b"/hyperlane.core.interchain_security.v1.MessageIdMultisigISM";
+pub fn supports(url: &[u8]) -> bool {
+    url == MERKLE || url == MESSAGE
+}
+fn decode(raw: &[u8]) -> Res<Vec<u8>> {
+    wire::hex(text(raw.strip_prefix(b"0x").unwrap_or(raw))?)
+}
+fn validate(validators: &[&[u8]], threshold: usize, legacy: bool) -> Option<String> {
+    let order = "validator addresses are not sorted correctly in ascending order";
+    if threshold == 0 {
+        return Some("threshold must be greater than zero".into());
+    }
+    if validators.len() < threshold {
+        return Some("validator addresses less than threshold".into());
+    }
+    if legacy && !validators.is_sorted() {
+        return Some(order.into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut sorted = true;
+    let mut previous = vec![];
+    for &v in validators {
+        let Ok(raw) = decode(v) else {
+            return Some(format!(
+                "invalid validator address: {}",
+                String::from_utf8_lossy(v)
+            ));
+        };
+        if raw.len() != 20 {
+            return Some("invalid validator address: must be 20 bytes".into());
+        }
+        if !seen.insert(if legacy { v.to_vec() } else { raw.clone() }) {
+            return Some(format!(
+                "duplicate validator address: {}",
+                String::from_utf8_lossy(v)
+            ));
+        }
+        sorted &= previous < raw;
+        previous = raw;
+    }
+    if !legacy && !sorted {
+        return Some(order.into());
+    }
+    None
+}
+pub fn create(
+    core: &mut Kv,
+    url: &[u8],
+    m: &Msg,
+    out: &mut Results,
+    legacy: bool,
+    why: &mut Option<String>,
+    code: &mut usize,
+) -> Res<Vec<u8>> {
+    let (kind, name) = if url == MERKLE {
+        (4, MERKLE_TYPE)
+    } else {
+        (5, MESSAGE_TYPE)
+    };
+    let (i, address) = core.next(4, kind)?;
+    let validators = m.many(2);
+    if let Some(err) = validate(&validators, m.n(3), legacy) {
+        *code = 2;
+        *why = Some(format!("{err}: invalid multisig configuration"));
+        return Err("invalid checkpoint validators");
+    }
+    let response = message(1, &address);
+    let mut record = response.clone();
+    bytes(&mut record, 2, m.b(1));
+    let mut list = vec![b'['];
+    for v in validators {
+        if list.len() > 1 {
+            list.push(b',');
+        }
+        list.extend_from_slice(&quote(v));
+        bytes(&mut record, 3, v);
+    }
+    list.push(b']');
+    integer(&mut record, 4, m.n(3));
+    let mut any = message(1, name);
+    bytes(&mut any, 2, &record);
+    core.set(key(&[1, 0], i), any);
+    event(
+        out,
+        url,
+        &[
+            (b"ism_id", quote(&address)),
+            (b"owner", quote(m.b(1))),
+            (b"threshold", num(m.n(3))),
+            (b"validators", list),
+        ],
+    );
+    Ok(response)
+}
+pub fn verify(
+    any: &Msg,
+    origin: usize,
+    hash: &[u8],
+    metadata: &[u8],
+    legacy: bool,
+    gas: &mut usize,
+    why: &mut Option<String>,
+) -> Res<bool> {
+    let offset = match any.b(1) {
+        MESSAGE_TYPE => 68,
+        MERKLE_TYPE => 1096,
+        b"/hyperlane.core.interchain_security.v1.NoopISM" => return Ok(true),
+        _ => return Err("unknown checkpoint module"),
+    };
+    let md = decode(metadata)?;
+    let mut fail = |reason| {
+        *why = Some(reason);
+        Err("invalid Hyperlane checkpoint")
+    };
+    if md.len() < offset {
+        return fail(format!(
+            "invalid metadata length: got {}, expected at least {offset} bytes",
+            md.len()
+        ));
+    }
+    let sigs = &md[offset..];
+    if sigs.len() % 65 != 0 {
+        return fail("invalid signatures length in metadata".into());
+    }
+    let domain = digest(&[&(origin as u32).to_be_bytes()[..], &md[..32], b"HYPERLANE"].concat())?;
+    let mut payload = domain;
+    if offset == 68 {
+        payload.extend_from_slice(&md[32..68]);
+        payload.extend_from_slice(hash);
+    } else {
+        let index = u32::from_be_bytes(md[32..36].try_into().unwrap());
+        let signed = u32::from_be_bytes(md[1092..1096].try_into().unwrap());
+        if index > signed {
+            return fail("invalid signed index".into());
+        }
+        let mut root = hash.to_vec();
+        for (depth, sibling) in md[68..1092].chunks_exact(32).enumerate() {
+            let pair = if (index >> depth) & 1 == 0 {
+                [root.as_slice(), sibling]
+            } else {
+                [sibling, root.as_slice()]
+            };
+            root = digest(&pair.concat())?;
+        }
+        payload.extend_from_slice(&root);
+        payload.extend_from_slice(&signed.to_be_bytes());
+        payload.extend_from_slice(&md[36..68]);
+    }
+    let mut prefixed = b"\x19Ethereum Signed Message:\n32".to_vec();
+    prefixed.extend_from_slice(&digest(&payload)?);
+    let signed_hash = digest(&prefixed)?;
+    let record = Msg::parse(any.b(2))?;
+    let threshold = record.n(4);
+    if !legacy {
+        *gas += 1000 * (sigs.len() / 65);
+    }
+    if threshold == 0 || sigs.len() / 65 < threshold {
+        return fail("threshold can not be reached".into());
+    }
+    let validators = record.many(3);
+    // A v9 registration may predate byte-level address uniqueness checks.
+    if !legacy {
+        let mut seen = std::collections::BTreeSet::new();
+        for v in &validators {
+            if !seen.insert(decode(v)?) {
+                return fail(format!(
+                    "invalid multisig validator set: duplicate validator address: {}",
+                    text(v)?
+                ));
+            }
+        }
+    }
+    let mut allowed = validators.iter();
+    for signature in sigs.chunks_exact(65).take(threshold) {
+        let mut address = [0; 20];
+        if !crate::eth_signer(&signed_hash, signature, &mut address) {
+            let reason = if !(27..=30).contains(&signature[64]) {
+                "invalid signature recovery id"
+            } else {
+                "recovery failed"
+            };
+            return fail(format!("failed to recover validator signature: {reason}"));
+        }
+        let mut found = false;
+        for v in allowed.by_ref() {
+            if if legacy {
+                v.eq_ignore_ascii_case(&hex(&address))
+            } else {
+                decode(v)? == address
+            } {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

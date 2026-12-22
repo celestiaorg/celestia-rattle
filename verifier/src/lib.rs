@@ -355,3 +355,42 @@ pub unsafe extern "C" fn restore_large_parts(
     }
     true
 }
+
+/// Verify a recoverable EIP-191 signature and return the Ethereum signer.
+///
+/// # Safety
+/// The inputs and output must be valid, disjoint Rattle slices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eth_signer(
+    hash: *const u8,
+    h: usize,
+    sig: *const u8,
+    s: usize,
+    address: *mut u8,
+    a: usize,
+) -> bool {
+    use k256::ecdsa::RecoveryId;
+    if (h, s, a) != (32, 65, 20) {
+        return false;
+    }
+    let digest = unsafe { std::slice::from_raw_parts(hash, h) };
+    let raw = unsafe { std::slice::from_raw_parts(sig, s) };
+    let Ok(mut signature) = Signature::from_slice(&raw[..64]) else {
+        return false;
+    };
+    let Some(mut id) = raw[64].checked_sub(27).and_then(RecoveryId::from_byte) else {
+        return false;
+    };
+    // Ethereum permits high-S signatures. k256 expects normalized signatures.
+    if let Some(normalized) = signature.normalize_s() {
+        signature = normalized;
+        id = RecoveryId::new(!id.is_y_odd(), id.is_x_reduced());
+    }
+    let Ok(key) = VerifyingKey::recover_from_prehash(digest, &signature, id) else {
+        return false;
+    };
+    let point = key.to_encoded_point(false);
+    let hashed = sha3::Keccak256::digest(&point.as_bytes()[1..]);
+    unsafe { std::slice::from_raw_parts_mut(address, a) }.copy_from_slice(&hashed[12..]);
+    true
+}
