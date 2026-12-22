@@ -2413,6 +2413,9 @@ rollback of mixed-denomination requests against the Rust app.
 
 Run `python tests/init_chain.py` to compare signed initial heights,
 omitted consensus parameters, module versions and journal restarts.
+Run `python tests/genesis_json.py` for JSON syntax errors, nesting limits,
+escaped keys and duplicate sections. The signed decoder compares decoded
+keys and passes the last value of a duplicate key to the keeper.
 The application treats initial heights below one as one. An absent
 consensus record leaves its store mounted and its query returns the SDK
 error. When a current-version genesis omits Fibre, the keeper uses
