@@ -2261,3 +2261,19 @@ failed multi-message transactions. They exercise both versions across
 delegation, partial and full undelegation, cancellation, redelegation,
 validator registration, edits, unjailing, and validator removal with and
 without a commission payout.
+
+### Cosmos SDK arithmetic
+
+`./celestia sdk-math` evaluates length-delimited protobuf calls, each
+with an operation name in field 1 and repeated string arguments in
+field 2. Results are framed ASCII values. Invalid arguments, arithmetic
+errors and recovered panics are reported as `error` by this comparison
+interface. The operation names follow the celestia-rs math corpus.
+The implementation uses signed magnitudes, a 256-bit integer bound,
+and 18 decimal places for LegacyDec. Wider intermediate products are
+rounded before range checking.
+
+Run `python tests/sdk_math.py` against the 12,446 Go-generated vectors.
+After `tests/oracle.sh`, run `python tests/math_reference.py` for 6,906
+additional deterministic inputs. The latter compiles the evaluator
+from the sibling celestia-rs checkout and links its math crate.

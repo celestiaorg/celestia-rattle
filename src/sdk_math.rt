@@ -1,0 +1,475 @@
+// Cosmos Int, Uint and LegacyDec. Two little-endian limbs hold exactly
+// eighteen fractional digits. Intermediates may exceed the storage bound.
+use crate::Res;
+use std::cmp::Ordering;
+const BASE: u64 = 1_000_000_000;
+// 2^256 - 1, in base 10^9.
+const MAX: [u64; 9] = [
+    129639935, 584007913, 564039457, 984665640, 907853269, 985008687, 195423570, 89237316, 115792,
+];
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Value {
+    negative: bool,
+    limbs: Vec<u64>,
+}
+#[derive(Clone, Copy)]
+enum Round {
+    Even,
+    Truncate,
+    Up,
+}
+impl Value {
+    fn make(negative: bool, mut limbs: Vec<u64>) -> Self {
+        while limbs.last() == Some(&0) {
+            limbs.pop();
+        }
+        Self {
+            negative: negative && !limbs.is_empty(),
+            limbs,
+        }
+    }
+    fn small(n: u64) -> Self {
+        Self::make(false, vec![n % BASE, n / BASE % BASE, n / BASE / BASE])
+    }
+    fn one() -> Self {
+        Self::small(BASE * BASE)
+    }
+    fn zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+    fn digit(&self, i: usize) -> u64 {
+        self.limbs.get(i).copied().unwrap_or(0)
+    }
+    fn mag(&self, b: &Self) -> Ordering {
+        self.limbs
+            .len()
+            .cmp(&b.limbs.len())
+            .then_with(|| self.limbs.iter().rev().cmp(b.limbs.iter().rev()))
+    }
+    fn cmp(&self, b: &Self) -> Ordering {
+        match (self.negative, b.negative) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => self.mag(b),
+            (true, true) => b.mag(self),
+        }
+    }
+    fn neg(mut self) -> Self {
+        if !self.zero() {
+            self.negative = !self.negative;
+        }
+        self
+    }
+    fn bound(self, dec: bool) -> Res<Self> {
+        let offset = if dec { 2 } else { 0 };
+        if self.limbs.len() > offset + MAX.len()
+            || self.limbs.len() == offset + MAX.len()
+                && self.limbs[offset..]
+                    .iter()
+                    .rev()
+                    .cmp(MAX.iter().rev())
+                    .is_gt()
+        {
+            return Err("SDK number out of range");
+        }
+        Ok(self)
+    }
+    pub fn digits(raw: &[u8], dec: bool) -> Res<Self> {
+        let sign = raw.first() == Some(&b'-');
+        let data = if matches!(raw.first(), Some(b'-' | b'+')) {
+            &raw[1..]
+        } else {
+            raw
+        };
+        if data.is_empty() || !data.iter().all(u8::is_ascii_digit) {
+            return Err("invalid digits");
+        }
+        let first = data.iter().position(|x| *x != b'0').unwrap_or(data.len());
+        if data.len() - first > 96 {
+            return Err("number too large");
+        }
+        let mut limbs = vec![];
+        for group in data[first..].rchunks(9) {
+            limbs.push(group.iter().fold(0u64, |v, d| v * 10 + (*d - 48) as u64));
+        }
+        Self::make(sign, limbs).bound(dec)
+    }
+    fn wire(raw: &[u8], dec: bool) -> Res<Self> {
+        Self::digits(&crate::txdecode::canonical_number(raw, dec)?, dec)
+    }
+    pub fn decimal(raw: &[u8]) -> Res<Self> {
+        let negative = raw.first() == Some(&b'-');
+        let text = if negative { &raw[1..] } else { raw };
+        if text.is_empty() {
+            return Err("empty decimal");
+        }
+        let mut pieces = text.split(|d| *d == b'.');
+        let mut data = pieces.next().unwrap_or_default().to_vec();
+        let mut n = 0;
+        if let Some(frac) = pieces.next() {
+            if data.is_empty() || frac.is_empty() || frac.len() > 18 || pieces.next().is_some() {
+                return Err("invalid decimal places");
+            }
+            data.extend_from_slice(frac);
+            n = frac.len();
+        }
+        data.resize(data.len() + 18 - n, b'0');
+        let v = Self::digits(&data, true)?;
+        Ok(if negative { v.neg() } else { v })
+    }
+    pub fn text(&self, decimal: bool) -> String {
+        let mut out = String::new();
+        for v in self.limbs.iter().rev() {
+            if out.is_empty() {
+                out.push_str(&v.to_string());
+            } else {
+                out.push_str(&format!("{v:09}"));
+            }
+        }
+        if out.is_empty() {
+            out.push('0');
+        }
+        if decimal {
+            if out.len() < 19 {
+                out = format!("{out:0>19}");
+            }
+            out.insert(out.len() - 18, '.');
+        }
+        if self.negative {
+            out.insert(0, '-');
+        }
+        out
+    }
+    fn add(&self, b: &Self) -> Self {
+        let subtract = self.negative != b.negative;
+        if subtract && self.mag(b).is_lt() {
+            return b.add(self);
+        }
+        let mut out = vec![];
+        let mut c = 0i64;
+        for i in 0..self.limbs.len().max(b.limbs.len()) {
+            c += self.digit(i) as i64;
+            let rhs = b.digit(i) as i64;
+            c += if subtract { -rhs } else { rhs };
+            out.push(c.rem_euclid(BASE as i64) as u64);
+            c = c.div_euclid(BASE as i64);
+        }
+        if c != 0 {
+            out.push(c as u64);
+        }
+        Self::make(self.negative, out)
+    }
+    fn mul(&self, b: &Self) -> Self {
+        let mut out = vec![0; self.limbs.len() + b.limbs.len()];
+        for (i, x) in self.limbs.iter().enumerate() {
+            let mut c = 0;
+            for (j, y) in b.limbs.iter().enumerate() {
+                c += x * y + out[i + j];
+                out[i + j] = c % BASE;
+                c /= BASE;
+            }
+            out[i + b.limbs.len()] = c;
+        }
+        Self::make(self.negative != b.negative, out)
+    }
+    fn scale(&self, n: usize) -> Self {
+        let mut limbs = vec![0; n];
+        limbs.extend_from_slice(&self.limbs);
+        Self::make(self.negative, limbs)
+    }
+    fn div_small(&self, b: u64) -> (Self, u64) {
+        let mut out = self.limbs.clone();
+        let mut r = 0;
+        for x in out.iter_mut().rev() {
+            r = r * BASE + *x;
+            *x = r / b;
+            r %= b;
+        }
+        (Self::make(self.negative, out), r)
+    }
+    // Truncating quotient with remainder of the dividend's sign.
+    fn div(&self, b: &Self) -> Res<(Self, Self)> {
+        if b.zero() {
+            return Err("division by zero");
+        }
+        if self.mag(b).is_lt() {
+            return Ok((Self::default(), self.clone()));
+        }
+        if b.limbs.len() == 1 {
+            let (q, r) = self.div_small(b.digit(0));
+            return Ok((
+                if b.negative { q.neg() } else { q },
+                Self::make(self.negative, vec![r]),
+            ));
+        }
+        // Normalize the leading divisor digit into the upper half of
+        // the base so the two-digit estimate needs at most two corrections.
+        let n = b.limbs.len();
+        let f = BASE / (b.digit(n - 1) + 1);
+        let mut divisor = b.mul(&Self::small(f));
+        divisor.negative = false;
+        let a = self.mul(&Self::small(f));
+        let mut q = vec![];
+        let mut rem = Self::default();
+        for digit in a.limbs.into_iter().rev() {
+            if digit != 0 || !rem.zero() {
+                rem.limbs.insert(0, digit);
+            }
+            let mut guess =
+                ((rem.digit(n) * BASE + rem.digit(n - 1)) / divisor.digit(n - 1)).min(BASE - 1);
+            if guess != 0 {
+                let mut product = divisor.mul(&Self::small(guess));
+                while product.mag(&rem).is_gt() {
+                    guess -= 1;
+                    product = product.add(&divisor.clone().neg());
+                }
+                rem = rem.add(&product.neg());
+            }
+            q.push(guess);
+        }
+        q.reverse();
+        let mut r = rem.div_small(f).0;
+        r.negative = self.negative && !r.zero();
+        Ok((Self::make(self.negative != b.negative, q), r))
+    }
+    fn chop(&self, mode: Round) -> Self {
+        let dust = self.digit(1) * BASE + self.digit(0);
+        let mut q = Self::make(false, self.limbs.get(2..).unwrap_or_default().to_vec());
+        let inc = match mode {
+            Round::Even => dust > BASE * BASE / 2 || dust == BASE * BASE / 2 && q.digit(0) % 2 == 1,
+            Round::Up => !self.negative && dust != 0,
+            Round::Truncate => false,
+        };
+        if inc {
+            q = q.add(&Self::small(1));
+        }
+        if self.negative { q.neg() } else { q }
+    }
+    fn dec_mul(&self, b: &Self) -> Res<Self> {
+        self.mul(b).chop(Round::Even).bound(true)
+    }
+    fn dec_quo(&self, b: &Self) -> Res<Self> {
+        self.scale(4).div(b)?.0.chop(Round::Even).bound(true)
+    }
+    fn power(&self, mut exponent: u64) -> Res<Self> {
+        let mut x = self.clone();
+        let mut out = Self::one();
+        while exponent != 0 {
+            if exponent % 2 != 0 {
+                out = out.dec_mul(&x)?;
+            }
+            exponent /= 2;
+            if exponent != 0 {
+                x = x.dec_mul(&x)?;
+            }
+        }
+        Ok(out)
+    }
+    fn root(&self, n: u64) -> Res<Self> {
+        if n == 0 {
+            return Ok(Self::one());
+        }
+        if self.negative {
+            return Ok(self.clone().neg().root(n)?.neg());
+        }
+        if n == 1 || self.zero() || *self == Self::one() {
+            return Ok(self.clone());
+        }
+        let mut guess = Self::one();
+        let min = Self::small(1);
+        let degree = Self::digits((n as i64).to_string().as_bytes(), false)?;
+        for _ in 0..300 {
+            let mut prev = guess.power(n - 1)?;
+            if prev.zero() {
+                prev = min.clone();
+            }
+            let delta = self
+                .dec_quo(&prev)?
+                .add(&guess.clone().neg())
+                .bound(true)?
+                .div(&degree)?
+                .0;
+            guess = guess.add(&delta).bound(true)?;
+            if !delta.mag(&min).is_gt() {
+                break;
+            }
+        }
+        Ok(guess)
+    }
+}
+
+fn relative_power(mut x: Value, mut n: Value, b: Value) -> Res<Value> {
+    if x.zero() {
+        return Ok(Value::small(n.zero() as u64));
+    }
+    let mut z = if n.digit(0) % 2 == 0 {
+        b.clone()
+    } else {
+        x.clone()
+    };
+    let half = b.div_small(2).0;
+    let product = |a: &Value, c: &Value| -> Res<Value> {
+        Ok(a.mul(c).bound(false)?.add(&half).bound(false)?.div(&b)?.0)
+    };
+    loop {
+        n = n.div_small(2).0;
+        if n.zero() {
+            break;
+        }
+        x = product(&x, &x)?;
+        if n.digit(0) % 2 != 0 {
+            z = product(&z, &x)?;
+        }
+    }
+    Ok(z)
+}
+
+fn eval(method: &str, args: &[&[u8]]) -> Res<String> {
+    let (kind, op) = method.split_once('_').ok_or("bad SDK operation")?;
+    let decimal = kind == "dec";
+    let unsigned = kind == "uint";
+    let arg = |i: usize| args.get(i).copied().ok_or("missing argument");
+    let integer = |raw: &[u8]| -> Res<Value> {
+        let v = Value::wire(raw, false)?;
+        if unsigned && v.negative {
+            return Err("negative uint");
+        }
+        Ok(v)
+    };
+    let exponent = || {
+        std::str::from_utf8(arg(1)?)
+            .map_err(|_| "bad exponent")?
+            .parse::<u64>()
+            .map_err(|_| "bad exponent")
+    };
+    let raw = arg(0)?;
+    if op == "unmarshal" {
+        let v = if raw.is_empty() {
+            Value::default()
+        } else if decimal {
+            Value::wire(raw, true)?
+        } else {
+            integer(raw)?
+        };
+        return Ok(v.text(decimal));
+    }
+    if matches!(op, "new" | "new_with_prec" | "from_int_with_prec") {
+        let places = if op == "new" { 0 } else { exponent()? };
+        if places > 18 {
+            return Err("invalid precision");
+        }
+        return Ok(integer(raw)?
+            .mul(&Value::small(10u64.pow(18 - places as u32)))
+            .bound(true)?
+            .text(true));
+    }
+    let json;
+    let input = if op == "unmarshal_json" {
+        json = crate::json::unescape(crate::json::parse(raw)?)?;
+        json.as_slice()
+    } else {
+        raw
+    };
+    let parse = |s: &[u8]| {
+        if decimal {
+            Value::decimal(s)
+        } else {
+            integer(s)
+        }
+    };
+    let a = parse(input)?;
+    let b = || parse(arg(1)?);
+    let signed64 = |v: Value| {
+        v.text(false)
+            .parse::<i64>()
+            .map(|i| i.to_string())
+            .map_err(|_| "int64 overflow")
+    };
+    let result = match op {
+        "parse" | "unmarshal_json" => a,
+        "marshal" | "json_to_proto_bytes" => return Ok(a.text(false)),
+        "marshal_json" => return Ok(format!("\"{}\"", a.text(decimal))),
+        "to_dec" => return Ok(a.scale(2).text(true)),
+        "int64" => return signed64(a),
+        "uint64" => {
+            return a
+                .text(false)
+                .parse::<u64>()
+                .map(|i| i.to_string())
+                .map_err(|_| "uint64 overflow");
+        }
+        "add" => a.add(&b()?),
+        "sub" => a.add(&b()?.neg()),
+        "neg" => a.neg(),
+        "abs" => {
+            if a.negative {
+                a.neg()
+            } else {
+                a
+            }
+        }
+        "cmp" => return Ok((a.cmp(&b()?) as i8).to_string()),
+        "mul" if decimal => a.dec_mul(&b()?)?,
+        "mul" => a.mul(&b()?),
+        "mul_truncate" => a.mul(&b()?).chop(Round::Truncate),
+        "mul_round_up" => a.mul(&b()?).chop(Round::Up),
+        "mul_int" | "mul_int64" => a.mul(&integer(arg(1)?)?),
+        "quo" if decimal => a.dec_quo(&b()?)?,
+        "quo" | "quo_int" | "quo_int64" => a.div(&integer(arg(1)?)?)?.0,
+        "quo_truncate" => a.scale(2).div(&b()?)?.0,
+        "quo_round_up" => {
+            let rhs = b()?;
+            let (q, r) = a.scale(2).div(&rhs)?;
+            if !r.zero() && (q.negative != rhs.negative) == r.negative {
+                q.add(&Value::small(1))
+            } else {
+                q
+            }
+        }
+        "mod" => {
+            let mut rhs = b()?;
+            let r = a.div(&rhs)?.1;
+            rhs.negative = false;
+            if r.negative { r.add(&rhs) } else { r }
+        }
+        "relative_pow" => relative_power(a, b()?, integer(arg(2)?)?)?,
+        "ceil" => a.chop(Round::Up).scale(2),
+        "truncate_dec" => a.chop(Round::Truncate).scale(2),
+        "truncate_int" | "round_int" | "truncate_int64" | "round_int64" => {
+            let q = a
+                .chop(if op.starts_with("round") {
+                    Round::Even
+                } else {
+                    Round::Truncate
+                })
+                .bound(false)?;
+            return if op.ends_with("64") {
+                signed64(q)
+            } else {
+                Ok(q.text(false))
+            };
+        }
+        "is_integer" => return Ok((a.digit(0) == 0 && a.digit(1) == 0).to_string()),
+        "power" => a.power(exponent()?)?,
+        "approx_root" => a.root(exponent()?)?,
+        "approx_sqrt" => a.root(2)?,
+        _ => return Err("unknown SDK operation"),
+    };
+    if unsigned && result.negative {
+        return Err("uint underflow");
+    }
+    Ok(result.bound(decimal)?.text(decimal))
+}
+
+pub fn batch(data: &[u8]) -> Res<Vec<u8>> {
+    let mut reader = crate::wire::Reader { rest: data };
+    let mut out = vec![];
+    while !reader.rest.is_empty() {
+        let call = crate::proto::Msg::parse(reader.bytes()?)?;
+        let op = std::str::from_utf8(call.b(1)).map_err(|_| "invalid method")?;
+        let answer = eval(op, &call.many(2)).unwrap_or_else(|_| "error".into());
+        crate::wire::frame(&mut out, answer.as_bytes());
+    }
+    Ok(out)
+}
