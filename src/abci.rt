@@ -280,6 +280,106 @@ impl App {
         None
     }
 
+    fn store_query(&self, path: &str, q: &Msg, h: usize) -> Res<Vec<u8>> {
+        let bad = |code, reason: &str| Self::query_error(code, b"store", reason);
+        let no_proof = || {
+            bad(
+                7,
+                "proof is unexpectedly empty; ensure height has not been pruned: invalid request",
+            )
+        };
+        let rest = path.strip_prefix("store/").unwrap_or("");
+        let (name, sub) = rest
+            .split_once('/')
+            .map_or((rest, String::new()), |(name, sub)| {
+                (name, format!("/{sub}"))
+            });
+        let kind = match name {
+            "transient_params" => "transient",
+            "memory:capability" => "mem",
+            _ => "",
+        };
+        if !kind.is_empty() {
+            return Ok(bad(
+                4,
+                &format!(
+                    "store {name} (type *{kind}.Store) doesn't support queries: unknown request"
+                ),
+            ));
+        }
+        let Some(i) = self.stores.iter().position(|s| s.name == name.as_bytes()) else {
+            return Ok(bad(4, &format!("no such store: {name}: unknown request")));
+        };
+        let key = q.b(1);
+        let prove = q.n(4) != 0 && sub == "/key";
+        if key.is_empty() {
+            return Ok(if prove {
+                no_proof()
+            } else {
+                bad(3, "query cannot be zero length: tx parse error")
+            });
+        }
+        let tree = &self.stores[i].tree;
+        let mut out = message(6, key);
+        match sub.as_str() {
+            "/key" => {
+                let roots = if h > self.history_base
+                    && h <= self.height
+                    && !(self.latest_proofs && self.height - h >= self.keep_recent.max(1))
+                {
+                    self.history.get(h - 1 - self.history_base)
+                } else {
+                    None
+                };
+                if let Some(roots) = roots.filter(|r| i < r.len()) {
+                    if let Some(value) = tree.at(roots[i], key) {
+                        wire::field(&mut out, 58, value);
+                    }
+                    if prove {
+                        let Ok(proof) = crate::proof::ops(&self.stores, roots, i, key) else {
+                            return Ok(no_proof());
+                        };
+                        bytes(&mut out, 8, &proof);
+                    }
+                } else if prove {
+                    return Ok(no_proof());
+                } else {
+                    out = message(3, b"version does not exist");
+                    bytes(&mut out, 6, key);
+                }
+            }
+            "/subspace" => {
+                // Match IAVL's prefix query. It opens the most recently
+                // committed version and echoes the requested height.
+                let Some(root) = self.history.last().and_then(|v| v.get(i)) else {
+                    return Ok(bad(5, "version 0 not found: internal logic error"));
+                };
+                let mut pairs = Vec::new();
+                for (k, v) in tree.prefix(*root, key) {
+                    let mut pair = message(1, k);
+                    bytes(&mut pair, 2, v);
+                    bytes(&mut pairs, 1, &pair);
+                }
+                wire::field(&mut out, 58, &pairs);
+            }
+            _ => {
+                return Ok(bad(
+                    4,
+                    &format!("unexpected query path: {sub}: unknown request"),
+                ));
+            }
+        }
+        integer(&mut out, 9, h);
+        Ok(out)
+    }
+
+    fn query_error(code: usize, space: &[u8], why: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        integer(&mut out, 1, code);
+        bytes(&mut out, 3, why.as_bytes());
+        bytes(&mut out, 10, space);
+        out
+    }
     fn query(&mut self, q: &Msg) -> Res<Vec<u8>> {
         let h = if q.n(3) == 0 { self.height } else { q.n(3) };
         let mut out = Vec::new();
@@ -306,34 +406,68 @@ impl App {
                 return Ok(out);
             }
         }
+        let path = std::str::from_utf8(q.b(2)).map_err(|_| "invalid path")?;
+        let route = path.strip_prefix('/').unwrap_or(path);
+        let unknown = |why: &str| Self::query_error(6, b"sdk", &format!("{why}: unknown request"));
+        if path == "/cosmos.tx.v1beta1.Service/BroadcastTx" {
+            return Ok(Self::query_error(
+                18,
+                b"sdk",
+                "can't route a broadcast tx message: invalid request",
+            ));
+        }
+        if path.is_empty() {
+            return Ok(unknown("no query path provided"));
+        }
+        let (group, rest) = route.split_once('/').unwrap_or((route, ""));
+        let method = rest.split('/').next().unwrap_or_default();
+        if group == "p2p" {
+            if rest.split('/').count() < 3 {
+                return Ok(unknown("path should be p2p filter <addr|id> <parameter>"));
+            }
+            if method != "filter" {
+                return Ok(unknown("expected second parameter to be 'filter'"));
+            }
+            return Ok(out);
+        }
+        if group == "app" {
+            if route == "app" {
+                return Ok(unknown(
+                    "expected second parameter to be either 'simulate' or 'version', neither was present",
+                ));
+            }
+            if method == "version" {
+                integer(&mut out, 9, h);
+                bytes(&mut out, 10, b"sdk");
+                return Ok(out);
+            }
+            if method != "simulate" {
+                return Ok(unknown(&format!(
+                    "unknown query: [{}]",
+                    route.replace('/', " ")
+                )));
+            }
+        }
+        if group == "custom" && method.is_empty() {
+            return Ok(unknown("no route for custom query specified"));
+        }
+        if q.n(4) != 0 && (h as i64) <= 1 && group != "app" {
+            return Ok(Self::query_error(
+                18,
+                b"sdk",
+                "cannot query with proof when height <= 1; please provide a valid height: invalid request",
+            ));
+        }
+        if group == "store" {
+            return self.store_query(route, q, h);
+        }
         if h > 0 && h <= self.history_base {
             return Err("height predates restored snapshot");
         }
-        if q.b(2) == b"/app/version" {
-            integer(&mut out, 9, h);
-            bytes(&mut out, 10, b"sdk");
-            return Ok(out);
+        if group == "custom" {
+            return Ok(crate::inclusion::query(rest, q.b(1), h, self.height));
         }
-        if q.n(4) != 0 && h <= 1 {
-            integer(&mut out, 1, 18);
-            bytes(&mut out,3,b"cannot query with proof when height <= 1; please provide a valid height: invalid request");
-            bytes(&mut out, 10, b"sdk");
-            return Ok(out);
-        }
-        let path = std::str::from_utf8(q.b(2)).map_err(|_| "invalid path")?;
-        let path = path
-            .strip_prefix("store/")
-            .map(|_| format!("/{path}"))
-            .unwrap_or_else(|| path.to_string());
-        let path = path.as_str();
-        if let Some(route) = path
-            .strip_prefix('/')
-            .unwrap_or(path)
-            .strip_prefix("custom/")
-        {
-            return Ok(crate::inclusion::query(route, q.b(1), h, self.height));
-        }
-        let json = matches!(path, "/app/simulate" | "app/simulate");
+        let json = group == "app";
         if json || path == "/cosmos.tx.v1beta1.Service/Simulate" {
             if h != self.height
                 || h == 0
@@ -475,19 +609,6 @@ impl App {
                 6,
                 format!("{space}: unknown subspace: unknown request"),
             ));
-        }
-        if (h > self.height || (self.latest_proofs && h != self.height))
-            && q.n(4) != 0
-            && path.starts_with("/store/")
-        {
-            integer(&mut out, 1, 7);
-            bytes(
-                &mut out,
-                3,
-                b"proof is unexpectedly empty; ensure height has not been pruned: invalid request",
-            );
-            bytes(&mut out, 10, b"store");
-            return Ok(out);
         }
         if h > 0 && h <= self.height {
             let roots = &self.history[h - 1 - self.history_base];
@@ -1316,42 +1437,8 @@ impl App {
                     return Ok(out);
                 }
             }
-            if path == format!("/store/{name}/key") {
-                if q.b(1).is_empty() {
-                    return Err("query cannot be zero length");
-                }
-                if h == 0 || h > self.height || i >= self.history[h - 1 - self.history_base].len() {
-                    bytes(&mut out, 3, b"version does not exist");
-                }
-                wire::field(&mut out, 50, q.b(1));
-                if h > 0 && h <= self.height && i < self.history[h - 1 - self.history_base].len() {
-                    if let Some(value) = s
-                        .tree
-                        .at(self.history[h - 1 - self.history_base][i], q.b(1))
-                    {
-                        wire::field(&mut out, 58, value);
-                    }
-                }
-                if q.n(4) != 0 {
-                    if h > self.height {
-                        return Err("unknown height");
-                    }
-                    bytes(
-                        &mut out,
-                        8,
-                        &crate::proof::ops(
-                            &self.stores,
-                            &self.history[h - 1 - self.history_base],
-                            i,
-                            q.b(1),
-                        )?,
-                    );
-                }
-                integer(&mut out, 9, h);
-                return Ok(out);
-            }
         }
-        Err("unsupported query")
+        Ok(unknown("unknown query path"))
     }
 
     fn staged(&mut self, req: &Msg, delta: &[u8], out: &mut Vec<u8>) -> Res<()> {

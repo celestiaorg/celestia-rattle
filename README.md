@@ -1425,3 +1425,9 @@ with the gas used. Simulated messages use the committed height, including
 nested authorization execution. `tests/signed_mixed.py` compares both
 response formats for withdrawals, undelegations, transfers and other
 mixed transactions.
+
+`python tests/store_queries.py` covers ABCI store, app, custom and P2P
+filter paths before and after Commit. The SDK subspace route echoes the
+requested height but iterates the latest committed tree. Use the key route
+for historical lookups or proofs. The unconfigured P2P filter returns the
+default reply and does not establish any peer connections.
