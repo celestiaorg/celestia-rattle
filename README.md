@@ -2549,6 +2549,11 @@ rollback of mixed-denomination requests against the Rust app.
 
 ### ABCI execution and recovery checks
 
+Run `python tests/before_init.py` to compare 170 startup replies with
+celestia-rs. Before InitChain, signed CheckTx runs the SDK checks against
+empty stores. PrepareProposal returns the candidates unchanged and
+ProcessProposal rejects the proposal. The tests also reopen both journals.
+
 Run `python tests/init_chain.py` to compare signed initial heights,
 omitted consensus parameters, module versions and journal restarts.
 Run `python tests/genesis_json.py` for JSON syntax errors, nesting limits,
