@@ -9,9 +9,10 @@ use crate::{
     proto::{Msg, bytes, integer, message},
     wire,
 };
+use crate::{mempool::Pool, tx_rpc};
 use std::io::Write;
 
-fn b64(data: &[u8]) -> String {
+pub fn b64(data: &[u8]) -> String {
     if data.is_empty() {
         "null".into()
     } else {
@@ -164,6 +165,10 @@ impl Call {
             if let Ok(params) = json::get(obj, b"params") {
                 if params.starts_with(b"[") {
                     let names: &[&str] = match c.method.as_slice() {
+                        b"tx_status" => &["hash"],
+                        b"tx_status_batch" => &["hashes"],
+                        b"check_tx" | b"broadcast_tx_sync" | b"broadcast_tx_async" => &["tx"],
+                        b"unconfirmed_txs" => &["limit"],
                         b"data_commitment" => &["start", "end"],
                         b"prove_shares" | b"prove_shares_v2" => {
                             &["height", "startShare", "endShare"]
@@ -195,6 +200,36 @@ impl Call {
     }
     fn text(&self, k: &str) -> Res<&str> {
         std::str::from_utf8(self.arg(k)).map_err(|_| "invalid text")
+    }
+    fn binary(&self, key: &str) -> Result<Vec<u8>, String> {
+        let v = self.arg(key);
+        if self.uri {
+            if v.starts_with(b"0x") || v.starts_with(b"0X") {
+                let h = &self.text(key)?[2..];
+                if let Some(e) = wire::hex_problem(h) {
+                    return Err(e);
+                }
+                return Ok(wire::hex(h)?);
+            }
+            return Ok(v.to_vec());
+        }
+        Ok(crate::auth::unbase64(v)?)
+    }
+    fn hashes(&self) -> Result<Vec<Vec<u8>>, String> {
+        if self.method == b"tx_status" {
+            return Ok(vec![self.binary("hash")?]);
+        }
+        let mut hashes = vec![];
+        if !self.arg("hashes").is_empty() {
+            for item in json::array(self.arg("hashes"))? {
+                if item == b"null" {
+                    hashes.push(vec![])
+                } else {
+                    hashes.push(crate::auth::unbase64(&json::unescape(item)?)?)
+                }
+            }
+        }
+        Ok(hashes)
     }
     fn execute(&self, app: &mut App) -> Result<String, String> {
         match self.method.as_slice() {
@@ -247,7 +282,7 @@ fn error(id: &str, code: i32, description: &str, data: &str) -> String {
         "{{\"jsonrpc\":\"2.0\"{id},\"error\":{{\"code\":{code},\"message\":\"{description}\"{extra}}}}}"
     )
 }
-fn single(app: &mut App, blocks: Option<&Store>, raw: &[u8]) -> String {
+fn single(app: &mut App, blocks: Option<&Store>, pool: Option<&mut Pool>, raw: &[u8]) -> String {
     let c = match Call::parse(raw) {
         Ok(c) => c,
         Err(e @ ("true" | "false")) => {
@@ -265,6 +300,46 @@ fn single(app: &mut App, blocks: Option<&Store>, raw: &[u8]) -> String {
     }
     let id = format!(",\"id\":{}", c.id);
     let result = match (blocks, c.method.as_slice()) {
+        (_, b"tx_status" | b"tx_status_batch") if blocks.is_some() || pool.is_some() => {
+            match c.hashes() {
+                Ok(hashes) => match tx_rpc::statuses(
+                    blocks,
+                    pool.as_deref(),
+                    &hashes,
+                    c.method == b"tx_status_batch",
+                ) {
+                    Ok(body) => Ok(body),
+                    Err(e) => return error(&id, -32603, "Internal error", &e),
+                },
+                Err(e) => Err(e),
+            }
+        }
+        (_, b"check_tx" | b"broadcast_tx_sync" | b"broadcast_tx_async") if pool.is_some() => {
+            match c.binary("tx") {
+                Ok(tx) => match tx_rpc::check(app, pool.unwrap(), &c.method, &tx) {
+                    Ok(body) => Ok(body),
+                    Err(e) => return error(&id, -32603, "Internal error", &e),
+                },
+                Err(e) => Err(e),
+            }
+        }
+        (_, b"num_unconfirmed_txs" | b"unconfirmed_txs") if pool.is_some() => {
+            let arg = c.text("limit").unwrap_or_default();
+            if let Ok(limit) = if arg.is_empty() {
+                Ok(0)
+            } else {
+                arg.parse::<i64>()
+            } {
+                Ok(tx_rpc::list(
+                    pool.unwrap(),
+                    c.method == b"num_unconfirmed_txs",
+                    limit,
+                ))
+            } else {
+                Err("invalid limit".into())
+            }
+        }
+
         (
             Some(store),
             b"data_commitment"
@@ -342,12 +417,17 @@ fn single(app: &mut App, blocks: Option<&Store>, raw: &[u8]) -> String {
         }
     }
 }
-pub fn reply(app: &mut App, blocks: Option<&Store>, raw: &[u8]) -> Vec<u8> {
+pub fn reply(
+    app: &mut App,
+    blocks: Option<&Store>,
+    mut pool: Option<&mut Pool>,
+    raw: &[u8],
+) -> Vec<u8> {
     if raw.starts_with(b"[") {
         if let Ok(calls) = json::array(raw) {
             let output = calls
                 .iter()
-                .map(|c| single(app, blocks, c))
+                .map(|c| single(app, blocks, pool.as_deref_mut(), c))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>();
             if output.len() > 1 {
@@ -356,11 +436,12 @@ pub fn reply(app: &mut App, blocks: Option<&Store>, raw: &[u8]) -> Vec<u8> {
             return output.join("").into_bytes();
         }
     }
-    single(app, blocks, raw).into_bytes()
+    single(app, blocks, pool, raw).into_bytes()
 }
 pub struct Server {
     app: App,
     blocks: Option<Store>,
+    pool: Option<Pool>,
 }
 impl Server {
     pub fn open(path: &str, block_path: Option<&str>) -> Res<Self> {
@@ -376,14 +457,22 @@ impl Server {
         } else {
             None
         };
-        Ok(Self { app, blocks })
+        Ok(Self {
+            app,
+            blocks,
+            pool: None,
+        })
     }
     pub fn response(&mut self, raw: &[u8]) -> Vec<u8> {
-        reply(&mut self.app, self.blocks.as_ref(), raw)
+        reply(&mut self.app, self.blocks.as_ref(), self.pool.as_mut(), raw)
     }
 }
-pub fn run(path: &str, block_path: Option<&str>) -> Res<()> {
+pub fn run(path: &str, block_path: Option<&str>, admission: bool) -> Res<()> {
     let mut server = Server::open(path, block_path)?;
+    if admission {
+        server.app.restart_pool();
+        server.pool = Some(Pool::new(&[])?)
+    }
     let mut input = std::io::stdin();
     let mut output = std::io::stdout();
     while let Some(raw) = receive(&mut input)? {

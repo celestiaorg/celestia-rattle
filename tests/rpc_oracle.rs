@@ -84,11 +84,17 @@ fn main() {
             .value
             .unwrap()
         {
+            response::Value::CheckTx(r) => encode::response_check_tx(&r),
             response::Value::Info(r) => encode::response_info(&r),
             response::Value::Query(r) => encode::response_query_for_path(path, &r),
             _ => panic!(),
         };
-        let result = RpcResponse::ok(Some(Id::Int(id)), &J::obj([("response", value)])).encode();
+        let result = if path == "check_tx" {
+            RpcResponse::ok(Some(Id::Int(id)), &value)
+        } else {
+            RpcResponse::ok(Some(Id::Int(id)), &J::obj([("response", value)]))
+        }
+        .encode();
         let mut bytes = vec![];
         prost::encode_length_delimiter(result.len(), &mut bytes).unwrap();
         out.write_all(&bytes).unwrap();

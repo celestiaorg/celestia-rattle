@@ -1978,3 +1978,26 @@ returns the first share, its namespace proof and the row Merkle proof.
 The server loads and checks block parts before running the local ABCI
 share query. Both methods require a single namespace across the range.
 The v2 response wraps the proof in a `share_proof` field.
+
+### Local transaction RPC
+
+A block store also enables `tx_status` and `tx_status_batch` on the
+read-only RPC interfaces. Single hashes can use 0x-prefixed hex in a
+GET request. JSON-RPC hashes and transactions use base64, with up to
+20 hashes per batch. Without a pool, a missing transaction is UNKNOWN.
+
+`target/celestia-signed rpc-pool JOURNAL [BLOCKS]` adds a fresh,
+in-memory CAT pool to the stdio interface. It implements `check_tx`,
+`broadcast_tx_sync`, `broadcast_tx_async`, `num_unconfirmed_txs` and
+`unconfirmed_txs`. The broadcast methods only submit to this process.
+No peers receive transactions. Closing the process discards the pool.
+As in the Rust RPC restart fixture, the check context starts at height
+zero, using account number zero for signing and an unlimited gas meter.
+The committed account numbers and state remain unchanged. This mode
+does not run the next block or mirror a live validator's check context.
+
+After building both oracles, `python tests/rpc_restart.py` reopens a
+Rust SDK database and checks signatures and RPC results with fresh
+keys. `python tests/tx_rpc.py` replays recorded Go calls in order. It
+uses the upstream normalization for the Go protobuf error separator
+and decoder source location on malformed transactions.
