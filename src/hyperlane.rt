@@ -742,7 +742,13 @@ impl Block {
             now,
         };
         let response = match url {
-            REMOTE => remote(&mut core, &mut warp, &mut funds, &m, out, None, why),
+            REMOTE => {
+                let result = remote(&mut core, &mut warp, &mut funds, &m, out, None, why);
+                if result == Err("unknown no-op hook") {
+                    *code = 3;
+                }
+                result
+            }
             FORWARD | PAY => {
                 let version = version()?;
                 if url == PAY {
@@ -798,6 +804,11 @@ impl Funds<'_> {
         n: T,
         deposit: bool,
     ) -> Res<Vec<u8>> {
+        // sdk.NewCoins drops zero entries. The bank still checks accounts
+        // and emits the transfer events for an empty coin list.
+        if n.to_string() == "0" {
+            return self.send_many::<T>(out, gas, module, user, &[], deposit);
+        }
         self.send_many(out, gas, module, user, &[(d, n)], deposit)
     }
     fn send_many<T: ToString + Clone>(
@@ -809,10 +820,7 @@ impl Funds<'_> {
         coins: &[(&[u8], T)],
         deposit: bool,
     ) -> Res<Vec<u8>> {
-        if bank::blocked(user)
-            || coins.is_empty()
-            || coins.iter().any(|(_, n)| n.to_string() == "0")
-        {
+        if bank::blocked(user) {
             return Err("invalid Hyperlane transfer");
         }
         let pool = &hash(module.to_vec())[..20];
@@ -1151,7 +1159,9 @@ fn quote_gas(
     limit: &Value,
 ) -> Res<(Value, Value, Vec<u8>)> {
     let i = id(hook)?;
-    let raw = core.get(&key(&[2, 1], i))?;
+    let raw = core
+        .get(&key(&[2, 1], i))
+        .map_err(|_| "missing gas paymaster")?;
     let igp = Msg::parse(&raw)?;
     if igp.b(1) != hook {
         return Err("wrong gas hook");
@@ -1232,7 +1242,13 @@ fn remote(
     let i = id(m.b(2))?;
     let raw = match known {
         Some(v) => v.to_vec(),
-        None => warp.get(&key(&[1], i))?,
+        None => warp.get(&key(&[1], i)).map_err(|e| {
+            *why = Some(format!(
+                "failed to find token with id: {}",
+                String::from_utf8_lossy(m.b(2))
+            ));
+            e
+        })?,
     };
     // Built-in hooks ignore the opaque bytes, but the Msg server decodes
     // them after looking up the token and before moving funds.
@@ -1241,7 +1257,16 @@ fn remote(
         return Err("invalid custom hook metadata");
     }
     let token = Msg::parse(&raw)?;
+    if m.b(5).is_empty() {
+        return Err(warp.gas.borrow_mut().reject(111222, "amount is nil".into()));
+    }
     let amount_value = crate::sdk_math::Value::digits(m.b(5), false)?;
+    if amount_value.cmp(&Value::default()).is_lt() {
+        return Err(warp.gas.borrow_mut().reject(
+            111222,
+            format!("negative coin amount: {}", amount_value.text(false)),
+        ));
+    }
     let encoded = amount_value.uint256()?;
     let digits = amount_value.text(false);
     let n = digits.as_str();
@@ -1272,9 +1297,21 @@ fn remote(
         _ => return Err("unsupported warp token"),
     }
     let dest = m.n(3);
-    let raw = warp.get(&domain(key(&[2], i), dest)?)?;
+    let raw = warp.get(&domain(key(&[2], i), dest)?).map_err(|e| {
+        *why = Some(format!(
+            "no enrolled router found for destination domain {dest}"
+        ));
+        e
+    })?;
     let router = Msg::parse(&raw)?;
-    let mut limit = amount(m.b(7))?;
+    let fee = Msg::parse(m.b(8))?;
+    if m.b(7).is_empty() || fee.b(2).is_empty() {
+        return Err(warp.gas.borrow_mut().reject(
+            111222,
+            "runtime error: invalid memory address or nil pointer dereference".into(),
+        ));
+    }
+    let mut limit = Value::digits(m.b(7), false)?;
     if limit.zero() {
         limit = amount(router.b(3))?;
     }
@@ -1314,19 +1351,40 @@ fn remote(
             (b"sender", quote(token.b(1))),
         ],
     );
-    let fee = Msg::parse(m.b(8))?;
     let mut spent = Value::default();
     for hook in dispatch_hooks(&mb, m.b(6))? {
         match &hook[42..50] {
-            b"00000000" => check_noop(core, hook)?,
-            b"00000003" => insert(core, &mb, hook, &hash, out)?,
+            b"00000000" => check_noop(core, hook).map_err(|e| {
+                *why = Some(format!(
+                    "{}: hook does not exist or isn't registered",
+                    String::from_utf8_lossy(hook)
+                ));
+                e
+            })?,
+            b"00000003" => {
+                let idx = id(hook)?;
+                insert(core, &mb, hook, &hash, out).map_err(|e| {
+                    if e == "missing Hyperlane record" {
+                        *why = Some(format!("collections: not found: key '{idx}'"));
+                    }
+                    e
+                })?;
+            }
             b"00000004" => {
                 let cap = amount(fee.b(2))?;
                 if spent == cap {
                     *why = Some("maxFee is required".into());
                     return Err("missing maximum fee");
                 }
-                let (gas, cost, denom) = quote_gas(core, hook, dest, &limit)?;
+                let (gas, cost, denom) = quote_gas(core, hook, dest, &limit).map_err(|e| {
+                    if e == "missing gas paymaster" {
+                        *why = Some(format!(
+                            "igp does not exist: {}",
+                            String::from_utf8_lossy(hook)
+                        ));
+                    }
+                    e
+                })?;
                 spent = spent.int_sum(&cost)?;
                 if fee.b(1) != denom || cap.cmp(&spent).is_lt() {
                     *why = Some(format!(
@@ -1351,7 +1409,10 @@ fn remote(
                     out,
                 )?;
             }
-            _ => return Err("unknown hook"),
+            _ => {
+                *why = Some(format!("id {} not found", text(hook)?));
+                return Err("unknown hook");
+            }
         }
     }
     Ok(message(1, &hex(&hash)))
