@@ -85,6 +85,12 @@ struct Op {
     peer: String,
     #[prost(message, optional, tag = "4")]
     proposal: Option<types::Proposal>,
+    #[prost(message, optional, tag = "5")]
+    part: Option<types::Part>,
+    #[prost(int64, tag = "6")]
+    height: i64,
+    #[prost(int32, tag = "7")]
+    round: i32,
 }
 #[derive(Message)]
 struct Output {
@@ -111,6 +117,14 @@ struct Step {
     proposer: Vec<u8>,
     #[prost(bytes, tag = "9")]
     proposal: Vec<u8>,
+    #[prost(bytes, tag = "10")]
+    parts: Vec<u8>,
+    #[prost(bytes, tag = "11")]
+    bits: Vec<u8>,
+    #[prost(bytes, tag = "12")]
+    block: Vec<u8>,
+    #[prost(int32, tag = "13")]
+    valid: i32,
 }
 pub fn run(mut data: &[u8]) {
     let mut out = std::io::stdout().lock();
@@ -163,7 +177,16 @@ pub fn run(mut data: &[u8]) {
         for op in q.ops {
             let now = add_duration(clock.now(), op.advance);
             *clock.0.lock().unwrap() = now;
-            if let Some(p) = op.proposal {
+            if let Some(p) = op.part {
+                cs.receive_peer(
+                    ConsensusMessage::BlockPart {
+                        height: op.height,
+                        round: op.round,
+                        part: ctypes::Part::from_proto(&p).unwrap(),
+                    },
+                    &op.peer,
+                )
+            } else if let Some(p) = op.proposal {
                 cs.receive_peer(
                     ConsensusMessage::Proposal(ctypes::Proposal::from_proto(&p).unwrap()),
                     &op.peer,
@@ -191,6 +214,19 @@ pub fn run(mut data: &[u8]) {
                 commit: r.commit_round,
                 triggered: r.triggered_timeout_precommit,
                 votes,
+                parts: r
+                    .proposal_block_parts
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.header().to_proto().encode_to_vec()),
+                bits: r.proposal_block_parts.as_ref().map_or_else(Vec::new, |p| {
+                    ctypes::BitArray(p.bit_array()).to_proto().encode_to_vec()
+                }),
+                block: r
+                    .proposal_block
+                    .as_ref()
+                    .and_then(|b| b.header.hash())
+                    .unwrap_or_default(),
+                valid: r.valid_round,
                 proposer: r.validators.peek_proposer().unwrap().address.clone(),
                 proposal: r
                     .proposal

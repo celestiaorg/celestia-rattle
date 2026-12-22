@@ -1796,7 +1796,7 @@ The adapter mirrors the private reactor dispatch and runs without sockets.
 ### Consensus observer
 
 `target/celestia-signed consensus observer` runs a first-height observer
-with a logical clock, no local signer and no block data. The caller
+with a logical clock and no local signer. The caller
 supplies the trusted validator set including proposer and priorities.
 The validator root authenticates keys and powers only. The observer
 checks proposal signatures, rotates proposers, tracks signed prevotes
@@ -1808,10 +1808,16 @@ Each input frame contains chain ID, initial height, start Unix second,
 ABCI TimeoutInfo, validator set, trusted root, extension activation and
 repeated events (1–8). Each event advances the clock by nanoseconds (1)
 and optionally supplies a vote (2), peer ID (3) or proposal (4). With
-neither vote nor proposal the event polls the timeout. Input messages
+no message the event polls the timeout. A block part (5) carries its
+height (6) and round (7). The observer checks the Merkle proof and
+assembles the parts in index order. Input messages
 are expected to have passed structural validation. The block limit is
 128 MiB. Each output step (1) gives round, step, clock and deadline in
 Unix nanoseconds, commit round, precommit timeout flag, cumulative
 accepted votes, proposer address and accepted proposal block ID (1–9).
+Fields 10–13 report the part header, received bitmap, decoded block
+hash and valid round. The observer checks block structure. Application
+execution and final validation happen separately in `apply-chain`.
 Run `tests/nodestore_oracle.sh` then `python tests/observer.py` to compare
 each transition with the Rust ConsensusState on the same logical clock.
+`python tests/observer_parts.py` adds out-of-order parts and bad proofs.
