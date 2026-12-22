@@ -1763,3 +1763,13 @@ bit arrays for parts, lock, prevotes, precommits, last commit, catch-up
 and eligible votes. The caller chooses which eligible vote to send.
 Run `tests/nodestore_oracle.sh` then `python tests/peer_state.py` to
 compare the transitions against the Rust consensus library.
+
+### Consensus timeout scheduling
+
+`target/celestia-signed consensus ticker` uses a caller-supplied clock.
+Each frame contains repeated events (1) with a protobuf Timestamp (1)
+and an optional consensus TimeoutInfo (2). Omitting TimeoutInfo polls
+the clock. Each output event (1) reports a fired TimeoutInfo (1), an
+invalid timeout flag (2) and any pending deadline (3). A newer height,
+round or step supersedes the pending timer. Polling fires a timer once.
+Run `python tests/ticker.py` after rebuilding the nodestore oracle.
