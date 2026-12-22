@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for suite in \
-    mint_time abci_heights node_options snapshot_schedule genesis_duration blob_genesis blob_basic blob_check check_shapes check_simulation pending_check \
+    mint_time abci_heights upgrade_check node_options snapshot_schedule genesis_duration blob_genesis blob_basic blob_check check_shapes check_simulation pending_check \
     provider_basic signal_gas escrow_gas wide_escrow promise_gas promise_window fibre_basic fibre_params bridge_basic wide_igp wide_warp hyper_gas signed_process staged_ism ism_values signed_remote collateral_receive admin_routes \
     ibc_admin ibc_gas wide_ibc ibc_software ibc_signers \
     delegate_gas undelegate_gas cancel_gas redelegate_gas validator_exit edit_gas register_gas unjail_gas \
