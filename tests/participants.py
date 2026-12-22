@@ -12,13 +12,13 @@ from observer_stream import exchange
 from protocol import fields, frame, frames, msg, num, oracle
 
 
-def setup(path, n, enable):
+def setup(path, n, enable, public_keys=None):
     chain = dict(fields(next(fields(history("empty")[0]))[1]))[2]
     keys = {}
     signers = []
     for i in range(n):
         home = path / f"key{i}"
-        pub = check_output([exe, "validator-init", home, chain])
+        pub = public_keys[i] if public_keys else check_output([exe, "validator-init", home, chain])
         addr = sha256(pub).digest()[:20]
         keys[pub] = (home, path / f"log{i}")
         sender = ec.generate_private_key(ec.SECP256K1())

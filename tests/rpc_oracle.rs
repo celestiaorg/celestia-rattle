@@ -29,6 +29,17 @@ fn main() {
     }
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
+    if std::env::args().nth(1).as_deref() == Some("--evidence") {
+        use rpc::params::{Arg, ArgType, cmtjson_decode};
+        let Arg::Evidence(ev) =
+            cmtjson_decode(std::str::from_utf8(&data).unwrap(), ArgType::Evidence).unwrap()
+        else {
+            panic!("missing evidence")
+        };
+        ev.validate_basic().unwrap();
+        std::io::stdout().write_all(&ev.hash()).unwrap();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--events") {
         return rpc_events::run(&data);
     }

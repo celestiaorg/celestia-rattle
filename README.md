@@ -2389,8 +2389,17 @@ Reconnect and resubscribe after a disconnect. The observer builds block, consens
 transaction indexes in memory as blocks commit, before sending events or
 broadcast results. On restart it rebuilds the indexes from LOG. Historical
 block queries and transaction proofs become available after height one.
-ABCI state queries retain the live node's pruning policy. No peer network
-is started.
+ABCI state queries retain the live node’s pruning policy. Peer networking
+is opt-in via the loopback sync options.
+
+The live `broadcast_evidence` route accepts CometBFT JSON
+`tendermint/DuplicateVoteEvidence`. It verifies both votes against the
+historical committee, checks age, power and timestamp, and returns the
+base64 evidence hash. Local proposals select pending reports by height
+and hash up to the evidence byte limit. A draft with an explicit evidence
+list uses that list. Committed hashes are rebuilt from the log. Pending
+reports are local, capped at 10,000 and lost on restart. Run
+`python tests/live_evidence.py` with the RPC and nodestore oracles.
 
 Live HTTP and WebSocket clients can use `broadcast_tx_commit`. The server
 admits the transaction to its local pool and waits up to ten seconds for
