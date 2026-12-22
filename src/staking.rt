@@ -39,7 +39,6 @@ fn validator(op: Vec<u8>, key: &[u8], tokens: &[u8]) -> Res<Validator> {
 pub struct Set {
     pub signing: Cache,
     max: usize,
-    genesis_bonded: u128,
     pub queue: crate::unbond::Queue,
     initial: Cache,
     pub slashing: Option<Cache>,
@@ -63,7 +62,7 @@ pub fn power_key(op: &[u8]) -> Vec<u8> {
 
 impl Set {
     pub fn genesis(
-        signed_rewards: Option<Cache>,
+        defer_transactions: bool,
         app: &[u8],
         time: &[u8],
         out: &mut Vec<u8>,
@@ -75,17 +74,12 @@ impl Set {
         let params = json::get(staking, b"params")?;
         let max = amount(json::get(params, b"max_validators").unwrap_or(b"0"))? as usize;
         let exported = json::get(staking, b"exported").unwrap_or(b"false") == b"true";
-        let delivered = signed_rewards.is_some();
         let mut set = Set {
             signing: Cache::new(),
             max,
-            genesis_bonded: 0,
             queue: crate::unbond::Queue::default(),
             initial: Cache::new(),
-            distribution: match signed_rewards {
-                Some(cache) => Some(cache),
-                None => crate::distribution::genesis(app, init_error)?,
-            },
+            distribution: crate::distribution::genesis(app, init_error)?,
             slashing: json::get(app, b"slashing")
                 .ok()
                 .map(crate::slashing::genesis)
@@ -105,30 +99,29 @@ impl Set {
             creates.push((record, op.clone(), pk.clone(), false));
             set.candidates.push(validator(op, &pk, tokens)?);
         }
-        for tx in crate::genesis::gen_txs(app)? {
-            for msg in json::array(json::get(json::get(tx, b"body")?, b"messages")?)? {
-                let kind = json::text(json::get(msg, b"@type")?)?;
-                if delivered && kind != CREATE {
-                    continue;
+        if !defer_transactions {
+            for tx in crate::genesis::gen_txs(app)? {
+                for msg in json::array(json::get(json::get(tx, b"body")?, b"messages")?)? {
+                    let kind = json::text(json::get(msg, b"@type")?)?;
+                    if kind != CREATE {
+                        return Err("unsupported genesis transaction");
+                    }
+                    let op = address::decode(json::text(json::get(msg, b"validator_address")?)?)?;
+                    let pk = auth::public_key(json::get(msg, b"pubkey")?)?;
+                    let coin = json::get(msg, b"value")?;
+                    if json::text(json::get(coin, b"denom")?)? != b"utia" {
+                        return Err("wrong bond denom");
+                    }
+                    if set.candidates.iter().any(|v| v.operator == op) {
+                        return Err("duplicate genesis validator");
+                    }
+                    creates.push((msg, op.clone(), pk.clone(), true));
+                    set.candidates.push(validator(
+                        op,
+                        &pk,
+                        json::text(json::get(coin, b"amount")?)?,
+                    )?);
                 }
-                if kind != CREATE {
-                    return Err("unsupported genesis transaction");
-                }
-                let op = address::decode(json::text(json::get(msg, b"validator_address")?)?)?;
-                let pk = auth::public_key(json::get(msg, b"pubkey")?)?;
-                let coin = json::get(msg, b"value")?;
-                if json::text(json::get(coin, b"denom")?)? != b"utia" {
-                    return Err("wrong bond denom");
-                }
-                if set.candidates.iter().any(|v| v.operator == op) {
-                    return Err("duplicate genesis validator");
-                }
-                creates.push((msg, op.clone(), pk.clone(), true));
-                set.candidates.push(validator(
-                    op,
-                    &pk,
-                    json::text(json::get(coin, b"amount")?)?,
-                )?);
             }
         }
         if exported {
@@ -161,16 +154,6 @@ impl Set {
         }
         for (msg, op, pk, gentx) in creates {
             let bonded = set.active.iter().any(|v| v.operator == op);
-            if gentx && bonded {
-                let tokens = amount(json::text(json::get(
-                    json::get(msg, b"value")?,
-                    b"amount",
-                )?)?)?;
-                set.genesis_bonded = set
-                    .genesis_bonded
-                    .checked_add(tokens)
-                    .ok_or("pool overflow")?;
-            }
             let promote = !gentx
                 && !exported
                 && bonded
@@ -193,7 +176,7 @@ impl Set {
                 set.queue
                     .promote(&mut set.initial, &crate::state::Tree::new(), &key)?;
             }
-            if (exported && !gentx) || (delivered && gentx) {
+            if exported && !gentx {
                 continue;
             }
             if let Some(cache) = &mut set.distribution {
@@ -702,7 +685,9 @@ pub fn indexes(
         return Ok(());
     }
     let op = &key[2..];
-    let old = tree.at(tree.root, key).map(Msg::parse).transpose()?;
+    // A registration and removal may share the same write cache.
+    let prior = cache.read(tree, key).map(|v| v.to_vec());
+    let old = prior.as_deref().map(Msg::parse).transpose()?;
     let new = value.map(Msg::parse).transpose()?;
     let old_cons = old.as_ref().map(consensus_key).transpose()?;
     let new_cons = new.as_ref().map(consensus_key).transpose()?;
@@ -997,13 +982,7 @@ impl Set {
         let staking = json::get(app, b"staking")?;
         json::get(app, b"auth")?;
         let exported = json::get(staking, b"exported").unwrap_or(b"false") == b"true";
-        // Signed delivery deposits all new self-delegations into the waiting
-        // pool. Only elected operators move to the bonded pool at EndGenesis.
-        let mut to_bond = if crate::verifier().is_some() && crate::genesis::full(app) {
-            self.genesis_bonded
-        } else {
-            0
-        };
+        let mut to_bond = 0u128;
         let mut total = 0u128;
         let mut pending = 0u128;
         for record in json::array(json::get(staking, b"unbonding_delegations").unwrap_or(b"[]"))? {
@@ -1027,7 +1006,7 @@ impl Set {
             };
             *pool = pool.checked_add(tokens).ok_or("pool overflow")?;
         }
-        let rows = json::array(json::get(json::get(app, b"bank")?, b"balances")?)?;
+        let rows = json::array(json::get(json::get(app, b"bank")?, b"balances").unwrap_or(b"[]"))?;
         for (name, label, n) in [
             ("bonded_tokens_pool", "bonded", total),
             ("not_bonded_tokens_pool", "not bonded", pending),
@@ -1849,26 +1828,63 @@ fn new_validator(m: &Msg, pk: &[u8], time: &[u8], tokens: &[u8], shares: &[u8]) 
     record
 }
 
-// Expose a newly registered operator to subsequent genesis messages before
-// the final validator election. The election rebuilds voting and rank indexes.
-pub fn stage_registration(
-    stake: &mut Cache,
-    rewards: &mut Cache,
-    m: &Msg,
-    time: &[u8],
-    op: &[u8],
-) -> Res<()> {
-    let tokens = Msg::parse(m.b(7))?.b(2);
-    let shares = crate::params::decimal(tokens)?;
-    let record = new_validator(m, m.b(6), time, tokens, &shares);
-    let mut key = vec![0x21, op.len() as u8];
-    key.extend_from_slice(op);
-    let cons = consensus_key(&Msg::parse(&record)?)?;
-    stake.set(key, Some(record));
-    stake.set(cons, Some(op.to_vec()));
-    delegation(stake, op, m.b(5), &shares)?;
-    crate::distribution::validator(rewards, op);
-    crate::distribution::delegation(rewards, stake, op, op, &shares)
+impl Set {
+    // Expose a newly registered operator to subsequent genesis messages before
+    // the final validator election. Delegations can change the final voting power.
+    pub fn stage_registration(
+        &mut self,
+        stake: &mut Cache,
+        rewards: &mut Cache,
+        m: &Msg,
+        time: &[u8],
+        op: &[u8],
+    ) -> Res<()> {
+        let tokens = Msg::parse(m.b(7))?.b(2);
+        let shares = crate::params::decimal(tokens)?;
+        let record = new_validator(m, m.b(6), time, tokens, &shares);
+        let mut key = vec![0x21, op.len() as u8];
+        key.extend_from_slice(op);
+        indexes(stake, &crate::state::Tree::new(), &key, Some(&record))?;
+        self.observe(&key, Some(&record))?;
+        stake.set(key, Some(record));
+        crate::slashing::register(&mut self.signing, m.b(6), false)?;
+        delegation(stake, op, m.b(5), &shares)?;
+        crate::distribution::validator(rewards, op);
+        crate::distribution::delegation(rewards, stake, op, op, &shares)
+    }
+
+    // Genutil applies validator changes once, after the last signed message.
+    pub fn finish_genesis(
+        &mut self,
+        mut stake: Cache,
+        rewards: Cache,
+        bank: &mut Cache,
+        out: &mut Vec<u8>,
+    ) -> Res<()> {
+        let tree = crate::state::Tree::new();
+        let (bond, keys) = self.promotions(&mut stake, &tree)?;
+        let mut departures = self.departures();
+        departures.sort_by(|a, b| a[2..].cmp(&b[2..]));
+        let mut updates = Vec::new();
+        self.end(&mut stake, true, &mut updates)?;
+        for key in departures {
+            let release = self.depart(&mut stake, &tree, &key)?;
+            bank.release(&tree, None, release)?;
+        }
+        if bond > 0 {
+            bank.rebond(&tree, bond)?;
+        }
+        for key in keys {
+            crate::slashing::bonded(&mut self.signing, &tree, &key[2..], 0)?;
+        }
+        self.slashing = Some(std::mem::replace(&mut self.signing, Cache::new()));
+        for update in Msg::parse(&updates)?.many(3) {
+            bytes(out, 2, update);
+        }
+        self.initial = stake;
+        self.distribution = Some(rewards);
+        Ok(())
+    }
 }
 
 // The SDK charges parameter and index reads only after stateless checks.
@@ -2137,7 +2153,6 @@ impl Set {
             .at(tree.root, &[0x51])
             .ok_or("missing staking parameters")?;
         let mut set = Self {
-            genesis_bonded: 0,
             signing: Cache::new(),
             max: Msg::parse(params)?.n(2),
             queue: crate::unbond::Queue::restore(tree)?,

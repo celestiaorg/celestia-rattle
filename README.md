@@ -423,6 +423,10 @@ ante handler used for block transactions checks fees and signer records
 with the SDK's unlimited genesis meter. Run
 `python tests/genesis_validators.py` for fee limits, commission bounds,
 self-delegations, duplicate operators and sequence errors.
+`python tests/genesis_delegations.py` and `python tests/genesis_election.py`
+check validator edits, height-zero unbonding, redelegation, ties and
+power changes before the first block. The signed application imports
+validators first and runs the election after all genesis messages.
 `python tests/genesis_transfers.py` checks signed sends, multisends and
 vesting account creation before and after registration, including
 separate transactions that spend from the same account. It also checks
