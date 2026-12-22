@@ -24,6 +24,9 @@ def run(net, kind):
         "connection-confirm",
         "ica-open",
         "ica-ack",
+        "ica-cancel",
+        "ica-receipt",
+        "ica-timeout",
         "open-confirm",
     )
     if kind == "client-upgrade":
@@ -119,11 +122,26 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
-        elif kind in ("ica-open", "ica-ack"):
+        elif kind.startswith("ica-"):
             from ica_upgrade import actions as upgrade_actions
             from signed_transfer_errors import send as transfer
 
-            steps = upgrade_actions(key, gov, b, kind[4:])
+            from ica_cancel import cancel
+
+            later = 1_800_000_000_000_000_000
+            steps = upgrade_actions(
+                key,
+                gov,
+                b,
+                kind[4:],
+                proof_time=later if kind == "ica-timeout" else now,
+            )
+            if kind == "ica-cancel":
+                steps = [steps[0], cancel(key, gov, 3, empty=True)]
+            if kind == "ica-receipt":
+                steps = [*steps[:2], cancel(key, gov, 5)]
+            if kind == "ica-timeout":
+                steps = [steps[0], cancel(key, gov, 3, timeout=True, proof_time=later)]
             missing = transfer(gov, chan=b"channel-22")
             actions = [
                 [steps[0], missing],
@@ -131,6 +149,10 @@ def run(net, kind):
                 [steps[1], missing],
                 *[[step] for step in steps[1:]],
             ]
+            if kind == "ica-receipt":
+                actions = [[steps[0]], [steps[1]], [steps[2]]]
+                actions.insert(-1, [cancel(key, gov, 5, empty=True)])
+                actions.insert(-1, [steps[-1], missing])
         elif kind == "client-upgrade":
             upgrade, _, _ = messages(gov)
             actions = [
@@ -570,6 +592,9 @@ def run(net, kind):
             "transfer": [False, True, False, False, True],
             "ica-open": [False, True, False, True, True],
             "ica-ack": [False, True, False, True],
+            "ica-cancel": [False, True, False, True],
+            "ica-receipt": [True, True, False, False, True],
+            "ica-timeout": [False, True, False, True],
             "client-upgrade": [False, False, False, True, False],
             "clients": [False, True, True, False],
             "channels": [False, True, False, True],
@@ -607,6 +632,9 @@ if __name__ == "__main__":
             "client-upgrade",
             "ica-open",
             "ica-ack",
+            "ica-cancel",
+            "ica-receipt",
+            "ica-timeout",
             "channels",
             "community",
             "funding",

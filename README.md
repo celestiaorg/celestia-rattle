@@ -2521,7 +2521,9 @@ invalid request, so later replies can differ.
 
 `python tests/gov_payouts.py` exercises voting, execution and rollback
 for distribution withdrawals, delegations, unbonding, cancellation,
-redelegation, vesting creation and Hyperlane configuration. The test
+redelegation, vesting creation, Hyperlane configuration and ICA upgrades.
+It checks authority cancellation before flushing completes, proof requirements
+afterward, and rollback when a later proposal message fails. The test
 checks proposal events and queries as well as the resulting app hashes.
 
 `python tests/ibc_gas.py` and `python tests/hyper_gas.py` resubmit
