@@ -1962,6 +1962,9 @@ cannot settle the same promise. The proposal state is discarded before
 delivery. The square budget reserves space for share indexes before
 changing account sequences.
 
+Run `python tests/proposal_fallback.py` for proposal decoder and ante panic
+fallbacks, with signed transfers before and after malformed transactions.
+
 Run `python tests/proposal_limits.py`, `python tests/proposal_blobs.py`,
 `python tests/proposal_square.py` and `python tests/proposal_fibre.py`
 for differential boundary checks, lane ordering, duplicate settlement
