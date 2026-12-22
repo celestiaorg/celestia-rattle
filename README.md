@@ -482,7 +482,7 @@ commit visibility across connections, partial frames and reconnects.
 For fresh v9 and v10 genesis with a capability module, `abci-signed` mounts
 the SDK stores and derives the initial state, including the module version
 map, localhost IBC connection, port capabilities and module parameters.
-Genesis accepts authz grants and equivocation records. Imported channels,
+Genesis accepts authz grants, fee allowances and equivocation records. Imported channels,
 custom Hyperlane state and migrations from before v9 are outside its scope.
 Validator signals accumulate bonded voting power by version. At the
 threshold, MsgTryUpgrade schedules a version change and a software plan.
@@ -631,6 +631,8 @@ theirs, and a successful ante commits allowance use even if a message
 fails. Expiration queues are pruned at the module's block boundary.
 Run `python3 tests/signed_grants.py` for historical authorization and
 allowance queries compared against both celestia-rs networks.
+Run `python3 tests/import_allowances.py` for sponsorship from the first
+block, grantee account creation, expiration and periodic resets.
 
 ### Hyperlane and Warp
 

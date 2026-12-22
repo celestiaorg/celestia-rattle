@@ -50,7 +50,7 @@ def compare(net, scenario, configure=None):
         )
     ]
 
-    def tx(who, seq, *items):
+    def tx(who, seq, *items, granter=b""):
         return sign(
             keys[who],
             (a, b)[who],
@@ -60,6 +60,7 @@ def compare(net, scenario, configure=None):
             messages=items,
             gas=300000,
             fee_amount=10000,
+            granter=granter,
         )
 
     cases, want, queries = scenario(a, b, keys, tx, net.startswith("v9-"))
