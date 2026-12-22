@@ -1059,3 +1059,7 @@ Parts in field 5. Response field 3 gives each insertion outcome (1 added,
 Only complete sets return block bytes in field 7. Omitting the total selects
 structural checks alone. Run `python tests/partsets.py` for the differential
 construction, corruption and reconstruction cases.
+
+The framed `consensus metadata` command covers block IDs, durations, block
+capacity, weighted median time and UTC timestamps. See `tests/metadata.py`
+for request encodings and comparison with the five ctypes fixture sets.
