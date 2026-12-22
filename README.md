@@ -1089,3 +1089,13 @@ key/value pairs (5) for ranges. Range results carry no completeness proof.
 `python tests/state_history.py` checks historical bounds, membership and
 absence proofs, synthetic writes and the two-store mainnet sample at heights
 11,350,567–11,350,568. Its app hash covers only those mounted stores.
+
+## Offline P2P packets
+
+`./celestia packets encode LIMIT` fragments a stream of delimited CometBFT
+Packets. Mark each complete input message with EOF. `decode` reassembles
+per channel in completion order and preserves ping and pong. `canonical`
+re-encodes individual packets and `size` emits the maximum packet size as
+a varint. LIMIT is the payload size in bytes. Total pending data is capped
+at 128 MiB. No peer connections are opened. `python tests/packets.py`
+checks encodings, fragmentation and interleaving.
