@@ -1271,18 +1271,24 @@ stdin.
 
 After InitChain, send a framed message with nested field 9. Its fields are
 height (1), stage (2), vote Timestamp (3), proposed Block (4), signed
-Proposal (5) and repeated signed Votes (6). Each call returns one frame.
+Proposal (5), repeated signed Votes (6) and round (7, default zero).
+Each call returns one frame.
 An error in a step returns text in field 15.
 
 | Stage | Input and result |
 | --- | --- |
-| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3). |
+| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3) and round (4). |
 | 32 | Elected proposer prepares a block at this height. Returns signed proposal (1) and block (2). |
 | 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
 | 3 | Supply the block and precommits. Return the decision with block (1), commit (2) and extended commit (3) when active. |
+| 4 | Sign a nil prevote when no block was signed in this round. |
+| 5 | Require a nil prevote majority and a local nil prevote. Return a nil precommit. |
+| 6 | Require nil precommits exceeding two thirds of voting power. Persist the next round and return its rotated ValidatorSet (2). |
 
-For signing, supply a timestamp later than the block time. A restart
+A signed block checkpoint prevents a nil round transition. Locked-block
+reproposal is not implemented. For signing, supply a timestamp later than
+the block time. A restart
 reuses the checkpointed timestamp and block. Stage 3 only assembles a
 decision. Send that decision in outer field 7 to each process to verify,
 execute and commit it. Deliver the same commit to all participants.

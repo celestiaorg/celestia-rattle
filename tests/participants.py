@@ -1,4 +1,4 @@
-"""Run four isolated round-zero voters, with a restart and a missing vote."""
+"""Run four isolated voters across multiple rounds, with a restart and a missing vote."""
 
 from contextlib import ExitStack
 from hashlib import sha256
@@ -61,7 +61,7 @@ def setup(path, n, enable, public_keys=None, make_tx=None):
     return keys, msg(5, encode(obj)), time, tx
 
 
-def check(path, enable):
+def check(path, enable, rotate=False):
     keys, init, time, tx = setup(path, 4, enable)
     out = []
     records = []
@@ -97,13 +97,54 @@ def check(path, enable):
             time[1] += 1
             stamp = encode(time)
 
+            round_number = 0
+
             def step(k, stage, data=b"", error=False):
-                raw = msg(9, num(1, h) + num(2, stage) + msg(3, stamp) + data)
+                raw = msg(
+                    9,
+                    num(1, h)
+                    + num(2, stage)
+                    + msg(3, stamp)
+                    + data
+                    + num(7, round_number),
+                )
                 reply = exchange(nodes[k], raw)[0]
                 r = dict(fields(reply))
                 assert (15 in r) == error, (h, stage, r.get(15))
                 return r
 
+            if rotate and h in (2, 4):
+                for _ in range(h // 2):
+                    old = step(k, 0)[2]
+                    prevotes = [step(p, 4)[1] for p in keys]
+                    for raw in prevotes:
+                        vote = dict(fields(raw))
+                        assert vote.get(3, 0) == round_number and vote[4] == msg(2)
+
+                    def supply(items):
+                        return b"".join(msg(6, v) for v in items)
+
+                    step(k, 5, supply(prevotes[:2]), True)
+                    step(k, 5, supply([prevotes[0]] * 3), True)
+                    votes = [step(p, 5, supply(prevotes[:3]))[1] for p in keys]
+                    assert all(10 not in dict(fields(v)) for v in votes)
+                    step(k, 6, supply(votes[:2]), True)
+                    step(k, 6, supply(prevotes), True)
+                    nodes[k].kill()
+                    nodes[k].wait()
+                    start(k)
+                    assert step(k, 5, supply(prevotes))[1] == votes[-1]
+                    rotated = [step(p, 6, supply(votes[:3]))[2] for p in keys]
+                    step(k, 4, error=True)
+                    round_number += 1
+                    assert (
+                        len(set(rotated)) == 1
+                        and dict(fields(old))[2] != dict(fields(rotated[0]))[2]
+                    )
+                    nodes[k].kill()
+                    nodes[k].wait()
+                    start(k)
+                    assert step(k, 0)[4] == round_number
             current = [step(k, 0)[2] for k in keys]
             assert len(set(current)) == 1
             committee = current[0]
@@ -115,6 +156,8 @@ def check(path, enable):
                 for p in nodes.values():
                     exchange(p, msg(2, tx))
             proposal = step(proposer, 32)
+            assert dict(fields(proposal[1])).get(3, 0) == round_number
+            step(proposer, 4, error=True)
             block = proposal[2]
             assert (tx in block) == (h == 2)
             offer = msg(4, block) + msg(5, proposal[1])
@@ -147,23 +190,26 @@ def check(path, enable):
             ]
             assert decisions.count(decisions[0]) == 4
             d = decisions[0]
+            assert dict(fields(d[2])).get(2, 0) == round_number
             assert (3 in d) == bool(enable and h >= enable)
             decision = msg(1, d[1]) + msg(2, d[2]) + (msg(3, d[3]) if 3 in d else b"")
             records.append(frame(msg(1, block) + msg(2, committee) + msg(3, d[2])))
             replies = [exchange(p, msg(7, decision), 3) for p in nodes.values()]
             assert replies.count(replies[0]) == 4
             out.extend(replies[0])
-        assert len(leaders) == 4
+        assert len(leaders) >= (3 if rotate else 4)
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
     expected = oracle(
         frame(init)
         + b"".join(frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls))
     )
     assert out == [r for _, r, _ in expected]
-    print(enable, len(out), "ABCI responses from four validators matched Rust")
+    print(enable, rotate, len(out), "ABCI responses from four validators matched Rust")
 
 
 if __name__ == "__main__":
     for enable in [0, 2]:
         with TemporaryDirectory() as tmp:
             check(Path(tmp), enable)
+        with TemporaryDirectory() as tmp:
+            check(Path(tmp), enable, True)

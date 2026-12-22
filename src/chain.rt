@@ -1694,7 +1694,7 @@ impl Chain {
     }
 }
 
-// Interactive round-zero participant. A local coordinator transports the
+// Interactive participant with explicit nil rounds. A local coordinator transports the
 // proposal and votes. Each process reconstructs the block ID and the vote
 // set independently, using its own committed application and committee.
 impl Chain {
@@ -1706,9 +1706,20 @@ impl Chain {
         signer: &mut crate::privval::Signer,
         q: &Msg,
     ) -> Res<Vec<u8>> {
-        q.check_tags(&[8, 16, 26, 34, 42], &[50])?;
+        q.check_tags(&[8, 16, 26, 34, 42, 56], &[50])?;
         let stage = q.n(2);
-        let set_bytes = self.current.encode();
+        let saved = signer.load_round()?;
+        let prior = Msg::parse(&saved)?;
+        if prior.n(1) > self.height {
+            return Err("validator ahead of log");
+        }
+        let same_height = prior.n(1) == self.height;
+        let round = if same_height { prior.n(7) } else { 0 };
+        let set_bytes = if round == 0 {
+            self.current.encode()
+        } else {
+            prior.b(8).to_vec()
+        };
         let set = Msg::parse(&set_bytes)?;
         let proposer = Msg::parse(set.b(2))?;
         if stage == 0 {
@@ -1716,9 +1727,10 @@ impl Chain {
             integer(&mut out, 1, self.height);
             bytes(&mut out, 2, &set_bytes);
             bytes(&mut out, 3, signer.public());
+            integer(&mut out, 4, round);
             return Ok(out);
         }
-        if q.n(1) != self.height || !matches!(stage, 32 | 1 | 2 | 3) {
+        if q.n(1) != self.height || q.n(7) != round || !matches!(stage, 32 | 1..=6) {
             return Err("unexpected height or step");
         }
         let members = set.many(1);
@@ -1731,12 +1743,98 @@ impl Chain {
             })
             .ok_or("not an active validator")?;
         let addr = Msg::parse(members[index])?.b(1);
-        let saved = signer.load_round()?;
-        let prior = Msg::parse(&saved)?;
-        if prior.n(1) > self.height {
-            return Err("validator ahead of log");
+        let resume = same_height && !prior.b(3).is_empty();
+        let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
+        let extensions = enable != 0 && self.height >= enable;
+        let mut envelope = message(1, &self.chain);
+        integer(&mut envelope, 2, self.height);
+        bytes(&mut envelope, 5, &set_bytes);
+        bytes(&mut envelope, 6, &self.current.root());
+        integer(&mut envelope, 7, enable);
+        let quorum = |kind: usize, id: &[u8], decision: bool| -> Res<Vec<u8>> {
+            let mut votes = crate::vote_set::Round::at(&Msg::parse(&envelope)?, round, kind)?;
+            for vote in q.many(6) {
+                if !votes.observe(vote)? {
+                    return Err("duplicate or conflicting vote");
+                }
+            }
+            if votes.majority_id() != Some(id) {
+                return Err("missing block majority");
+            }
+            let mut result = vec![];
+            if decision {
+                bytes(&mut result, 1, q.b(4));
+                bytes(&mut result, 2, &votes.decision(false)?);
+                if extensions {
+                    bytes(&mut result, 3, &votes.decision(true)?);
+                }
+            }
+            Ok(result)
+        };
+        if matches!(stage, 4..=6) {
+            // A proposer timeout is only safe here before signing for a
+            // block. Locked rounds require POL handling and are not skipped.
+            if !q.b(4).is_empty() || !q.b(5).is_empty() || (same_height && !prior.b(2).is_empty()) {
+                return Err("cannot abandon a block checkpoint");
+            }
+            let nil = message(2, &[]);
+            if stage > 4 {
+                quorum(stage - 4, &nil, false)?;
+            }
+            if stage == 6 {
+                if round >= i32::MAX as usize {
+                    return Err("round overflow");
+                }
+                let rotated = Committee::rotate(&set_bytes, 1)?;
+                let mut checkpoint = vec![];
+                integer(&mut checkpoint, 1, self.height);
+                integer(&mut checkpoint, 7, round + 1);
+                bytes(&mut checkpoint, 8, &rotated);
+                signer.save_round(&checkpoint)?;
+                return Ok(message(2, &rotated));
+            }
+            if stage == 5 && (!resume || prior.b(5).is_empty()) {
+                return Err("nil prevote required");
+            }
+            let field = stage + 1;
+            if resume && !prior.b(field).is_empty() {
+                return Ok(message(1, prior.b(field)));
+            }
+            let stamp = if resume { prior.b(3) } else { q.b(3) };
+            let ts = Msg::parse(stamp)?;
+            ts.check_tags(&[8, 16], &[])?;
+            if stamp.is_empty() || crate::promise::timestamp(&ts)? <= self.time {
+                return Err("invalid nil vote time");
+            }
+            let mut checkpoint = if resume {
+                saved.clone()
+            } else {
+                let mut raw = vec![];
+                integer(&mut raw, 1, self.height);
+                bytes(&mut raw, 3, stamp);
+                integer(&mut raw, 7, round);
+                if round > 0 {
+                    bytes(&mut raw, 8, &set_bytes);
+                }
+                raw
+            };
+            let mut unsigned = vec![];
+            integer(&mut unsigned, 1, stage - 3);
+            integer(&mut unsigned, 2, self.height);
+            integer(&mut unsigned, 3, round);
+            bytes(&mut unsigned, 4, &nil);
+            bytes(&mut unsigned, 5, stamp);
+            bytes(&mut unsigned, 6, addr);
+            integer(&mut unsigned, 7, index);
+            signer.save_round(&checkpoint)?;
+            let signed = signer.consensus(&unsigned, false)?;
+            bytes(&mut checkpoint, field, &signed);
+            signer.save_round(&checkpoint)?;
+            return Ok(message(1, &signed));
         }
-        let resume = prior.n(1) == self.height;
+        if resume && prior.b(2).is_empty() && stage != 3 {
+            return Err("nil vote already checkpointed");
+        }
         let mut generated = vec![];
         let block = if stage == 32 {
             if addr != proposer.b(1) {
@@ -1745,7 +1843,7 @@ impl Chain {
             if resume {
                 prior.b(2)
             } else {
-                let draft = self.draft(app, ctx, pool, &Msg::parse(&[])?)?;
+                let draft = self.draft(app, ctx, pool, &Msg::parse(&message(1, addr))?)?;
                 let mut r = Reader { rest: &draft };
                 r.bytes()?;
                 r.bytes()?;
@@ -1761,37 +1859,17 @@ impl Chain {
             return Err("unexpected proposer or parent");
         }
         let id = crate::block::candidate(block, &self.chain, &self.current.root(), self.height)?;
-        let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-        let extensions = enable != 0 && self.height >= enable;
-        if stage == 2 || stage == 3 {
-            let mut envelope = message(1, &self.chain);
-            integer(&mut envelope, 2, self.height);
-            bytes(&mut envelope, 5, &set_bytes);
-            bytes(&mut envelope, 6, &self.current.root());
-            integer(&mut envelope, 7, enable);
-            let mut votes = crate::vote_set::Round::at(&Msg::parse(&envelope)?, 0, stage - 1)?;
-            for vote in q.many(6) {
-                if !votes.observe(vote)? {
-                    return Err("duplicate or conflicting vote");
-                }
-            }
-            if votes.majority_id() != Some(id.as_slice()) {
-                return Err("missing block majority");
-            }
-            if stage == 3 {
-                let mut decision = message(1, block);
-                bytes(&mut decision, 2, &votes.decision(false)?);
-                if extensions {
-                    bytes(&mut decision, 3, &votes.decision(true)?)
-                }
-                return Ok(decision);
-            }
+        if stage == 3 {
+            return quorum(2, &id, true);
+        }
+        if stage == 2 {
+            quorum(1, &id, false)?;
         }
         if stage != 32 {
             let p = Msg::parse(q.b(5))?;
             if p.n(1) != 32
                 || p.n(2) != self.height
-                || p.n(3) != 0
+                || p.n(3) != round
                 || p.n(4) as i32 != -1
                 || p.b(5) != id
             {
@@ -1843,6 +1921,10 @@ impl Chain {
             integer(&mut raw, 1, self.height);
             bytes(&mut raw, 2, block);
             bytes(&mut raw, 3, stamp);
+            integer(&mut raw, 7, round);
+            if round > 0 {
+                bytes(&mut raw, 8, &set_bytes);
+            }
             raw
         };
         let mut signed = if resume {
@@ -1857,6 +1939,7 @@ impl Chain {
             let mut unsigned = vec![];
             integer(&mut unsigned, 1, stage);
             integer(&mut unsigned, 2, self.height);
+            integer(&mut unsigned, 3, round);
             if stage == 32 {
                 integer(&mut unsigned, 4, usize::MAX);
                 bytes(&mut unsigned, 5, &id);
