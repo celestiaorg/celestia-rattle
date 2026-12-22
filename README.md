@@ -2221,6 +2221,14 @@ does not resend old events. Each client has a separate writer with a
 Reconnect and resubscribe after a disconnect. The observer has no peer
 network or historical block index.
 
+Live HTTP and WebSocket clients can use `broadcast_tx_commit`. The server
+admits the transaction to its local pool and waits up to ten seconds for
+the corresponding signed block. A timeout leaves the transaction in the
+pool. Other clients and the consensus input remain active during the wait.
+Run `python tests/broadcast_commit.py` with the mempool, nodestore and RPC
+oracles for admission errors, duplicate requests, timeouts, normal transfers
+and blob inclusion.
+
 Build the RPC and nodestore oracles and run `python tests/observer_http.py`
 to compare live frames against the Rust event bus across a restart.
 The test uses six signed blocks including a blob transaction.

@@ -158,7 +158,9 @@ fn arguments(method: &[u8]) -> &'static [&'static str] {
         | b"dump_consensus_state" => &[],
         b"blockchain" => &["minHeight", "maxHeight"],
         b"tx_status_batch" => &["hashes"],
-        b"check_tx" | b"broadcast_tx_sync" | b"broadcast_tx_async" => &["tx"],
+        b"check_tx" | b"broadcast_tx_sync" | b"broadcast_tx_async" | b"broadcast_tx_commit" => {
+            &["tx"]
+        }
         b"unconfirmed_txs" => &["limit"],
         b"data_commitment" => &["start", "end"],
         b"prove_shares" | b"prove_shares_v2" => &["height", "startShare", "endShare"],
@@ -390,21 +392,6 @@ pub(crate) fn error(id: &str, code: i32, description: &str, data: &str) -> Strin
     format!(
         "{{\"jsonrpc\":\"2.0\"{id},\"error\":{{\"code\":{code},\"message\":\"{description}\"{extra}}}}}"
     )
-}
-fn single(
-    app: &mut App,
-    blocks: Option<&Store>,
-    state: Option<&Archive>,
-    pool: Option<&mut Pool>,
-    docs: Option<&Documents>,
-    raw: &[u8],
-    req: Option<crate::rpc_request::Request>,
-) -> String {
-    let c = match Call::parse(raw, req) {
-        Ok(c) => c,
-        Err(e) => return error("", -32600, "Invalid Request", e),
-    };
-    dispatch(app, blocks, state, pool, docs, c, false)
 }
 fn dispatch(
     app: &mut App,
@@ -690,8 +677,17 @@ pub fn reply(
     docs: Option<&Documents>,
     raw: &[u8],
 ) -> Vec<u8> {
+    reply_with(raw, blocks.is_some(), |c| {
+        dispatch(app, blocks, state, pool.as_deref_mut(), docs, c, false)
+    })
+}
+fn reply_with(raw: &[u8], blocks: bool, mut execute: impl FnMut(Call) -> String) -> Vec<u8> {
+    let mut call = |request| match Call::parse(raw, request) {
+        Ok(c) => execute(c),
+        Err(e) => error("", -32600, "Invalid Request", e),
+    };
     if raw.starts_with(b"/") {
-        return single(app, blocks, state, pool, docs, raw, None).into_bytes();
+        return call(None).into_bytes();
     }
     let requests = match crate::rpc_request::parse(raw) {
         Ok(items) => items,
@@ -720,7 +716,7 @@ pub fn reply(
             continue;
         }
         if request.params.is_none()
-            && blocks.is_some()
+            && blocks
             && matches!(
                 request.method.as_slice(),
                 b"block"
@@ -739,15 +735,7 @@ pub fn reply(
             )
             .into_bytes();
         }
-        let response = single(
-            app,
-            blocks,
-            state,
-            pool.as_deref_mut(),
-            docs,
-            &[],
-            Some(request),
-        );
+        let response = call(Some(request));
         output.push(response);
     }
     if output.len() > 1 {
@@ -804,6 +792,8 @@ fn status_json(raw: &[u8]) -> Res<String> {
 pub struct Server {
     pub app: App,
     pub bus: crate::rpc_events::Bus,
+    pub waiters: crate::broadcast::Waiters,
+    live: bool,
     blocks: Option<Store>,
     pub pool: Option<Pool>,
     state: Option<Archive>,
@@ -848,6 +838,9 @@ impl Server {
         }
         if self.blocks.is_some() || self.pool.is_some() {
             routes.extend(["tx_status", "tx_status_batch"]);
+        }
+        if self.live {
+            routes.push("broadcast_tx_commit");
         }
         if self.pool.is_some() {
             routes.extend([
@@ -958,6 +951,8 @@ impl Server {
         };
         Ok(Self {
             bus: Default::default(),
+            waiters: Default::default(),
+            live: false,
             docs: Documents {
                 genesis,
                 status,
@@ -974,6 +969,8 @@ impl Server {
             app,
             pool: Some(pool),
             bus: Default::default(),
+            waiters: Default::default(),
+            live: true,
             blocks: None,
             state: None,
             docs: Documents {
@@ -983,10 +980,58 @@ impl Server {
             },
         }
     }
+    fn broadcast(&mut self, c: &Call, ws: bool) -> Result<crate::broadcast::Pending, String> {
+        let id = format!(r#","id":{}"#, c.id);
+        let tx = c.binary("tx").map_err(|reason| {
+            let origin = if c.uri { "http" } else { "json" };
+            error(
+                &id,
+                if ws { -32603 } else { -32602 },
+                if ws {
+                    "Internal error"
+                } else {
+                    "Invalid params"
+                },
+                &format!("error converting {origin} params to arguments: {reason}"),
+            )
+        })?;
+        let Some(pool) = &mut self.pool else {
+            return Err(error(&id, -32601, "Method not found", ""));
+        };
+        self.waiters.start(&mut self.app, pool, &tx, &id)
+    }
+    pub fn http(server: &std::sync::Mutex<Self>, raw: &[u8]) -> Vec<u8> {
+        let Ok(guard) = server.lock() else {
+            return vec![];
+        };
+        if !guard.live {
+            let mut state = guard;
+            return state.response(raw);
+        }
+        drop(guard);
+        reply_with(raw, false, |c| {
+            let Ok(mut s) = server.lock() else {
+                return error("", -32603, "Internal error", "observer unavailable");
+            };
+            if c.method == b"broadcast_tx_commit" {
+                let admission = s.broadcast(&c, false);
+                drop(s);
+                return match admission {
+                    Ok(wait) => wait.finish(),
+                    Err(immediate) => immediate,
+                };
+            }
+            let Server {
+                app, pool, docs, ..
+            } = &mut *s;
+            dispatch(app, None, None, pool.as_mut(), Some(docs), c, false)
+        })
+    }
     pub fn websocket(
         &mut self,
         raw: &[u8],
         subscriptions: &mut Vec<(String, String, String)>,
+        pending: &mut Option<crate::broadcast::Pending>,
     ) -> String {
         let req = match crate::rpc_request::websocket(raw) {
             Ok(r) => r,
@@ -1023,6 +1068,18 @@ impl Server {
         };
         if let Some(e) = &c.param_error {
             return fail(&format!("error converting json params to arguments: {e}"));
+        }
+        if self.live && c.method == b"broadcast_tx_commit" {
+            if subscriptions.len() >= 5 {
+                return fail("max_subscriptions_per_client 5 reached");
+            }
+            return match self.broadcast(&c, true) {
+                Err(immediate) => immediate,
+                Ok(wait) => {
+                    *pending = Some(wait);
+                    String::new()
+                }
+            };
         }
         if !sub {
             return dispatch(

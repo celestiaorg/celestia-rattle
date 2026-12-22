@@ -34,6 +34,41 @@ fn main() {
     }
     let mut rd = &data[..];
     let mut out = std::io::stdout().lock();
+    if std::env::args().nth(1).as_deref() == Some("--broadcast") {
+        let id = std::env::args().nth(2).unwrap().parse().unwrap();
+        let height = std::env::args().nth(3).unwrap().parse().unwrap();
+        let check = Response::decode_length_delimited(&mut rd).unwrap();
+        if let Some(response::Value::Exception(e)) = &check.value {
+            out.write_all(
+                RpcResponse::internal(
+                    Some(Id::Int(id)),
+                    &format!("error on broadcastTxCommit: {}", e.error),
+                )
+                .encode()
+                .as_bytes(),
+            )
+            .unwrap();
+            return;
+        }
+        let Some(response::Value::CheckTx(check)) = check.value else {
+            panic!("{check:?}")
+        };
+        let result = ctypes::proto::abci::ExecTxResult::decode_length_delimited(&mut rd).unwrap();
+        let hash = ctypes::Tx(rd.to_vec()).hash();
+        let body = J::obj([
+            ("check_tx", encode::response_check_tx(&check)),
+            ("tx_result", encode::exec_tx_result(&result)),
+            ("hash", J::hex(&hash)),
+            ("height", J::i64s(height)),
+        ]);
+        out.write_all(
+            RpcResponse::ok(Some(Id::Int(id)), &body)
+                .encode()
+                .as_bytes(),
+        )
+        .unwrap();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--genesis") {
         let doc = nodestore::GenesisDoc::from_json(&data, ctypes::Time::from_unix(1700000000, 0))
             .unwrap();
