@@ -2248,6 +2248,7 @@ single block must still fit in 128 bits.
 `python tests/wide_rewards.py` exercises reward ratios, the community
 pool, commission, historical distribution queries and repeated claims.
 `tests/claim_gas.py` compares full ABCI replies at 312 gas limits across v9 and v10 for zero and nonzero reward payouts and validator commissions.
+`tests/delegate_gas.py` checks new and repeated delegations, exhausted balances, rejected debits and validator address normalization against the Rust application.
 `python tests/wide_deposits.py` funds the community pool and a validator
 from a 256-bit non-staking balance, including an overdrawn transaction
 and a signed withdrawal. Distribution uses 18-place scaled amounts.
