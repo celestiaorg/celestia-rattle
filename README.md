@@ -1183,6 +1183,17 @@ field 8 containing a protobuf Timestamp requests one height. Supply a vote
 time later than genesis and increase it on every height. External decisions
 and peer traces are disabled.
 
+For timed production, run the signed executable with
+`observe-http 26657 LOG --solo=DIR --genesis=FILE --block-ms=1000`.
+The server binds to loopback and produces blocks until stopped. With these
+flags it needs no stdin and sends no ABCI output to stdout. RPC broadcasts
+use the same pool as block production. Vote times use the later of the
+system clock and the preceding vote time plus the configured interval,
+starting at genesis. This may put test blocks ahead of wall time.
+The default status reports the local validator. A supplied public config
+must match that key. Run `python3 tests/solo_http.py` for a loopback
+broadcast and restart test.
+
 Each step prepares a proposal from the pool, runs ProcessProposal before
 signing, signs the round-zero proposal, prevote and precommit and feeds
 the parts and votes into the observer. A successful height returns the
