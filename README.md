@@ -883,7 +883,7 @@ transitions and signature rejection tests.
 `target/celestia-signed verify-commit CHAIN_ID VALIDATOR_ROOT_HEX` accepts
 a protobuf with a validator set (1), commit (2), expected height (3) and
 expected block ID (4). Supply the root and target from trusted inputs.
-It checks every non-absent Ed25519 precommit, including nil votes, and
+It checks every non-absent Ed25519 or secp256k1 precommit, including nil votes, and
 requires strictly more than two thirds of total voting power for the target.
 It returns the commit hash. This command does not establish a trust anchor.
 
@@ -892,3 +892,12 @@ block_id, header, validator, validator_set, commit, vote and proposal
 messages. These checks alone do not authenticate the messages.
 `python3 tests/consensus.py` exercises the Tendermint reference vectors
 and uses Python cryptography for independent signed quorum tests.
+
+`python3 tests/commit_vectors.py` needs zstd on PATH. It compares 600
+header hashes and both validation diagnostics, then checks 900 commit
+hashes, structural validity and acceptance in five verification modes
+against the celestia-rs corpus. The batch diagnostics commands
+`consensus headers` and `consensus commits` take framed test records.
+The latter deliberately runs verification independently of structural
+validation to match the reference tests. Use `verify-commit` with a
+trusted root and target to authenticate a commit.
