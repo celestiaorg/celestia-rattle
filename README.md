@@ -2177,7 +2177,7 @@ for v9 and v10 routing. Registration alone does not imply that a
 method's implementation is complete.
 
 The same generator derives request field types from the reflection descriptors.
-Run `python tests/query_wire.py` for 9,800 requests covering wrong wire types,
+Run `python tests/query_wire.py` for 16,800 requests covering Go byte strings, wrong wire types,
 truncated data, nested field errors, repeated pagination, groups and unknown
 fields. The decoder preserves the inner-to-outer field order in SDK errors.
 

@@ -44,6 +44,15 @@ def probes():
 def run(net):
     start = history(net)[:3]
     rows = list(probes())
+    # Exercise malformed UTF-8 and a real character in the SDK escape range.
+    for value in (
+        b"\xff",
+        b"a\x80",
+        b"0123456789\xff",
+        chr(0x10FF81).encode(),
+        "é".encode(),
+    ):
+        rows.extend((p, msg(i, value)) for p in paths for i in (1, 2, 3, 4))
     qs = start + [query(p, raw) for p, raw in rows]
     expected = oracle(b"".join(map(frame, qs)))[3:]
     got = execute(qs)[3:]
