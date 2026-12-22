@@ -1991,6 +1991,9 @@ simulations, including recursive multisig decoding and incomplete keys.
 Run `python tests/check_ante.py` to compare 12,596 CheckTx and ReCheckTx
 replies against the live Rust app, plus funded timeout and short signer cases.
 
+Run `python tests/proposal_encoding.py` for v9 blob re-encoding and v10
+canonical wire checks with signed transactions.
+
 Run `python tests/proposal_decoder.py` for 9,936 wire vectors and signed
 index and blob envelopes across preparation and processing. Run
 `python tests/proposal_gas.py` for the v9 square parameter read boundary.
