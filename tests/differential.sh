@@ -18,3 +18,4 @@ for n in [1, 2, 4, 8, 16, 32, 64, 128]:
         raise SystemExit(f"Mismatch at width {n}")
     print(f"Matched {n}x{n} square ({len(actual)} extended bytes)")
 PY
+python3 tests/recovery.py

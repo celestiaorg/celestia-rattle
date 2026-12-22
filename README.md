@@ -9,7 +9,7 @@ inputs only. The compiler is a research preview and the code is unaudited.
 The CLI can turn a mixed transaction stream into a Celestia data hash.
 It also encodes individual blobs and calculates their share commitments.
 The port is incomplete. Consensus, P2P, validator signing, full SDK module
-execution and missing-share recovery remain outside this implementation.
+execution remain outside this implementation.
 
 ## Build
 
@@ -118,6 +118,7 @@ printf 'blob-data' | ./celestia blob "$ns" 0 '' > shares.bin
 | deconstruct THRESHOLD | Recover framed transactions from a canonical mixed ODS. Reject inconsistent indexes and padding by rebuilding the square. |
 | square | Ordinary framed transactions to a row-major, tail-padded original data square (ODS). Empty input gives the minimum square. |
 | extend | ODS to a row-major extended square via GF(256) Reed-Solomon encoding. Supported ODS widths are powers of two from 1 through 128. |
+| recover DATA_HASH | Row-major EDS with each cell framed by a protobuf varint length (512 if present, 0 if missing). Returns raw EDS bytes after checking parity and the trusted hex data hash. |
 | dah / hash | ODS to a protobuf data availability header or the 32-byte Tendermint Merkle root over its row and column roots. |
 
 ## Mixed blocks
@@ -160,6 +161,9 @@ uses an independent calculation with the current four reserved bytes.
 For differential testing, check out the linked celestia-rs revision and use
 Rust 1.98 with Python 3.9 or newer. The harness links the reference Leopard
 crate directly and compares every extended byte at each supported width.
+It also checks recovery against Leopard on parity-only and scattered inputs.
+Recovery alternates rows and columns with at least half their shares available.
+It stops with an error if no axis can advance. It does not correct bad shares.
 
 ```sh
 CELESTIA_RS=../celestia-rs tests/differential.sh
