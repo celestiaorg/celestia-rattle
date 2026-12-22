@@ -731,6 +731,10 @@ rollback across imported channel states, missing sequences and uint64 wrap.
 `tests/receive_conditions.py` covers ordered and unordered receives,
 duplicate acknowledgements and the counterparty sequence boundary
 during a channel upgrade restored from a snapshot.
+`tests/settlement_conditions.py` checks ordered acknowledgement sequences,
+next-receive proofs and channel closure on timeout. It restores pending
+upgrades to test the event order and state changes when the last packet
+settles, another commitment remains or the counterparty timeout expires.
 Run `python tests/signed_close.py` to compare gas charges, failed proofs,
 missing capabilities and attempts to close the same channel twice.
 

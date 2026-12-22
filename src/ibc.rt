@@ -2932,6 +2932,11 @@ impl Keeper<'_> {
         if !matches!(client.b(1), SOLO_STATE | LOCAL_STATE) {
             return result;
         }
+        let step = if path.starts_with(b"nextSequenceRecv/") {
+            "next sequence receive"
+        } else {
+            step
+        };
         let prefix = format!("{action}: failed {step} verification for client ({id})");
         if client.b(1) == LOCAL_STATE {
             if let Some((_, _, reason)) = self.failure.as_mut() {
@@ -2967,6 +2972,63 @@ impl Keeper<'_> {
         self.failure = Some((code, space, format!("{prefix}: {reason}")));
         result
     }
+    fn has_inflight(&mut self, path: &str) -> Res<bool> {
+        let prefix = format!("commitments/{path}/sequences");
+        let pending = self.cache.prefix_keys(self.tree, prefix.as_bytes());
+        if let Some(k) = pending.first() {
+            let value = self
+                .cache
+                .read(self.tree, k)
+                .ok_or("missing packet commitment")?;
+            self.gas.iterator(k.len(), value.len())?;
+            Ok(true)
+        } else {
+            self.gas.charge(30, "IterNextFlat")?;
+            Ok(false)
+        }
+    }
+
+    fn flush_after_packet(&mut self, p: &Msg, ch: &Msg, path: &str, out: &mut Results) -> Res<()> {
+        if ch.n(1) != 5 {
+            return Ok(());
+        }
+        let Some(other) =
+            self.read(format!("channelUpgrades/counterpartyUpgrade/{path}").as_bytes())
+        else {
+            return Ok(());
+        };
+        let timeout = Msg::parse(Msg::parse(&other)?.b(2))?;
+        let h = Msg::parse(timeout.b(1))?;
+        let now = (revision(self.chain)?, self.height);
+        if elapsed(&h, timeout.n(2), now, self.timestamp()) {
+            let mut local = message(1, p.b(2));
+            bytes(&mut local, 2, p.b(3));
+            let reason = format!(
+                "{}: timeout elapsed",
+                timeout_detail(&h, timeout.n(2), now, self.timestamp(), true)
+            );
+            return self.restore_upgrade(&Msg::parse(&local)?, out, ch.n(6), 40, &reason);
+        }
+        if !self.has_inflight(path)? {
+            let cp = Msg::parse(ch.b(3))?;
+            self.set(
+                format!("channelEnds/{path}").as_bytes(),
+                &channel_record(6, ch.n(2), ch.b(3), ch.b(4), ch.b(5), ch.n(6)),
+            );
+            out.emit(
+                b"channel_flush_complete",
+                &[
+                    (b"port_id", p.b(2)),
+                    (b"channel_id", p.b(3)),
+                    (b"counterparty_port_id", cp.b(1)),
+                    (b"counterparty_channel_id", cp.b(2)),
+                    (b"channel_state", b"STATE_FLUSHCOMPLETE"),
+                ],
+            );
+            out.emit(b"message", &[(b"module", b"ibc_channel")]);
+        }
+        Ok(())
+    }
     fn settle(&mut self, url: &[u8], m: &Msg, out: &mut Results) -> Res<()> {
         let timeout = url == TIMEOUT || url == TIMEOUT_CLOSE;
         let p = Msg::parse(m.b(1))?;
@@ -2975,16 +3037,62 @@ impl Keeper<'_> {
         let peer = channel_path(p.b(4), p.b(5))?;
         self.packet_capability(&path)?;
         let key = format!("channelEnds/{path}");
-        let raw = self.get(key.as_bytes())?;
+        let action = match url {
+            PACKET_ACK => "acknowledge",
+            TIMEOUT => "timeout",
+            _ => "timeout on close",
+        };
+        let problem = |code, space, why: String| {
+            Some((
+                code,
+                space,
+                format!("{action} packet verification failed: {why}"),
+            ))
+        };
+        let Some(raw) = self.read(key.as_bytes()) else {
+            self.failure = problem(
+                3,
+                b"channel".as_slice(),
+                format!(
+                    "port ID ({}) channel ID ({}): channel not found",
+                    text(p.b(2))?,
+                    text(p.b(3))?
+                ),
+            );
+            return Err("missing channel");
+        };
         let ch = Msg::parse(&raw)?;
+        if !timeout && !matches!(ch.n(1), 3 | 5) {
+            self.failure = problem(
+                5,
+                b"channel",
+                format!(
+                    "packets cannot be acknowledged on channel with state ({}): invalid channel state",
+                    channel_state(ch.n(1))
+                ),
+            );
+            return Err("invalid acknowledgement channel state");
+        }
         let cp = Msg::parse(ch.b(3))?;
         self.packet_peer(&p, &cp, url, &path)?;
-        if seq == 0 || p.b(2) != TRANSFER || ch.n(1) != 3 || ch.n(2) != 1 {
+        if seq == 0 || p.b(2) != TRANSFER || !matches!(ch.n(2), 1 | 2) {
             return Err("invalid packet channel");
         }
-        let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let hop = text(ch.b(4))?;
+        let Some(conn) = self.read(format!("connections/{hop}").as_bytes()) else {
+            self.failure = problem(3, b"connection", format!("{hop}: connection not found"));
+            return Err("missing connection");
+        };
         let end = Msg::parse(&conn)?;
-        if end.n(3) != 3 {
+        if !timeout && end.n(3) != 3 {
+            self.failure = problem(
+                6,
+                b"connection",
+                format!(
+                    "connection state is not OPEN (got {}): invalid connection state",
+                    channel_state(end.n(3))
+                ),
+            );
             return Err("connection closed");
         }
         let k = format!("commitments/{path}/sequences/{seq}").into_bytes();
@@ -3040,7 +3148,14 @@ impl Keeper<'_> {
             return Err("packet commitment mismatch");
         }
         if url == TIMEOUT_CLOSE {
-            let mut closed = channel(4, p.b(2), p.b(3), Msg::parse(end.b(4))?.b(2));
+            let mut closed = channel_end(
+                4,
+                ch.n(2),
+                p.b(2),
+                p.b(3),
+                Msg::parse(end.b(4))?.b(2),
+                ch.b(5),
+            );
             integer(&mut closed, 6, m.n(7));
             self.verify_channel_proof(
                 url,
@@ -3051,23 +3166,39 @@ impl Keeper<'_> {
                 &closed,
                 false,
             )?;
+        }
+        if timeout {
+            let closed = url == TIMEOUT_CLOSE;
+            let next = m.n(if closed { 5 } else { 4 });
+            let ordered = ch.n(2) == 2;
+            if ordered && next > seq {
+                self.failure = problem(
+                    if closed { 13 } else { 19 },
+                    b"channel",
+                    format!(
+                        "packet already received, next sequence receive > packet sequence: {}",
+                        if closed {
+                            "invalid packet"
+                        } else {
+                            "packet already received"
+                        }
+                    ),
+                );
+                return Err("already received");
+            }
+            let path = if ordered {
+                format!("nextSequenceRecv/{peer}")
+            } else {
+                format!("receipts/{peer}/sequences/{seq}")
+            };
+            let value = next.to_be_bytes();
             self.verify_channel_proof(
                 url,
                 &end,
-                m.b(4),
+                m.b(if closed { 4 } else { 3 }),
                 m.b(2),
-                format!("receipts/{peer}/sequences/{seq}").as_bytes(),
-                b"",
-                true,
-            )?;
-        } else if timeout {
-            self.verify_channel_proof(
-                url,
-                &end,
-                m.b(3),
-                m.b(2),
-                format!("receipts/{peer}/sequences/{seq}").as_bytes(),
-                b"",
+                path.as_bytes(),
+                if ordered { &value } else { b"" },
                 true,
             )?;
         } else {
@@ -3083,6 +3214,37 @@ impl Keeper<'_> {
                 &hash(m.b(2).to_vec()),
                 true,
             )?;
+            if ch.n(2) == 2 {
+                let next_key = format!("nextSequenceAck/{path}");
+                let Some(value) = self.read(next_key.as_bytes()) else {
+                    self.failure = problem(
+                        12,
+                        b"channel",
+                        format!(
+                            "source port: {}, source channel: {}: sequence acknowledgement not found",
+                            text(p.b(2))?,
+                            text(p.b(3))?
+                        ),
+                    );
+                    return Err("missing acknowledgement sequence");
+                };
+                let next = usize::from_be_bytes(
+                    value
+                        .try_into()
+                        .map_err(|_| "invalid acknowledgement sequence")?,
+                );
+                if seq != next {
+                    self.failure = problem(
+                        21,
+                        b"channel",
+                        format!(
+                            "packet sequence ≠ next ack sequence ({seq} ≠ {next}): packet sequence is out of order"
+                        ),
+                    );
+                    return Err("out of order acknowledgement");
+                }
+                self.set(next_key.as_bytes(), &next.wrapping_add(1).to_be_bytes());
+            }
         }
         if timeout {
             // TimeoutExecuted reloads the channel and authenticates the
@@ -3092,6 +3254,39 @@ impl Keeper<'_> {
         }
         self.gas.deletes(1)?;
         self.cache.set(k, None);
+        if timeout && ch.n(2) == 2 {
+            if ch.n(1) == 5 {
+                let mut local = message(1, p.b(2));
+                bytes(&mut local, 2, p.b(3));
+                self.restore_upgrade(
+                    &Msg::parse(&local)?,
+                    out,
+                    ch.n(6),
+                    40,
+                    "packet timeout elapsed on ORDERED channel: timeout elapsed",
+                )?;
+            }
+            self.set(
+                key.as_bytes(),
+                &channel_record(4, ch.n(2), ch.b(3), ch.b(4), ch.b(5), ch.n(6)),
+            );
+            out.emit(
+                b"channel_close",
+                &[
+                    (b"port_id", p.b(2)),
+                    (b"channel_id", p.b(3)),
+                    (b"counterparty_port_id", cp.b(1)),
+                    (b"counterparty_channel_id", cp.b(2)),
+                    (b"connection_id", ch.b(4)),
+                    (b"packet_channel_ordering", b"ORDER_ORDERED"),
+                ],
+            );
+            out.emit(b"message", &[(b"module", b"ibc_channel")]);
+        }
+        // The timeout event follows flushing, the acknowledgement event precedes it.
+        if timeout && ch.n(2) == 1 {
+            self.flush_after_packet(&p, &ch, &path, out)?;
+        }
         packet_event(
             ch.n(2),
             out,
@@ -3104,6 +3299,9 @@ impl Keeper<'_> {
             ch.b(4),
             b"",
         )?;
+        if !timeout {
+            self.flush_after_packet(&p, &ch, &path, out)?;
+        }
         let acknowledgement=decoded.map_err(|reason| {
             self.failure=Some((6,b"sdk",format!("acknowledge packet callback failed: cannot unmarshal ICS-20 transfer packet acknowledgement: {reason}: unknown request")));
             "invalid ICS20 acknowledgement"
@@ -5850,24 +6048,17 @@ impl Keeper<'_> {
                 return Ok(());
             }
             self.get(key.as_bytes())?;
-            let prefix = format!("commitments/{path}/sequences");
-            let pending = self.cache.prefix_keys(self.tree, prefix.as_bytes());
-            let status: &[u8] = if let Some(k) = pending.first() {
-                let value = self
-                    .cache
-                    .read(self.tree, k)
-                    .ok_or("missing packet commitment")?;
-                self.gas.iterator(k.len(), value.len())?;
+            let pending = self.has_inflight(&path)?;
+            let status: &[u8] = if pending {
                 b"STATE_FLUSHING"
             } else {
-                self.gas.charge(30, "IterNextFlat")?;
                 self.set(key.as_bytes(), &channel(6, seq));
                 b"STATE_FLUSHCOMPLETE"
             };
             self.set(other.as_bytes(), m.b(4));
             upgrade_event(out, b"channel_upgrade_confirm", m, &cp, status, &own, seq);
             integer(&mut response, 1, 2);
-            if !pending.is_empty() || state != 6 {
+            if pending || state != 6 {
                 out.response(url, &response);
                 return Ok(());
             }

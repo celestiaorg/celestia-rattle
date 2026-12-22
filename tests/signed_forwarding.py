@@ -79,6 +79,8 @@ def settlement(
     on_close=False,
     alter=None,
     signer=None,
+    ordered=False,
+    next_recv=1,
 ):
     if signer is None:
         signer = a
@@ -104,31 +106,39 @@ def settlement(
     channel = b"/ports/transfer/channels/channel-8"
     suffix = channel + b"/sequences/7"
     ack = b'{"error":"test failure"}' if direct_ack is None else direct_ack
+
+    def unreceived(seq):
+        if ordered:
+            return proof(
+                seq, b"nextSequenceRecv" + channel, next_recv.to_bytes(8, "big")
+            )
+        return proof(seq, b"receipts" + suffix)
+
     if on_close:
         assert timeout
         counterparty = msg(1, b"transfer") + msg(2, b"channel-0")
         closed = (
             num(1, 4)
-            + num(2, 1)
+            + num(2, 2 if ordered else 1)
             + msg(3, counterparty)
             + msg(4, b"connection-4")
             + msg(5, b"ics20-1")
             + num(6, 35)
         )
         close = proof(1, b"channelEnds" + channel, closed)
-        absence = proof(2, b"receipts" + suffix)
+        absence = unreceived(2)
         body = (
             msg(2, absence)
             + msg(3, close)
             + msg(4, num(2, 1))
-            + num(5, 1)
+            + num(5, next_recv)
             + msg(6, signer)
             + num(7, 35)
         )
         name = b"TimeoutOnClose"
     elif timeout:
-        absence = proof(1, b"receipts" + suffix)
-        body = msg(2, absence) + msg(3, num(2, 1)) + num(4, 1) + msg(5, signer)
+        absence = unreceived(1)
+        body = msg(2, absence) + msg(3, num(2, 1)) + num(4, next_recv) + msg(5, signer)
         name = b"Timeout"
     else:
         received = proof(1, b"acks" + suffix, sha256(ack).digest())
