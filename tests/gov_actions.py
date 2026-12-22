@@ -8,7 +8,7 @@ from signed_scenario import compare
 from signed_spend import any_msg, coin
 
 
-def run(net):
+def run(net, nested=False):
     validator = None
 
     def configure(g, a, b):
@@ -34,12 +34,12 @@ def run(net):
                 num(1, target) + msg(2, gov) + body,
             )
 
-        def proposal(n, items):
+        def proposal(n, items, proposer=a):
             return any_msg(
                 b"/cosmos.gov.v1.MsgSubmitProposal",
                 b"".join(msg(1, v) for v in items)
                 + msg(2, coin(n))
-                + msg(3, a)
+                + msg(3, proposer)
                 + msg(4, b"metadata")
                 + msg(5, b"title")
                 + msg(6, b"summary"),
@@ -71,12 +71,32 @@ def run(net):
             [action(b"VoteWeighted")],
             [action(b"Deposit", msg(3, coin(1000)), target=999)],
         ]
+        if nested:
+            text = any_msg(
+                b"/cosmos.gov.v1beta1.TextProposal",
+                msg(1, b"title") + msg(2, b"description"),
+            )
+            old_submit = any_msg(
+                b"/cosmos.gov.v1beta1.MsgSubmitProposal",
+                msg(1, text) + msg(2, coin(1000)) + msg(3, gov),
+            )
+            child = proposal(1000, [spend], gov)
+            cancel_child = action(b"CancelProposal", target=4)
+            actions = [
+                [spend, child, yes],
+                [spend, child],
+                [cancel_child],
+                [old_submit],
+                [action(b"Deposit")],
+                [proposal(1000, [fund], gov)],
+            ]
         cases = [
             [tx(0, 0, delegate(a, validator, 200000), fund, proposal(1000, [spend]))]
         ]
         for i, items in enumerate(actions, 1):
             vote = any_msg(
-                b"/cosmos.gov.v1.MsgVote", num(1, i + 1) + msg(2, a) + num(3, 1)
+                b"/cosmos.gov.v1.MsgVote",
+                num(1, i + 1 + int(nested and i >= 3)) + msg(2, a) + num(3, 1),
             )
             cases.extend([[tx(0, i, proposal(10000, items), vote)], [], []])
         probes = [msg(6, msg(2, b"/cosmos.gov.v1.Query/Proposals"))]
@@ -96,6 +116,14 @@ def run(net):
         for t, pair in fields(e)
         if t == 2 and dict(fields(pair))[1] == b"proposal_result"
     ]
+    if nested:
+        assert (
+            results
+            == [b"proposal_failed"]
+            + [b"proposal_passed"] * 2
+            + [b"proposal_failed"] * 3
+        ), results
+        return
     assert (
         results
         == [b"proposal_failed"] * 2
@@ -105,5 +133,6 @@ def run(net):
 
 
 if __name__ == "__main__":
+    run("v9-empty", True)
     for net in ("empty", "v9-empty"):
         run(net)
