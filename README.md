@@ -1319,3 +1319,9 @@ Run `python tests/signed_transfer_auth.py` to compare delegated ICS20 transfers
 with celestia-rs on v9 and v10. The cases cover imported and signed grants,
 channel allocations, receiver and memo restrictions, partial spending,
 exhaustion and rollback across messages in the same transaction.
+
+`python tests/staking_errors.py` checks SDK address decoding and error
+responses for staking records, invalid parameters and missing historical
+information. Query addresses use the Cosmos SDK limit of 1,023 characters.
+The BIP-173 decoder used by transaction processing retains its 90-character
+limit.

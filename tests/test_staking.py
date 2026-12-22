@@ -57,7 +57,11 @@ class Staking(unittest.TestCase):
             block=msg(20,num(5,h)+msg(6,num(1,100+h))+msg(7,b"next")+msg(8,b"proposer"))
             items.extend([(block,batch(b"staking",[record(h,h*10**6)])),(msg(11),b"")])
         replies=run(items+[query(1),query(1,2),query(2),query(3)])
-        self.assertEqual([k for k,v in replies[-4:]],[1,7,7,7])
+        self.assertEqual([k for k,v in replies[-4:]],[7,7,7,7])
+        self.assertEqual(dict(fields(replies[-4][1])), {
+            1:22, 3:b"rpc error: code = NotFound desc = historical info for height 1 not found: key not found",
+            9:3, 10:b"sdk",
+        })
         for h,(_,body) in enumerate(replies[-3:],1):
             hist=dict(fields(dict(fields(body))[7]))[1]
             header=dict(fields(dict(fields(hist))[1]))
