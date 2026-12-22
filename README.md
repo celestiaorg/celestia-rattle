@@ -901,3 +901,27 @@ against the celestia-rs corpus. The batch diagnostics commands
 The latter deliberately runs verification independently of structural
 validation to match the reference tests. Use `verify-commit` with a
 trusted root and target to authenticate a commit.
+
+## Light-block verification
+
+`target/celestia-signed verify-light TRUSTED_HEADER_HASH_HEX` verifies a
+candidate against a pinned header and returns its hash. Supply a protobuf
+request with the following field numbers.
+
+| Field | Meaning |
+| --- | --- |
+| 1 | Mode, 0 automatic, 1 adjacent, 2 non-adjacent, 3 backwards |
+| 2, 3 | Trusted and candidate LightBlock messages |
+| 4 | Trusted ValidatorSet for a non-adjacent jump |
+| 5 | Trust period in nanoseconds |
+| 6 | Current time as a protobuf Timestamp |
+| 7 | Maximum clock drift in nanoseconds |
+| 8, 9 | Trust numerator and denominator |
+
+The caller must control the pinned root, current time, mode and trust
+parameters. Forward checks enforce expiry, time ordering, drift, commit
+target and quorum. Non-adjacent jumps also check voting power overlap.
+Backwards verification checks a direct parent link. It establishes no
+freshness guarantee. The separate `consensus light` diagnostic accepts
+reference harness inputs without pinning. Run `python3 tests/light_verify.py`
+to compare verification decisions, expiry flags and trust level diagnostics.
