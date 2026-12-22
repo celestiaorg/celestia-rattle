@@ -1,0 +1,190 @@
+// Decode expanded protobuf Any values at genesis. Use the SDK descriptor
+// table for tag numbers and wire types, not Amino serialization rules.
+use crate::{
+    Res,
+    amino_fields::FIELDS,
+    json::{self, get, text, unescape, unsigned},
+    proto::{bytes, integer, message},
+    registry::TYPES,
+};
+
+fn duration(raw: &[u8]) -> Res<Vec<u8>> {
+    let s = text(raw)?.strip_suffix(b"s").ok_or("expected seconds")?;
+    let mut parts = s.split(|c| *c == 46);
+    let secs = unsigned(parts.next().ok_or("duration missing")?)?;
+    let mut out = vec![];
+    if secs > 315576000000 {
+        return Err("duration overflow");
+    }
+    integer(&mut out, 1, secs);
+    if let Some(frac) = parts.next() {
+        if frac.is_empty()
+            || frac.len() > 9
+            || parts.next().is_some()
+            || !frac.iter().all(u8::is_ascii_digit)
+        {
+            return Err("invalid duration");
+        }
+        let ns = frac.iter().fold(0usize, |n, c| n * 10 + (*c - 48) as usize)
+            * 10usize.pow((9 - frac.len()) as u32);
+        integer(&mut out, 2, ns);
+    }
+    Ok(out)
+}
+fn scalar(kind: u8, name: &str, field: &str, v: &[u8]) -> Res<usize> {
+    match kind {
+        3 | 5 => {
+            let n = std::str::from_utf8(text(v).unwrap_or(v))
+                .map_err(|_| "invalid integer")?
+                .parse::<i64>()
+                .map_err(|_| "invalid integer")?;
+            if kind == 5 && i32::try_from(n).is_err() {
+                return Err("int32 overflow");
+            }
+            Ok(n as usize)
+        }
+        4 => unsigned(v),
+        13 => Ok(u32::try_from(unsigned(v)?).map_err(|_| "uint32 overflow")? as usize),
+        8 => match v {
+            b"true" => Ok(1),
+            b"false" => Ok(0),
+            _ => Err("expected boolean"),
+        },
+        14 if name.starts_with("cosmos.ics23.") && field == "length" => json::enumeration(
+            v,
+            &[
+                b"NO_PREFIX",
+                b"VAR_PROTO",
+                b"VAR_RLP",
+                b"FIXED32_BIG",
+                b"FIXED32_LITTLE",
+                b"FIXED64_BIG",
+                b"FIXED64_LITTLE",
+                b"REQUIRE_32_BYTES",
+                b"REQUIRE_64_BYTES",
+            ],
+        ),
+        14 if name.starts_with("cosmos.ics23.") => json::enumeration(
+            v,
+            &[
+                b"NO_HASH",
+                b"SHA256",
+                b"SHA512",
+                b"KECCAK256",
+                b"RIPEMD160",
+                b"BITCOIN",
+                b"SHA512_256",
+                b"BLAKE2B_512",
+                b"BLAKE2S_256",
+                b"BLAKE3",
+            ],
+        ),
+        14 => unsigned(v),
+        _ => Err("unsupported protobuf JSON field"),
+    }
+}
+fn camel(name: &str) -> String {
+    let mut raw = String::new();
+    let mut upper = false;
+    for c in name.chars() {
+        if c == '_' {
+            upper = true;
+        } else if upper {
+            raw.push(c.to_ascii_uppercase());
+            upper = false;
+        } else {
+            raw.push(c);
+        }
+    }
+    raw
+}
+fn object(index: usize, raw: &[u8], depth: usize, expanded: bool) -> Res<Vec<u8>> {
+    if depth > 32 {
+        return Err("message nesting limit");
+    }
+    let (name, _, _, _, fields) = TYPES[index];
+    match name {
+        "google.protobuf.Timestamp" => return json::utc(raw),
+        "google.protobuf.Duration" => return duration(raw),
+        "google.protobuf.Any" => return expanded_any(raw, depth + 1),
+        _ => {}
+    }
+    let mut entries = json::entries(raw)?;
+    if expanded {
+        entries.retain(|(k, _)| *k != b"@type");
+    }
+    let mut out = vec![];
+    for &(tag, kind, child, repeated, _) in fields {
+        let field = FIELDS[index]
+            .2
+            .iter()
+            .find(|row| row.0 == tag)
+            .ok_or("missing field descriptor")?
+            .1;
+        let alias = camel(field);
+        let Some(i) = entries
+            .iter()
+            .position(|(k, _)| *k == field.as_bytes() || *k == alias.as_bytes())
+        else {
+            continue;
+        };
+        let (_, value) = entries.swap_remove(i);
+        if value == b"null" {
+            continue;
+        }
+        let items = if repeated {
+            json::array(value)?
+        } else {
+            vec![value]
+        };
+        let mut packed = vec![];
+        for item in items {
+            match kind {
+                9 | 12 => {
+                    let mut data = unescape(item)?;
+                    if kind == 12 {
+                        data = crate::auth::unbase64(&data)?;
+                    }
+                    if repeated || !data.is_empty() {
+                        bytes(&mut out, tag, &data);
+                    }
+                }
+                11 => bytes(&mut out, tag, &object(child, item, depth + 1, false)?),
+                _ => {
+                    let n = scalar(kind, name, field, item)?;
+                    if repeated {
+                        crate::wire::number(&mut packed, n);
+                    } else {
+                        integer(&mut out, tag, n);
+                    }
+                }
+            }
+        }
+        if !packed.is_empty() {
+            bytes(&mut out, tag, &packed);
+        }
+    }
+    if !entries.is_empty() {
+        return Err("unknown or repeated protobuf JSON field");
+    }
+    Ok(out)
+}
+fn expanded_any(raw: &[u8], depth: usize) -> Res<Vec<u8>> {
+    let url = text(get(raw, b"@type")?)?;
+    let name = std::str::from_utf8(url)
+        .map_err(|_| "invalid type URL")?
+        .strip_prefix('/')
+        .ok_or("invalid type URL")?;
+    let index = TYPES
+        .binary_search_by_key(&name, |row| row.0)
+        .map_err(|_| "unknown type URL")?;
+    let data = object(index, raw, depth + 1, true)?;
+    let mut out = message(1, url);
+    if !data.is_empty() {
+        bytes(&mut out, 2, &data);
+    }
+    Ok(out)
+}
+pub fn any(raw: &[u8]) -> Res<Vec<u8>> {
+    expanded_any(raw, 0)
+}

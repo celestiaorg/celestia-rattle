@@ -1268,8 +1268,9 @@ and do not exercise deletion of a validator with no remaining shares.
 `python tests/import_gov.py` compares 160 queries across two versions,
 signed voting on an imported proposal, deposit expiry, tally deadlines,
 module backing and total supply errors. Imported proposal messages use
-the supported ICA JSON message subset, including bank sends. Other
-message types can still prevent a governance history from loading.
+the protobuf JSON decoder shared with IBC. It handles registered messages
+with supported field kinds. Unknown types and unsupported enum names can
+still prevent a governance history from loading.
 
 `python tests/import_transfer.py` compares eight genesis histories with
 existing ICS20 denomination traces, bank metadata, escrow totals, ICA
@@ -1280,3 +1281,8 @@ The controller is ignored as in the Rust app.
 metadata, channel ends, packet commitments, acknowledgement hashes, receipts
 and send, receive and acknowledgement sequences. The SDK resets the upgrade
 sequence when rebuilding channel ends.
+
+`python tests/import_clients.py` restores Tendermint and solo-machine
+clients, consensus heights, nested public keys and ICS23 proof specifications.
+It compares linked channel and connection queries, client expiry and rejection
+of invalid allowlists and upgrade timeouts against the Rust app.
