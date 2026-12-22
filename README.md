@@ -440,6 +440,8 @@ checks staged account, staking and bank state, plus membership proofs against
 IBC clients imported before the first genesis transaction.
 `python tests/genesis_clients.py` compares signed Tendermint and solo-machine
 client creation, key rotations and connection initiation at height zero.
+`python tests/genesis_signals.py` compares validator version signals, upgrade
+attempts and Fibre registration before the initial validator election.
 `python tests/genesis_order.py` checks authority errors and the responses to
 evidence and transfers before those modules import their genesis records.
 `python tests/genesis_transfers.py` checks signed sends, multisends and
