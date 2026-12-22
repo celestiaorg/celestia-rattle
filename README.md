@@ -1779,6 +1779,9 @@ fee allowances, community pool contributions, transfers and votes. The wildcard 
 also checks all multisend input signers before execution. Batch cases compare
 gas charges when a later invalid payment rolls back earlier writes.
 
+`python tests/safe_wire.py` compares 100 signed transactions through all 39
+allowed query paths. The ICA host checks the allowlist before decoding and
+preserves the SDK field names in errors from nested requests.
 `python tests/safe_queries.py` exercises SDK queries through signed
 `MsgModuleQuerySafe` messages. It checks account and module lookups,
 bank metadata, spendable balances, owner indexes, pagination and circuit
