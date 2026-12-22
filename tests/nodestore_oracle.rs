@@ -1,4 +1,5 @@
 mod height_votes;
+mod peer_state;
 use ctypes::{
     Block, ValidatorSet,
     proto::{
@@ -32,6 +33,10 @@ fn main() {
     let mut input = vec![];
     std::io::stdin().read_to_end(&mut input).unwrap();
     let mut data = &input[..];
+    if std::env::args().nth(1).as_deref() == Some("--peer-state") {
+        peer_state::run(data);
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--height-votes") {
         height_votes::run(data);
         return;

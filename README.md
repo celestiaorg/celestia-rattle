@@ -1743,3 +1743,23 @@ for differential boundary checks, lane ordering, duplicate settlement
 and fee rollback. The signed boundary cases cover 600/601 SDK messages
 and 200/201 blob payments. Fibre coverage uses a recorded certificate
 with two fresh outer signatures.
+
+### Peer vote and proposal tracking
+
+`target/celestia-signed consensus peer-state` runs one offline peer per
+frame. Each repeated field 1 contains an operation with action, height,
+round, step or vote type, size, index, related round, commit flag, peer
+bits, optional local bits, part root, elapsed seconds and current Unix
+seconds (fields 1–13). Actions 1–7 advance the round step, allocate vote
+sets, mark a proposal, initialize parts, mark a part, apply a valid block
+or install a proof of lock. Actions 8–11 apply HasVote, mark a sent vote,
+merge VoteSetBits or list votes eligible for transmission. Actions 12–13
+count votes and parts.
+
+Each output step (field 1) contains height, round, step, start second,
+proposal flag, part count, lock round, last commit round, catch-up round,
+vote and part counters and part root (1–12). Repeated field 13 contains
+bit arrays for parts, lock, prevotes, precommits, last commit, catch-up
+and eligible votes. The caller chooses which eligible vote to send.
+Run `tests/nodestore_oracle.sh` then `python tests/peer_state.py` to
+compare the transitions against the Rust consensus library.
