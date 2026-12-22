@@ -108,7 +108,61 @@ def scenario(merkle):
     return run
 
 
+def announcements(a, b, keys, tx, identifier, call, legacy):
+    setup, _, _, _, mailbox, _ = setup_warp(a, keys, identifier, call)
+    validators = sorted(eth_key() for _ in range(2))
+
+    def announce(i, uri, signer=None):
+        tag = digest(
+            (5).to_bytes(4),
+            bytes.fromhex(mailbox[2:].decode()),
+            b"HYPERLANE_ANNOUNCEMENT",
+        )
+        h = digest(b"\x19Ethereum Signed Message:\n32", digest(tag, uri))
+        key = validators[i if signer is None else signer][1]
+        sig = key.sign_recoverable(h, hasher=None)
+        sig = sig[:64] + bytes([27 + sig[64]])
+        return msg(
+            1, b"/hyperlane.core.interchain_security.v1.MsgAnnounceValidator"
+        ) + msg(
+            2,
+            msg(1, validators[i][0])
+            + msg(2, uri)
+            + msg(3, b"0x" + sig.hex().encode())
+            + msg(4, mailbox)
+            + msg(5, a),
+        )
+
+    first = announce(0, b"s3://bucket/first")
+    second = announce(0, b"s3://bucket/second?x=1&y=2")
+    cases = [
+        [tx(0, 0, *setup)],
+        [tx(0, 1, first)],
+        [tx(0, 2, first)],
+        [tx(0, 3, second)],
+        [tx(0, 4, announce(0, b"file://missing", 1))],
+        [tx(0, 5, announce(1, b"s3://bucket/other"))],
+        [tx(0, 6, announce(0, b"s3://bucket/third"), first)],
+        [tx(0, 7, announce(0, b"s3://bucket/third"))],
+    ]
+
+    def queries(h):
+        for addr, _ in validators:
+            for method in (
+                b"AnnouncedStorageLocations",
+                b"LatestAnnouncedStorageLocation",
+            ):
+                yield msg(
+                    6,
+                    msg(1, msg(1, mailbox) + msg(2, addr))
+                    + msg(2, b"/hyperlane.core.interchain_security.v1.Query/" + method),
+                )
+
+    return cases, [0, 0, 3, 0, 5, 0, 3, 0], queries
+
+
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
+        check(net, announcements)
         for merkle in (False, True):
             check(net, scenario(merkle))

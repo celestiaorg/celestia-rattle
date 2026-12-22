@@ -1192,3 +1192,8 @@ meter uses the default query context even at v9 heights. The two zkISM
 recordings contain rejected deliveries. `python tests/zk_dry_run.py`
 separately checks repeated successful verification of a seeded authorization
 in the offline replay harness. This last check requires `pycryptodome`.
+
+The checkpoint suite also signs validator storage announcements, compares
+location history and latest-location queries, and checks duplicate handling
+and rollback. The latest query follows the SDK's reverse scan across the
+collection, which can return a different validator's location.
