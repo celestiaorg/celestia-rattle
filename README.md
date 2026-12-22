@@ -2226,6 +2226,10 @@ current observer state, send the URI or JSON in field 6 of an
 
 For HTTP, run `target/celestia-signed rpc-http JOURNAL 0` and use the
 printed loopback address. Replace 0 with a fixed port if needed.
+Open `/` to list active methods and arguments. Links use the bound loopback
+address. Both RPC interfaces serve historical queries from retained journal
+roots. Run `python tests/rpc_index.py` after building the RPC oracle to
+compare the index with Rust route definitions.
 Send GET requests such as `/abci_info` or POST JSON-RPC to `/` with
 Content-Length. The server loads the journal once, closes each connection
 after one request, limits headers to 16 KiB and bodies to 1,000,000

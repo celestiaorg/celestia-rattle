@@ -8,6 +8,13 @@ use rpc::{
 };
 use std::io::{Read, Write};
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--routes") {
+        for route in rpc::env::ROUTES {
+            let names = route.args.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            println!("{} {}", route.name, names.join(" "));
+        }
+        return;
+    }
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
     let mut rd = &data[..];

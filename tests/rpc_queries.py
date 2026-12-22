@@ -16,7 +16,24 @@ def test(net):
     queries = [msg(3)] + list(
         dict.fromkeys(q for q in queries if next(fields(q))[0] == 6)
     )
-    rows = oracle(b"".join(map(frame, start + queries)))[len(start) :]
+    # The Rust in-memory backend prunes old keys at each commit. Capture
+    # historical key reads while the corresponding root is still current.
+    # Subspace scans always use the latest tree.
+    requests = []
+    pending = queries.copy()
+    height = 0
+    for req in start:
+        requests.append(req)
+        if next(fields(req))[0] == 11:
+            height += 1
+            for q in pending.copy():
+                args = dict(fields(next(fields(q))[1]))
+                if args.get(2, b"").endswith(b"/key") and args.get(3) == height:
+                    requests.append(q)
+                    pending.remove(q)
+    results = oracle(b"".join(map(frame, requests + pending)))
+    indexed = dict(zip(requests + pending, results, strict=True))
+    rows = [indexed[q] for q in queries]
     rust = bytearray()
     calls = []
     for i, (q, reply, _) in enumerate(rows):
