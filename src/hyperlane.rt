@@ -21,6 +21,8 @@ const SET_TOKEN: &[u8] = b"/hyperlane.warp.v1.MsgSetToken";
 const ENROLL: &[u8] = b"/hyperlane.warp.v1.MsgEnrollRemoteRouter";
 pub const PROCESS: &[u8] = b"/hyperlane.core.v1.MsgProcessMessage";
 const REMOTE: &[u8] = b"/hyperlane.warp.v1.MsgRemoteTransfer";
+const PAY: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgPayForGas";
+const MOVE_IGP: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgSetIgpOwner";
 const CLAIM: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgClaim";
 const FORWARD: &[u8] = b"/celestia.forwarding.v1.MsgForward";
 pub fn supports(url: &[u8]) -> bool {
@@ -29,7 +31,7 @@ pub fn supports(url: &[u8]) -> bool {
     }
     [
         ISM, NOOP, MERKLE, IGP, CONFIG, CREATE, SET, TOKEN, SYNTH, ENROLL, UNROLL, SET_TOKEN,
-        PROCESS, REMOTE, CLAIM, FORWARD,
+        PROCESS, REMOTE, CLAIM, FORWARD, PAY, MOVE_IGP,
     ]
     .contains(&url)
 }
@@ -665,7 +667,7 @@ impl Block {
         };
         let response = match url {
             REMOTE => remote(&mut core, &mut warp, &mut funds, &m, out, None),
-            FORWARD => {
+            FORWARD | PAY => {
                 let t = &stores
                     .iter()
                     .find(|s| s.name == b"consensus")
@@ -674,10 +676,15 @@ impl Block {
                 let version =
                     Msg::parse(Msg::parse(t.at(t.root, b"Consensus").unwrap_or_default())?.b(4))?
                         .n(1);
-                forward(&mut core, &mut warp, &mut funds, &m, out, why, version)
+                if url == PAY {
+                    pay_direct(&mut core, &mut funds, &m, out, why, version == 9)
+                } else {
+                    forward(&mut core, &mut warp, &mut funds, &m, out, why, version)
+                }
             }
             PROCESS => process(&mut self.zk, &mut core, &mut warp, &mut funds, &m, out, why),
-            CLAIM => claim(&mut core, &mut funds, &m, out),
+            CLAIM => claim(&mut core, &mut funds, &m, out, why),
+            MOVE_IGP => move_igp(&mut core, &m, out, why, code),
             _ => configure(&mut core, &mut warp, url, &m, out, why),
         };
         *used += core.gas + warp.gas;
@@ -706,7 +713,18 @@ impl Funds<'_> {
         n: u128,
         deposit: bool,
     ) -> Res<Vec<u8>> {
-        if bank::blocked(user) || n == 0 {
+        self.send_many(out, gas, module, user, &[(d, n)], deposit)
+    }
+    fn send_many(
+        &mut self,
+        out: &mut Results,
+        gas: &mut usize,
+        module: &[u8],
+        user: &[u8],
+        coins: &[(&[u8], u128)],
+        deposit: bool,
+    ) -> Res<Vec<u8>> {
+        if bank::blocked(user) || coins.is_empty() || coins.iter().any(|(_, n)| *n == 0) {
             return Err("invalid Hyperlane transfer");
         }
         let pool = &hash(module.to_vec())[..20];
@@ -716,7 +734,7 @@ impl Funds<'_> {
         let (src, dst) = if deposit { (user, pool) } else { (pool, user) };
         let coin = |addr: &[u8]| bank::Payment {
             addr: addr.to_vec(),
-            coins: vec![(d, n)],
+            coins: coins.to_vec(),
             display: Vec::new(),
         };
         let tx = bank::Transfer {
@@ -728,19 +746,36 @@ impl Funds<'_> {
             .bank
             .move_coins(self.balances, &tx, &mut None, Some(sender), self.now, 0)?;
         *gas += gas::receive(self.auth, self.accounts, dst)?;
-        let mut label = n.to_string().into_bytes();
-        label.extend_from_slice(d);
+        let mut label = Vec::new();
+        for (d, n) in coins {
+            if !label.is_empty() {
+                label.push(b',');
+            }
+            label.extend_from_slice(n.to_string().as_bytes());
+            label.extend_from_slice(d);
+        }
         out.move_coins(&address::encode(src), &address::encode(dst), &label, true);
         Ok(label)
     }
 }
 
-fn store_igp(core: &mut Kv, igp: &Msg, n: u128) -> Res<()> {
+fn claimable<'a>(igp: &Msg<'a>) -> Res<Vec<(&'a [u8], u128)>> {
+    let mut coins = Vec::new();
+    for raw in igp.many(4) {
+        let coin = Msg::parse(raw)?;
+        coins.push((bank::denom(coin.b(1))?, amount(coin.b(2))?));
+    }
+    Ok(coins)
+}
+
+fn store_igp(core: &mut Kv, igp: &Msg, coins: &[(&[u8], u128)]) -> Res<()> {
     let mut v = message(1, igp.b(1));
-    bytes(&mut v, 2, igp.b(2));
+    if !igp.b(2).is_empty() {
+        bytes(&mut v, 2, igp.b(2));
+    }
     bytes(&mut v, 3, igp.b(3));
-    if n != 0 {
-        let mut coin = message(1, igp.b(3));
+    for (d, n) in coins {
+        let mut coin = message(1, d);
         bytes(&mut coin, 2, n.to_string().as_bytes());
         bytes(&mut v, 4, &coin);
     }
@@ -748,23 +783,153 @@ fn store_igp(core: &mut Kv, igp: &Msg, n: u128) -> Res<()> {
     Ok(())
 }
 
-fn claim(core: &mut Kv, funds: &mut Funds, m: &Msg, out: &mut Results) -> Res<Vec<u8>> {
+fn move_igp(
+    core: &mut Kv,
+    m: &Msg,
+    out: &mut Results,
+    why: &mut Option<String>,
+    code: &mut usize,
+) -> Res<Vec<u8>> {
+    let k = key(&[2, 1], id(m.b(2))?);
+    let raw = core.get(&k)?;
+    let igp = Msg::parse(&raw)?;
+    if igp.b(2) != m.b(1) {
+        *why = Some(format!(
+            "{} does not own igp with id {}",
+            text(m.b(1))?,
+            text(m.b(2))?
+        ));
+        return Err("wrong igp owner");
+    }
+    let next = m.b(3);
+    let renounce = m.n(4) != 0;
+    let error = if !next.is_empty() && bank::account(next).is_err() {
+        Some("invalid new owner")
+    } else if renounce && !next.is_empty() {
+        Some("cannot set new owner and renounce ownership at the same time")
+    } else if !renounce && next.is_empty() {
+        Some("cannot set owner to empty address without renouncing ownership")
+    } else {
+        None
+    };
+    if let Some(msg) = error {
+        *code = 5;
+        *why = Some(format!("{msg}: invalid owner"));
+        return Err("invalid igp owner");
+    }
+    let mut v = message(1, igp.b(1));
+    if !next.is_empty() {
+        bytes(&mut v, 2, next);
+    }
+    bytes(&mut v, 3, igp.b(3));
+    for c in igp.many(4) {
+        bytes(&mut v, 4, c);
+    }
+    core.set(k, v);
+    event(
+        out,
+        b"/hyperlane.core.post_dispatch.v1.MsgSetIgp",
+        &[
+            (b"igp_id", quote(m.b(2))),
+            (b"new_owner", quote(next)),
+            (b"owner", quote(m.b(1))),
+            (b"renounce_ownership", renounce.to_string().into_bytes()),
+        ],
+    );
+    Ok(vec![])
+}
+
+fn pay_direct(
+    core: &mut Kv,
+    funds: &mut Funds,
+    m: &Msg,
+    out: &mut Results,
+    why: &mut Option<String>,
+    legacy: bool,
+) -> Res<Vec<u8>> {
+    let fee = Msg::parse(m.b(6))?;
+    let cap = amount(fee.b(2))?;
+    let hook = m.b(2);
+    let dest = m.n(4);
+    let limit = amount(m.b(5))?;
+    id(m.b(3))?;
+    let (gas, cost) = if legacy {
+        (limit, cap)
+    } else {
+        if cap == 0 {
+            *why = Some("amount must be greater than zero".into());
+            return Err("zero gas payment");
+        }
+        let i = id(hook)?;
+        let raw = core.get(&key(&[2, 1], i))?;
+        let denom = Msg::parse(&raw)?.b(3);
+        let cfg = core.get(&domain(key(&[2, 3], i), dest)?).map_err(|e| {
+            *why = Some(format!("remote domain {dest} is not supported"));
+            e
+        })?;
+        let (gas, cost) = gas_cost(&cfg, limit)?;
+        if cost > 0 && (denom != fee.b(1) || cost > cap) {
+            *why = Some(format!(
+                "required payment exceeds max hyperlane fee: {cost}{}",
+                text(denom)?
+            ));
+            return Err("gas payment exceeds max fee");
+        }
+        (gas, cost)
+    };
+    let raw = core.get(&key(&[2, 1], id(hook)?))?;
+    let igp = Msg::parse(&raw)?;
+    if cost == 0 {
+        if legacy {
+            *why = Some("amount must be greater than zero".into());
+            return Err("zero gas payment");
+        }
+        return Ok(vec![]);
+    }
+    collect(
+        core,
+        funds,
+        &bank::account(m.b(1))?,
+        &igp,
+        bank::denom(fee.b(1))?,
+        cost,
+        gas,
+        dest,
+        m.b(3),
+        out,
+    )?;
+    Ok(vec![])
+}
+
+fn claim(
+    core: &mut Kv,
+    funds: &mut Funds,
+    m: &Msg,
+    out: &mut Results,
+    why: &mut Option<String>,
+) -> Res<Vec<u8>> {
     let raw = core.get(&key(&[2, 1], id(m.b(2))?))?;
     let igp = Msg::parse(&raw)?;
-    if igp.b(2) != m.b(1) || igp.many(4).len() != 1 {
+    if igp.b(2) != m.b(1) {
+        *why = Some(format!(
+            "failed to claim: {} is not permitted to claim",
+            text(m.b(1))?
+        ));
+        return Err("wrong igp owner");
+    }
+    if igp.many(4).is_empty() {
+        *why = Some("no claimable fees left".into());
         return Err("invalid IGP claim");
     }
-    let c = Msg::parse(igp.b(4))?;
-    funds.send(
+    funds.send_many(
         out,
         &mut core.gas,
         b"hyperlane",
         &bank::account(m.b(1))?,
-        c.b(1),
-        amount(c.b(2))?,
+        &claimable(&igp)?,
         false,
     )?;
-    store_igp(core, &igp, 0)?;
+    store_igp(core, &igp, &[])?;
     event(
         out,
         b"/hyperlane.core.post_dispatch.v1.MsgClaimIgp",
@@ -896,6 +1061,39 @@ pub fn gas_cost(raw: &[u8], limit: u128) -> Res<(u128, u128)> {
     Ok((n, cost))
 }
 
+fn collect(
+    core: &mut Kv,
+    funds: &mut Funds,
+    sender: &[u8],
+    igp: &Msg,
+    denom: &[u8],
+    cost: u128,
+    gas: u128,
+    dest: usize,
+    message_id: &[u8],
+    out: &mut Results,
+) -> Res<()> {
+    let label = funds.send(out, &mut core.gas, b"hyperlane", sender, denom, cost, true)?;
+    let mut coins = claimable(igp)?;
+    match coins.binary_search_by(|(d, _)| d.cmp(&denom)) {
+        Ok(i) => coins[i].1 = coins[i].1.checked_add(cost).ok_or("fee overflow")?,
+        Err(i) => coins.insert(i, (denom, cost)),
+    }
+    store_igp(core, igp, &coins)?;
+    event(
+        out,
+        b"/hyperlane.core.post_dispatch.v1.MsgGasPayment",
+        &[
+            (b"destination", num(dest)),
+            (b"gas_amount", quote(gas.to_string().as_bytes())),
+            (b"igp_id", quote(igp.b(1))),
+            (b"message_id", quote(message_id)),
+            (b"payment", quote(&label)),
+        ],
+    );
+    Ok(())
+}
+
 fn remote(
     core: &mut Kv,
     warp: &mut Kv,
@@ -988,32 +1186,18 @@ fn remote(
     if fee.b(1) != igp.b(3) || amount(fee.b(2))? < cost {
         return Err("gas payment exceeds max fee");
     }
-    let label = funds.send(
-        out,
-        &mut core.gas,
-        b"hyperlane",
+    collect(
+        core,
+        funds,
         &sender,
+        &igp,
         igp.b(3),
         cost,
-        true,
-    )?;
-    let prior = if igp.b(4).is_empty() {
-        0
-    } else {
-        amount(Msg::parse(igp.b(4))?.b(2))?
-    };
-    store_igp(core, &igp, prior.checked_add(cost).ok_or("fee overflow")?)?;
-    event(
+        gas,
+        dest,
+        &hex(&hash),
         out,
-        b"/hyperlane.core.post_dispatch.v1.MsgGasPayment",
-        &[
-            (b"destination", num(dest)),
-            (b"gas_amount", quote(gas.to_string().as_bytes())),
-            (b"igp_id", quote(mb.b(6))),
-            (b"message_id", quote(&hex(&hash))),
-            (b"payment", quote(&label)),
-        ],
-    );
+    )?;
     Ok(message(1, &hex(&hash)))
 }
 

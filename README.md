@@ -1169,3 +1169,8 @@ height one and checks synthetic token creation, custom recipient ISM,
 issuance, partial and full burns, ownership transfer and renunciation,
 and router removal against v9 and v10. It checks rollback on a duplicate
 removal and compares every ABCI response, including bridged supply.
+
+The same test exercises direct gas payments, transfer and renunciation
+of paymaster ownership, and claims. App v9 pays the submitted coins and
+can accumulate multiple denominations. App v10 uses the submitted amount
+as a cap on the destination quote.
