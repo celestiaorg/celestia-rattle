@@ -50,6 +50,9 @@ async fn main() {
         MConnConfig::default(),
     )
     .unwrap();
+    if cat.is_some_and(|m| m == "sticky") {
+        println!("{id}");
+    }
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
     let mut input = data.as_slice();
@@ -60,7 +63,28 @@ async fn main() {
         let a = take(&mut input);
         let b = take(&mut input);
         let keys = [mempool::tx_key(a), mempool::tx_key(b)];
-        if mode == "hold" || mode == "backup" {
+        if mode == "sticky" {
+            let signer = take(&mut input);
+            let score = mempool::cat::sticky::sticky_score64(signer, &id.to_string(), &[]);
+            let mut count = 0;
+            while count < 2 {
+                let Ok(event) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await
+                else {
+                    break;
+                };
+                let (ch, msg) = event.unwrap();
+                assert_eq!(ch, 49);
+                let Some(Sum::SeenTx(s)) = Message::decode(&msg[..]).unwrap().sum else {
+                    panic!("expected SeenTx")
+                };
+                assert_eq!(s.signer, signer);
+                assert_eq!(s.tx_key, keys[count]);
+                count += 1;
+            }
+            println!("{score} {count}");
+            // Keep membership stable until the last peer has polled.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        } else if mode == "hold" || mode == "backup" {
             let seen = take(&mut input);
             assert!(link.send(49, seen.to_vec()).await);
             if mode == "backup" {

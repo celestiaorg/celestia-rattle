@@ -80,6 +80,41 @@ def reassign(path, init, first, chain, wire, notices, tx, timeout):
     )
 
 
+def sticky(path, init, first, chain, wire, notices, a, b):
+    notice = dict(fields(next(frames(notices[0]))))[2]
+    signer = dict(fields(notice))[3]
+    with start(path, init, first) as (node, addr):
+        peers = {}
+        try:
+            for _ in range(16):
+                proc = Popen(
+                    ["target/peer_oracle", chain, addr, "sticky"],
+                    stdin=PIPE,
+                    stdout=PIPE,
+                )
+                peers[proc] = None
+                assert select([proc.stdout], [], [], 6)[0]
+                peer_id = proc.stdout.readline().strip()
+                assert len(peer_id) == 40
+                peers[proc] = peer_id
+            for proc in peers:
+                proc.stdin.write(wire + frame(signer))
+                proc.stdin.close()
+            exchange(node, msg(2, a))
+            exchange(node, msg(2, b))
+            results = []
+            for proc, peer_id in peers.items():
+                assert proc.wait(timeout=7) == 0
+                score, count = map(int, proc.stdout.readline().split())
+                results.append((-score, peer_id, count))
+            assert [n for _, _, n in sorted(results)] == [2] * 15 + [0], results
+        finally:
+            for proc in peers:
+                proc.kill()
+                proc.wait()
+    print("Both announcements reached the same 15 of 16 peers selected by celestia-rs")
+
+
 def relay(path):
     init, first, second, third, *_ = frames((path / "log").read_bytes())
     a, b = map(tx, (second, third))
@@ -101,6 +136,7 @@ def relay(path):
         )
         notices = [frame(msg(2, raw)) for k, raw in fields(seen) if k == 2]
         assert len(notices) == 2
+        sticky(path / "sticky", init, first, chain, wire, notices, a, b)
         reassign(path / "alternate", init, first, chain, wire, notices, a, False)
         if "--timeout" in sys.argv:
             reassign(path / "timeout", init, first, chain, wire, notices, a, True)

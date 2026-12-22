@@ -2146,7 +2146,9 @@ Each peer tracks up to 1,024 queued announcements and 30 outstanding requests.
 Only one peer is asked for a transaction at a time. A second source can
 take over after 60 seconds or when the first disconnects. The first
 connection retains its slot for late replies for up to an hour.
-Sticky-peer selection remains unported.
+Each signer uses the top 15 eligible peers by the default celestia-rs
+sticky score. The node uses authenticated peer IDs and skips known sources.
+Loopback peers have no persistent designation or consensus height filter.
 
 Run `tests/peer_oracle.sh` and `python tests/cat_peer.py` for a three-node
 relay and Rust MConnection peers using celestia-rs transaction keys.
