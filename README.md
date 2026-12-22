@@ -1113,3 +1113,10 @@ precedence over legacy parameter entries. The historical SendEnabled query
 supports ordered denomination lists and collection pagination in field 99.
 `python tests/send_enabled.py` checks migration, query replies and signed
 disabled sends with the live v9 and v10 Rust application.
+
+Historical distribution queries calculate delegator rewards, totals and
+validator self-bond rewards with a temporary period close against the
+selected root. The historical cache cannot flush into live state.
+`tests/distribution_queries.py` compares those queries, validator lists
+and slash pagination to Rust at each commit. `tests/module_accounts.py`
+checks read-only module account creation and versioned permissions.

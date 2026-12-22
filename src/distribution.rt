@@ -245,8 +245,54 @@ pub fn begin(
     Ok(())
 }
 
-pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>> {
+pub fn query(
+    tree: &Tree,
+    root: usize,
+    stores: &[crate::state::Store],
+    roots: &[usize],
+    height: usize,
+    method: &str,
+    data: &[u8],
+) -> Res<Vec<u8>> {
     let req = Msg::parse(data)?;
+    if method == "ValidatorSlashes" {
+        let op = crate::staking::operator(req.b(1))?;
+        if req.n(2) > req.n(3) {
+            return Err("invalid slash interval");
+        }
+        let (rows, page) =
+            crate::state::filtered_page(tree, root, &key(8, &op), req.b(4), false, |v| {
+                let period = Msg::parse(v)?.n(1);
+                Ok(period >= req.n(2) && period <= req.n(3))
+            })?;
+        let mut out = vec![];
+        for (_, v) in rows {
+            bytes(&mut out, 1, v)
+        }
+        bytes(&mut out, 2, &page);
+        return Ok(out);
+    }
+    if matches!(
+        method,
+        "DelegatorValidators"
+            | "DelegationRewards"
+            | "DelegationTotalRewards"
+            | "ValidatorDistributionInfo"
+    ) {
+        let id = stores
+            .iter()
+            .position(|x| x.name == b"staking")
+            .ok_or("no staking")?;
+        return rewards_query(
+            tree,
+            root,
+            &stores[id].tree,
+            *roots.get(id).ok_or("missing staking root")?,
+            height,
+            method,
+            &req,
+        );
+    }
     let k = match method {
         "Params" => vec![9],
         "CommunityPool" => return Ok(tree.at(root, &[0]).ok_or("missing pool")?.to_vec()),
@@ -396,6 +442,87 @@ fn drop_reference(cache: &mut Cache, tree: &Tree, k: Vec<u8>) -> Res<()> {
     Ok(())
 }
 
+fn calculate(
+    cache: &Cache,
+    tree: &Tree,
+    op: &[u8],
+    starting: &[u8],
+    period: usize,
+    height: usize,
+) -> Res<Vec<u8>> {
+    let info = Msg::parse(cache.read(tree, starting).ok_or("missing reward start")?)?;
+    let previous = history_key(op, info.n(1));
+    let initial = cache
+        .read(tree, &previous)
+        .ok_or("missing reward ratio")?
+        .to_vec();
+    let end = cache
+        .read(tree, &history_key(op, period))
+        .ok_or("missing reward ratio")?
+        .to_vec();
+    let stake_amount = if info.n(3) == height {
+        0
+    } else {
+        amount(info.b(2))?
+    };
+    // Accumulate rewards at the pre-slash stake, then truncate the
+    // remaining stake before crossing into the next period.
+    let mut segments = Vec::new();
+    let mut current = stake_amount;
+    let mut start = info.n(1);
+    let prefix = key(8, op);
+    for k in cache.prefix_keys(tree, &prefix) {
+        let suffix = &k[prefix.len()..];
+        if suffix.len() != 16 {
+            return Err("invalid slash event key");
+        }
+        let h = usize::from_be_bytes(suffix[..8].try_into().map_err(|_| "invalid slash height")?);
+        if h < info.n(3) || h > height {
+            continue;
+        }
+        let event = Msg::parse(cache.read(tree, &k).ok_or("missing slash event")?)?;
+        if event.n(1) <= start {
+            continue;
+        }
+        start = event.n(1);
+        let ratio = cache
+            .read(tree, &history_key(op, start))
+            .ok_or("missing slash ratio")?
+            .to_vec();
+        segments.push((current, ratio));
+        let fraction = amount(event.b(2))?;
+        current = crate::staking::mul_div(
+            current,
+            SCALE
+                .checked_sub(fraction)
+                .ok_or("invalid slash fraction")?,
+            SCALE,
+        )?
+        .0;
+    }
+    segments.push((current, end));
+    let mut out = vec![];
+    for raw in Msg::parse(&segments.last().ok_or("missing period")?.1)?.many(1) {
+        let c = Msg::parse(raw)?;
+        let d = c.b(1);
+        let mut reward = 0u128;
+        let mut prior = read_coin(&initial, d)?;
+        for (stake, record) in &segments {
+            let next = read_coin(record, d)?;
+            let ratio = next.checked_sub(prior).ok_or("negative reward ratio")?;
+            let part = crate::staking::mul_div(*stake, ratio % SCALE, SCALE)?.0;
+            reward = stake
+                .checked_mul(ratio / SCALE)
+                .and_then(|n| n.checked_add(part))
+                .and_then(|n| n.checked_add(reward))
+                .ok_or("reward overflow")?;
+            prior = next;
+        }
+        append(&mut out, d, reward);
+    }
+    Ok(out)
+}
+
 pub fn before(
     cache: &mut Cache,
     tree: &Tree,
@@ -417,57 +544,11 @@ pub fn before(
         return Ok(false);
     }
     let starting = pair(4, &op, &del);
-    let info = Msg::parse(cache.read(tree, &starting).ok_or("missing reward start")?)?;
-    let previous = history_key(&op, info.n(1));
-    let initial = cache
-        .read(tree, &previous)
-        .ok_or("missing reward ratio")?
-        .to_vec();
-    let end = cache
-        .read(tree, &history_key(&op, period))
-        .ok_or("missing reward ratio")?
-        .to_vec();
-    let stake_amount = if info.n(3) == height {
-        0
-    } else {
-        amount(info.b(2))?
-    };
-    // Accumulate rewards at the pre-slash stake, then truncate the
-    // remaining stake before crossing into the next period.
-    let mut segments = Vec::new();
-    let mut current = stake_amount;
-    let mut start = info.n(1);
-    let prefix = key(8, &op);
-    for k in cache.prefix_keys(tree, &prefix) {
-        let suffix = &k[prefix.len()..];
-        if suffix.len() != 16 {
-            return Err("invalid slash event key");
-        }
-        let h = usize::from_be_bytes(suffix[..8].try_into().map_err(|_| "invalid slash height")?);
-        if h < info.n(3) || h > height {
-            continue;
-        }
-        let event = Msg::parse(cache.read(tree, &k).ok_or("missing slash event")?)?;
-        if event.n(1) <= start {
-            continue;
-        }
-        start = event.n(1);
-        let ratio = cache
-            .read(tree, &history_key(&op, start))
-            .ok_or("missing slash ratio")?
-            .to_vec();
-        segments.push((current, ratio));
-        let fraction = amount(event.b(2))?;
-        current = crate::staking::mul_div(
-            current,
-            SCALE
-                .checked_sub(fraction)
-                .ok_or("invalid slash fraction")?,
-            SCALE,
-        )?
-        .0;
-    }
-    segments.push((current, end));
+    let previous = history_key(
+        &op,
+        Msg::parse(cache.read(tree, &starting).ok_or("missing reward start")?)?.n(1),
+    );
+    let calculated = calculate(cache, tree, &op, &starting, period, height)?;
     let outstanding = key(2, &op);
     let owed = cache
         .read(tree, &outstanding)
@@ -477,19 +558,7 @@ pub fn before(
     for item in Msg::parse(&owed)?.many(1) {
         let c = Msg::parse(item)?;
         let d = c.b(1);
-        let mut reward = 0u128;
-        let mut prior = read_coin(&initial, d)?;
-        for (stake, record) in &segments {
-            let next = read_coin(record, d)?;
-            let ratio = next.checked_sub(prior).ok_or("negative reward ratio")?;
-            let part = crate::staking::mul_div(*stake, ratio % SCALE, SCALE)?.0;
-            reward = stake
-                .checked_mul(ratio / SCALE)
-                .and_then(|n| n.checked_add(part))
-                .and_then(|n| n.checked_add(reward))
-                .ok_or("reward overflow")?;
-            prior = next;
-        }
+        let reward = read_coin(&calculated, d)?;
         let reward = reward.min(amount(c.b(2))?);
         let remaining = amount(c.b(2))? - reward;
         if remaining > 0 {
@@ -911,4 +980,104 @@ pub fn fund(cache: &mut Cache, tree: &Tree, input: &bank::Payment) -> Res<usize>
         .ok_or("missing community pool")?
         .len();
     Ok(crate::gas::read(1, old) + crate::gas::write(1, new))
+}
+
+fn combine(a: &[u8], b: &[u8], scale: u128) -> Res<Vec<u8>> {
+    let mut totals = std::collections::BTreeMap::new();
+    for (raw, mul) in [(a, 1), (b, scale)] {
+        for c in Msg::parse(raw)?.many(1) {
+            let coin = Msg::parse(c)?;
+            let n = amount(coin.b(2))?
+                .checked_mul(mul)
+                .ok_or("reward overflow")?;
+            let value = totals.entry(coin.b(1).to_vec()).or_insert(0u128);
+            *value = value.checked_add(n).ok_or("reward overflow")?;
+        }
+    }
+    let mut out = vec![];
+    for (d, n) in totals {
+        append(&mut out, &d, n)
+    }
+    Ok(out)
+}
+
+fn rewards_query(
+    tree: &Tree,
+    root: usize,
+    stake: &Tree,
+    sroot: usize,
+    height: usize,
+    method: &str,
+    q: &Msg,
+) -> Res<Vec<u8>> {
+    let info = method == "ValidatorDistributionInfo";
+    let del = if info {
+        crate::staking::operator(q.b(1))?
+    } else {
+        bank::account(q.b(1))?
+    };
+    let earned = |op: &[u8]| -> Res<Vec<u8>> {
+        let mut view = Cache::historical(root);
+        let v = Msg::parse(stake.at(sroot, &key(0x21, op)).ok_or("missing validator")?)?;
+        let end = close(&mut view, tree, op, amount(v.b(5))?)?;
+        calculate(&view, tree, op, &pair(4, op, &del), end, height)
+    };
+    let mut out = vec![];
+    if info {
+        bytes(&mut out, 1, &address::encode(&del));
+        for coin in Msg::parse(&earned(&del)?)?.many(1) {
+            bytes(&mut out, 2, coin)
+        }
+        for coin in Msg::parse(tree.at(root, &key(7, &del)).unwrap_or(&[]))?.many(1) {
+            bytes(&mut out, 3, coin)
+        }
+        return Ok(out);
+    }
+    if method == "DelegationRewards" {
+        let op = crate::staking::operator(q.b(2))?;
+        let due = tree.at(root, &pair(10, &del, &op));
+        let current = if stake.at(sroot, &pair(0x31, &del, &op)).is_some() {
+            earned(&op)?
+        } else if due.is_some() {
+            vec![]
+        } else {
+            return Err("no delegation");
+        };
+        return combine(&current, due.unwrap_or(&[]), SCALE);
+    }
+    let mut rows = vec![];
+    for (_, value) in stake.prefix(sroot, &key(0x31, &del)) {
+        let d = Msg::parse(value)?;
+        if method == "DelegatorValidators" {
+            bytes(&mut out, 1, d.b(2));
+            continue;
+        }
+        let op = crate::staking::operator(d.b(2))?;
+        rows.push((d.b(2).to_vec(), earned(&op)?))
+    }
+    if method == "DelegatorValidators" {
+        return Ok(out);
+    }
+    let prefix = key(10, &del);
+    for (k, v) in tree.prefix(root, &prefix) {
+        let name = address::prefixed(&k[prefix.len()..], b"celestiavaloper");
+        if let Some((_, coins)) = rows.iter_mut().find(|row| row.0 == name) {
+            *coins = combine(coins, v, SCALE)?
+        } else {
+            rows.push((name, combine(&[], v, SCALE)?))
+        }
+    }
+    let mut total = vec![];
+    for (name, coins) in rows {
+        let mut entry = message(1, &name);
+        for coin in Msg::parse(&coins)?.many(1) {
+            bytes(&mut entry, 2, coin)
+        }
+        bytes(&mut out, 1, &entry);
+        total = combine(&total, &coins, 1)?;
+    }
+    for coin in Msg::parse(&total)?.many(1) {
+        bytes(&mut out, 2, coin)
+    }
+    Ok(out)
 }
