@@ -1402,3 +1402,10 @@ balance after fees, including a zero balance. Other amounts larger than a
 local u128 balance fail with the SDK insufficient funds error. Cases include
 invalid trace hashes, both send switches, missing capabilities, packet
 timeouts, closed channels and frozen clients.
+
+`python tests/tx_queries.py` compares the protobuf TxEncode and TxDecode
+service methods with celestia-rs on both v9 and v10. TxDecode checks
+ADR-027, applies the versioned SDK registry and normalizes decoded
+integers while retaining Any payloads. The encoder uses the protobuf
+request recursion limit. The decoder walks deep multisig trees on a
+heap stack. The suite includes invalid Go strings and raw error bytes.

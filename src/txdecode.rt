@@ -456,17 +456,41 @@ pub fn validate(tx: &[u8], legacy: bool) -> Result<(), String> {
 }
 
 // The reference decoder transports malformed Go string bytes in plane 16.
+fn go_chars(out: &mut String, run: &str) {
+    for c in run.chars() {
+        if c as u32 >= 0x10ff80 {
+            for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                out.push(char::from_u32(0x10ff00 + b as u32).unwrap());
+            }
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+pub fn go_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in s.chars() {
+        if c as u32 >= 0x10ff80 {
+            out.push(c as u8);
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    out
+}
+
 fn go_string(mut input: &[u8]) -> String {
     let mut s = String::new();
     while !input.is_empty() {
         match std::str::from_utf8(input) {
             Ok(t) => {
-                s.push_str(t);
+                go_chars(&mut s, t);
                 break;
             }
             Err(e) => {
                 let i = e.valid_up_to();
-                s.push_str(std::str::from_utf8(&input[..i]).unwrap());
+                go_chars(&mut s, std::str::from_utf8(&input[..i]).unwrap());
                 s.push(char::from_u32(0x10ff00 + input[i] as u32).unwrap());
                 input = &input[i + 1..];
             }
@@ -643,4 +667,212 @@ pub fn mempool(tx: &[u8], legacy: bool) -> Result<(), String> {
         }
     }
     validate(tx, legacy)
+}
+
+struct WireError {
+    path: String,
+    reason: String,
+}
+impl From<&str> for WireError {
+    fn from(reason: &str) -> Self {
+        Self {
+            path: String::new(),
+            reason: reason.into(),
+        }
+    }
+}
+impl WireError {
+    fn field(mut self, ty: usize, field: usize) -> Self {
+        let name = TYPES[ty].0.rsplit('.').next().unwrap_or_default();
+        let key = if name == "ModeInfo" {
+            "sum"
+        } else {
+            crate::amino_fields::FIELDS[ty]
+                .2
+                .iter()
+                .find(|f| f.0 == field)
+                .map_or("", |f| f.1)
+        };
+        self.path.push_str(&format!("{name}.{key}: "));
+        self
+    }
+    fn query(self, root: &str) -> (usize, String) {
+        (
+            18,
+            format!(
+                "failed to decode Protobuf message: {}{root}.tx: {}: invalid request",
+                self.path, self.reason
+            ),
+        )
+    }
+}
+
+// Go can decode deeper multisig trees than the protobuf request parser.
+// Fold ModeInfo from the leaves using a heap stack, preserving child order.
+fn modes(raw: &[u8]) -> Result<Vec<u8>, WireError> {
+    use crate::proto::{bytes, message};
+    let mut stack = vec![(raw, None)];
+    let mut built: Vec<Vec<u8>> = vec![];
+    while let Some((input, start)) = stack.pop() {
+        if let Some(at) = start {
+            let mut multi = canonical(input, id("cosmos.tx.v1beta1.ModeInfo.Multi"), 0, true)?;
+            for child in built.drain(at..) {
+                bytes(&mut multi, 2, &child);
+            }
+            built.push(message(2, &multi));
+            continue;
+        }
+        let mode = parse(input)?;
+        match mode.variant() {
+            Ok((1, value)) => built.push(message(
+                1,
+                &canonical(value, id("cosmos.tx.v1beta1.ModeInfo.Single"), 0, true)?,
+            )),
+            Ok((2, value)) => {
+                let multi = parse(value)?;
+                stack.push((value, Some(built.len())));
+                for child in multi.many(2).into_iter().rev() {
+                    stack.push((child, None));
+                }
+            }
+            _ => built.push(vec![]),
+        }
+    }
+    built
+        .pop()
+        .ok_or_else(|| WireError::from("missing mode info"))
+}
+
+// The SDK tx service round-trips TxBody and AuthInfo through protobuf.
+// Preserve opaque Any.value bytes, even for types the encoder cannot route.
+fn canonical(raw: &[u8], ty: usize, depth: usize, decode: bool) -> Result<Vec<u8>, WireError> {
+    use crate::proto::{bytes, integer};
+    if decode && TYPES[ty].0 == "cosmos.tx.v1beta1.ModeInfo" {
+        return modes(raw);
+    }
+    if depth >= 100 {
+        return Err("recursion limit reached".into());
+    }
+    let m = parse(raw).map_err(|why| {
+        if why == "invalid wire type" {
+            let mut reader = Reader { rest: raw };
+            if let Ok(tag) = reader.number() {
+                let wire = tag & 7;
+                if wire > 5 {
+                    return WireError::from(format!("invalid wire type value: {wire}").as_str());
+                }
+            }
+        }
+        WireError::from(why)
+    })?;
+
+    let mut out = Vec::new();
+    let oneof = if TYPES[ty].0 == "cosmos.tx.v1beta1.ModeInfo" {
+        m.variant().ok().map(|(field, _)| field)
+    } else {
+        None
+    };
+    for &(field, kind, child, many, custom) in TYPES[ty].4 {
+        if decode && field == 2 && TYPES[ty].0 == "cosmos.tx.v1beta1.ModeInfo.Multi" {
+            continue;
+        }
+        if oneof.is_some_and(|n| n != field) {
+            continue;
+        }
+        match kind {
+            11 => {
+                let values = m.many(field);
+                if many {
+                    for v in values {
+                        bytes(
+                            &mut out,
+                            field,
+                            &canonical(v, child, depth + 1, decode)
+                                .map_err(|e| e.field(ty, field))?,
+                        );
+                    }
+                } else if !values.is_empty() {
+                    bytes(
+                        &mut out,
+                        field,
+                        &canonical(&values.concat(), child, depth + 1, decode)
+                            .map_err(|e| e.field(ty, field))?,
+                    );
+                }
+            }
+            9 | 12 => {
+                if many {
+                    for v in m.many(field) {
+                        bytes(&mut out, field, v);
+                    }
+                } else if !m.b(field).is_empty() {
+                    if decode && custom == 1 {
+                        bytes(&mut out, field, &canonical_int(m.b(field))?);
+                    } else {
+                        bytes(&mut out, field, m.b(field));
+                    }
+                }
+            }
+            4 => integer(&mut out, field, m.n(field)),
+            13 => integer(&mut out, field, m.n(field) as u32 as usize),
+            14 => integer(&mut out, field, m.n(field) as i32 as usize),
+            _ => return Err("unsupported tx field".into()),
+        }
+    }
+    Ok(out)
+}
+
+pub fn query(data: &[u8], decode: bool, legacy: bool) -> Result<Vec<u8>, (usize, String)> {
+    use crate::proto::{bytes, message};
+    let bad = |why: &str| {
+        (
+            18usize,
+            format!("rpc error: code = InvalidArgument desc = {why}: invalid request"),
+        )
+    };
+    let wire = |why: &str| (18usize, format!("{why}: invalid request"));
+    let req = parse(data).map_err(wire)?;
+    if decode {
+        let tx = req.b(1);
+        if tx.is_empty() {
+            return Err(bad("invalid empty tx bytes"));
+        }
+        sdk(tx, legacy).map_err(|why| {
+            if why.ends_with(": panic") {
+                (111222usize, format!("{why}: panic"))
+            } else {
+                (6usize, format!("{why}: tx parse error: unknown request"))
+            }
+        })?;
+        let raw = parse(tx).map_err(wire)?;
+        let mut value = Vec::new();
+        for (field, name) in [
+            (1, "cosmos.tx.v1beta1.TxBody"),
+            (2, "cosmos.tx.v1beta1.AuthInfo"),
+        ] {
+            bytes(
+                &mut value,
+                field,
+                &canonical(raw.b(field), id(name), 0, true)
+                    .map_err(|e| e.query("TxDecodeRequest"))?,
+            );
+        }
+        for sig in raw.many(3) {
+            bytes(&mut value, 3, sig);
+        }
+        return Ok(message(1, &value));
+    }
+    let parts = req.many(1);
+    if parts.is_empty() {
+        return Err(bad("invalid empty tx"));
+    }
+    let tx = canonical(&parts.concat(), id("cosmos.tx.v1beta1.Tx"), 0, false)
+        .map_err(|e| e.query("TxEncodeRequest"))?;
+    let raw = canonical(&tx, id("cosmos.tx.v1beta1.TxRaw"), 0, false)
+        .map_err(|e| e.query("TxEncodeRequest"))?;
+    Ok(if raw.is_empty() {
+        Vec::new()
+    } else {
+        message(1, &raw)
+    })
 }
