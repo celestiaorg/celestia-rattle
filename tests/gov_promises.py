@@ -10,7 +10,7 @@ from signed_check import address, bech32
 from signed_scenario import compare
 
 
-def run():
+def run(delegated=False):
     owner = ec.generate_private_key(ec.SECP256K1())
     signer = address(owner)
     gov = bech32(sha256(b"gov").digest()[:20])
@@ -39,7 +39,7 @@ def run():
         ]
         items = {
             name: txs[0][-1][0]
-            for name, txs, _ in cases(gov, b, None, owner)
+            for name, txs, _ in cases(a if delegated else gov, b, None, owner)
             if name in ("funded", "pending", "timeout payout")
         }
         payment = items["funded"]
@@ -52,6 +52,28 @@ def run():
             [timeout],
             [timeout],
         ]
+        if delegated:
+            g["authz"]["authorization"] = [
+                dict(
+                    granter=a.decode(),
+                    grantee=gov.decode(),
+                    authorization={
+                        "@type": "/cosmos.authz.v1beta1.GenericAuthorization",
+                        "msg": item["@type"],
+                    },
+                )
+                for item in [payment, timeout]
+            ]
+            actions = [
+                [
+                    {
+                        "@type": "/cosmos.authz.v1beta1.MsgExec",
+                        "grantee": gov.decode(),
+                        "msgs": batch,
+                    }
+                ]
+                for batch in actions
+            ]
         proposals(g, a, gov, 1791955755, actions, "promise")
 
     def scenario(a, b, keys, tx, legacy):
@@ -82,3 +104,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+    run(True)

@@ -62,6 +62,38 @@ def run(net, mode):
                 [edit, signal, *extra, attempt],
                 [jail],
             ]
+        elif mode == "circuit":
+            from test_bank import send
+
+            g["circuit"]["account_permissions"] = [
+                dict(address=a.decode(), permissions=dict(level="LEVEL_SUPER_ADMIN"))
+            ]
+            target = "/cosmos.bank.v1beta1.MsgSend"
+
+            def breaker(kind):
+                return action(
+                    "cosmos.circuit.v1.Msg" + kind + "CircuitBreaker",
+                    authority=a.decode(),
+                    msg_type_urls=[target],
+                )
+
+            grant = action(
+                "cosmos.circuit.v1.MsgAuthorizeCircuitBreaker",
+                granter=a.decode(),
+                grantee=b.decode(),
+                permissions=dict(level="LEVEL_SOME_MSGS", limit_type_urls=[target]),
+            )
+            trip = breaker("Trip")
+            reset = breaker("Reset")
+            pay = as_json(send(a, b, 10))
+            batches = [
+                [reset],
+                [grant, trip, pay],
+                [grant, trip],
+                [reset, reset],
+                [reset, pay],
+                [reset],
+            ]
         elif mode == "warp":
             from signed_warp import identifier
 
@@ -207,6 +239,13 @@ def run(net, mode):
                 )
                 for method in (b"Token", b"RemoteRouters")
             )
+        if mode == "circuit":
+            probes.extend(
+                [
+                    query(b"/cosmos.circuit.v1.Query/DisabledList"),
+                    query(b"/cosmos.circuit.v1.Query/Account", msg(1, b)),
+                ]
+            )
         if mode == "ibc":
             probes.append(
                 query(
@@ -231,5 +270,5 @@ def run(net, mode):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for mode in ("validator", "voting", "warp", "ibc"):
+        for mode in ("validator", "voting", "warp", "ibc", "circuit"):
             run(net, mode)
