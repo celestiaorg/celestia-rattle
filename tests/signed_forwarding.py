@@ -79,6 +79,7 @@ def run(
     direct_ack=None,
     expected=0,
     sweep=False,
+    on_close=False,
 ):
     now = 1800000000000000000 if expired else 1750000000000000000
     key = Ed25519PrivateKey.generate()
@@ -131,24 +132,48 @@ def run(
             + msg(7)
             + num(8, 1700000000000000000)
         )
-        time = now + 1
-        path = (
-            b"receipts" if timeout else b"acks"
-        ) + b"/ports/transfer/channels/channel-8/sequences/7"
+
+        def proof(seq, path, value=b""):
+            time = now + seq
+            doc = num(1, seq) + num(2, time) + msg(3, b"tester") + msg(4, path)
+            if value:
+                doc += msg(5, value)
+            return msg(1, msg(1, num(1, 1) + msg(2, key.sign(doc)))) + num(2, time)
+
+        channel = b"/ports/transfer/channels/channel-8"
+        suffix = channel + b"/sequences/7"
         ack = b'{"error":"test failure"}' if direct_ack is None else direct_ack
-        doc = num(1, 1) + num(2, time) + msg(3, b"tester") + msg(4, path)
-        if not timeout:
-            doc += msg(5, sha256(ack).digest())
-        proof = msg(1, msg(1, num(1, 1) + msg(2, key.sign(doc)))) + num(2, time)
-        if timeout:
-            body = msg(1, packet) + msg(2, proof) + msg(3, num(2, 1)) + num(4, 1)
+        if on_close:
+            assert timeout
+            counterparty = msg(1, b"transfer") + msg(2, b"channel-0")
+            closed = (
+                num(1, 4)
+                + num(2, 1)
+                + msg(3, counterparty)
+                + msg(4, b"connection-4")
+                + msg(5, b"ics20-1")
+                + num(6, 35)
+            )
+            close = proof(1, b"channelEnds" + channel, closed)
+            absence = proof(2, b"receipts" + suffix)
+            body = (
+                msg(2, absence)
+                + msg(3, close)
+                + msg(4, num(2, 1))
+                + num(5, 1)
+                + msg(6, a)
+                + num(7, 35)
+            )
+            name = b"TimeoutOnClose"
+        elif timeout:
+            absence = proof(1, b"receipts" + suffix)
+            body = msg(2, absence) + msg(3, num(2, 1)) + num(4, 1) + msg(5, a)
+            name = b"Timeout"
         else:
-            body = msg(1, packet) + msg(2, ack) + msg(3, proof) + msg(4, num(2, 1))
-        item = any_msg(
-            b"/ibc.core.channel.v1.Msg"
-            + (b"Timeout" if timeout else b"Acknowledgement"),
-            body + msg(5, a),
-        )
+            received = proof(1, b"acks" + suffix, sha256(ack).digest())
+            body = msg(2, ack) + msg(3, received) + msg(4, num(2, 1)) + msg(5, a)
+            name = b"Acknowledgement"
+        item = any_msg(b"/ibc.core.channel.v1.Msg" + name, msg(1, packet) + body)
 
         if sweep:
 
@@ -187,7 +212,8 @@ def run(
 
         return second_block(
             net,
-            direct_ack or ("timeout" if timeout else "refund"),
+            direct_ack
+            or ("timeout on close" if on_close else "timeout" if timeout else "refund"),
             records,
             make,
             limit=64000,
@@ -206,6 +232,7 @@ def run(
 
 if __name__ == "__main__":
     for net in ["empty", "v9-empty"]:
+        run(net, True, True, on_close=True)
         run(net, True, True, retries=2)
         run(net, True, True, retries=2, expired=True)
         for timeout in (False, True):
