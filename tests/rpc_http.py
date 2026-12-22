@@ -47,7 +47,15 @@ def check(name, path, store):
                     conn.close()
 
             cases = list(http_cases(name)) + list(
-                http_cases(name, {"data_commitment", "data_root_inclusion_proof"})
+                http_cases(
+                    name,
+                    {
+                        "data_commitment",
+                        "data_root_inclusion_proof",
+                        "prove_shares",
+                        "prove_shares_v2",
+                    },
+                )
             )
             with ThreadPoolExecutor(max_workers=6) as pool:
                 list(pool.map(fetch, cases))

@@ -4,7 +4,9 @@ from subprocess import check_output
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from rpc import exe, fixture, frames, frame, http_cases, json
-from protocol import fields
+from protocol import fields, oracle
+from inclusion import query
+from signed_redelegation import history
 
 
 def test(name, path):
@@ -13,11 +15,35 @@ def test(name, path):
     store = path.with_suffix(".blocks")
     store.write_bytes(blocks)
     path.write_bytes(journal)
-    go = list(http_cases(name, {"data_commitment", "data_root_inclusion_proof"}))
+    go = list(
+        http_cases(
+            name,
+            {
+                "data_commitment",
+                "data_root_inclusion_proof",
+                "prove_shares",
+                "prove_shares_v2",
+            },
+        )
+    )
     records = frames(data)
     roots = []
+    probes = history("empty")[:3]
+    share_calls = []
     for block, _ in zip(records, records):
         h = dict(fields(dict(fields(block))[1]))
+        for start, end in [(0, 1), (0, 2), (1, 2)]:
+            probes.append(query(f"shareInclusionProof/{start}/{end}", block))
+            for method in ["prove_shares", "prove_shares_v2"]:
+                share_calls.append(
+                    json.dumps(
+                        dict(
+                            id=len(share_calls),
+                            method=method,
+                            params=list(map(str, [h[3], start, end])),
+                        )
+                    ).encode()
+                )
         roots.append(h[3].to_bytes(8, "big") + h[7])
     requests = []
     vectors = []
@@ -39,6 +65,12 @@ def test(name, path):
         frames(check_output(["target/rpc_oracle", "--roots"], input=b"".join(vectors)))
     )
     assert len(expected) == len(requests)
+    replies = oracle(b"".join(map(frame, probes)))[3:]
+    encoded = b"".join(frame(resp) * 2 for _, resp, _ in replies)
+    expected.extend(
+        frames(check_output(["target/rpc_oracle", "--shares"], input=encoded))
+    )
+    requests.extend(share_calls)
     for req, resp, _, _ in go:
         requests.append(req)
         expected.append(resp)

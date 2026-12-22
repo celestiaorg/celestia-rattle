@@ -44,6 +44,37 @@ fn main() {
         }
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--shares") {
+        while !rd.is_empty() {
+            let response::Value::Query(q) = Response::decode_length_delimited(&mut rd)
+                .unwrap()
+                .value
+                .unwrap()
+            else {
+                panic!()
+            };
+            let response = if q.code != 0 {
+                RpcResponse::internal(Some(Id::Int(id)), &q.log)
+            } else {
+                let proof = encode::share_proof(
+                    &ctypes::proto::types::ShareProof::decode(q.value.as_slice()).unwrap(),
+                );
+                let value = if id % 2 == 0 {
+                    proof
+                } else {
+                    J::obj([("share_proof", proof)])
+                };
+                RpcResponse::ok(Some(Id::Int(id)), &value)
+            };
+            let result = response.encode();
+            let mut bytes = vec![];
+            prost::encode_length_delimiter(result.len(), &mut bytes).unwrap();
+            out.write_all(&bytes).unwrap();
+            out.write_all(result.as_bytes()).unwrap();
+            id += 1;
+        }
+        return;
+    }
     while !rd.is_empty() {
         let n = prost::decode_length_delimiter(&mut rd).unwrap();
         let path = std::str::from_utf8(&rd[..n]).unwrap();

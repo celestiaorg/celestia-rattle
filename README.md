@@ -1971,3 +1971,10 @@ branch for height 2. Ranges use an exclusive end and span at most
 10,000 blocks. JSON-RPC integer arguments use decimal strings. Rebuild
 `tests/rpc_oracle.sh` and run `python tests/data_roots.py` for live
 Rust proof comparisons and recorded Go responses.
+
+The same block store enables `prove_shares` and `prove_shares_v2`.
+For example, `/prove_shares_v2?height=1&startShare=0&endShare=1`
+returns the first share, its namespace proof and the row Merkle proof.
+The server loads and checks block parts before running the local ABCI
+share query. Both methods require a single namespace across the range.
+The v2 response wraps the proof in a `share_proof` field.
