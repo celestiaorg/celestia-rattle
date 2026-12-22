@@ -1374,3 +1374,7 @@ fail before fee collection.
 
 `python tests/signed_channel_errors.py` covers packet identifiers, timeouts,
 proof fields and open/close handshakes with multiple simultaneous errors.
+
+`python tests/signed_connection_errors.py` checks all four connection
+handshake steps, including version presence, feature lists, counterparty
+identifiers, prefixes and proof requirements.
