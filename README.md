@@ -2142,12 +2142,15 @@ loopback peer on the same chain can receive pending transactions.
 The Rattle node sends SeenTx and Txs on channel 0x31 and WantTx on 0x32.
 It asks ABCI QuerySequence before requesting a transaction, queues future
 sequences, drops unsolicited payloads and runs CheckTx on requested ones.
-Each peer tracks up to 1,024 queued announcements and 30 outstanding requests
-with a 60-second timeout. Announcements go to every connected CAT peer.
-Sticky-peer selection and cross-peer request scheduling remain unported.
+Each peer tracks up to 1,024 queued announcements and 30 outstanding requests.
+Only one peer is asked for a transaction at a time. A second source can
+take over after 60 seconds or when the first disconnects. The first
+connection retains its slot for late replies for up to an hour.
+Sticky-peer selection remains unported.
 
 Run `tests/peer_oracle.sh` and `python tests/cat_peer.py` for a three-node
-relay and a Rust MConnection peer using celestia-rs transaction keys.
+relay and Rust MConnection peers using celestia-rs transaction keys.
+Pass `--timeout` to the Python test to exercise the full 60-second delay.
 
 ## Local signed mempool
 

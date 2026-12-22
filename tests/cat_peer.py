@@ -1,7 +1,9 @@
 """CAT gossip relays through independent live CheckTx pools."""
 
 from pathlib import Path
-from subprocess import check_output
+from subprocess import check_output, Popen, PIPE
+from select import select
+import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from contextlib import contextmanager
@@ -42,6 +44,42 @@ def start(log, init, first, *args):
         yield server, addr
 
 
+@contextmanager
+def source(chain, addr, mode, data):
+    with Popen(
+        ["target/peer_oracle", chain, addr, mode], stdin=PIPE, stdout=PIPE
+    ) as proc:
+        try:
+            proc.stdin.write(data)
+            proc.stdin.close()
+            assert select([proc.stdout], [], [], 6)[0], mode
+            expected = b"requested" if mode == "hold" else b"queued"
+            assert proc.stdout.readline().strip() == expected, mode
+            yield proc
+        finally:
+            proc.kill()
+
+
+def reassign(path, init, first, chain, wire, notices, tx, timeout):
+    with start(path, init, first) as (node, addr):
+        data = wire + notices[0]
+        with (
+            source(chain, addr, "hold", data) as stalled,
+            source(chain, addr, "backup", data) as backup,
+        ):
+            started = monotonic()
+            if not timeout:
+                stalled.kill()
+            assert backup.wait(timeout=68 if timeout else 5) == 0
+            if timeout:
+                assert monotonic() - started >= 57
+            wait(node, [tx])
+    print(
+        "One request shared across two Rust peers, reassigned after",
+        "timeout" if timeout else "disconnect",
+    )
+
+
 def relay(path):
     init, first, second, third, *_ = frames((path / "log").read_bytes())
     a, b = map(tx, (second, third))
@@ -63,6 +101,9 @@ def relay(path):
         )
         notices = [frame(msg(2, raw)) for k, raw in fields(seen) if k == 2]
         assert len(notices) == 2
+        reassign(path / "alternate", init, first, chain, wire, notices, a, False)
+        if "--timeout" in sys.argv:
+            reassign(path / "timeout", init, first, chain, wire, notices, a, True)
         with start(path / "rust", init, first) as (fourth, listener):
             check_output(
                 ["target/peer_oracle", chain, listener, "announce"],

@@ -16,21 +16,60 @@ pub const WANTS: usize = 0x32;
 pub const CHANNELS: &[u8] = &[DATA as u8, WANTS as u8];
 type Key = Vec<u8>;
 type Send = Vec<(usize, Vec<u8>)>;
+// Reserve one source per transaction across this node's connections.
+// Retain the original per-peer slot for late replies after reassignment.
+const RETRY: Duration = Duration::from_secs(60);
+const EXPIRE: Duration = Duration::from_secs(3600);
+#[derive(Default)]
+pub struct Requests {
+    active: BTreeMap<Key, (usize, Instant)>,
+    serial: usize,
+}
+impl Requests {
+    fn reserve(&mut self, key: &Key) -> Option<(usize, Instant)> {
+        if self
+            .active
+            .get(key)
+            .is_some_and(|(_, at)| at.elapsed() < RETRY)
+        {
+            return None;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        let slot = (self.serial, Instant::now());
+        self.active.insert(key.clone(), slot);
+        Some(slot)
+    }
+    fn release(&mut self, key: &Key, serial: usize) {
+        if self.active.get(key).is_some_and(|(id, _)| *id == serial) {
+            self.active.remove(key);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Peer {
     announced: BTreeSet<Key>,
     waiting: BTreeMap<Key, (Key, usize)>,
-    asked: BTreeMap<Key, Instant>,
+    asked: BTreeMap<Key, (usize, Instant)>,
     clock: usize,
 }
 impl Peer {
+    pub fn disconnect(&self, requests: &mut Requests) {
+        for (key, (id, _)) in &self.asked {
+            requests.release(key, *id);
+        }
+    }
+
     pub fn poll(&mut self, server: &mut Server) -> Res<Send> {
         let pool = server.pool.as_ref().ok_or("missing CAT pool")?;
         let mut out = vec![];
         if self.clock != pool.clock() {
             self.announced.retain(|k| pool.contains(k));
             for (key, owner, sequence) in pool.announcements(self.clock) {
-                if self.announced.insert(key.to_vec()) {
+                if self.announced.insert(key.to_vec())
+                    && !self.waiting.contains_key(key)
+                    && !self.asked.contains_key(key)
+                {
                     let mut seen = message(1, key);
                     integer(&mut seen, 2, sequence);
                     bytes(&mut seen, 3, owner);
@@ -39,8 +78,13 @@ impl Peer {
             }
             self.clock = pool.clock();
         }
-        self.asked
-            .retain(|k, at| !pool.contains(k) && at.elapsed() < Duration::from_secs(60));
+        self.asked.retain(|key, (id, at)| {
+            let keep = !pool.contains(key) && at.elapsed() < EXPIRE;
+            if !keep {
+                server.requests.release(key, *id);
+            }
+            keep
+        });
         let mut sequences = BTreeMap::new();
         for (key, (owner, sequence)) in &self.waiting {
             if self.asked.len() >= 30 {
@@ -58,14 +102,17 @@ impl Peer {
                 sequences.insert(owner.clone(), Msg::parse(env.b(22))?.n(1));
             }
             if sequences.get(owner) == Some(sequence) {
-                self.asked.insert(key.clone(), Instant::now());
+                let Some(slot) = server.requests.reserve(key) else {
+                    continue;
+                };
+                self.asked.insert(key.clone(), slot);
                 out.push((WANTS, message(3, &message(1, key))));
             }
         }
         self.waiting.retain(|key, (owner, seq)| {
             !pool.contains(key)
                 && !self.asked.contains_key(key)
-                && sequences.get(owner).is_none_or(|n| *seq > *n)
+                && sequences.get(owner).is_none_or(|n| *seq >= *n)
         });
         Ok(out)
     }
@@ -107,10 +154,13 @@ impl Peer {
                     return Err("empty CAT transaction");
                 }
                 let hash = tx_hash(tx);
-                if self.asked.remove(&hash).is_some() && !pool.contains(&hash) {
-                    pool.admit(&mut server.app, tx)?;
-                    if pool.contains(&hash) {
-                        self.announced.insert(hash);
+                if let Some((serial, at)) = self.asked.remove(&hash) {
+                    server.requests.release(&hash, serial);
+                    if at.elapsed() < EXPIRE && !pool.contains(&hash) {
+                        pool.admit(&mut server.app, tx)?;
+                        if pool.contains(&hash) {
+                            self.announced.insert(hash);
+                        }
                     }
                 }
             }

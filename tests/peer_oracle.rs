@@ -60,7 +60,46 @@ async fn main() {
         let a = take(&mut input);
         let b = take(&mut input);
         let keys = [mempool::tx_key(a), mempool::tx_key(b)];
-        if mode == "pull" {
+        if mode == "hold" || mode == "backup" {
+            let seen = take(&mut input);
+            assert!(link.send(49, seen.to_vec()).await);
+            if mode == "backup" {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(600), rx.recv())
+                        .await
+                        .is_err()
+                );
+                println!("queued");
+            }
+            let (ch, msg) = rx.recv().await.unwrap();
+            assert_eq!(ch, 50);
+            assert_eq!(
+                msg,
+                encode(Sum::WantTx(WantTx {
+                    tx_key: keys[0].to_vec()
+                }))
+            );
+            if mode == "hold" {
+                println!("requested");
+                tokio::time::sleep(Duration::from_secs(100)).await;
+            } else {
+                assert!(
+                    link.send(
+                        49,
+                        encode(Sum::Txs(Txs {
+                            txs: vec![a.to_vec()]
+                        }))
+                    )
+                    .await
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(450), rx.recv())
+                        .await
+                        .is_err()
+                );
+                link.flush_stop();
+            }
+        } else if mode == "pull" {
             let mut seen = vec![];
             while seen.len() < 2 {
                 let (ch, msg) = rx.recv().await.unwrap();
