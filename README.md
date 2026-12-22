@@ -1366,3 +1366,8 @@ Read-only VerifyMembership follows the proof specifications of the selected
 client at query time. The upgrade suite queries both sides of an upgrade
 from one proof level to two and checks that the historical proof stops
 verifying under the new specifications.
+
+Run `python tests/signed_upgrade_errors.py` to compare v9 and v10 rejection
+of malformed upgrade requests. These cases reuse the same account sequence
+to check that invalid channel identifiers, states, fields and missing proofs
+fail before fee collection.
