@@ -1325,3 +1325,9 @@ responses for staking records, invalid parameters and missing historical
 information. Query addresses use the Cosmos SDK limit of 1,023 characters.
 The BIP-173 decoder used by transaction processing retains its 90-character
 limit.
+
+`python tests/auth_errors.py` and `python tests/bank_errors.py` compare
+800 signed-app query replies on v9 and v10. They cover account ID lookup,
+address conversion, uppercase accounts, invalid denominations, missing
+metadata, conflicting page options and the order of validation for balance
+and spendable balance queries.
