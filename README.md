@@ -1185,3 +1185,10 @@ route followed by a successful retry of the same inbound message.
 `pycryptodome`. It builds both checkpoint formats with fresh keys and a
 32-level Merkle branch, compares failed registrations and deliveries, and
 checks successful delivery with two of three validators in order.
+
+Hyperlane discovery queries list registered apps, hooks and ISMs.
+`VerifyDryRun` uses the historical store and a temporary cache. Its gas
+meter uses the default query context even at v9 heights. The two zkISM
+recordings contain rejected deliveries. `python tests/zk_dry_run.py`
+separately checks repeated successful verification of a seeded authorization
+in the offline replay harness. This last check requires `pycryptodome`.

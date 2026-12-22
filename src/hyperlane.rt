@@ -1271,43 +1271,20 @@ fn process(
     } else {
         token.b(7)
     };
-    let resolved = crate::routing::resolve(core, ism, origin, why, code)?;
-    let ism = resolved.as_slice();
-    let i = id(ism)?;
-    if &ism[42..50] == b"0000002a" {
-        let t = core.zkism.ok_or("missing zkism")?;
-        let k = key(&[0], i);
-        let record = zk.read(t, &k).ok_or("missing zkism record")?;
-        if Msg::parse(record)?.b(1) != ism {
-            return Err("invalid zkism id");
-        }
-        core.gas += read(k.len(), record.len()) + HAS;
-        let mut auth = key(&[1], i);
-        auth.extend_from_slice(&hash);
-        if zk.read(t, &auth).is_none() {
-            *why = Some("ism verification failed".into());
-            return Err("unauthorized message");
-        }
-        zk.set(auth, None);
-        core.gas += gas::DELETE;
-    } else {
-        let any = core.get(&key(&[1, 0], i))?;
-        let ism_record = Msg::parse(&any)?;
-        if Msg::parse(ism_record.b(2))?.b(1) != ism {
-            return Err("incorrect security module");
-        }
-        if !crate::checkpoint::verify(
-            &ism_record,
-            origin,
-            &hash,
-            m.b(3),
-            legacy,
-            &mut core.gas,
-            why,
-        )? {
-            *why = Some("ism verification failed".into());
-            return Err("invalid checkpoint");
-        }
+    if !verify_message(
+        zk,
+        core,
+        ism,
+        origin,
+        &hash,
+        m.b(3),
+        legacy,
+        why,
+        code,
+        usize::MAX,
+    )? {
+        *why = Some("ism verification failed".into());
+        return Err("unauthorized message");
     }
     let raw = warp.get(&tk)?;
     let token = Msg::parse(&raw)?;
@@ -1553,4 +1530,136 @@ fn forward(
     bytes(&mut answer, 2, amount_str.as_bytes());
     bytes(&mut answer, 3, msg_id);
     Ok(answer)
+}
+
+fn verify_message(
+    zk: &mut Cache,
+    core: &mut Kv,
+    ism: &[u8],
+    origin: usize,
+    hash: &[u8],
+    metadata: &[u8],
+    legacy: bool,
+    why: &mut Option<String>,
+    code: &mut usize,
+    limit: usize,
+) -> Res<bool> {
+    let resolved = crate::routing::resolve(core, ism, origin, why, code, limit)?;
+    let ism = resolved.as_slice();
+    let i = id(ism)?;
+    if &ism[42..50] == b"0000002a" {
+        let t = core.zkism.ok_or("missing zkism")?;
+        let k = key(&[0], i);
+        let record = zk.read(t, &k).ok_or("missing zkism record")?;
+        if Msg::parse(record)?.b(1) != ism {
+            return Err("invalid zkism id");
+        }
+        core.gas += read(k.len(), record.len()) + HAS;
+        let mut auth = key(&[1], i);
+        auth.extend_from_slice(&hash);
+        if zk.read(t, &auth).is_none() {
+            return Ok(false);
+        }
+        zk.set(auth, None);
+        core.gas += gas::DELETE;
+    } else {
+        let any = core.get(&key(&[1, 0], i))?;
+        let ism_record = Msg::parse(&any)?;
+        if Msg::parse(ism_record.b(2))?.b(1) != ism {
+            return Err("incorrect security module");
+        }
+        if core.gas > limit {
+            return Err("out of gas");
+        }
+        let verified = crate::checkpoint::verify(
+            &ism_record,
+            origin,
+            &hash,
+            metadata,
+            legacy,
+            &mut core.gas,
+            why,
+        )?;
+        if core.gas > limit {
+            return Err("ism signature verification");
+        }
+        return Ok(verified);
+    }
+    Ok(true)
+}
+// Run verification against historical cache views. Single-use authorizations
+// are consumed only in the temporary cache, never in the committed store.
+pub fn dry_run(
+    hyper: (&Tree, usize),
+    zk: (&Tree, usize),
+    q: &Msg,
+) -> Result<Vec<u8>, (usize, String)> {
+    let invalid = |reason: &str| (18, format!("{reason}: invalid request"));
+    let limit = if q.b(4).is_empty() {
+        200000
+    } else {
+        let s = String::from_utf8_lossy(q.b(4));
+        let parsed = s.parse::<u32>();
+        let reason = if !s.bytes().all(|c| c.is_ascii_digit()) {
+            "invalid syntax"
+        } else {
+            "value out of range"
+        };
+        if parsed.is_err() || s.starts_with('+') {
+            return Err(invalid(&format!(
+                "strconv.ParseUint: parsing {s:?}: {reason}"
+            )));
+        }
+        parsed.unwrap() as usize
+    };
+    let decode = |s: &[u8]| {
+        crate::wire::hex(&String::from_utf8_lossy(s.strip_prefix(b"0x").unwrap_or(s)))
+            .map_err(invalid)
+    };
+    let addr = hex(&decode(q.b(1))?);
+    if addr.len() != 66 {
+        return Err(invalid("invalid hex address length"));
+    }
+    decode(q.b(3))?;
+    let b = decode(q.b(2))?;
+    if b.len() < 77 {
+        return Err(invalid("invalid hyperlane message"));
+    }
+    let origin = u32::from_be_bytes(b[5..9].try_into().unwrap()) as usize;
+    let hash = digest(&b).map_err(invalid)?;
+    let mut cache = Cache::historical(hyper.1);
+    let mut core = Kv {
+        tree: hyper.0,
+        cache: &mut cache,
+        gas: 0,
+        zkism: Some(zk.0),
+    };
+    let mut code = 1;
+    let mut why = None;
+    let result = verify_message(
+        &mut Cache::historical(zk.1),
+        &mut core,
+        &addr,
+        origin,
+        &hash,
+        q.b(3),
+        // The Rust query context uses the default app version even at v9 heights.
+        false,
+        &mut why,
+        &mut code,
+        limit,
+    );
+    if core.gas > limit {
+        let reason = match result {
+            Err("ism verification") => "ism verification: ",
+            Err("ism signature verification") => "ism signature verification: ",
+            _ => "",
+        };
+        return Err((6, format!("{reason}out of gas: unknown request")));
+    }
+    match result {
+        Ok(true) => Ok(vec![8, 1]),
+        Ok(false) => Ok(vec![]),
+        Err(e) => Err(invalid(why.as_deref().unwrap_or(e))),
+    }
 }

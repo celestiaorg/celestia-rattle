@@ -103,7 +103,7 @@ def check(net, scenario):
                             )
                         )
         if got != r:
-            failures.append((i, "reply"))
+            failures.append((i, "reply", r[:95], got[:95]))
     print(net, codes)
     assert not failures, failures[:9]
     assert codes == want

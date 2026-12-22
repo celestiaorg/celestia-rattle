@@ -28,6 +28,8 @@ def probe(service, method, data, h):
 
 
 def lookups(records):
+    for name in ("RegisteredApps", "RegisteredHooks", "RegisteredISMs"):
+        yield CORE, name, b""
     h = len(records) // 2
     queries = [probe(s, m, b"", h) for s, m in LISTS]
     results = oracle(b"".join(map(frame, records + queries)))[-len(queries) :]
@@ -40,6 +42,10 @@ def lookups(records):
             assert addr.startswith(b"0x"), (method, addr[:65])
             key = msg(1, addr)
             yield service, "Mailbox" if method == "Mailboxes" else method[:-1], key
+            if service in (ISM, ZK):
+                for limit in (b"", b"1", b"10000", b"30000", b"bad", b"0"):
+                    for raw in (b"0x03" + b"00" * 76, b"0x00"):
+                        yield CORE, "VerifyDryRun", key + msg(2, raw) + msg(4, limit)
             if service == WARP:
                 yield CORE, "RecipientIsm", key
                 yield service, "QuoteRemoteTransfer", key + msg(2, b"1")
@@ -86,6 +92,30 @@ def check(net):
         probes.extend(probe(s, m, msg(1, r), height) for s, m in LISTS)
     for h in (1, 10, height // 2):
         probes.extend(probe(s, m, b"", h) for s, m in LISTS)
+    deliveries = []
+    if "zkism" in net:
+        auth = None
+        for req in records[1::2]:
+            body = next(fields(req))[1]
+            for tx in values(body, 1):
+                for raw in values(dict(fields(tx))[1], 1):
+                    any_msg = dict(fields(raw))
+                    if any_msg[1].endswith(b"MsgSubmitMessages"):
+                        auth = dict(fields(any_msg[2]))[1]
+                    if any_msg[1].endswith(b"MsgProcessMessage"):
+                        h = dict(fields(body))[5]
+                        packet = dict(fields(any_msg[2]))[4]
+                        assert auth
+                        deliveries.append(packet)
+                        for height_to_check in (h - 1, h - 1, h):
+                            probes.append(
+                                probe(
+                                    CORE,
+                                    "VerifyDryRun",
+                                    msg(1, auth) + msg(2, packet),
+                                    height_to_check,
+                                )
+                            )
     stream = []
     for i, req in enumerate(records):
         stream.append(req)
@@ -94,6 +124,13 @@ def check(net):
                 q for q in probes if dict(fields(next(fields(q))[1]))[3] == i // 2
             )
     expected = oracle(b"".join(map(frame, stream)))
+    for packet in deliveries:
+        matches = [
+            dict(fields(next(fields(reply))[1])).get(7, b"")
+            for q, reply, _ in expected
+            if packet in q and b"/VerifyDryRun" in q
+        ]
+        assert matches == [b"", b"", b""], matches
     expected.sort(key=lambda row: next(fields(row[0]))[0] == 6)
     raw = b"".join(frame(q) for q, _, _ in expected)
     actual = check_output([exe, "abci-signed"], input=raw)

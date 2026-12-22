@@ -81,7 +81,29 @@ def scenario(merkle):
         ):
             cases.append([tx(0, len(cases), receive(data))])
         query = msg(6, msg(2, b"/hyperlane.core.interchain_security.v1.Query/Isms"))
-        return cases, [0, 2, 2, 2, 0, 1, 1, 1, 1, 0], lambda h: [query]
+
+        def queries(h):
+            yield query
+            if h == 5:
+                for data in [
+                    prefix + sigs[0] + sigs[2],
+                    prefix + sigs[2] + sigs[0],
+                    prefix,
+                ]:
+                    for limit in (b"", b"12000", b"15000"):
+                        request = (
+                            msg(1, ism)
+                            + msg(2, b"0x" + packet.hex().encode())
+                            + msg(3, b"0x" + data.hex().encode())
+                            + msg(4, limit)
+                        )
+                        yield msg(
+                            6,
+                            msg(1, request)
+                            + msg(2, b"/hyperlane.core.v1.Query/VerifyDryRun"),
+                        )
+
+        return cases, [0, 2, 2, 2, 0, 1, 1, 1, 1, 0], queries
 
     return run
 
