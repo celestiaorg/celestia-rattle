@@ -1300,3 +1300,7 @@ pruning range to [1, 15) and includes sparse packet receipts and
 acknowledgements. Both servers restore the same state before comparing
 gas, events, response counts, query results and roots after each batch.
 The Rust oracle opens a temporary database for the state-sync tests.
+
+`python tests/import_forwarding.py` imports packet-forward middleware
+records with signed retry counts and checks inclusion and absence proofs
+before and after a format-3 restore on both implementations.
