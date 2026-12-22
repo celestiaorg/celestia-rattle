@@ -1974,7 +1974,8 @@ wire types, invalid lengths and the version-specific SDK message registry.
 the same scenarios to check signer validation, allow lists and
 rollback of multi-message payments, staking operations, validator creation
 and edits, unjailing, validator commission withdrawals, reward pool deposits,
-basic, periodic and message-restricted fee allowances, grant and revoke
+continuous and delayed vesting, grant pruning, basic, periodic and
+message-restricted fee allowances, grant and revoke
 operations, delegated MsgExec batches, community pool contributions, transfers, governance deposits
 and simple or weighted votes. The wildcard configuration
 also checks all multisend input signers before execution. Batch cases compare

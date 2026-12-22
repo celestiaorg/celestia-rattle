@@ -122,6 +122,17 @@ def as_json(any_raw):
             obj.update(validatorAddress=values[2].decode())
             if 3 in values:
                 obj.update(commission_rate="0.11")
+    elif name in ("MsgPruneExpiredGrants", "MsgPruneAllowances"):
+        obj.update(pruner=values[1].decode())
+    elif name == "MsgCreateVestingAccount":
+        obj.update(
+            fromAddress=values[1].decode(),
+            to_address=values[2].decode(),
+            amount=[amount(values[3])],
+            endTime=str(values[4]),
+            start_time=str(values[6]),
+            delayed=bool(values.get(5)),
+        )
     elif name == "MsgExec":
         obj.update(
             grantee=values[1].decode(),
@@ -221,6 +232,7 @@ def run(net, mode, as_text=False):
             "periodic",
             "exec",
             "validator",
+            "vesting",
         ):
             state["params"]["allow_messages"] = ["*"]
 
@@ -302,6 +314,41 @@ def run(net, mode, as_text=False):
                 packet(revoke),
                 packet(grant, revoke),
                 packet(revoke),
+            ]
+        if mode == "vesting":
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from signed_check import address
+
+            recipients = [
+                address(ec.generate_private_key(ec.SECP256K1())) for _ in range(2)
+            ]
+
+            def vest(to, who=b, start=1791955700, delayed=False):
+                return any_msg(
+                    b"/cosmos.vesting.v1beta1.MsgCreateVestingAccount",
+                    msg(1, who)
+                    + msg(2, to)
+                    + msg(3, coin(11000))
+                    + num(4, 1793048800)
+                    + (num(5, 1) if delayed else b"")
+                    + num(6, start),
+                )
+
+            az = b"/cosmos.authz.v1beta1.MsgPruneExpiredGrants"
+            fg = b"/cosmos.feegrant.v1beta1.MsgPruneAllowances"
+            first, second = recipients
+            packets = [
+                packet(vest(first, who=a)),
+                packet(vest(first, start=1793048801)),
+                packet(vest(first), over),
+                packet(vest(first)),
+                packet(vest(first)),
+                packet(vest(a)),
+                packet(vest(second, delayed=True)),
+                packet(any_msg(az, msg(1, a))),
+                packet(any_msg(az, msg(1, b))),
+                packet(any_msg(fg, msg(1, b)), over),
+                packet(any_msg(fg, msg(1, b))),
             ]
         if mode == "validator":
             from signed_registration import register
@@ -575,11 +622,24 @@ def run(net, mode, as_text=False):
                     if mode == "validator"
                     else []
                 )
+                + (
+                    [
+                        msg(
+                            6,
+                            msg(1, msg(1, to))
+                            + msg(2, b"/cosmos.auth.v1beta1.Query/Account"),
+                        )
+                        for to in recipients
+                    ]
+                    if mode == "vesting"
+                    else []
+                )
             ),
         )
 
     records = compare(net, scenario, configure)
     successes = {
+        "vesting": [3, 6, 8, 10],
         "validator": [3, 5, 9, 13, 15],
         "exec": [0, 5, 9],
         "weighted": [0, 5, 8],
@@ -615,6 +675,7 @@ if __name__ == "__main__":
             "authz",
             "exec",
             "validator",
+            "vesting",
             "stake",
             "multi",
             "transfer",
