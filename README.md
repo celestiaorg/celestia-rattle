@@ -1962,6 +1962,9 @@ cannot settle the same promise. The proposal state is discarded before
 delivery. The square budget reserves space for share indexes before
 changing account sequences.
 
+Run `python tests/check_decoder.py` for 19,872 admission and recheck replies
+using the complete v9 and v10 wire corpus and a following commit.
+
 Run `python tests/finalize_decoder.py` to compare all 4,968 decoder fixtures
 inside FinalizeBlock on v9 and v10. The test checks complete transaction
 results, block events, app hashes and the following block.

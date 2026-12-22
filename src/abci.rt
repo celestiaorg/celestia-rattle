@@ -182,8 +182,8 @@ pub struct App {
 #[derive(Clone, Copy)]
 enum TxMode {
     Deliver(usize),
-    Check,
-    Recheck,
+    Check(usize),
+    Recheck(usize),
     Simulate,
 }
 
@@ -1916,8 +1916,8 @@ impl App {
         if crate::verifier().is_none() {
             return Ok(None);
         }
-        let checking = matches!(mode, TxMode::Check | TxMode::Recheck);
-        let recheck = matches!(mode, TxMode::Recheck);
+        let checking = matches!(mode, TxMode::Check(_) | TxMode::Recheck(_));
+        let recheck = matches!(mode, TxMode::Recheck(_));
         let simulation = matches!(mode, TxMode::Simulate);
         if let Some(error) = crate::ante::router(inner, self.consensus(false))? {
             return Ok(Some(error));
@@ -1968,6 +1968,10 @@ impl App {
                 Some((
                     if checking || simulation {
                         crate::gas::Context {
+                            tx_size: match mode {
+                                TxMode::Check(n) | TxMode::Recheck(n) => n,
+                                _ => 0,
+                            },
                             unflushed,
                             node_price: self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE),
                             ..crate::gas::Context::checking(&self.stores, recheck)?
@@ -4395,45 +4399,58 @@ impl App {
                     ));
                 }
                 let signed = crate::verifier().is_some();
-                if signed {
-                    if let Err(log) = crate::txdecode::mempool(tx, legacy) {
-                        if log.starts_with("non-canonical BlobTx encoding")
-                            || log == "nested BlobTx wrapper"
-                        {
-                            return Ok(message(
-                                9,
-                                &check_error(
-                                    11147,
-                                    b"app",
-                                    "blob tx is not canonically encoded",
-                                    0,
-                                    0,
-                                ),
-                            ));
+                let (payload, decoded) = if signed {
+                    match crate::txdecode::check(tx, legacy) {
+                        Ok(parts) => parts,
+                        Err(log) => {
+                            if log.starts_with("non-canonical BlobTx encoding")
+                                || log == "nested BlobTx wrapper"
+                            {
+                                return Ok(message(
+                                    9,
+                                    &check_error(
+                                        11147,
+                                        b"app",
+                                        "blob tx is not canonically encoded",
+                                        0,
+                                        0,
+                                    ),
+                                ));
+                            }
+                            return Ok(message(1, &message(1, &crate::txdecode::go_bytes(&log))));
                         }
-                        return Ok(message(1, &message(1, log.as_bytes())));
                     }
-                }
-                let raw = Msg::parse(tx)?;
-                let attached = raw.b(3) == b"BLOB";
+                } else {
+                    (tx, tx)
+                };
+                let attached = if signed {
+                    payload.len() != tx.len()
+                } else {
+                    Msg::read(tx, true)?.b(3) == b"BLOB"
+                };
                 let inner = if attached {
+                    let raw = Msg::read(tx, true)?;
                     // ReCheck is only for a previously admitted envelope. Structural
                     // decoding above and the stateful SDK checks below still apply.
                     if req.n(2) == 0 || !signed {
-                        if let Err(reason) = crate::payment::validate_wrapper(tx, !legacy) {
+                        if let Err(reason) = crate::payment::validate_attachment(
+                            tx,
+                            !legacy,
+                            signed.then_some(decoded),
+                        ) {
                             if signed {
-                                let log = crate::payment::attachment_error(&raw, reason)?;
+                                let log = crate::payment::attachment_error(&raw, decoded, reason)?;
                                 return Ok(message(1, &message(1, log.as_bytes())));
                             }
                             return Ok(message(9, &execution_result(Err(reason))));
                         }
                     }
-                    raw.b(1)
+                    if signed { decoded } else { raw.b(1) }
                 } else {
-                    if let Some(error) = self.check_shape(tx, legacy)? {
+                    if let Some(error) = self.check_shape(decoded, legacy)? {
                         return Ok(message(9, &error));
                     }
-                    tx
+                    decoded
                 };
                 if req.n(2) > 1 {
                     return Ok(message(
@@ -4445,14 +4462,19 @@ impl App {
                     ));
                 }
                 if cold {
-                    let rejection = self.cold_check(inner, req.n(2) != 0)?;
+                    let rejection = self.cold_check(inner, req.n(2) != 0, payload.len())?;
                     return Ok(message(9, &rejection));
                 }
                 let auth = self.check.mark();
                 let bank = self.check_bank.mark();
                 let grant = self.check_allowances.mark();
                 let changes = self.check_modules.ibc.mark();
-                out = execution_result(self.check_tx(inner, req.n(2) != 0, attached));
+                out = execution_result(self.check_tx(
+                    inner,
+                    req.n(2) != 0,
+                    attached,
+                    if signed { payload.len() } else { inner.len() },
+                ));
                 if Msg::parse(&out)?.n(1) != 0 {
                     self.check.revert(auth);
                     self.check_bank.revert(bank);
@@ -5146,12 +5168,12 @@ impl App {
         self.check_height = 0;
     }
     fn check_shape(&self, inner: &[u8], legacy: bool) -> Res<Option<Vec<u8>>> {
-        let raw = Msg::parse(inner)?;
-        let body = Msg::parse(raw.b(1))?;
+        let raw = Msg::read(inner, true)?;
+        let body = Msg::read(raw.b(1), true)?;
         let messages = body.many(1);
         let mut count = 0;
         for item in &messages {
-            let any = Msg::parse(item)?;
+            let any = Msg::read(item, true)?;
             // Even a payment after the executable-message limit takes
             // precedence over the count error on both versions.
             if any.b(1) == crate::payment::URL {
@@ -5184,12 +5206,13 @@ impl App {
     }
     // Before the first flush the SDK check branch has no fee parameters.
     // Run the ordinary decorators until the first error, without reservations.
-    fn cold_check(&self, inner: &[u8], recheck: bool) -> Res<Vec<u8>> {
+    fn cold_check(&self, inner: &[u8], recheck: bool, tx_size: usize) -> Res<Vec<u8>> {
         if let Some(error) = crate::ante::router(inner, &[])? {
             return Ok(error);
         }
         let empty = Tree::new();
         let context = crate::gas::Context {
+            tx_size,
             unflushed: true,
             genesis: true,
             recheck,
@@ -5217,7 +5240,13 @@ impl App {
         .ok_or("missing pre-genesis fee rejection")
     }
 
-    fn check_tx(&mut self, inner: &[u8], recheck: bool, attached: bool) -> Res<Vec<u8>> {
+    fn check_tx(
+        &mut self,
+        inner: &[u8],
+        recheck: bool,
+        attached: bool,
+        tx_size: usize,
+    ) -> Res<Vec<u8>> {
         let (signed_seconds, nanos) = if self.restarted_check {
             (ZERO_TIME_SECONDS, 0)
         } else {
@@ -5226,15 +5255,15 @@ impl App {
         let at = signed_seconds as i128 * 1_000_000_000 + nanos as i128;
         // The vesting and fee paths use unsigned Unix seconds.
         let seconds = signed_seconds.max(0) as usize;
-        let raw = Msg::parse(inner)?;
-        let body = Msg::parse(raw.b(1))?;
+        let raw = Msg::read(inner, true)?;
+        let body = Msg::read(raw.b(1), true)?;
         let messages = body.many(1);
         if let Some(error) = self.basic(
             inner,
             if recheck {
-                TxMode::Recheck
+                TxMode::Recheck(tx_size)
             } else {
-                TxMode::Check
+                TxMode::Check(tx_size)
             },
             seconds,
             nanos,
@@ -5278,6 +5307,7 @@ impl App {
                 .unwrap_or(&[])
                 .len(),
             crate::gas::Context {
+                tx_size,
                 genesis: genesis_check,
                 node_price: self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE),
                 ..crate::gas::Context::checking(&self.stores, recheck)?
