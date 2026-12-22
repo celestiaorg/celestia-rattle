@@ -537,12 +537,12 @@ fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> 
     cache.set(history.clone(), Some(next));
     for raw in rewards {
         let coin = Msg::parse(&raw)?;
-        credit(
+        credit_decimal(
             cache,
             tree,
             history.clone(),
             coin.b(1),
-            amount(coin.b(2))? / tokens,
+            &crate::limits::ratio(coin.b(2), tokens)?,
         )?;
     }
     let mut fresh = Vec::new();
@@ -563,14 +563,14 @@ fn pair(prefix: u8, a: &[u8], b: &[u8]) -> Vec<u8> {
     k.extend_from_slice(b);
     k
 }
-fn read_coin(raw: &[u8], denom: &[u8]) -> Res<u128> {
+fn read_coin<'a>(raw: &'a [u8], denom: &[u8]) -> Res<&'a [u8]> {
     for item in Msg::parse(raw)?.many(1) {
         let c = Msg::parse(item)?;
         if c.b(1) == denom {
-            return amount(c.b(2));
+            return Ok(c.b(2));
         }
     }
-    Ok(0)
+    Ok(b"0")
 }
 fn drop_reference(cache: &mut Cache, tree: &Tree, k: Vec<u8>) -> Res<()> {
     let prior = Msg::parse(cache.read(tree, &k).ok_or("missing previous period")?)?;
@@ -647,20 +647,16 @@ fn calculate(
     for raw in Msg::parse(&segments.last().ok_or("missing period")?.1)?.many(1) {
         let c = Msg::parse(raw)?;
         let d = c.b(1);
-        let mut reward = 0u128;
+        let mut reward = vec![48];
         let mut prior = read_coin(&initial, d)?;
         for (stake, record) in &segments {
             let next = read_coin(record, d)?;
-            let ratio = next.checked_sub(prior).ok_or("negative reward ratio")?;
-            let part = crate::staking::mul_div(*stake, ratio % SCALE, SCALE)?.0;
-            reward = stake
-                .checked_mul(ratio / SCALE)
-                .and_then(|n| n.checked_add(part))
-                .and_then(|n| n.checked_add(reward))
-                .ok_or("reward overflow")?;
+            let ratio = crate::limits::decimal_sub(next, prior)?;
+            let part = crate::mint::accrued(&ratio, *stake)?;
+            reward = crate::limits::decimal_add(&reward, &part)?;
             prior = next;
         }
-        append(&mut out, d, reward);
+        append_digits(&mut out, d, &reward);
     }
     Ok(out)
 }
@@ -701,21 +697,23 @@ pub fn before(
         let c = Msg::parse(item)?;
         let d = c.b(1);
         let reward = read_coin(&calculated, d)?;
-        let reward = reward.min(amount(c.b(2))?);
-        let remaining = amount(c.b(2))? - reward;
-        if remaining > 0 {
-            let mut coin = message(1, d);
-            bytes(&mut coin, 2, remaining.to_string().as_bytes());
-            bytes(&mut left, 1, &coin);
-        }
-        if reward >= SCALE {
+        let available = c.b(2);
+        let reward = if (reward.len(), reward) > (available.len(), available) {
+            available
+        } else {
+            reward
+        };
+        let remaining = crate::limits::decimal_sub(available, reward)?;
+        append_digits(&mut left, d, &remaining);
+        let (whole, dust) = crate::mint::split(reward)?;
+        if !whole.is_empty() {
             let user = pair(10, &del, &op);
             if cache.read(tree, &user).is_none() {
                 cache.set(user.clone(), Some(Vec::new()));
             }
-            credit(cache, tree, user, d, reward / SCALE)?;
+            credit_decimal(cache, tree, user, d, whole)?;
         }
-        credit(cache, tree, vec![0], d, reward % SCALE)?;
+        credit(cache, tree, vec![0], d, dust)?;
     }
     cache.set(outstanding, Some(left));
     // Even a zero-reward withdrawal rewrites the pool.
@@ -802,9 +800,12 @@ pub fn sender(url: &[u8], text: &[u8]) -> Res<Vec<u8>> {
 }
 
 fn append(out: &mut Vec<u8>, denom: &[u8], n: u128) {
-    if n > 0 {
+    append_digits(out, denom, n.to_string().as_bytes());
+}
+fn append_digits(out: &mut Vec<u8>, denom: &[u8], digits: &[u8]) {
+    if !digits.is_empty() && digits != b"0" {
         let mut c = message(1, denom);
-        bytes(&mut c, 2, n.to_string().as_bytes());
+        bytes(&mut c, 2, digits);
         bytes(out, 1, &c);
     }
 }
@@ -819,9 +820,9 @@ fn commission(cache: &mut Cache, tree: &Tree, op: &[u8], gas: &mut usize) -> Res
     let mut remainder = Vec::new();
     for item in Msg::parse(raw)?.many(1) {
         let c = Msg::parse(item)?;
-        let n = amount(c.b(2))?;
-        append(&mut paid, c.b(1), n / SCALE);
-        append(&mut remainder, c.b(1), n % SCALE);
+        let (whole, dust) = crate::mint::split(c.b(2))?;
+        append_digits(&mut paid, c.b(1), whole);
+        append(&mut remainder, c.b(1), dust);
     }
     let outstanding = key(2, op);
     let mut left = Vec::new();
@@ -833,10 +834,12 @@ fn commission(cache: &mut Cache, tree: &Tree, op: &[u8], gas: &mut usize) -> Res
     .many(1)
     {
         let c = Msg::parse(item)?;
-        let n = amount(c.b(2))?
-            .checked_sub(read_coin(&paid, c.b(1))? * SCALE)
-            .ok_or("excess commission")?;
-        append(&mut left, c.b(1), n);
+        let debit = crate::mint::product(read_coin(&paid, c.b(1))?, SCALE, 0)?;
+        append_digits(
+            &mut left,
+            c.b(1),
+            &crate::limits::decimal_sub(c.b(2), &debit)?,
+        );
     }
     *gas += crate::gas::write(k.len(), remainder.len())
         + crate::gas::read(
@@ -944,7 +947,7 @@ pub fn remove(cache: &mut Cache, tree: &Tree, op: &[u8]) -> Res<(Vec<u8>, Vec<u8
     let outstanding = cache.read(tree, &key(2, op)).unwrap_or_default().to_vec();
     for raw in Msg::parse(&outstanding)?.many(1) {
         let c = Msg::parse(raw)?;
-        credit(cache, tree, vec![0], c.b(1), amount(c.b(2))?)?;
+        credit_decimal(cache, tree, vec![0], c.b(1), c.b(2))?;
     }
     for id in [2, 6, 7] {
         cache.set(key(id, op), None);
@@ -1126,16 +1129,14 @@ fn combine(a: &[u8], b: &[u8], scale: u128) -> Res<Vec<u8>> {
     for (raw, mul) in [(a, 1), (b, scale)] {
         for c in Msg::parse(raw)?.many(1) {
             let coin = Msg::parse(c)?;
-            let n = amount(coin.b(2))?
-                .checked_mul(mul)
-                .ok_or("reward overflow")?;
-            let value = totals.entry(coin.b(1).to_vec()).or_insert(0u128);
-            *value = value.checked_add(n).ok_or("reward overflow")?;
+            let n = crate::mint::product(coin.b(2), mul, 0)?;
+            let value = totals.entry(coin.b(1).to_vec()).or_insert(vec![48]);
+            *value = crate::limits::decimal_add(value, &n)?;
         }
     }
     let mut out = vec![];
     for (d, n) in totals {
-        append(&mut out, &d, n)
+        append_digits(&mut out, &d, &n)
     }
     Ok(out)
 }
