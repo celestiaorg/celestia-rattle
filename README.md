@@ -444,6 +444,8 @@ client creation, key rotations and connection initiation at height zero.
 attempts and Fibre registration before the initial validator election.
 `python tests/genesis_fibre.py` checks escrow balances, withdrawal queues and
 import precedence across 15 signed InitChain scenarios.
+`python tests/genesis_hyper.py` compares signed Hyperlane, zkISM and Warp
+initialization across v9 and v10, including cross-transaction dependencies.
 `python tests/genesis_order.py` checks authority errors and the responses to
 evidence and transfers before those modules import their genesis records.
 `python tests/genesis_transfers.py` checks signed sends, multisends and
