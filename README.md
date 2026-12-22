@@ -2310,3 +2310,6 @@ retain the SDK error wording in the proposal's stored failure reason.
 The same suite votes on blob pricing and square size changes. Invalid
 updates fail the proposal while the block commits. `tests/blob_genesis.py`
 checks the corresponding parameter limits and missing fields at InitChain.
+Staking proposal tests distinguish ante restrictions on the bond
+denomination and unbonding period from EndBlock checks on validator
+limits, entry limits and minimum commission.

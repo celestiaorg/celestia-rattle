@@ -28,7 +28,7 @@ def params(tag=0, value=None):
     return b"".join(msg(k, v) for k, v in sorted(values.items()) if v is not None)
 
 
-def run(net, blob=False):
+def run(net, module="gov"):
     validator = None
 
     def configure(g, a, b):
@@ -77,7 +77,7 @@ def run(net, blob=False):
 
     url = b"/cosmos.gov.v1.MsgUpdateParams"
     updates = [params(*pair) for pair in bad + [()]]
-    if blob:
+    if module == "blob":
         url = b"/celestia.blob.v1.MsgUpdateBlobParams"
         updates = [
             b"",
@@ -86,6 +86,47 @@ def run(net, blob=False):
             num(1, 8) + num(2, 3),
             num(1, 8) + num(2, 1024),
             num(1, 9) + num(2, 512),
+        ]
+
+    denied = []
+    if module == "staking":
+        url = b"/cosmos.staking.v1beta1.MsgUpdateParams"
+
+        def stake(
+            seconds=337 * 3600,
+            nanos=0,
+            validators=100,
+            entries=7,
+            denom=b"utia",
+            rate=b"0",
+        ):
+            return (
+                msg(
+                    1,
+                    num(1, seconds % 2**64) + (num(2, nanos % 2**64) if nanos else b""),
+                )
+                + num(2, validators)
+                + num(3, entries)
+                + num(4, 100)
+                + msg(5, denom)
+                + msg(6, rate)
+            )
+
+        denied = [
+            b"",
+            stake(seconds=-3600),
+            stake(nanos=1),
+            stake(nanos=-1),
+            stake(seconds=0, nanos=500),
+            stake(denom=b" "),
+            stake(denom=b"x"),
+        ]
+        updates = [
+            stake(validators=0),
+            stake(entries=0),
+            stake(rate=b"-1"),
+            stake(rate=b"1500000000000000000"),
+            stake(rate=b"50000000000000000"),
         ]
 
     def scenario(a, b, keys, tx, legacy):
@@ -108,15 +149,18 @@ def run(net, blob=False):
             vote = any_msg(b"/cosmos.gov.v1.MsgVote", num(1, i) + msg(2, a) + num(3, 1))
             return tx(0, i, proposal, vote)
 
-        txs = [submit(i, p) for i, p in enumerate(updates, 1)]
+        txs = [submit(1, p) for p in denied] + [
+            submit(i, p) for i, p in enumerate(updates, 1)
+        ]
         query = [
             msg(6, msg(2, b"/cosmos.gov.v1.Query/" + name))
             for name in (b"Proposals", b"Params")
         ]
         query.append(msg(6, msg(2, b"/celestia.blob.v1.Query/Params")))
+        query.append(msg(6, msg(2, b"/cosmos.staking.v1beta1.Query/Params")))
         return (
             [[tx(0, 0, delegate)], txs] + [[]] * 8,
-            [0] * (len(txs) + 1),
+            [0] + ([4, 4, 4, 2, 4, 4, 4] if denied else []) + [0] * len(updates),
             lambda h: query,
         )
 
@@ -138,4 +182,5 @@ def run(net, blob=False):
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         run(net)
-        run(net, blob=True)
+        run(net, "blob")
+        run(net, "staking")
