@@ -62,6 +62,74 @@ def run(net, mode):
                 [edit, signal, *extra, attempt],
                 [jail],
             ]
+        elif mode == "warp":
+            from signed_warp import identifier
+
+            def core(kind, **fields):
+                return action("hyperlane.core." + kind, owner=a.decode(), **fields)
+
+            ism = action(
+                "hyperlane.core.interchain_security.v1.MsgCreateNoopIsm",
+                creator=a.decode(),
+            )
+            hook = core("post_dispatch.v1.MsgCreateNoopHook")
+            mailbox = core(
+                "v1.MsgCreateMailbox",
+                local_domain=5,
+                default_ism=identifier(b"router_ism").decode(),
+                default_hook=identifier(b"router_post_dispatch").decode(),
+            )
+            create = action(
+                "hyperlane.warp.v1.MsgCreateSyntheticToken",
+                owner=a.decode(),
+                origin_mailbox=identifier(b"hyperlane").decode(),
+            )
+            enroll = action(
+                "hyperlane.warp.v1.MsgEnrollRemoteRouter",
+                owner=a.decode(),
+                token_id=identifier(b"router_app", 2).decode(),
+                remote_router=dict(
+                    receiver_domain=6, receiver_contract="0x" + "ab" * 32, gas="1000"
+                ),
+            )
+            missing = dict(
+                create, origin_mailbox=identifier(b"hyperlane", 0, 9).decode()
+            )
+            batches = [
+                [missing],
+                [ism, hook, mailbox, missing],
+                [ism, hook, mailbox],
+                [create, enroll, missing],
+                [create, enroll],
+                [missing],
+            ]
+        elif mode == "ibc":
+            from signed_forwarding import setup
+            from signed_transfer_errors import send
+            from base64 import b64encode
+
+            pub = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+            setup(g, a, b, pub, 1750000000000000000)
+
+            def query(path):
+                return action(
+                    "ibc.applications.interchain_accounts.host.v1.MsgModuleQuerySafe",
+                    signer=a.decode(),
+                    requests=[dict(path=path, data=b64encode(msg(1, a)).decode())],
+                )
+
+            valid = query("/cosmos.bank.v1beta1.Query/AllBalances")
+            invalid = query("/cosmos.bank.v1beta1.Query/Missing")
+            transfer = as_json(send(a))
+            missing = as_json(send(a, chan=b"channel-22"))
+            batches = [
+                [missing],
+                [transfer, missing],
+                [transfer, valid],
+                [transfer, invalid],
+                [valid, transfer],
+                [invalid],
+            ]
         else:
 
             def cast(n, option, version="v1"):
@@ -129,6 +197,23 @@ def run(net, mode):
             query(b"/cosmos.staking.v1beta1.Query/Validator", msg(1, operator(a))),
             query(b"/celestia.signal.v1.Query/VersionTally", num(1, 11)),
         ]
+        if mode == "warp":
+            from signed_warp import identifier
+
+            probes.extend(
+                query(
+                    b"/hyperlane.warp.v1.Query/" + method,
+                    msg(1, identifier(b"router_app", 2)),
+                )
+                for method in (b"Token", b"RemoteRouters")
+            )
+        if mode == "ibc":
+            probes.append(
+                query(
+                    b"/ibc.core.channel.v1.Query/PacketCommitments",
+                    msg(1, b"transfer") + msg(2, b"channel-0"),
+                )
+            )
         if not legacy:
             probes.append(query(b"/celestia.valaddr.v1.Query/AllBondedFibreProviders"))
         return cases, [0], lambda h: probes
@@ -146,5 +231,5 @@ def run(net, mode):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for mode in ("validator", "voting"):
+        for mode in ("validator", "voting", "warp", "ibc"):
             run(net, mode)

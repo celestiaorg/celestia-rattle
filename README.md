@@ -712,7 +712,8 @@ delegations, validator updates, version signals, provider registration,
 deposits, votes, cancellation, vesting, distribution and escrow operations, and
 grant mutations. Run `python tests/gov_exec.py` to check v9 and v10 grant
 consumption, nested event indexes and rollback after a later action fails.
-Run `python tests/gov_exec_routes.py` for delegated validator and voting cases.
+Run `python tests/gov_exec_routes.py` for delegated validator, voting, Hyperlane,
+Warp, ICS-20 and safe query cases.
 Imported proposals support up to eight nested MsgExec levels, each with
 its own grant checks. Deeper proposals and unsupported delegated routes
 can halt execution. The ante rule for new transactions is unchanged.
