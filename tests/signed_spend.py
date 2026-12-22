@@ -24,6 +24,23 @@ def price(who, n):
     return any_msg(MINFEE, msg(1, who) + msg(2, msg(1, str(n).encode())))
 
 
+IBC = [
+    (b"core.client", b"ClientParams", msg(1, b"07-tendermint")),
+    (b"core.connection", b"ConnectionParams", num(1, 2000000000)),
+    (b"core.channel", b"ChannelParams", msg(1, num(2, 60000000000))),
+    (b"applications.transfer", b"Params", num(1, 1)),
+    (
+        b"applications.interchain_accounts.host",
+        b"Params",
+        num(1, 1) + msg(2, b"/cosmos.bank.v1beta1.MsgSend"),
+    ),
+]
+
+
+def ibc_update(who, name, p):
+    return any_msg(b"/ibc." + name + b".v1.MsgUpdateParams", msg(1, who) + msg(2, p))
+
+
 def check(net, parameters="spend"):
     validators = []
 
@@ -81,6 +98,63 @@ def check(net, parameters="spend"):
             propose(disable, send(gov, b, 1)),
             propose(spend(1)),
         ]
+        if parameters == "ibc-invalid":
+            invalid = [
+                (0, msg(1, b"*") + msg(1, b"07-tendermint")),
+                (0, msg(1, b" ")),
+                (0, msg(1, b"foo") * 2),
+                (1, b""),
+                (2, msg(1, msg(1, num(2, 2)) + num(2, 10))),
+                (2, msg(1, msg(1, b""))),
+                (4, msg(2, b"msg") + msg(2, b" ")),
+            ]
+            cases = [
+                [
+                    tx(1, 0, ibc_update(b, IBC[k][0], p)),
+                    tx(0, i, propose(ibc_update(gov, IBC[k][0], p))),
+                ]
+                for i, (k, p) in enumerate(invalid)
+            ]
+            return (
+                cases,
+                [c for k, _ in invalid for c in (35 if k == 2 else 1, 12)],
+                lambda h: [],
+            )
+        if parameters == "ibc":
+            updates = [ibc_update(gov, name, raw) for name, _, raw in IBC]
+            proposals = [
+                propose(*updates),
+                propose(ibc_update(gov, IBC[3][0], b""), spend(10**12)),
+                propose(
+                    ibc_update(gov, IBC[3][0], b""), ibc_update(gov, IBC[0][0], b"")
+                ),
+            ]
+            cases = [
+                [tx(0, 0, delegate), tx(1, 0, fund)],
+                [tx(0, 1, proposals[0], vote(1))],
+                [],
+                [],
+                [tx(0, 2, proposals[1], vote(2))],
+                [],
+                [],
+                [tx(0, 3, proposals[2], vote(3))],
+                [],
+                [],
+            ]
+            cases.extend(
+                [
+                    [tx(1, i, ibc_update(b, name, raw))]
+                    for i, (name, _, raw) in enumerate(IBC, 1)
+                ]
+            )
+            return (
+                cases,
+                [0] * 5 + [2] * 5,
+                lambda h: [
+                    msg(6, msg(2, b"/ibc." + name + b".v1.Query/" + path))
+                    for name, path, _ in IBC
+                ],
+            )
         if parameters == "warp":
             mailbox = identifier(b"hyperlane")
 
@@ -190,6 +264,17 @@ def check(net, parameters="spend"):
         for k, data in fields(next(fields(r))[1])
         if k == 1 and b"active_proposal" in data
     ]
+    if parameters == "ibc-invalid":
+        assert not events
+        return
+    if parameters == "ibc":
+        assert (
+            len(events) == 3
+            and b"proposal_passed" in events[0]
+            and b"proposal_failed" in events[1]
+            and b"proposal_passed" in events[2]
+        )
+        return
     if parameters == "warp":
         if net.startswith("v9-"):
             assert not events
@@ -238,6 +323,8 @@ def unauthorized(a, b, keys, tx, legacy):
 if __name__ == "__main__":
     for name in ("empty", "v9-empty"):
         compare(name, unauthorized)
+        check(name, "ibc-invalid")
+        check(name, "ibc")
         check(name, "warp")
         check(name, "minfee")
         check(name, "keepers")

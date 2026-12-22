@@ -645,6 +645,12 @@ state transitions without independently checking the underlying library.
 
 ### IBC in the signed runtime
 
+Governance can update client, connection, channel, transfer and ICA host
+parameters. Their ABCI queries read the selected committed height.
+`python3 tests/signed_spend.py` compares both app versions against Rust,
+including invalid allowlists, timeout heights, unauthorized updates, empty
+parameter records and rollback after a later proposal message fails.
+
 Fresh chains can create Tendermint and solo-machine clients, apply Ed25519
 Tendermint headers, rotate solo keys, freeze solo clients on signed conflicting
 messages and execute all four steps of the connection handshake. Rattle assembles signed
