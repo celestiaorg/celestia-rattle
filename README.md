@@ -1132,6 +1132,31 @@ This checks consensus links and DA commitments. It does not execute SDK
 transactions or establish that the application roots are correct.
 `python tests/linked_blocks.py` runs both recorded chains and negative cases.
 
+### Execute a signed chain
+
+`target/celestia-signed block-requests CHAIN_ID GENESIS_VALIDATORS_HEX`
+takes the same signed records and returns framed ProcessProposal and
+FinalizeBlock requests. It uses the previous validator set for commit
+power, projects evidence into ABCI misbehavior and unwraps blob payments
+for delivery. This conversion alone does not verify evidence history.
+
+`target/celestia-signed apply-chain` takes one framed trusted InitChain
+request followed by those signed records from height one. It derives the
+validator root from the application, checks evidence against prior records,
+executes proposals and checks subsequent headers against committed SDK
+state, result hashes, validator changes and consensus parameters. On success
+it emits the InitChain response and a ProcessProposal, FinalizeBlock and
+Commit response for each height, all framed. The last result and app hash
+need the next header to authenticate them. This offline command buffers
+the chain, skips live wall-clock checks and leaves no persistent store.
+
+After building both executables and the ABCI oracle, run
+`tests/nodestore_oracle.sh` and `python tests/apply_chain.py`.
+The test compares 100 requests from 50 signed blocks with the Rust
+node store and executes a six-block chain with fresh test keys, bank
+sends and a blob payment. It also checks rejection of changed signatures,
+wrong roots, versions and timestamps, and invalid or repeated evidence.
+
 ## Historical state reads
 
 `./celestia state-query` takes one frame containing the existing `state`

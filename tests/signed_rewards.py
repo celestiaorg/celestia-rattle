@@ -10,10 +10,9 @@ from test_rewards import initial
 from test_withdraw import message
 
 
-def operator(sender):
+def operator(sender,hrp=b"celestiavaloper"):
     # Same account bytes, with the validator operator prefix and checksum.
     alphabet=b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-    hrp=b"celestiavaloper"
     symbols=sender.split(b"1",1)[1][:-6]
     state=1
     values=[b>>5 for b in hrp]+[0]+[b&31 for b in hrp]

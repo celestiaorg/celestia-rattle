@@ -4,7 +4,7 @@ use crate::{
     Res,
     abci::App,
     proposer::Committee,
-    proto::{Msg, message},
+    proto::{Msg, bytes, integer, message},
     sha256::hash,
     wire::{Reader, frame},
 };
@@ -141,7 +141,7 @@ impl Chain {
     }
 }
 
-pub fn audit(data: &[u8]) -> Res<Vec<u8>> {
+pub fn audit(data: &[u8], signed: bool) -> Res<Vec<u8>> {
     let mut app = App::sync_node();
     let mut rd = Reader { rest: data };
     let first = rd.bytes()?;
@@ -149,13 +149,31 @@ pub fn audit(data: &[u8]) -> Res<Vec<u8>> {
     if tag != 5 {
         return Err("expected InitChain");
     }
+    if signed && Msg::parse(init)?.n(6) > 1 {
+        return Err("expected initial height one");
+    }
     let response = app.handle(first, None)?;
+    if Msg::parse(&response)?.variant()?.0 != 6 {
+        return Err("initialization failed");
+    }
     let mut chain = Chain::init(
         &Msg::parse(init)?,
         &Msg::parse(Msg::parse(&response)?.b(6))?,
     )?;
     let mut out = vec![];
     frame(&mut out, &response);
+    let records = rd.rest;
+    let mut history = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut blocks = Reader { rest: records };
+    let converted = if signed {
+        requests(records, &chain.chain, &chain.current.root())?
+    } else {
+        vec![]
+    };
+    let mut rd = Reader {
+        rest: if signed { &converted } else { records },
+    };
     while !rd.rest.is_empty() {
         let proposal = rd.bytes()?;
         let (tag, proposed) = Msg::parse(proposal)?.variant()?;
@@ -172,12 +190,20 @@ pub fn audit(data: &[u8]) -> Res<Vec<u8>> {
             eprintln!("height {}", chain.height);
             e
         })?;
+        if signed {
+            let record = Msg::parse(blocks.bytes()?)?;
+            chain.validate_block(&record, &history, &mut seen, now)?;
+            history.push(record);
+        }
         let accepted = app.handle(proposal, None)?;
         if Msg::parse(Msg::parse(&accepted)?.b(18))?.n(1) != 1 {
             return Err("proposal rejected");
         }
         frame(&mut out, &accepted);
         let response = app.handle(raw, None)?;
+        if Msg::parse(&response)?.variant()?.0 != 21 {
+            return Err("block execution failed");
+        }
         let resp = Msg::parse(Msg::parse(&response)?.b(21))?;
         chain.apply(&req, &resp, now)?;
         frame(&mut out, &response);
@@ -290,4 +316,137 @@ pub fn verify(data: &[u8], chain: &[u8], genesis: &[u8]) -> Res<Vec<u8>> {
         return Err("empty chain");
     }
     Ok(out)
+}
+
+// Derive both ABCI views from the same authenticated block. The proposal
+// carries the entire blob envelope and execution gets the inner SDK tx.
+pub fn requests(data: &[u8], chain: &[u8], genesis: &[u8]) -> Res<Vec<u8>> {
+    verify(data, chain, genesis)?;
+    let mut rd = Reader { rest: data };
+    let mut out = vec![];
+    let mut parent = &[][..];
+    while !rd.rest.is_empty() {
+        let record = Msg::parse(rd.bytes()?)?;
+        let block = Msg::parse(record.b(1))?;
+        let h = Msg::parse(block.b(1))?;
+        let d = Msg::parse(block.b(2))?;
+        let last = Msg::parse(block.b(4))?;
+        let mut commit = vec![];
+        if h.n(3) > 1 {
+            integer(&mut commit, 1, last.n(2));
+            for (val, sig) in Msg::parse(parent)?.many(1).iter().zip(last.many(4)) {
+                let v = Msg::parse(val)?;
+                let mut validator = message(1, v.b(1));
+                integer(&mut validator, 3, v.n(3));
+                let mut vote = message(1, &validator);
+                integer(&mut vote, 3, Msg::parse(sig)?.n(1));
+                bytes(&mut commit, 2, &vote);
+            }
+        }
+        let mut shared = message(2, &commit);
+        for item in Msg::parse(block.b(3))?.many(1) {
+            let report = crate::evidence::report(&Msg::parse(&message(1, item))?)?;
+            for mis in Msg::parse(&report)?.many(3) {
+                bytes(&mut shared, 3, mis);
+            }
+        }
+        bytes(&mut shared, 4, &crate::light::header_hash(&h));
+        integer(&mut shared, 5, h.n(3));
+        bytes(&mut shared, 6, h.b(4));
+        bytes(&mut shared, 7, h.b(9));
+        bytes(&mut shared, 8, h.b(14));
+        for tag in [17, 20] {
+            let mut body = vec![];
+            for raw in d.many(1) {
+                let (inner, kind) = crate::txproof::inner(raw);
+                bytes(
+                    &mut body,
+                    1,
+                    if tag == 20 && kind == 2 { inner } else { raw },
+                );
+            }
+            body.extend_from_slice(&shared);
+            if tag == 17 {
+                integer(&mut body, 9, d.n(5));
+                bytes(&mut body, 10, d.b(6));
+            }
+            bytes(&mut body, 20, block.b(1));
+            frame(&mut out, &message(tag, &body));
+        }
+        parent = record.b(2);
+    }
+    Ok(out)
+}
+
+impl Chain {
+    fn validate_block(
+        &self,
+        record: &Msg,
+        history: &[Msg],
+        seen: &mut std::collections::BTreeSet<Vec<u8>>,
+        now: i128,
+    ) -> Res<()> {
+        let block = Msg::parse(record.b(1))?;
+        let h = Msg::parse(block.b(1))?;
+        let params = Msg::parse(&self.params)?;
+        let max = Msg::parse(params.b(1))?.n(1);
+        let version = Msg::parse(h.b(1))?;
+        if version.n(1) != 11 || version.n(2) != Msg::parse(params.b(4))?.n(1) {
+            return Err("wrong consensus version");
+        }
+        if self.height == 1 && self.time != now {
+            return Err("wrong genesis time");
+        }
+        if record.b(1).len() > max {
+            return Err("block exceeds byte limit");
+        }
+        let ev = Msg::parse(params.b(2))?;
+        if block.b(3).len() > ev.n(3) {
+            return Err("evidence exceeds byte limit");
+        }
+        if block.b(3).is_empty() {
+            return Ok(());
+        }
+        let mut context = message(2, &self.chain);
+        integer(&mut context, 3, self.height - 1);
+        integer(
+            &mut context,
+            4,
+            usize::try_from(self.time).map_err(|_| "unsupported evidence time")?,
+        );
+        integer(&mut context, 5, ev.n(1));
+        let duration = Msg::parse(ev.b(2))?;
+        integer(
+            &mut context,
+            6,
+            duration
+                .n(1)
+                .saturating_mul(1000000000)
+                .saturating_add(duration.n(2)),
+        );
+        integer(&mut context, 7, self.height - 1);
+        for (i, r) in history.iter().enumerate() {
+            let mut height = vec![];
+            integer(&mut height, 1, i + 1);
+            let mut trusted = height.clone();
+            bytes(&mut trusted, 2, Msg::parse(r.b(1))?.b(1));
+            bytes(&mut trusted, 3, r.b(3));
+            bytes(&mut context, 8, &trusted);
+            bytes(&mut height, 2, r.b(2));
+            bytes(&mut context, 9, &height);
+        }
+        for item in Msg::parse(block.b(3))?.many(1) {
+            let mut query = message(1, item);
+            query.extend_from_slice(&context);
+            let report = crate::evidence::report(&Msg::parse(&query)?)?;
+            let result = Msg::parse(&report)?;
+            if !result.b(4).is_empty() || !result.b(5).is_empty() {
+                return Err("invalid block evidence");
+            }
+            if !seen.insert(result.b(1).to_vec()) {
+                return Err("repeated block evidence");
+            }
+        }
+        Ok(())
+    }
 }
