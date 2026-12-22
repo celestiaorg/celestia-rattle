@@ -9,7 +9,9 @@ from signed_check import address, sign
 from signed_redelegation import history, values
 
 
-def compare(net, scenario, configure=None, consensus=None):
+def compare(
+    net, scenario, configure=None, consensus=None, before_commit=None, after_init=None
+):
     records = history(net)
     init = dict(fields(next(fields(records[0]))[1]))
     g = json.loads(init[5])
@@ -64,9 +66,14 @@ def compare(net, scenario, configure=None, consensus=None):
         )
 
     cases, want, queries = scenario(a, b, keys, tx, net.startswith("v9-"))
+    if after_init:
+        reqs.extend(after_init())
     for h, txs in enumerate(cases, 1):
         body = next(fields(records[2 * h - 1]))[1]
-        reqs.extend([msg(20, b"".join(msg(1, t) for t in txs) + body), msg(11)])
+        reqs.append(msg(20, b"".join(msg(1, t) for t in txs) + body))
+        if before_commit:
+            reqs.extend(before_commit(h))
+        reqs.append(msg(11))
         reqs.extend(queries(h))
     raw = b"".join(map(frame, reqs))
     expected = oracle(raw)

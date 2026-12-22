@@ -2226,3 +2226,21 @@ validator policies, expiration timestamps and SDK integer literals.
 `python tests/wide_grants.py` exercises authorization and fee allowance
 limits up to 2^256 − 1, duplicate denominations, overflow and unsorted
 spend limits. An allowance can exceed the balance held by the account.
+
+### Requests during block finalization
+
+On the signed server, `InitChain` populates the finalize cache. Before
+the first flush, the SDK check state cannot read the minimum fee
+parameters. After `FinalizeBlock`, CheckTx reads its own reservations
+over the flushed stores and retains the prior header. At height zero
+it verifies signatures with account number zero. Commit installs the
+new time and clears reservations. Regular historical queries continue
+to read committed roots.
+
+`python tests/pending_check.py` compares interleaved CheckTx, rechecks,
+QuerySequence, Info, simulation and proposal calls against celestia-rs.
+It covers both versions with and without existing reservations.
+`python tests/wide_mint.py` compares annual provisions, coin creation
+and supply through three commits with larger initial allocations.
+The scaled annual value can exceed 128 bits. The amount minted in a
+single block must still fit in 128 bits.

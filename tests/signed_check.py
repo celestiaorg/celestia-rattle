@@ -59,7 +59,7 @@ def sign(key,sender,seq=7,chain=b"bank-test",account=12,mode=1,timeout=0,message
     fee=b"".join(msg(1,msg(1,d)+msg(2,str(n).encode())) for d,n in fee_coins)+num(2,gas)
     if granter:fee+=msg(4,granter)
     auth=msg(1,signer)+msg(2,fee)
-    doc=msg(1,body)+msg(2,auth)+msg(3,chain)+num(4,account)
+    doc=msg(1,body)+msg(2,auth)+msg(3,chain)+(num(4,account) if account else b"")
     der=key.sign(doc,ec.ECDSA(hashes.SHA256()))
     r,s=utils.decode_dss_signature(der)
     s=min(s,key.curve.group_order-s)
