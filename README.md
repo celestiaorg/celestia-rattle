@@ -657,6 +657,9 @@ packet commitments, acknowledgements, receipts, next sequences and ordered
 ICA upgrade records. The ICA run uses the expanded fixture limit.
 Run `python3 tests/client_queries.py` for client status, consensus state
 heights, connection and channel lookups and filtered pagination.
+Run `python3 tests/membership_queries.py` for upgrade lookups and read-only
+ICS-23 membership checks against stored Tendermint clients. The query uses
+the same two-layer ICS-23 verifier as packet execution.
 
 Fresh chains can create Tendermint and solo-machine clients, apply Ed25519
 Tendermint headers, rotate solo keys, freeze solo clients on signed conflicting
