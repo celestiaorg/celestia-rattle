@@ -76,6 +76,25 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "withdraw":
+
+            def change(to):
+                return any_msg(
+                    b"/cosmos.distribution.v1beta1.MsgSetWithdrawAddress",
+                    msg(1, gov) + msg(2, to),
+                )
+
+            claim = any_msg(
+                b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
+                msg(1, gov) + msg(2, validator),
+            )
+            actions = [
+                [change(other)],
+                [change(b), claim],
+                [change(gov)],
+                [claim],
+                [change(b)],
+            ]
         elif kind == "hyperlane":
             from signed_warp import identifier
 
@@ -168,6 +187,17 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
+        if kind == "withdraw":
+            probes.append(
+                msg(
+                    6,
+                    msg(1, msg(1, gov))
+                    + msg(
+                        2,
+                        b"/cosmos.distribution.v1beta1.Query/DelegatorWithdrawAddress",
+                    ),
+                )
+            )
         if kind == "vesting":
             probes.extend(
                 msg(6, msg(1, msg(1, other)) + msg(2, path))
@@ -191,6 +221,7 @@ def run(net, kind):
         passed
         == {
             "bank": [True, True, False],
+            "withdraw": [True, False, True, False, True],
             "hyperlane": [False, True, False, True, False],
             "community": [True] + [False] * 5,
             "vesting": [False, True, False, False],
@@ -201,5 +232,12 @@ def run(net, kind):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for kind in ("bank", "community", "funding", "vesting", "hyperlane"):
+        for kind in (
+            "bank",
+            "community",
+            "funding",
+            "vesting",
+            "hyperlane",
+            "withdraw",
+        ):
             run(net, kind)
