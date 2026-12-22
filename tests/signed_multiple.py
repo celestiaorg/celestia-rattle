@@ -20,7 +20,7 @@ def genesis(accounts):
 
 
 def transaction(keys, accounts, senders, payer, sequences, gas=300000, aux=(), *,
-                messages=None, chain=b"bank-test", first_account=12, fee_amount=1200):
+                messages=None, chain=b"bank-test", first_account=12, fee_amount=1200, genesis_mode=False):
     if messages is None:
         messages = [send(accounts[i], accounts[(i+1)%len(keys)], 9+i) for i in senders]
     body = b"".join(msg(1, item) for item in messages)
@@ -39,10 +39,11 @@ def transaction(keys, accounts, senders, payer, sequences, gas=300000, aux=(), *
     raw = msg(1,body)+msg(2,auth+msg(2,fee))
     tx = raw
     for i in order:
-        doc = raw+msg(3,chain)+num(4,first_account+i)
+        number = b"" if genesis_mode else num(4,first_account+i)
+        doc = raw+msg(3,chain)+number
         if i in aux:
             doc = (msg(1,body)+msg(2,public_keys[i])+msg(3,chain)
-                   +num(4,first_account+i)+num(5,sequences[i]))
+                   +number+num(5,sequences[i]))
         r,s = utils.decode_dss_signature(keys[i].sign(doc,ec.ECDSA(hashes.SHA256())))
         s = min(s, keys[i].curve.group_order-s)
         tx += msg(3,r.to_bytes(32,"big")+s.to_bytes(32,"big"))

@@ -412,9 +412,11 @@ With auth enabled, the simulator accepts a pre-funded bonded validator
 set or genutil MsgCreateValidator transactions. The unsigned simulator
 trusts these transactions. The signed binary reconstructs the protobuf
 sign bytes from genesis JSON, checks the operator address, sequence and
-signature, and uses account number zero at height zero. It supports a
-single genesis signer per transaction. Genesis still needs to come from
-a trusted source. Run `python tests/genesis_signatures.py` to compare
+signature, and uses account number zero at height zero. Full signed genesis supports
+multiple signers, explicit fee payers and DIRECT_AUX. Partial genesis
+replay supports one signer. Run `python tests/genesis_multiple.py` for
+signature order, sequence and payer checks. Genesis still needs to come
+from a trusted source. Run `python tests/genesis_signatures.py` to compare
 freshly signed validator registrations, modified transactions and
 journal recovery against celestia-rs. In a full signed genesis, the same
 ante handler used for block transactions checks fees and signer records
