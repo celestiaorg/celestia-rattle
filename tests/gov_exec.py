@@ -6,7 +6,7 @@ from protocol import fields, msg
 from signed_check import bech32
 from signed_scenario import compare
 
-from import_grants import when
+from gov_escrow import proposals
 
 
 def run(net, staking=False):
@@ -84,46 +84,7 @@ def run(net, staking=False):
                 [execute(send(15000), stake(30000))],
                 [execute(stake(5000)), execute(send(1))],
             ]
-        conf = g["gov"]
-        conf["params"]["quorum"] = "0.000001000000000000"
-        conf.update(
-            starting_proposal_id=str(len(actions) + 1),
-            proposals=[],
-            votes=[],
-            deposits=[],
-        )
-        for i, items in enumerate(actions, 1):
-            conf["proposals"].append(
-                dict(
-                    id=str(i),
-                    messages=items,
-                    status="PROPOSAL_STATUS_VOTING_PERIOD",
-                    submit_time=when(start - 50),
-                    deposit_end_time=when(start - 10),
-                    total_deposit=[funds(10000)],
-                    voting_start_time=when(start - 10),
-                    voting_end_time=when(start + 3 * i + 6),
-                    title="exec",
-                    summary="test",
-                    proposer=a.decode(),
-                )
-            )
-            conf["votes"].append(
-                dict(
-                    proposal_id=str(i),
-                    voter=a.decode(),
-                    options=[
-                        dict(option="VOTE_OPTION_YES", weight="1.000000000000000000")
-                    ],
-                )
-            )
-            conf["deposits"].append(
-                dict(proposal_id=str(i), depositor=a.decode(), amount=[funds(10000)])
-            )
-        bank = g["bank"]
-        bank["balances"].append(dict(address=gov.decode(), coins=[funds(60000)]))
-        supply = next(c for c in bank["supply"] if c["denom"] == "utia")
-        supply["amount"] = str(int(supply["amount"]) + 60000)
+        proposals(g, a, gov, start, actions, "exec")
 
     def scenario(a, b, keys, tx, legacy):
         cases = [[tx(0, 0, delegate(a, validator, 200000))]] + [[] for _ in range(10)]

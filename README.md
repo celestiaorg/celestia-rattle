@@ -697,7 +697,9 @@ options, abstentions, quorum and veto checks. It settles deposits, converts
 unsuccessful expedited proposals to regular voting, and processes blob,
 Fibre, consensus and governance parameter changes. Parameter events follow
 the order of the messages in a successful proposal. Imported voting
-proposals can deposit into Fibre escrow or request a withdrawal. A failed
+proposals can deposit into Fibre escrow, request withdrawals and settle signed
+payment promises or timeouts. Run `python tests/gov_promises.py` to check
+escrow settlement, duplicate payments and rollback. A failed
 proposal discards the staged balances, parameters, withdrawals and events.
 The ante handler still rejects new proposals that embed those escrow
 operations. Run `python tests/gov_escrow.py` for imported voting deadlines

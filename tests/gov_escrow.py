@@ -9,6 +9,52 @@ from signed_spend import any_msg, coin
 from import_grants import when
 
 
+def proposals(g, a, gov, start, actions, title):
+    def funds(n):
+        return dict(denom="utia", amount=str(n))
+
+    conf = g["gov"]
+    conf["params"]["quorum"] = "0.000001000000000000"
+    conf.update(
+        starting_proposal_id=str(len(actions) + 1),
+        proposals=[],
+        votes=[],
+        deposits=[],
+    )
+    for i, items in enumerate(actions, 1):
+        conf["proposals"].append(
+            dict(
+                id=str(i),
+                messages=items,
+                status="PROPOSAL_STATUS_VOTING_PERIOD",
+                submit_time=when(start - 50),
+                deposit_end_time=when(start - 10),
+                total_deposit=[funds(10000)],
+                voting_start_time=when(start - 10),
+                voting_end_time=when(start + 3 * i + 6),
+                title=title,
+                summary="test",
+                proposer=a.decode(),
+            )
+        )
+        conf["votes"].append(
+            dict(
+                proposal_id=str(i),
+                voter=a.decode(),
+                options=[dict(option="VOTE_OPTION_YES", weight="1.000000000000000000")],
+            )
+        )
+        conf["deposits"].append(
+            dict(proposal_id=str(i), depositor=a.decode(), amount=[funds(10000)])
+        )
+    bank = g["bank"]
+    bank["balances"].append(
+        dict(address=gov.decode(), coins=[funds(10000 * len(actions))])
+    )
+    supply = next(c for c in bank["supply"] if c["denom"] == "utia")
+    supply["amount"] = str(int(supply["amount"]) + 10000 * len(actions))
+
+
 def run():
     gov = bech32(sha256(b"gov").digest()[:20])
     validator = None
@@ -60,46 +106,7 @@ def run():
             [withdraw],
             [deposit],
         ]
-        conf = g["gov"]
-        conf["params"]["quorum"] = "0.000001000000000000"
-        conf.update(
-            starting_proposal_id=str(len(actions) + 1),
-            proposals=[],
-            votes=[],
-            deposits=[],
-        )
-        for i, items in enumerate(actions, 1):
-            conf["proposals"].append(
-                dict(
-                    id=str(i),
-                    messages=items,
-                    status="PROPOSAL_STATUS_VOTING_PERIOD",
-                    submit_time=when(start - 50),
-                    deposit_end_time=when(start - 10),
-                    total_deposit=[funds(10000)],
-                    voting_start_time=when(start - 10),
-                    voting_end_time=when(start + 3 * i + 6),
-                    title="escrow",
-                    summary="test",
-                    proposer=a.decode(),
-                )
-            )
-            conf["votes"].append(
-                dict(
-                    proposal_id=str(i),
-                    voter=a.decode(),
-                    options=[
-                        dict(option="VOTE_OPTION_YES", weight="1.000000000000000000")
-                    ],
-                )
-            )
-            conf["deposits"].append(
-                dict(proposal_id=str(i), depositor=a.decode(), amount=[funds(10000)])
-            )
-        bank = g["bank"]
-        bank["balances"].append(dict(address=gov.decode(), coins=[funds(60000)]))
-        supply = next(c for c in bank["supply"] if c["denom"] == "utia")
-        supply["amount"] = str(int(supply["amount"]) + 60000)
+        proposals(g, a, gov, start, actions, "escrow")
 
     def scenario(a, b, keys, tx, legacy):
         fund = any_msg(
