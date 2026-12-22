@@ -38,6 +38,10 @@ fn main() {
         ticker::run(data);
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--receive") {
+        peer_state::receive(data);
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--peer-state") {
         peer_state::run(data);
         return;

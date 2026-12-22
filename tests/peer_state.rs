@@ -72,6 +72,10 @@ struct Step {
     hash: Vec<u8>,
     #[prost(bytes, repeated, tag = "13")]
     bits: Vec<Vec<u8>>,
+    #[prost(uint32, tag = "14")]
+    status: u32,
+    #[prost(bytes, tag = "15")]
+    forward: Vec<u8>,
 }
 impl VoteSetReader for Op {
     fn height(&self) -> i64 {
@@ -177,33 +181,192 @@ pub fn run(mut data: &[u8]) {
                 }
                 _ => panic!(),
             }
-            let (s, stats) = p.round_state_and_stats();
-            steps.push(Step {
-                h: s.height,
-                r: s.round,
-                step: s.step as i32,
-                start: s.start_time.seconds,
-                proposal: s.proposal,
-                total: s.proposal_block_part_set_header.total,
-                pol: s.proposal_pol_round,
-                last: s.last_commit_round,
-                catch: s.catchup_commit_round,
-                votes: stats.votes as u32,
-                parts: stats.block_parts as u32,
-                hash: s.proposal_block_part_set_header.hash,
-                bits: [
-                    s.proposal_block_parts,
-                    s.proposal_pol,
-                    s.prevotes,
-                    s.precommits,
-                    s.last_commit,
-                    s.catchup_commit,
-                    missing,
-                ]
-                .iter()
-                .map(|b| b.to_proto().encode_to_vec())
-                .collect(),
-            });
+            steps.push(snapshot(&p, missing));
+        }
+        out.write_all(&Output { steps }.encode_length_delimited_to_vec())
+            .unwrap();
+    }
+}
+
+fn snapshot(p: &PeerState, missing: ctypes::BitArray) -> Step {
+    let (s, stats) = p.round_state_and_stats();
+    Step {
+        status: 0,
+        forward: vec![],
+        h: s.height,
+        r: s.round,
+        step: s.step as i32,
+        start: s.start_time.seconds,
+        proposal: s.proposal,
+        total: s.proposal_block_part_set_header.total,
+        pol: s.proposal_pol_round,
+        last: s.last_commit_round,
+        catch: s.catchup_commit_round,
+        votes: stats.votes as u32,
+        parts: stats.block_parts as u32,
+        hash: s.proposal_block_part_set_header.hash,
+        bits: [
+            s.proposal_block_parts,
+            s.proposal_pol,
+            s.prevotes,
+            s.precommits,
+            s.last_commit,
+            s.catchup_commit,
+            missing,
+        ]
+        .iter()
+        .map(|b| b.to_proto().encode_to_vec())
+        .collect(),
+    }
+}
+#[derive(Message)]
+struct Trace {
+    #[prost(message, repeated, tag = "1")]
+    events: Vec<Envelope>,
+}
+#[derive(Message)]
+struct Envelope {
+    #[prost(uint32, tag = "1")]
+    channel: u32,
+    #[prost(bytes, tag = "2")]
+    raw: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    initial: i64,
+    #[prost(int64, tag = "4")]
+    local: i64,
+    #[prost(uint32, tag = "5")]
+    n: u32,
+    #[prost(uint32, tag = "6")]
+    last: u32,
+    #[prost(bool, tag = "7")]
+    sync: bool,
+    #[prost(int64, tag = "8")]
+    now: i64,
+    #[prost(message, optional, tag = "9")]
+    ours: Option<BitArray>,
+}
+// The reactor's receive_inner is private. Mirror its dispatch, calling the
+// public decoder, validator and peer methods for their actual decisions.
+fn apply(p: &PeerState, e: &Envelope) -> Result<u32, String> {
+    use consensus::{ConsensusMessage as M, reactor::*};
+    let m = M::decode(&e.raw)?;
+    m.validate_basic()?;
+    let ch = e.channel as u8;
+    if ch != STATE_CHANNEL && e.sync {
+        return Ok(0);
+    }
+    match (ch, m) {
+        (
+            STATE_CHANNEL,
+            M::NewRoundStep {
+                height,
+                round,
+                step,
+                seconds_since_start_time,
+                last_commit_round,
+            },
+        ) => {
+            validate_height(height, last_commit_round, e.initial)?;
+            p.apply_new_round_step(
+                &NewRoundStep {
+                    height,
+                    round,
+                    step,
+                    seconds_since_start_time,
+                    last_commit_round,
+                },
+                Time::from_unix(e.now, 0),
+            )
+        }
+        (
+            STATE_CHANNEL,
+            M::NewValidBlock {
+                height,
+                round,
+                block_part_set_header,
+                block_parts,
+                is_commit,
+            },
+        ) => p.apply_new_valid_block(
+            height,
+            round,
+            &block_part_set_header,
+            &block_parts,
+            is_commit,
+        ),
+        (
+            STATE_CHANNEL,
+            M::HasVote {
+                height,
+                round,
+                vote_type,
+                index,
+            },
+        ) => p.apply_has_vote(height, round, vote_type, index),
+        (STATE_CHANNEL, M::VoteSetMaj23 { height, .. }) if height == e.local => return Ok(3),
+        (DATA_CHANNEL, M::Proposal(v)) => {
+            p.set_has_proposal(&v);
+            return Ok(2);
+        }
+        (
+            DATA_CHANNEL,
+            M::ProposalPol {
+                height,
+                proposal_pol_round,
+                proposal_pol,
+            },
+        ) => p.apply_proposal_pol(height, proposal_pol_round, &proposal_pol),
+        (
+            DATA_CHANNEL,
+            M::BlockPart {
+                height,
+                round,
+                part,
+            },
+        ) => {
+            p.set_has_proposal_block_part(height, round, part.index as usize);
+            return Ok(2);
+        }
+        (VOTE_CHANNEL, M::Vote(v)) => {
+            p.ensure_vote_bit_arrays(e.local, e.n as usize);
+            p.ensure_vote_bit_arrays(e.local - 1, e.last as usize);
+            p.set_has_vote(&v);
+            return Ok(2);
+        }
+        (
+            VOTE_SET_BITS_CHANNEL,
+            M::VoteSetBits {
+                height,
+                round,
+                vote_type,
+                votes,
+                ..
+            },
+        ) => {
+            let ours = e
+                .ours
+                .as_ref()
+                .filter(|_| height == e.local)
+                .map(ctypes::BitArray::from_proto);
+            p.apply_vote_set_bits(height, round, vote_type, &votes, ours.as_ref());
+        }
+        _ => return Ok(0),
+    }
+    Ok(1)
+}
+pub fn receive(mut data: &[u8]) {
+    let mut out = std::io::stdout().lock();
+    while !data.is_empty() {
+        let mut steps = vec![];
+        let p = PeerState::new();
+        for e in Trace::decode_length_delimited(&mut data).unwrap().events {
+            let status = apply(&p, &e).unwrap_or(4);
+            let mut s = snapshot(&p, Default::default());
+            s.status = status;
+            if matches!(status, 2 | 3) {
+                s.forward = e.raw;
+            }
+            steps.push(s)
         }
         out.write_all(&Output { steps }.encode_length_delimited_to_vec())
             .unwrap();

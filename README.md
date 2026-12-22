@@ -1773,3 +1773,22 @@ the clock. Each output event (1) reports a fired TimeoutInfo (1), an
 invalid timeout flag (2) and any pending deadline (3). A newer height,
 round or step supersedes the pending timer. Polling fires a timer once.
 Run `python tests/ticker.py` after rebuilding the nodestore oracle.
+
+### Receiving consensus messages offline
+
+`target/celestia-signed consensus receive` accepts one peer history per
+frame. Repeated events (1) contain channel, encoded consensus.Message,
+initial height, local height, validator count, last commit size, sync
+flag, current Unix second and optional local BitArray for the message's
+block (1–9). Channels 0x20 through 0x23 carry state, data, votes and
+vote bit arrays. Each peer-state output step adds status (14) and
+the original message for downstream consensus processing (15).
+
+Status 0 ignores a message, 1 handles peer metadata, 2 forwards a
+proposal, part or vote, 3 forwards a majority claim and 4 rejects
+invalid input. Receipt checks structure. Downstream consensus must
+still verify signatures, voting power and part inclusion. The decoder
+requires known fields and rejects duplicate singular fields.
+`python tests/receive.py` compares routing and state after each message
+with a test adapter using Rust's decoder, validation and PeerState.
+The adapter mirrors the private reactor dispatch and runs without sockets.
