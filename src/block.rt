@@ -1,0 +1,211 @@
+// BlockFromProto and block part metadata. This checks internal consistency,
+// leaving execution and DA recomputation to the application.
+use crate::{
+    Res, consensus,
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    square::merkle,
+    wire,
+};
+
+fn root(leaves: &[Vec<u8>]) -> Vec<u8> {
+    if leaves.is_empty() {
+        hash(vec![])
+    } else {
+        merkle(leaves)
+    }
+}
+fn hex(data: &[u8]) -> String {
+    let mut out = String::new();
+    for b in data {
+        out.push_str(&format!("{b:02X}"));
+    }
+    out
+}
+
+pub fn tx_hash(tx: &[u8]) -> Vec<u8> {
+    if let Ok(inner) = crate::txdecode::index_wrapper(tx) {
+        return hash(inner.to_vec());
+    }
+    if let Ok(m) = Msg::read(tx, true) {
+        if m.b(3) == b"BLOB" {
+            let blobs = m.many(2);
+            if !blobs.is_empty()
+                && blobs.iter().all(|b| {
+                    Msg::read(b, true)
+                        .map(|v| v.b(1).len() == 28)
+                        .unwrap_or(false)
+                })
+            {
+                return hash(m.b(1).to_vec());
+            }
+        }
+    }
+    hash(tx.to_vec())
+}
+
+fn vote_key(raw: &[u8]) -> Res<Vec<u8>> {
+    let id = Msg::parse(Msg::parse(raw)?.b(4))?;
+    let mut key = id.b(1).to_vec();
+    key.extend_from_slice(id.b(2));
+    Ok(key)
+}
+
+fn evidence(raw: &[u8]) -> Res<Vec<u8>> {
+    let mut leaves = vec![];
+    for item in Msg::parse(raw)?.many(1) {
+        let value = Msg::parse(item)?;
+        if !value.b(1).is_empty() {
+            let ev = Msg::parse(value.b(1))?;
+            if vote_key(ev.b(1))? >= vote_key(ev.b(2))? {
+                return Err("duplicate votes in invalid order");
+            }
+            leaves.push(value.b(1).to_vec());
+        } else if !value.b(2).is_empty() {
+            leaves.push(value.b(2).to_vec());
+        } else {
+            return Err("missing evidence");
+        }
+    }
+    Ok(root(&leaves))
+}
+
+pub fn params(data: &[u8]) -> Res<Vec<u8>> {
+    let block = Msg::parse(Msg::parse(data)?.b(1))?;
+    let mut out = vec![];
+    integer(&mut out, 1, block.n(1));
+    integer(&mut out, 2, block.n(2));
+    Ok(hash(out))
+}
+
+fn inspect(block: &Msg) -> Result<Vec<u8>, String> {
+    let header = Msg::parse(block.b(1))?;
+    let header_data = consensus::header_report(&header)?;
+    let h = Msg::parse(&header_data)?;
+    if !h.b(3).is_empty() {
+        return Err(String::from_utf8_lossy(h.b(3)).to_string());
+    }
+    let ev = evidence(block.b(3))?;
+    if block.many(4).is_empty() {
+        return Err("nil LastCommit".into());
+    }
+    let last = Msg::parse(block.b(4))?;
+    for raw in last.many(4) {
+        let sig = Msg::parse(raw)?;
+        if !(1..=3).contains(&sig.n(1)) {
+            return Err(format!("unknown BlockIDFlag: {}", sig.n(1)));
+        }
+    }
+    let commit = consensus::commit(&last)?;
+    if header.b(6) != commit {
+        return Err(format!(
+            "wrong Header.LastCommitHash. Expected {}, got {}",
+            hex(&commit),
+            hex(header.b(6))
+        ));
+    }
+    let data = Msg::parse(block.b(2))?;
+    let txs = data.many(1);
+    let mut hashes = vec![];
+    let mut encoded = vec![];
+    let mut positions = vec![];
+    for tx in txs {
+        let start = encoded.len();
+        bytes(&mut encoded, 1, tx);
+        positions.push((start, encoded.len()));
+        hashes.push(tx_hash(tx));
+    }
+    integer(&mut encoded, 5, data.n(5));
+    let dh = if data.many(6).is_empty() {
+        root(&hashes)
+    } else {
+        data.b(6).to_vec()
+    };
+    wire::field(&mut encoded, 50, &dh);
+    if header.b(7) != dh {
+        return Err(format!(
+            "wrong Header.DataHash. Expected {}, got {}",
+            hex(&dh),
+            hex(header.b(7))
+        ));
+    }
+    if header.b(13) != ev {
+        return Err(format!(
+            "wrong Header.EvidenceHash. Expected {}, got {}",
+            hex(header.b(13)),
+            hex(&ev)
+        ));
+    }
+    let mut raw = message(1, block.b(1));
+    bytes(&mut raw, 2, &encoded);
+    let offset = raw.len() - encoded.len();
+    bytes(&mut raw, 3, block.b(3));
+    bytes(&mut raw, 4, block.b(4));
+    let mut out = message(2, h.b(1));
+    integer(&mut out, 3, raw.len());
+    for (tag, size) in [(4, 65536), (6, 1000)] {
+        let chunks: Vec<Vec<u8>> = raw.chunks(size).map(|b| b.to_vec()).collect();
+        integer(&mut out, tag, chunks.len());
+        bytes(&mut out, tag + 1, &root(&chunks));
+    }
+    for (a, b) in positions {
+        let mut p = vec![];
+        integer(&mut p, 1, offset + a);
+        integer(&mut p, 2, offset + b);
+        bytes(&mut out, 8, &p);
+    }
+    for tx in hashes {
+        bytes(&mut out, 9, &tx);
+    }
+    bytes(&mut out, 10, &hash(raw));
+    bytes(&mut out, 11, &dh);
+    bytes(&mut out, 12, &ev);
+    bytes(&mut out, 13, &commit);
+    Ok(out)
+}
+pub fn report(block: &Msg) -> Vec<u8> {
+    match inspect(block) {
+        Ok(out) => out,
+        Err(e) => message(1, e.as_bytes()),
+    }
+}
+
+// Bind the reconstructed payload, part set, header and external commit to
+// the caller's chain, expected height and trusted validator root.
+pub fn verify(req: &Msg, chain: &[u8], root: &[u8], height: usize) -> Res<Vec<u8>> {
+    let raw = req.b(1);
+    let block = Msg::parse(raw)?;
+    block.check_tags(&[10, 18, 26, 34], &[])?;
+    let header = Msg::parse(block.b(1))?;
+    let data = Msg::parse(block.b(2))?;
+    data.check_tags(&[40, 50], &[10])?;
+    if height == 0 || header.n(3) != height || header.b(2) != chain || header.b(8) != root {
+        return Err("unexpected block target");
+    }
+    let report = inspect(&block).map_err(|_| "inconsistent block")?;
+    let info = Msg::parse(&report)?;
+    if info.b(10) != hash(raw.to_vec()) {
+        return Err("noncanonical block");
+    }
+    let mut parts = vec![];
+    integer(&mut parts, 1, info.n(4));
+    bytes(&mut parts, 2, info.b(5));
+    let mut id = message(1, info.b(2));
+    bytes(&mut id, 2, &parts);
+    let mut proof = message(1, req.b(2));
+    bytes(&mut proof, 2, req.b(3));
+    integer(&mut proof, 3, height);
+    bytes(&mut proof, 4, &id);
+    consensus::verify(&Msg::parse(&proof)?, chain, root)?;
+    let mut stream = vec![];
+    for tx in data.many(1) {
+        wire::frame(&mut stream, tx);
+    }
+    let ods = crate::builder::build(&stream, 128, 64, "construct")?;
+    if data.n(5) != crate::square::dimensions(ods.len() / 512, 64)?.0
+        || data.b(6) != crate::square::header(&ods, true)?
+    {
+        return Err("invalid data availability commitment");
+    }
+    Ok(id)
+}

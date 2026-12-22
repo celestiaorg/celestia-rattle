@@ -925,3 +925,19 @@ Backwards verification checks a direct parent link. It establishes no
 freshness guarantee. The separate `consensus light` diagnostic accepts
 reference harness inputs without pinning. Run `python3 tests/light_verify.py`
 to compare verification decisions, expiry flags and trust level diagnostics.
+
+## Complete block checks
+
+`target/celestia-signed verify-block CHAIN_ID VALIDATOR_ROOT_HEX HEIGHT`
+reads a protobuf with Block (1), ValidatorSet (2) and the commit for this
+block (3). It checks the signed target against the expected chain, height
+and root, recomputes the 64 KiB part set, rebuilds the data square with
+threshold 64 and maximum width 128, and compares the DA commitment and
+square size. It returns the encoded BlockID. This checks a single block.
+It does not execute transactions, verify evidence against chain history,
+or authenticate the previous block.
+
+`python3 tests/blocks.py` checks 475 block codec vectors and 50 complete
+devnet blocks, plus a freshly signed pair with matching and mismatched DA
+roots. The framed `consensus blocks` command reports structural errors,
+hashes, part metadata and transaction byte positions for codec tests.
