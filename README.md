@@ -1409,3 +1409,11 @@ ADR-027, applies the versioned SDK registry and normalizes decoded
 integers while retaining Any payloads. The encoder uses the protobuf
 request recursion limit. The decoder walks deep multisig trees on a
 heap stack. The suite includes invalid Go strings and raw error bytes.
+
+`python tests/node_queries.py` checks SDK node Config and Status before
+and after commits, at the version switch and on snapshot restoration.
+Status carries the previous commit hash and next validator hash in the
+normal case. Switching binaries or restoring a snapshot initializes a
+fresh query header until the next commit. The node configuration reports
+the Rust reference pruning settings for the in-memory and snapshot-backed
+profiles. Rattle still retains IAVL nodes in memory.
