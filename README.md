@@ -2434,6 +2434,10 @@ omitted consensus parameters, module versions and journal restarts.
 Run `python tests/genesis_json.py` for JSON syntax errors, nesting limits,
 escaped keys and duplicate sections. The signed decoder compares decoded
 keys and passes the last value of a duplicate key to the keeper.
+Run `python tests/genesis_defaults.py` for omitted auth, bank, distribution,
+staking and slashing parameters. These cases check the first committed
+root, including the waiting pool balance when no validator is elected.
+
 Run `python tests/genesis_types.py` to check module type errors against
 the SDK genesis schemas for both application versions.
 The application treats initial heights below one as one. An absent
