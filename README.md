@@ -1293,3 +1293,10 @@ and zkISM authorizations. The test signs a mailbox creation against an
 imported zkISM and compares 14 rejection cases. The pinned Rust app's
 JSON registry rejects expanded NoopIsm, RoutingIsm and both multisig ISM
 state types at genesis. Rattle preserves those errors.
+
+`python tests/signed_prune.py` signs MsgPruneAcknowledgements against
+both apps on v9 and v10. A synthetic format-3 snapshot sets the ICA
+pruning range to [1, 15) and includes sparse packet receipts and
+acknowledgements. Both servers restore the same state before comparing
+gas, events, response counts, query results and roots after each batch.
+The Rust oracle opens a temporary database for the state-sync tests.

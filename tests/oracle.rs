@@ -16,7 +16,18 @@ fn main() {
     if std::env::args().any(|a| a == "--ibc-fixture") {
         app::ibc::set_max_block_parts_count(10_000);
     }
-    let app = app::AbciApp::new(app::App::new());
+    let backend = if let Some(chain) =
+        std::env::args().find_map(|s| s.strip_prefix("--sync-chain=").map(str::to_owned))
+    {
+        let options = app::AppOptions {
+            chain_id: Some(chain),
+            ..Default::default()
+        };
+        app::App::open_with(std::env::var_os("ORACLE_SNAPSHOT_HOME").unwrap(), options).unwrap()
+    } else {
+        app::App::new()
+    };
+    let app = app::AbciApp::new(backend);
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input).unwrap();
     let recording = std::env::args().any(|a| a == "--recording");
