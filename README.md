@@ -740,8 +740,9 @@ sequences, signal tallies, upgrade plans, and missing account and proposal
 responses. At the latest committed height the transaction simulation service
 accepts mixed signers for bank sends, staking creation and delegation,
 distribution, ICS-20 transfers, Fibre, authz and feegrant messages. It
-discards simulated writes and skips signature verification. Simulated
-payment of fees by a separate fee granter is still unsupported.
+discards simulated writes and skips signature verification. Run
+`python tests/simulate_grants.py` to check sponsored fees, allowance
+exhaustion, message restrictions and rollback after failed sends.
 
 Run `python tests/signed_mixed.py` to simulate each mixed transaction
 twice, then commit the signed transaction. The suite compares gas, message
