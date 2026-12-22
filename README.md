@@ -706,6 +706,12 @@ state transitions without independently checking the underlying library.
 
 Governance can update client, connection, channel, transfer and ICA host
 parameters. Their ABCI queries read the selected committed height.
+Voted messages can also create solo-machine and Tendermint clients,
+initiate connections and transfer channels, and send ICS-20 transfers.
+A failed message rolls back the proposal's packet commitments, sequence
+numbers, capabilities, client records and token movements. The vote tally
+and deposit settlement survive. Run `python3 tests/gov_payouts.py` to
+compare these transitions on both application versions.
 `python3 tests/signed_spend.py` compares both app versions against Rust,
 including invalid allowlists, timeout heights, unauthorized updates, empty
 parameter records and rollback after a later proposal message fails.
@@ -762,6 +768,14 @@ The v9-to-v10 switch clears in-memory capabilities at Commit. BeginBlock
 restores them before the next Commit replaces the zero CheckTx header.
 Run the upgrade_check, relay_check, packet_noop, receive_recheck, packet_time
 and packet_gas Python tests in tests/ for the Rust comparisons.
+
+`tests/receive_tokens.py` and `tests/receive_errors.py` submit signed
+solo-machine proofs. They check duplicate receipts, voucher metadata,
+invalid transfer payloads, blocked recipients and insufficient escrow.
+`tests/settlement_proofs.py` tests rollback after either proof fails on a
+closed channel. `tests/transfer_ack.py` checks binary result events and
+refunds. `tests/settlement_gas.py` walks successive gas limits through
+acknowledgements, forwarding and timeouts.
 
 The two standard IBC networks exercise unordered ICS-20 channel creation,
 native token escrow, voucher mint and burn, proof verification, acknowledgements,

@@ -17,7 +17,7 @@ def run(net, kind):
         validator = g["genutil"]["gen_txs"][0]["body"]["messages"][0][
             "validator_address"
         ].encode()
-        if kind == "transfer":
+        if kind in ("transfer", "channels"):
             from signed_transfer_errors import configure as configure_ibc
 
             configure_ibc(g, a, b)
@@ -80,6 +80,48 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "clients":
+            from signed_client_errors import execution
+
+            clients, _, _ = execution(gov, b, keys, lambda who, seq, item: item, legacy)
+            solo = clients[2][0]
+            frozen = clients[1][0]
+            tm = clients[5][0]
+
+            def connect(client):
+                peer = msg(1, b"07-tendermint-2") + msg(3, msg(1, b"ibc"))
+                return any_msg(
+                    b"/ibc.core.connection.v1.MsgConnectionOpenInit",
+                    msg(1, client) + msg(2, peer) + msg(5, gov),
+                )
+
+            actions = [
+                [solo, frozen],
+                [solo, connect(b"06-solomachine-0")],
+                [tm, connect(b"07-tendermint-1")],
+                [connect(b"06-solomachine-0"), frozen],
+            ]
+        elif kind == "channels":
+            from signed_transfer_errors import send as transfer
+
+            ch = (
+                num(1, 1)
+                + num(2, 1)
+                + msg(3, msg(1, b"transfer"))
+                + msg(4, b"connection-0")
+                + msg(5, b"ics20-1")
+            )
+            channel = any_msg(
+                b"/ibc.core.channel.v1.MsgChannelOpenInit",
+                msg(1, b"transfer") + msg(2, ch) + msg(3, gov),
+            )
+            fail = transfer(gov, chan=b"channel-22")
+            actions = [
+                [channel, fail],
+                [channel],
+                [channel, channel, fail],
+                [channel, channel],
+            ]
         elif kind == "transfer":
             from signed_transfer_errors import send as transfer
 
@@ -245,6 +287,15 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
+        if kind in ("clients", "channels"):
+            probes.extend(
+                msg(6, msg(2, b"/ibc.core." + path))
+                for path in (
+                    b"client.v1.Query/ClientStates",
+                    b"connection.v1.Query/Connections",
+                    b"channel.v1.Query/Channels",
+                )
+            )
         if kind == "transfer":
             probes.extend(
                 [
@@ -306,6 +357,8 @@ def run(net, kind):
         passed
         == {
             "transfer": [False, True, False, False, True],
+            "clients": [False, True, True, False],
+            "channels": [False, True, False, True],
             "bank": [True, True, False],
             "staking": [False, True, False, True, True],
             "redelegate": [True, False, True, False, False],
@@ -323,6 +376,8 @@ if __name__ == "__main__":
         for kind in (
             "bank",
             "transfer",
+            "clients",
+            "channels",
             "community",
             "funding",
             "vesting",
