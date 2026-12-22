@@ -6,7 +6,7 @@ for suite in \
     blob_basic blob_check check_shapes check_simulation pending_check \
     provider_basic fibre_basic fibre_params bridge_basic admin_routes \
     ibc_admin ibc_software ibc_signers \
-    delegate_gas undelegate_gas cancel_gas redelegate_gas withdraw_address claim_errors claim_gas validator_deposit community_deposit deposit_gas \
+    delegate_gas undelegate_gas cancel_gas redelegate_gas validator_exit withdraw_address claim_errors claim_gas validator_deposit community_deposit deposit_gas \
     grant_errors wide_bank wide_mint wide_rewards wide_deposits wide_grants grant_encoding grant_routes exec_actions exec_errors compact_text grant_gas \
     allowance_errors allowance_reset allowance_expiry prune_grants
 do

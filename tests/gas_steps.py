@@ -104,6 +104,7 @@ def second_block(net, kind, records, make):
     """Sweep the gas budget of a signed transaction following a committed setup block."""
     start = b"".join(frame(q) for q, _, _ in records[:3])
     block = next(fields(records[3][0]))[1]
+    assert 1 not in dict(fields(block)), "expected an empty second block"
     limit = 60000
     for i in range(250):
         data = start + frame(msg(20, msg(1, make(limit)) + block)) + frame(msg(11))
