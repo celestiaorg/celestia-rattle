@@ -107,7 +107,44 @@ pub fn camel(name: &str) -> String {
     }
     raw
 }
-fn object(index: usize, raw: &[u8], depth: usize, expanded: bool, gentx: bool) -> Res<Vec<u8>> {
+fn json_error(detail: &mut String, why: impl std::fmt::Display) -> &'static str {
+    *detail = format!("{why}: failed to unmarshal JSON bytes");
+    "genesis error"
+}
+
+fn bad_type(raw: &[u8], expected: &str, detail: &mut String) -> Res<()> {
+    let received = crate::genesis_json::unexpected(raw)?;
+    Err(json_error(
+        detail,
+        format!("invalid type: {received}, expected {expected}"),
+    ))
+}
+
+fn expected_fields(index: usize) -> String {
+    let mut names = vec![];
+    for &(field, _, _) in FIELDS[index] {
+        names.push(format!("`{field}`"));
+        let alias = camel(field);
+        if alias != field {
+            names.push(format!("`{alias}`"));
+        }
+    }
+    match names.len() {
+        0 => "there are no fields".into(),
+        1 => format!("expected {}", names[0]),
+        2 => format!("expected {} or {}", names[0], names[1]),
+        _ => format!("expected one of {}", names.join(", ")),
+    }
+}
+
+fn object(
+    index: usize,
+    raw: &[u8],
+    depth: usize,
+    expanded: bool,
+    gentx: bool,
+    detail: &mut String,
+) -> Res<Vec<u8>> {
     if depth > 32 {
         return Err("message nesting limit");
     }
@@ -115,8 +152,11 @@ fn object(index: usize, raw: &[u8], depth: usize, expanded: bool, gentx: bool) -
     match name {
         "google.protobuf.Timestamp" => return json::utc(raw),
         "google.protobuf.Duration" => return duration(raw),
-        "google.protobuf.Any" => return expanded_any(raw, depth + 1, gentx),
+        "google.protobuf.Any" => return expanded_any(raw, depth + 1, gentx, detail),
         _ => {}
+    }
+    if gentx && !raw.starts_with(b"{") {
+        bad_type(raw, "a map", detail)?;
     }
     let mut entries = json::entries(raw)?;
     if expanded {
@@ -132,8 +172,18 @@ fn object(index: usize, raw: &[u8], depth: usize, expanded: bool, gentx: bool) -
         else {
             continue;
         };
-        let (_, value) = entries.swap_remove(i);
-        if value == b"null" {
+        let (_, value) = entries.remove(i);
+        if gentx
+            && entries
+                .iter()
+                .any(|(k, _)| *k == field.as_bytes() || *k == alias.as_bytes())
+        {
+            return Err(json_error(detail, format!("duplicate field `{alias}`")));
+        }
+        if gentx && repeated && !value.starts_with(b"[") {
+            bad_type(value, "a sequence", detail)?;
+        }
+        if value == b"null" && (!gentx || kind == 11) {
             continue;
         }
         let items = if repeated {
@@ -145,6 +195,17 @@ fn object(index: usize, raw: &[u8], depth: usize, expanded: bool, gentx: bool) -
         for item in items {
             match kind {
                 9 | 12 => {
+                    if gentx && !item.starts_with(b"\"") {
+                        bad_type(
+                            item,
+                            if kind == 9 {
+                                "a string"
+                            } else {
+                                "a base64 string"
+                            },
+                            detail,
+                        )?;
+                    }
                     let mut data = unescape(item)?;
                     // Genutil rewrites LegacyDec fields only on direct TxBody
                     // messages. Nested Any values already contain the wire text.
@@ -156,7 +217,12 @@ fn object(index: usize, raw: &[u8], depth: usize, expanded: bool, gentx: bool) -
                             || (name == "cosmos.staking.v1beta1.Params"
                                 && field == "min_commission_rate"))
                     {
-                        data = crate::params::decimal(&data)?;
+                        if !data.is_empty() {
+                            data = crate::gov_params::decimal(&data)
+                                .map_err(|e| json_error(detail, e))?
+                                .text(false)
+                                .into_bytes();
+                        }
                     }
                     if kind == 12 {
                         // pbjson accepts padded and unpadded URL-safe input.
@@ -181,7 +247,7 @@ fn object(index: usize, raw: &[u8], depth: usize, expanded: bool, gentx: bool) -
                 11 => bytes(
                     &mut out,
                     tag,
-                    &object(child, item, depth + 1, false, gentx)?,
+                    &object(child, item, depth + 1, false, gentx, detail)?,
                 ),
                 _ => {
                     let n = if kind == 14
@@ -207,20 +273,44 @@ fn object(index: usize, raw: &[u8], depth: usize, expanded: bool, gentx: bool) -
         }
     }
     if !entries.is_empty() {
+        if gentx {
+            let key = String::from_utf8_lossy(entries[0].0);
+            return Err(json_error(
+                detail,
+                format!("unknown field `{key}`, {}", expected_fields(index)),
+            ));
+        }
         return Err("unknown or repeated protobuf JSON field");
     }
     Ok(out)
 }
-fn expanded_any(raw: &[u8], depth: usize, gentx: bool) -> Res<Vec<u8>> {
-    let url = text(get(raw, b"@type")?)?;
+fn expanded_any(raw: &[u8], depth: usize, gentx: bool, detail: &mut String) -> Res<Vec<u8>> {
+    if gentx && !raw.starts_with(b"{") {
+        bad_type(raw, "a map", detail)?;
+    }
+    let ty = get(raw, b"@type").and_then(text);
+    if gentx && ty.is_err() {
+        return Err(json_error(detail, "Any without @type"));
+    }
+    let url = ty?;
+    let unknown = |detail: &mut String| {
+        if gentx {
+            json_error(
+                detail,
+                format!("unknown Any type {}", String::from_utf8_lossy(url)),
+            )
+        } else {
+            "unknown type URL"
+        }
+    };
     let name = std::str::from_utf8(url)
         .map_err(|_| "invalid type URL")?
         .strip_prefix('/')
-        .ok_or("invalid type URL")?;
+        .ok_or_else(|| unknown(detail))?;
     let index = TYPES
         .binary_search_by_key(&name, |row| row.0)
-        .map_err(|_| "unknown type URL")?;
-    let data = object(index, raw, depth + 1, true, gentx)?;
+        .map_err(|_| unknown(detail))?;
+    let data = object(index, raw, depth + 1, true, gentx, detail)?;
     let mut out = message(1, url);
     if !data.is_empty() {
         bytes(&mut out, 2, &data);
@@ -228,14 +318,14 @@ fn expanded_any(raw: &[u8], depth: usize, gentx: bool) -> Res<Vec<u8>> {
     Ok(out)
 }
 pub fn any(raw: &[u8]) -> Res<Vec<u8>> {
-    expanded_any(raw, 0, false)
+    expanded_any(raw, 0, false, &mut String::new())
 }
 
 // Tx embeds its body and auth info as messages. TxRaw carries the same
 // canonical payloads as byte fields at the same tag numbers.
-pub fn gentx(raw: &[u8]) -> Res<Vec<u8>> {
+pub fn gentx(raw: &[u8], detail: &mut String) -> Res<Vec<u8>> {
     let index = TYPES
         .binary_search_by_key(&"cosmos.tx.v1beta1.Tx", |row| row.0)
         .map_err(|_| "missing Tx descriptor")?;
-    object(index, raw, 0, false, true)
+    object(index, raw, 0, false, true, detail)
 }
