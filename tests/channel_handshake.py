@@ -19,6 +19,9 @@ def handshake(
     peer_port=b"transfer",
     hop=b"connection-0",
     local_port=b"transfer",
+    confirm_version=b"ics20-1",
+    confirm_seq=2,
+    try_seq=1,
 ):
     local = b"channel-2"
     peer = b"channel-12"
@@ -34,7 +37,7 @@ def handshake(
             + num(2, order)
             + msg(3, cp)
             + msg(4, connection)
-            + msg(5, b"ics20-1" if state == 3 else version)
+            + msg(5, confirm_version if state == 3 else version)
         )
 
     def proof(seq, state):
@@ -63,7 +66,7 @@ def handshake(
             port
             + msg(3, channel(2, hop, peer))
             + msg(4, version)
-            + msg(5, proof(1, 1))
+            + msg(5, proof(try_seq, 1))
             + msg(6, height)
             + msg(7, signer),
         )
@@ -71,7 +74,7 @@ def handshake(
             prefix + b"Confirm",
             port
             + msg(2, local)
-            + msg(3, proof(2, 3))
+            + msg(3, proof(confirm_seq, 3))
             + msg(4, height)
             + msg(5, signer),
         )

@@ -1752,6 +1752,8 @@ through the same router, including a client upgraded within the transaction.
 `python tests/safe_query_gas.py` checks 565 gas limits across v9 and v10,
 including iterator advances, keeper reads and module account creation.
 
+`python tests/ica_handshake.py` compares controller-only callbacks, channel
+ordering, permission checks and signed proof retries on the ICA host.
 `python tests/ica_close.py` compares host channel closure before and during
 upgrades, including proof retries and repeated close confirmations.
 
