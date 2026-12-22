@@ -1075,3 +1075,17 @@ set. It returns framed block IDs only after the whole input succeeds.
 This checks consensus links and DA commitments. It does not execute SDK
 transactions or establish that the application roots are correct.
 `python tests/linked_blocks.py` runs both recorded chains and negative cases.
+
+## Historical state reads
+
+`./celestia state-query` takes one frame containing the existing `state`
+input, followed by framed protobuf queries. Specify version (1) and store
+name (2). Range requests accept inclusive start (3), exclusive end (4) and
+a reverse flag (5). For a single-key proof, supply key (6) alone alongside
+version and store. Replies contain app and store roots (1–2), a value when
+present (3) and ICS23 ProofOps (4) for single-key reads, or repeated
+key/value pairs (5) for ranges. Range results carry no completeness proof.
+
+`python tests/state_history.py` checks historical bounds, membership and
+absence proofs, synthetic writes and the two-store mainnet sample at heights
+11,350,567–11,350,568. Its app hash covers only those mounted stores.
