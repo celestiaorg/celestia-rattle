@@ -8,17 +8,82 @@ use crate::{
     state::Tree,
 };
 
-pub fn genesis(section: &[u8]) -> Res<Vec<u8>> {
-    for name in ["escrow_accounts", "withdrawals", "processed_payments"] {
-        if !json::array(json::get(section, name.as_bytes()).unwrap_or(b"[]"))?.is_empty() {
-            return Err("exported Fibre history unsupported");
+pub fn genesis(section: &[u8]) -> Res<crate::state::Store> {
+    use crate::json::{array, get, text, utc};
+    let mut cache = Cache::new();
+    cache.set(b"params".to_vec(), Some(parameters(section)?));
+    let balance = |row: &[u8], name: &[u8]| -> Res<u128> {
+        let c = get(row, name)?;
+        if text(get(c, b"denom")?)? != b"utia" {
+            return Err("unsupported escrow denomination");
+        }
+        amount(text(get(c, b"amount")?)?)
+    };
+    for a in array(get(section, b"escrow_accounts").unwrap_or(b"[]"))? {
+        let signer = text(get(a, b"signer")?)?;
+        save(
+            &mut cache,
+            signer,
+            balance(a, b"balance")?,
+            balance(a, b"available_balance")?,
+        );
+    }
+    for w in array(get(section, b"withdrawals").unwrap_or(b"[]"))? {
+        let signer = text(get(w, b"signer")?)?;
+        let requested = utc(get(w, b"requested_timestamp")?)?;
+        let ready = utc(get(w, b"available_timestamp")?)?;
+        let mut raw = crate::proto::message(1, signer);
+        bytes(&mut raw, 2, &coin(balance(w, b"amount")?));
+        bytes(&mut raw, 3, &requested);
+        bytes(&mut raw, 4, &ready);
+        let req = date(timestamp(&Msg::parse(&requested)?)?)?;
+        let at = date(timestamp(&Msg::parse(&ready)?)?)?;
+        cache.set(primary(signer, &req), Some(raw.clone()));
+        cache.set(secondary(signer, &req, &at), Some(raw));
+    }
+    for p in array(get(section, b"processed_payments").unwrap_or(b"[]"))? {
+        let hash = crate::auth::unbase64(text(get(p, b"payment_promise_hash")?)?)?;
+        let at = utc(get(p, b"processed_at")?)?;
+        processed(&mut cache, &hash, &at)?;
+    }
+    if let Ok(raw) = get(section, b"promise_freshness_floor") {
+        if raw != b"null" {
+            let floor = utc(raw)?;
+            let t = timestamp(&Msg::parse(&floor)?)?;
+            if t != -62135596800000000000 {
+                cache.set(vec![7], Some(date(t)?));
+            }
         }
     }
-    if let Ok(value) = json::get(section, b"promise_freshness_floor") {
-        if json::text(value)? != b"0001-01-01T00:00:00Z" {
-            return Err("exported Fibre floor unsupported");
-        }
-    }
+    let mut tree = Tree::new();
+    cache.flush(&mut tree, 1)?;
+    Ok(crate::state::Store {
+        name: b"fibre".to_vec(),
+        tree,
+    })
+}
+
+fn processed(cache: &mut Cache, digest: &[u8], at: &[u8]) -> Res<usize> {
+    let mut record = crate::proto::message(1, digest);
+    bytes(&mut record, 2, at);
+    let mut index = key(6, &date(timestamp(&Msg::parse(at)?)?)?);
+    index.push(47);
+    index.extend_from_slice(digest);
+    let gas = write(index.len(), record.len()) + write(1 + digest.len(), record.len());
+    cache.set(index, Some(record.clone()));
+    cache.set(key(5, digest), Some(record));
+    Ok(gas)
+}
+fn secondary(signer: &[u8], requested: &[u8], ready: &[u8]) -> Vec<u8> {
+    let mut index = key(4, ready);
+    index.push(47);
+    index.extend_from_slice(requested);
+    index.push(47);
+    index.extend_from_slice(signer);
+    index
+}
+
+fn parameters(section: &[u8]) -> Res<Vec<u8>> {
     let p = json::get(section, b"params")?;
     let mut result = Vec::new();
     for (i, name) in [
@@ -51,7 +116,7 @@ pub fn genesis(section: &[u8]) -> Res<Vec<u8>> {
     Ok(result)
 }
 
-pub fn begin(tree: &mut Tree, time: &[u8], first: bool) -> Res<Cache> {
+pub fn begin(tree: &mut Tree, time: &[u8], migrated: bool, pruned: &mut Vec<u8>) -> Res<Cache> {
     let mut cache = Cache::new();
     let Some(raw) = tree.at(tree.root, b"params") else {
         return Ok(cache);
@@ -81,11 +146,13 @@ pub fn begin(tree: &mut Tree, time: &[u8], first: bool) -> Res<Cache> {
             break;
         }
         let payment = Msg::parse(v)?;
+        crate::events::pruned_payment(pruned, &k[31..], &k[1..30]);
         cache.set(key(5, payment.b(1)), None);
         cache.set(k.to_vec(), None);
     }
-    if first {
-        // Initial state is committed together with BeginBlock in key order.
+    if migrated {
+        // A v9 migration creates only params. At height one Cache::flush
+        // merges any imported records with the block in sorted key order.
         tree.root = 0;
         cache.set(b"params".to_vec(), Some(params));
     }
@@ -216,11 +283,7 @@ impl Block {
         bytes(&mut w, 2, &coin(n));
         bytes(&mut w, 3, &self.time);
         bytes(&mut w, 4, &timestamp);
-        let mut index = key(4, &ready);
-        index.push(47);
-        index.extend_from_slice(&requested);
-        index.push(47);
-        index.extend_from_slice(signer);
+        let index = secondary(signer, &requested, &ready);
         *gas += save(&mut self.cache, signer, total, available - n)
             + crate::gas::write(request_key.len(), w.len())
             + crate::gas::write(index.len(), w.len());
@@ -259,7 +322,9 @@ impl Block {
             if total < n {
                 continue;
             }
-            let addr = crate::bank::account(signer)?;
+            let Ok(addr) = crate::bank::account(signer) else {
+                continue;
+            };
             if bank.fibre_transfer(funds, &addr, n, false, 0).is_err() {
                 continue;
             }
@@ -402,11 +467,11 @@ impl Block {
             *gas += if i == 0 { 2 * seek } else { seek };
             let w = Msg::parse(raw)?;
             let n = value(w.b(2))?;
-            let mut secondary = key(4, &date(timestamp(&Msg::parse(w.b(4))?)?)?);
-            secondary.push(47);
-            secondary.extend_from_slice(&date(timestamp(&Msg::parse(w.b(3))?)?)?);
-            secondary.push(47);
-            secondary.extend_from_slice(owner);
+            let secondary = secondary(
+                owner,
+                &date(timestamp(&Msg::parse(w.b(3))?)?)?,
+                &date(timestamp(&Msg::parse(w.b(4))?)?)?,
+            );
             let next = if n > left {
                 let mut v = crate::proto::message(1, owner);
                 bytes(&mut v, 2, &coin(n - left));
@@ -459,14 +524,7 @@ impl Block {
         if c.amount > available {
             self.reduce(tree, &c.owner, c.amount - available, gas)?;
         }
-        let mut record = crate::proto::message(1, &c.digest);
-        bytes(&mut record, 2, &self.time);
-        let mut index = key(6, &date(now)?);
-        index.push(47);
-        index.extend_from_slice(&c.digest);
-        *gas += write(index.len(), record.len()) + write(33, record.len());
-        self.cache.set(index, Some(record.clone()));
-        self.cache.set(key(5, &c.digest), Some(record));
+        *gas += processed(&mut self.cache, &c.digest, &self.time)?;
         Ok(())
     }
 }

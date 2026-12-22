@@ -532,8 +532,10 @@ FinalizeBlock, where the reference assumes prior proposal verification.
 Noncanonical keys or signatures may therefore behave differently.
 Settlements debit available escrow before reducing pending withdrawals,
 pay the fee collector and record the hash and processing time. Timeouts
-use the same settlement and replay protection after expiry. Imported
-Fibre payment history remains unsupported.
+use the same settlement and replay protection after expiry. Genesis can load
+utia escrow balances, pending withdrawals, processed payment hashes and
+the promise freshness floor. Run `python3 tests/import_fibre.py` for payouts
+and pruning at the first two heights, followed by a signed withdrawal.
 
 The valaddr keeper stores Fibre provider hosts under consensus addresses.
 MsgSetFibreProviderInfo requires an operator signer and a valid host and port.
