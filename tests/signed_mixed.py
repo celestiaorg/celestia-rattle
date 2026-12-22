@@ -69,6 +69,22 @@ def run(net):
                 msg(1, a) + msg(2, coin(100000)),
             )
             cases.append(([1, 0], [fund, deposit]))
+        exec_send = any_msg(b"/cosmos.authz.v1beta1.MsgExec", msg(1, b) + msg(2, bank))
+        withdraw = any_msg(
+            b"/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
+            msg(1, b) + msg(2, validator[0]),
+        )
+        undelegate = any_msg(
+            b"/cosmos.staking.v1beta1.MsgUndelegate",
+            msg(1, b) + msg(2, validator[0]) + msg(3, coin(3000)),
+        )
+        cases.extend(
+            [
+                ([1, 0], [exec_send, bank]),
+                ([1, 0], [withdraw, bank]),
+                ([1, 0], [undelegate, bank]),
+            ]
+        )
         txs = []
         for i, (order, items) in enumerate(cases):
             txs.append(
@@ -95,7 +111,13 @@ def run(net):
                 msg(1, msg(2, txs[h - 1]))
                 + msg(2, b"/cosmos.tx.v1beta1.Service/Simulate"),
             )
-            return [q, q]
+            legacy = msg(
+                6,
+                msg(1, msg(1, txs[h - 1]))
+                + msg(2, b"/cosmos.tx.v1beta1.Service/Simulate"),
+            )
+            app = msg(6, msg(1, txs[h - 1]) + msg(2, b"/app/simulate"))
+            return [q, q, legacy, app]
 
         return [[]] + [[t] for t in txs], [0] * len(txs), queries
 
@@ -123,7 +145,7 @@ def failures(a, b, keys, tx, legacy):
         return [
             msg(6, msg(1, msg(2, t)) + msg(2, b"/cosmos.tx.v1beta1.Service/Simulate"))
             for t in values
-        ]
+        ] + [msg(6, msg(1, t) + msg(2, b"/app/simulate")) for t in values]
 
     return [[], [tx(0, 0, transfer(a), send(a, b, 10))]], [0], queries
 

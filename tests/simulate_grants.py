@@ -32,10 +32,17 @@ def scenario(a, b, keys, tx, legacy):
             tx(1, seq, send(b, a, 2000000), granter=a),
             pay(seq),
         ]
-        return [
-            msg(6, msg(1, msg(2, t)) + msg(2, b"/cosmos.tx.v1beta1.Service/Simulate"))
-            for t in probes
-        ] + [msg(6, msg(1, msg(1, b)) + msg(2, PREFIX + b"Query/Allowances"))]
+        return (
+            [
+                msg(
+                    6,
+                    msg(1, msg(2, t)) + msg(2, b"/cosmos.tx.v1beta1.Service/Simulate"),
+                )
+                for t in probes
+            ]
+            + [msg(6, msg(1, t) + msg(2, b"/app/simulate")) for t in probes]
+            + [msg(6, msg(1, msg(1, b)) + msg(2, PREFIX + b"Query/Allowances"))]
+        )
 
     return [[tx(0, 0, grant)], [pay(0)], [pay(1)]], [0, 0, 0], queries
 
@@ -47,5 +54,6 @@ if __name__ == "__main__":
             dict(fields(next(fields(r))[1]))
             for q, r, _ in rows
             if next(fields(q))[0] == 6
+            and dict(fields(next(fields(q))[1]))[2] != b"/app/simulate"
         ]
         assert [r.get(1, 0) for r in replies] == [0, 6, 6, 0, 0] * 2 + [6, 6, 6, 6, 0]

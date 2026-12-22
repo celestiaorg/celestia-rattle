@@ -1417,3 +1417,11 @@ normal case. Switching binaries or restoring a snapshot initializes a
 fresh query header until the next commit. The node configuration reports
 the Rust reference pruning settings for the in-memory and snapshot-backed
 profiles. Rattle still retains IAVL nodes in memory.
+
+The same simulation branch backs `/app/simulate` JSON and the protobuf
+transaction service, including the legacy embedded Tx request. The JSON
+route uses SDK error codes and modules. The gRPC route reports errors
+with the gas used. Simulated messages use the committed height, including
+nested authorization execution. `tests/signed_mixed.py` compares both
+response formats for withdrawals, undelegations, transfers and other
+mixed transactions.
