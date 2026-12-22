@@ -2412,6 +2412,9 @@ The application treats initial heights below one as one. An absent
 consensus record leaves its store mounted and its query returns the SDK
 error. When a current-version genesis omits Fibre, the keeper uses
 default parameters without inserting a parameter record.
+Run `python tests/genesis_sections.py` to check absent and null module
+sections, including missing parameters and errors during validator
+creation or the first BeginBlock.
 
 The signed ABCI server uses the request header height for transaction
 timeouts, validator updates, IBC and upgrade processing. Store versions
