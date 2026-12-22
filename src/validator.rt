@@ -1,0 +1,200 @@
+// Canonical CometBFT documents and an offline validator transcript checker.
+// Only authenticated transitions advance the last signed height/round/step.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer},
+    wire::{self, Reader},
+};
+
+fn position(m: &Msg, out: &mut Vec<u8>) {
+    for (tag, x) in [(17u8, m.n(2)), (25u8, m.n(3) as i32 as i64 as usize)] {
+        if x != 0 {
+            out.push(tag);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+}
+
+fn block(raw: &[u8]) -> Res<Vec<u8>> {
+    let bid = Msg::parse(raw)?;
+    let p = Msg::parse(bid.b(2))?;
+    if bid.b(1).is_empty() && p.n(1) == 0 && p.b(2).is_empty() {
+        return Ok(vec![]);
+    }
+    if bid.b(1).len() != 32 || p.b(2).len() != 32 || p.n(1) == 0 || p.n(1) > u32::MAX as usize {
+        return Err("invalid block ID");
+    }
+    let mut header = vec![];
+    integer(&mut header, 1, p.n(1));
+    bytes(&mut header, 2, p.b(2));
+    let mut out = vec![];
+    bytes(&mut out, 1, bid.b(1));
+    bytes(&mut out, 2, &header);
+    Ok(out)
+}
+fn timestamp(m: &Msg, tag: usize) -> Res<Vec<u8>> {
+    let t = Msg::parse(m.b(tag))?;
+    if t.n(2) >= 1_000_000_000 {
+        return Err("invalid nanoseconds");
+    }
+    let mut out = vec![];
+    integer(
+        &mut out,
+        1,
+        if m.many(tag).is_empty() {
+            -62135596800i64 as usize
+        } else {
+            t.n(1)
+        },
+    );
+    integer(&mut out, 2, t.n(2));
+    Ok(out)
+}
+fn document(m: &Msg, chain: &[u8], time: &[u8]) -> Res<Vec<u8>> {
+    let mut value = vec![];
+    let proposal = m.n(1) == 32;
+    let tag = if proposal { 5 } else { 4 };
+    integer(&mut value, 1, m.n(1));
+    position(m, &mut value);
+    if proposal {
+        integer(&mut value, 4, m.n(4) as i32 as i64 as usize);
+    }
+    let id = block(m.b(tag))?;
+    if !id.is_empty() {
+        bytes(&mut value, tag, &id);
+    }
+    bytes(&mut value, tag + 1, time);
+    wire::field(&mut value, ((tag + 2) * 8 + 2) as u8, chain);
+    let mut doc = vec![];
+    wire::frame(&mut doc, &value);
+    Ok(doc)
+}
+fn extension(m: &Msg, chain: &[u8]) -> Vec<u8> {
+    let mut value = vec![];
+    wire::field(&mut value, 10, m.b(9));
+    position(m, &mut value);
+    wire::field(&mut value, 34, chain);
+    let mut doc = vec![];
+    wire::frame(&mut doc, &value);
+    doc
+}
+
+pub fn canonical(data: &[u8], chain: &[u8], ext: bool) -> Res<Vec<u8>> {
+    let m = Msg::parse(data)?;
+    if !matches!(m.n(1), 1 | 2 | 32) {
+        return Err("invalid consensus message");
+    }
+    if ext {
+        return Ok(extension(&m, chain));
+    }
+    document(&m, chain, &timestamp(&m, if m.n(1) == 32 { 6 } else { 5 })?)
+}
+
+struct Last {
+    pos: (usize, usize, usize),
+    doc: Vec<u8>,
+    signature: Vec<u8>,
+    time: Vec<u8>,
+}
+impl Last {
+    fn verify(&mut self, m: &Msg, chain: &[u8], key: &[u8]) -> Result<(), String> {
+        let step = match m.n(1) {
+            32 => 1,
+            1 => 2,
+            2 => 3,
+            _ => return Err("invalid consensus message".to_string()),
+        };
+        let (h, r) = (m.n(2), m.n(3));
+        if h > i64::MAX as usize || r > i32::MAX as usize {
+            return Err("invalid height or round".to_string());
+        }
+        let pos = (h, r, step);
+        let (lh, lr, ls) = self.pos;
+        if h < lh {
+            return Err(format!("height regression. Got {h}, last height {lh}"));
+        }
+        if h == lh && r < lr {
+            return Err(format!(
+                "round regression at height {h}. Got {r}, last round {lr}"
+            ));
+        }
+        if h == lh && r == lr && step < ls {
+            return Err(format!(
+                "step regression at height {h} round {r}. Got {step}, last step {ls}"
+            ));
+        }
+        let same = pos == self.pos;
+        let time = if same {
+            self.time.clone()
+        } else {
+            timestamp(m, if step == 1 { 6 } else { 5 })?
+        };
+        let doc = document(m, chain, &time)?;
+        if step == 3 && !block(m.b(4))?.is_empty() {
+            if !crate::validator_signature(key, &extension(m, chain), m.b(10)) {
+                return Err("invalid extension signature".to_string());
+            }
+        } else if !m.b(9).is_empty() {
+            return Err(
+                "unexpected vote extension - extensions are only allowed in non-nil precommits"
+                    .to_string(),
+            );
+        } else if !m.b(10).is_empty() {
+            return Err("unexpected extension signature".to_string());
+        }
+        let sig = m.b(if step == 1 { 7 } else { 8 });
+        if same {
+            if self.doc != doc {
+                return Err("conflicting data".to_string());
+            }
+            if sig != self.signature {
+                return Err("incorrect replay signature".to_string());
+            }
+            return Ok(());
+        }
+        if !crate::validator_signature(key, &doc, sig) {
+            return Err("invalid signature".to_string());
+        }
+        *self = Self {
+            pos,
+            doc,
+            signature: sig.to_vec(),
+            time,
+        };
+        Ok(())
+    }
+}
+
+pub fn audit(data: &[u8], chain: &[u8], key: &[u8]) -> Res<Vec<u8>> {
+    if key.len() != 32 || chain.is_empty() {
+        return Err("invalid validator or chain");
+    }
+    let mut last = Last {
+        pos: (0, 0, 0),
+        doc: vec![],
+        signature: vec![],
+        time: vec![],
+    };
+    let mut r = Reader { rest: data };
+    let mut out = vec![];
+    while !r.rest.is_empty() {
+        let m = Msg::parse(r.bytes()?)?;
+        let mut result = vec![];
+        if let Err(e) = last.verify(&m, chain, key) {
+            let kind = if m.n(1) == 32 { "proposal" } else { "vote" };
+            bytes(
+                &mut result,
+                1,
+                format!("error signing {kind}: {e}").as_bytes(),
+            );
+        }
+        integer(&mut result, 2, last.pos.0);
+        integer(&mut result, 3, last.pos.1);
+        integer(&mut result, 4, last.pos.2);
+        bytes(&mut result, 5, &last.doc);
+        bytes(&mut result, 6, &last.signature);
+        bytes(&mut result, 7, &last.time);
+        wire::frame(&mut out, &result);
+    }
+    Ok(out)
+}

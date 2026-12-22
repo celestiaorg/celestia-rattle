@@ -861,3 +861,19 @@ reed-solomon-simd via the Rust adapter, with a cap of 2,049 original parts.
 
 Run `python3 tests/propagation.py` for the reference propagation corpus.
 These commands do not connect to peers.
+
+## Validator transcript checks
+
+The signed build's `canonical CHAIN_ID` and `canonical-extension CHAIN_ID`
+read an encoded consensus vote or, for the first command, a proposal.
+They return the length-delimited CometBFT signing document.
+
+`validator-audit CHAIN_ID ED25519_PUBLIC_KEY_HEX` reads varint-framed votes
+and proposals in signing order. It verifies public signatures, including
+extensions on non-nil precommits, rejects regressions and conflicts, and
+reuses the original timestamp on retries. Each framed result contains
+an error if applicable (1), followed by last accepted height, round,
+step, document, signature and timestamp (2 through 7). State is scoped
+to the input stream. The checker cannot sign or protect a live validator
+against double signing. Run `python3 tests/validator.py` for recorded
+transitions and signature rejection tests.
