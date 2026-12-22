@@ -2299,3 +2299,8 @@ the community pool. It also checks missing and closed proposals.
 `tests/wide_gov.py` repeats the deposit and cancellation paths with
 250-bit amounts. It compares proposals, deposits, both account balances,
 total supply and community pool queries after each commit.
+`tests/gov_payouts.py` executes approved single and multi-recipient
+transfers, including a proposal that funds the governance account and
+then pays two recipients. It checks rollback when a later community
+pool spend fails. `tests/gov_errors.py` compares signed rejection
+responses for malformed deposits, metadata and nested signers.

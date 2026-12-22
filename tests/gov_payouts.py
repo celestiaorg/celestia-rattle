@@ -1,0 +1,124 @@
+"""Route passed proposals through bank and distribution with wide payouts."""
+
+import hashlib
+
+from protocol import fields, msg, num
+from signed_check import bech32
+from signed_scenario import compare
+from signed_spend import any_msg, coin
+
+
+def run(net, kind):
+    n = 2**196 + 77
+    validator = None
+
+    def configure(g, a, b):
+        nonlocal validator
+        validator = g["genutil"]["gen_txs"][0]["body"]["messages"][0][
+            "validator_address"
+        ].encode()
+        p = g["gov"]["params"]
+        p["min_deposit"][0]["amount"] = str(n)
+        p["voting_period"] = "2s"
+        p["expedited_voting_period"] = "1s"
+        p["quorum"] = "0.000001000000000000"
+        g["bank"]["balances"][-2]["coins"][-1]["amount"] = str(10 * n + 1000000)
+        supply = next(c for c in g["bank"]["supply"] if c["denom"] == "utia")
+        supply["amount"] = str(int(supply["amount"]) + 10 * n)
+
+    def scenario(a, b, keys, tx, legacy):
+        gov = bech32(hashlib.sha256(b"gov").digest()[:20])
+        other = bech32(bytes([32]) * 20)
+
+        def propose(deposit, *items):
+            return any_msg(
+                b"/cosmos.gov.v1.MsgSubmitProposal",
+                b"".join(msg(1, m) for m in items)
+                + msg(2, coin(deposit))
+                + msg(3, a)
+                + msg(5, b"payout")
+                + msg(6, b"summary"),
+            )
+
+        delegate = any_msg(
+            b"/cosmos.staking.v1beta1.MsgDelegate",
+            msg(1, a) + msg(2, validator) + msg(3, coin(200000)),
+        )
+        fund = any_msg(
+            b"/cosmos.distribution.v1beta1.MsgFundCommunityPool",
+            msg(1, coin(2 * n)) + msg(2, a),
+        )
+
+        def vote(i):
+            return any_msg(b"/cosmos.gov.v1.MsgVote", num(1, i) + msg(2, a) + num(3, 1))
+
+        def spend(to, *coins):
+            return any_msg(
+                b"/cosmos.distribution.v1beta1.MsgCommunityPoolSpend",
+                msg(1, gov) + msg(2, to) + b"".join(msg(3, c) for c in coins),
+            )
+
+        def pay(to, x):
+            return msg(1, to) + msg(2, coin(x))
+
+        def multi(total):
+            return any_msg(
+                b"/cosmos.bank.v1beta1.MsgMultiSend",
+                msg(1, pay(gov, total))
+                + msg(2, pay(other, n // 8))
+                + msg(2, pay(b, n // 8)),
+            )
+
+        send = any_msg(
+            b"/cosmos.bank.v1beta1.MsgSend",
+            msg(1, gov) + msg(2, b) + msg(3, coin(n // 4)),
+        )
+        cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
+        if kind == "bank":
+            actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        else:
+            actions = [
+                [spend(other, coin(n))],
+                [spend(b, coin(n // 2)), spend(other, coin(n + 1))],
+                [spend(bech32(hashlib.sha256(b"mint").digest()[:20]), coin(10))],
+                [spend(b)],
+                [spend(b, coin(0))],
+                [spend(b"bad", coin(1))],
+            ]
+        for i, items in enumerate(actions, 1):
+            cases.extend([[tx(0, i + 1, propose(n, *items), vote(i))], [], []])
+        probes = [
+            msg(6, msg(2, url))
+            for url in (
+                b"/cosmos.gov.v1.Query/Proposals",
+                b"/cosmos.distribution.v1beta1.Query/CommunityPool",
+            )
+        ]
+        probes.extend(
+            msg(
+                6,
+                msg(2, b"/cosmos.bank.v1beta1.Query/AllBalances")
+                + msg(1, msg(1, user)),
+            )
+            for user in (b, other, gov)
+        )
+        return cases, [0] * (len(actions) + 2), lambda h: probes
+
+    records = compare(net, scenario, configure)
+    events = [
+        event
+        for q, r, _ in records
+        if next(fields(q))[0] == 20
+        for tag, event in fields(next(fields(r))[1])
+        if tag == 1 and b"active_proposal" in event
+    ]
+    passed = [b"proposal_passed" in e for e in events]
+    assert passed == (
+        [True, True, False] if kind == "bank" else [True] + [False] * 5
+    ), passed
+
+
+if __name__ == "__main__":
+    for net in ("empty", "v9-empty"):
+        for kind in ("bank", "community"):
+            run(net, kind)
