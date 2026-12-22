@@ -1991,6 +1991,9 @@ simulations, including recursive multisig decoding and incomplete keys.
 Run `python tests/check_ante.py` to compare 12,596 CheckTx and ReCheckTx
 replies against the live Rust app, plus funded timeout and short signer cases.
 
+Run `python tests/proposal_heights.py` to compare transaction timeouts
+with independent proposal, check and delivery headers.
+
 Run `python tests/proposal_encoding.py` for v9 blob re-encoding and v10
 canonical wire checks with signed transactions.
 
