@@ -35,12 +35,12 @@ No compiler or binary is vendored.
 
 The optional signed executable runs the simulator's keeper subset on
 stdin and stdout. It requires auth genesis, a nonempty chain ID and
-secp256k1 or P-256 signatures. Batches of MsgSend support multiple direct signers
+secp256k1 or P-256 signatures. Transactions can use multiple direct signers
 in first-use order, including an explicit fee payer. All signers authorize
 the same body and AuthInfo with their own account numbers and sequences.
 An auxiliary signer can use SIGN_MODE_DIRECT_AUX to authorize the body
 and their own sequence. The fee payer must sign the complete transaction
-in direct mode. Other messages require one signer. Run `python3 tests/signed_multiple.py`
+in direct mode for DirectAux batches. Run `python3 tests/signed_multiple.py`
 to check fee payments, sequence updates, events and atomic rejection against
 the SDK. For SIGN_MODE_DIRECT, Rattle builds SignDoc
 from the original body and auth bytes, the chain ID and the stored
@@ -737,9 +737,18 @@ The test harness uses `abci-signed-latest` to match the Rust in-memory
 store's latest-height proof behavior. This option limits proof requests
 without reclaiming IAVL nodes. Queries include IBC relayer lists, packet
 sequences, signal tallies, upgrade plans, and missing account and proposal
-responses. The transaction simulation service accepts a limited set of
-single-signer bank, staking and distribution messages at the latest
-committed height. It discards simulated writes and does not verify signatures.
+responses. At the latest committed height the transaction simulation service
+accepts mixed signers for bank sends, staking creation and delegation,
+distribution, ICS-20 transfers, Fibre, authz and feegrant messages. It
+discards simulated writes and skips signature verification. Simulated
+payment of fees by a separate fee granter is still unsupported.
+
+Run `python tests/signed_mixed.py` to simulate each mixed transaction
+twice, then commit the signed transaction. The suite compares gas, message
+responses, events and application hashes against celestia-rs. It also tests
+failed simulations followed by execution at the original account sequence.
+The ABCI router checks IBC messages before running the ante handler.
+The standalone ante vectors exercise the handler independently.
 
 ### Block inclusion proofs
 

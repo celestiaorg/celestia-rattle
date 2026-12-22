@@ -131,6 +131,14 @@ pub struct App {
     times: Vec<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum TxMode {
+    Deliver,
+    Check,
+    Recheck,
+    Simulate,
+}
+
 impl App {
     fn new() -> Self {
         Self {
@@ -245,12 +253,20 @@ impl App {
             let circuit_mark = self.circuit.mark();
             let allowances = self.allowances.mark();
             let validators = self.validators.clone();
-            let simulated = self.estimate(tx);
+            let mut failure = None;
+            let simulated = self.estimate(tx, &mut failure);
             self.bank.revert(bank);
             self.auth.revert(auth);
             self.circuit.revert(circuit_mark);
             self.allowances.revert(allowances);
             self.validators = validators;
+            if let Some((code, reason)) = failure {
+                integer(&mut out, 1, code);
+                bytes(&mut out, 3, reason.as_bytes());
+                integer(&mut out, 9, h);
+                bytes(&mut out, 10, b"sdk");
+                return Ok(out);
+            }
             bytes(&mut out, 7, &simulated?);
             integer(&mut out, 9, h);
             return Ok(out);
@@ -1427,16 +1443,15 @@ impl App {
         Ok(())
     }
 
-    fn basic(
-        &self,
-        inner: &[u8],
-        checking: bool,
-        recheck: bool,
-        now: usize,
-        nanos: usize,
-    ) -> Res<Option<Vec<u8>>> {
+    fn basic(&self, inner: &[u8], mode: TxMode, now: usize, nanos: usize) -> Res<Option<Vec<u8>>> {
         if crate::verifier().is_none() {
             return Ok(None);
+        }
+        let checking = matches!(mode, TxMode::Check | TxMode::Recheck);
+        let recheck = matches!(mode, TxMode::Recheck);
+        let simulation = matches!(mode, TxMode::Simulate);
+        if let Some(error) = crate::ante::router(inner, self.consensus(false))? {
+            return Ok(Some(error));
         }
         let network = self
             .stores
@@ -1446,13 +1461,13 @@ impl App {
             .unwrap_or_default();
         crate::ante::basic(
             inner,
-            if checking {
+            if checking || simulation {
                 self.height
             } else {
                 self.height + 1
             },
             recheck,
-            false,
+            simulation,
             self.consensus(false),
             self.stores
                 .iter()
@@ -1481,7 +1496,7 @@ impl App {
                 None
             } else {
                 Some((
-                    if checking {
+                    if checking || simulation {
                         crate::gas::Context::checking(&self.stores, recheck)?
                     } else {
                         crate::gas::Context::default()
@@ -1516,7 +1531,7 @@ impl App {
         let mut used = 0;
         let mut revoked = false;
         if self.has_auth() {
-            *early = self.basic(inner, false, false, now, nanos)?;
+            *early = self.basic(inner, TxMode::Deliver, now, nanos)?;
             if early.is_some() {
                 return Err("ante validation failed");
             }
@@ -4057,26 +4072,56 @@ pub fn local_with_sync(port: &str, path: Option<&str>, chain: Option<&str>) -> R
 impl App {
     // Cosmos tx service simulation. No signatures are required for a read-only
     // gas estimate. This path is separate from CheckTx and block execution.
-    fn estimate(&mut self, tx: &[u8]) -> Res<Vec<u8>> {
+    fn estimate(&mut self, tx: &[u8], failure: &mut Option<(usize, String)>) -> Res<Vec<u8>> {
+        let reject = |reason: &str, used: usize| {
+            Some((
+                6usize,
+                format!(
+                    "rpc error: code = Unknown desc = {reason} with gas used: '{used}': unknown request"
+                ),
+            ))
+        };
+        if tx.is_empty() {
+            *failure = Some((
+                18,
+                "rpc error: code = InvalidArgument desc = empty txBytes is not allowed: invalid request".into(),
+            ));
+            return Err("empty simulated transaction");
+        }
+        let cp = self.consensus(false);
+        let version = Msg::parse(Msg::parse(cp)?.b(4))?.n(1);
+        if let Err(reason) = crate::txdecode::validate(tx, version != 0 && version <= 9) {
+            *failure = reject(&reason, crate::gas::read(b"Consensus".len(), cp.len()));
+            return Err("invalid simulated transaction");
+        }
+        if let Some(raw) = self.basic(tx, TxMode::Simulate, self.now, self.now_nanos)? {
+            let error = Msg::parse(&raw)?;
+            *failure = reject(&String::from_utf8_lossy(error.b(3)), error.n(6));
+            return Err("simulation rejected by ante");
+        }
         let raw = Msg::parse(tx)?;
         let body = Msg::parse(raw.b(1))?;
-        let addr = crate::auth::message_sender(&Msg::parse(body.b(1))?)?;
         for item in body.many(1) {
             let any = Msg::parse(item)?;
+            let url = any.b(1);
             if !matches!(
-                any.b(1),
+                url,
                 crate::bank::SEND
                     | crate::bank::MULTI
                     | crate::staking::CREATE
                     | crate::staking::DELEGATE
                     | crate::staking::UNDELEGATE
-            ) && !crate::distribution::supports(any.b(1))
-                || crate::auth::message_sender(&any)? != addr
+                    | crate::ibc::SEND
+            ) && !crate::distribution::supports(url)
+                && !crate::fibre::supports(url)
+                && !crate::authz::supports(url)
+                && !crate::feegrant::supports(url)
             {
                 return Err("unsupported simulation message");
             }
         }
-        let (mut gas, _) = crate::auth::estimate(
+        let mut ante_error = None;
+        let ante = crate::auth::estimate(
             tx,
             &mut self.auth,
             &self.stores[2].tree,
@@ -4085,12 +4130,17 @@ impl App {
             self.now,
             crate::gas::Context::checking(&self.stores, false)?,
             None,
-            &mut None,
-        )?;
+            &mut ante_error,
+        );
+        if let Some(err) = ante_error {
+            *failure = reject(&err.reason, err.gas);
+        }
+        let (mut gas, _) = ante?;
         let mut time = vec![];
         integer(&mut time, 1, self.now);
         integer(&mut time, 2, self.now_nanos);
         let mut modules = BlockModules::new(&time);
+        let mut detail = None;
         let result = self.messages(
             tx,
             self.now,
@@ -4099,9 +4149,13 @@ impl App {
             &mut modules,
             true,
             &mut gas,
-            &mut None,
+            &mut detail,
             usize::MAX,
-        )?;
+        );
+        if let Some((_, _, reason)) = detail {
+            *failure = reject(&String::from_utf8_lossy(&reason), gas);
+        }
+        let result = result?;
         let raw = crate::events::Ante::new(tx, false)?.combine(&result)?;
         let response = Msg::parse(&raw)?;
         let mut info = vec![];
@@ -4262,7 +4316,16 @@ impl App {
                 0,
             ));
         }
-        if let Some(error) = self.basic(inner, true, recheck, self.now, self.now_nanos)? {
+        if let Some(error) = self.basic(
+            inner,
+            if recheck {
+                TxMode::Recheck
+            } else {
+                TxMode::Check
+            },
+            self.now,
+            self.now_nanos,
+        )? {
             return Ok(error);
         }
         let fee = Msg::parse(Msg::parse(raw.b(2))?.b(2))?;

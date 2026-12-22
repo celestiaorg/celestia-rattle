@@ -19,8 +19,11 @@ def genesis(accounts):
     return msg(5, msg(1,req[1])+msg(2,req[2])+msg(5,json.dumps(app).encode())+num(6,1))
 
 
-def transaction(keys, accounts, senders, payer, sequences, gas=300000, aux=()):
-    body = b"".join(msg(1,send(accounts[i],accounts[(i+1)%len(keys)],9+i)) for i in senders)
+def transaction(keys, accounts, senders, payer, sequences, gas=300000, aux=(), *,
+                messages=None, chain=b"bank-test", first_account=12, fee_amount=1200):
+    if messages is None:
+        messages = [send(accounts[i], accounts[(i+1)%len(keys)], 9+i) for i in senders]
+    body = b"".join(msg(1, item) for item in messages)
     order = list(dict.fromkeys(senders + ([] if payer is None else [payer])))
     auth = b""
     public_keys = {}
@@ -30,16 +33,16 @@ def transaction(keys, accounts, senders, payer, sequences, gas=300000, aux=()):
         public_keys[i] = pk
         signer = msg(1,pk)+msg(2,msg(1,num(1,3 if i in aux else 1)))+num(3,sequences[i])
         auth += msg(1,signer)
-    fee = msg(1,msg(1,b"utia")+msg(2,b"1200"))+num(2,gas)
+    fee = msg(1,msg(1,b"utia")+msg(2,str(fee_amount).encode()))+num(2,gas)
     if payer is not None:
         fee += msg(3,accounts[payer])
     raw = msg(1,body)+msg(2,auth+msg(2,fee))
     tx = raw
     for i in order:
-        doc = raw+msg(3,b"bank-test")+num(4,12+i)
+        doc = raw+msg(3,chain)+num(4,first_account+i)
         if i in aux:
-            doc = (msg(1,body)+msg(2,public_keys[i])+msg(3,b"bank-test")
-                   +num(4,12+i)+num(5,sequences[i]))
+            doc = (msg(1,body)+msg(2,public_keys[i])+msg(3,chain)
+                   +num(4,first_account+i)+num(5,sequences[i]))
         r,s = utils.decode_dss_signature(keys[i].sign(doc,ec.ECDSA(hashes.SHA256())))
         s = min(s, keys[i].curve.group_order-s)
         tx += msg(3,r.to_bytes(32,"big")+s.to_bytes(32,"big"))
