@@ -2733,7 +2733,17 @@ snapshots at multiples of N and keep the most recent K successful snapshots
 (default 2, zero keeps all). An explicit interval of zero disables creation.
 Omitting both flags keeps the original latest-height behavior.
 
-The server builds snapshot bytes on demand from committed historical
+When both `--home=DIR` and `--snapshot-interval=N` are present the snapshot
+server publishes format-3 images under `DIR/data/snapshots/HEIGHT/3`.
+Use a dedicated home with the same journal and chain on restart.
+Publication is synchronous after the journal commit, so compression can
+increase Commit latency. Existing images survive a schedule change, even
+when N becomes zero. On startup the server checks metadata against the
+replayed state and verifies chunk hashes before listing images. It prunes
+only snapshots written by Rattle. Run `python tests/snapshot_disk.py` to
+compare metadata and chunk bytes with Rust and test both readers.
+
+Without that combination the server builds snapshots on demand from historical
 roots, including after journal replay. It caches metadata and one
 compressed image. Changing the schedule on restart changes the snapshots
 available from that history. The v9 to v10 transition skips the version
