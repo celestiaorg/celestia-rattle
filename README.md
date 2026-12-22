@@ -1335,3 +1335,9 @@ and spendable balance queries.
 `python tests/reward_errors.py` checks 218 ABCI replies for slashing,
 rewards and pagination errors. The address checks include missing validators
 and the distinction between validator operator and consensus addresses.
+
+`python tests/signed_legacy.py` exercises all six registered legacy
+governance content types. The v1beta1 submission wrapper validates the
+abstract before invoking v1 checks. Like celestia-rs, the application
+has no legacy proposal handlers and reports the missing route after
+checking authority and deposit requirements.
