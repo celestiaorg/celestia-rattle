@@ -17,6 +17,10 @@ def run(net, kind):
         validator = g["genutil"]["gen_txs"][0]["body"]["messages"][0][
             "validator_address"
         ].encode()
+        if kind == "transfer":
+            from signed_transfer_errors import configure as configure_ibc
+
+            configure_ibc(g, a, b)
         p = g["gov"]["params"]
         p["min_deposit"][0]["amount"] = str(n)
         p["voting_period"] = "2s"
@@ -76,6 +80,22 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "transfer":
+            from signed_transfer_errors import send as transfer
+
+            packet = transfer(gov, amount=str(n // 5).encode())
+            missing = transfer(gov, chan=b"channel-22")
+            disable = any_msg(
+                b"/ibc.applications.transfer.v1.MsgUpdateParams",
+                msg(1, gov) + msg(2, num(2, 1)),
+            )
+            actions = [
+                [spend(gov, coin(n)), packet, missing],
+                [spend(gov, coin(n)), packet],
+                [packet, transfer(gov, timeout=1)],
+                [disable, packet],
+                [packet, packet],
+            ]
         elif kind == "redelegate":
             from cryptography.hazmat.primitives.asymmetric import ed25519
             from signed_registration import register
@@ -225,6 +245,24 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
+        if kind == "transfer":
+            probes.extend(
+                [
+                    msg(
+                        6,
+                        msg(
+                            2,
+                            b"/ibc.applications.transfer.v1.Query/TotalEscrowForDenom",
+                        )
+                        + msg(1, msg(1, b"utia")),
+                    ),
+                    msg(
+                        6,
+                        msg(2, b"/ibc.core.channel.v1.Query/PacketCommitments")
+                        + msg(1, msg(1, b"transfer") + msg(2, b"channel-0")),
+                    ),
+                ]
+            )
         if kind in ("staking", "redelegate"):
             probes.extend(
                 msg(
@@ -267,6 +305,7 @@ def run(net, kind):
     assert (
         passed
         == {
+            "transfer": [False, True, False, False, True],
             "bank": [True, True, False],
             "staking": [False, True, False, True, True],
             "redelegate": [True, False, True, False, False],
@@ -283,6 +322,7 @@ if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         for kind in (
             "bank",
+            "transfer",
             "community",
             "funding",
             "vesting",
