@@ -2216,3 +2216,9 @@ type URLs and protobuf payloads and emit one framed message string per
 pair. The renderer falls back to the type URL for unsupported oneofs.
 Regenerate the field metadata with `python tests/generate_text.py`
 after building the reference.
+
+`python tests/grant_encoding.py` checks re-encoding of reordered fields,
+validator policies, expiration timestamps and SDK integer literals.
+`python tests/wide_grants.py` exercises authorization and fee allowance
+limits up to 2^256 − 1, duplicate denominations, overflow and unsorted
+spend limits. An allowance can exceed the balance held by the account.
