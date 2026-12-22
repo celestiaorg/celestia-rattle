@@ -1841,3 +1841,15 @@ incomplete transcript returns no output. This is offline replay without
 a signing key or persistent store. `python tests/apply_chain.py` compares
 the responses to Rust for Ed25519 and secp256k1 chains, alternating
 whether block data arrives before or after the deciding precommit.
+
+The same command accepts decrypted CometBFT MConnection traffic. Set
+the maximum packet payload in height field 10 (default 1,024). Each
+packet event carries elapsed nanoseconds (1), a nonempty peer ID (3)
+and a stream of length-delimited Packet messages (9). Packet boundaries
+must be intact. Consensus messages may span events. Separate buffers
+per peer and channel preserve ordering through interleaving. Packet
+events advance the clock without polling it. Use a clock event to fire
+a due timeout. Complete messages pass through the channel checks from
+`consensus receive`, including majority claims. A partial message at
+the end of the input fails replay. The packet stream has no network
+authentication, live transport or outbound gossip.

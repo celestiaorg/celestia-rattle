@@ -50,6 +50,21 @@ def compare(init, traces, expected):
     raw = frame(init) + b"".join(traces)
     actual = check_output([exe, "observe-chain"], input=raw)
     assert actual == expected
+    wire = frame(init) + b"".join(packet_trace(i, t) for i, t in enumerate(traces, 1))
+    assert check_output([exe, "observe-chain"], input=wire) == expected
+    from packets import packet
+
+    orphan = msg(8, msg(3, b"ignored") + msg(9, packet(33, b"x", False)))
+    partial = frame(init) + frame(next(frames(packet_trace(1, traces[0]))) + orphan)
+    failure = run([exe, "observe-chain"], input=partial, capture_output=True)
+    assert (
+        failure.returncode == 2
+        and not failure.stdout
+        and b"incomplete channel message" in failure.stderr
+    )
+    for broken in (wire[:-1], frame(init) + packet_trace(1, traces[0], True)):
+        failure = run([exe, "observe-chain"], input=broken, capture_output=True)
+        assert failure.returncode == 2 and not failure.stdout
     for i in (0, 1):
         events = list(fields(next(frames(traces[i]))))
         for tag in (2, 5):
@@ -74,3 +89,37 @@ def compare(init, traces, expected):
                 and not result.stdout
                 and b"no complete block decision" in result.stderr
             ), result.stderr
+
+
+def packet_trace(height, raw, wrong_channel=False):
+    from packets import packet
+    from test import cli
+
+    events = []
+    nrs = num(1, height) + num(3, 3) + (num(5, 2**64 - 1) if height == 1 else b"")
+    batch = frame(msg(1)) + packet(32, msg(1, nrs))
+    for k, v in fields(next(frames(raw))):
+        if k == 3:
+            start = v
+            continue
+        op = dict(fields(v))
+        if 1 in op:
+            events.append(msg(8, v))
+        elif 4 in op:
+            batch += packet(33, msg(3, msg(1, op[4])))
+        elif 5 in op:
+            batch += packet(33, msg(5, num(1, height) + msg(3, op[5])))
+        else:
+            vote = dict(fields(op[2]))
+            claim = num(1, height) + num(3, vote[1]) + msg(4, vote[4])
+            batch += packet(32, msg(8, claim))
+            batch += packet(35, msg(9, claim + msg(5, num(1, 1) + num(2, 0))))
+            batch += packet(33 if wrong_channel else 34, msg(6, msg(1, op[2])))
+    stream = cli("packets", "encode", 37, data=batch)
+    # Interleave fragments from a separate peer on the same channel.
+    for i, fragment in enumerate(frames(stream)):
+        events.append(msg(8, msg(3, b"relay") + msg(9, frame(fragment))))
+        if i == 3:
+            pol = num(1, height) + msg(3, num(1, 1) + num(2, 1))
+            events.append(msg(8, msg(3, b"other") + msg(9, packet(33, msg(4, pol)))))
+    return frame(num(3, start) + num(10, 37) + b"".join(events))
