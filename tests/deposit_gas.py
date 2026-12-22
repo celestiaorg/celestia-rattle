@@ -19,7 +19,10 @@ def run(net):
         b"/cosmos.distribution.v1beta1.MsgDepositValidatorRewardsPool",
         msg(1, a) + msg(2, op) + msg(3, coin),
     )
-    for title, t in [("validator", deposit)]:
+    community = any_msg(
+        b"/cosmos.distribution.v1beta1.MsgFundCommunityPool", msg(1, coin) + msg(2, a)
+    )
+    for title, t in [("community", community), ("validator", deposit)]:
         limit = 60000
         for i in range(100):
             r = check(title, [t], limit)
