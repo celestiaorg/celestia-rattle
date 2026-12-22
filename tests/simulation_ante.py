@@ -7,7 +7,8 @@ from signed_redelegation import history
 from simulate_devnets import queries
 
 
-def run(net, items):
+def run(net, rows):
+    items, names = zip(*rows)
     start = history(net)
     requests = start[:3]
     for raw in items:
@@ -15,7 +16,6 @@ def run(net, items):
     requests.extend(start[3:5])
     expected = oracle(b"".join(map(frame, requests)))
     actual = execute(requests)
-    names = list(items.values())
     errors = []
     for i, ((_, r, _), got) in enumerate(zip(expected, actual, strict=True)):
         if next(fields(r)) != got:
@@ -28,4 +28,4 @@ def run(net, items):
 if __name__ == "__main__":
     items = transactions()
     for net in ("empty", "v9-empty"):
-        run(net, items)
+        run(net, items.items())

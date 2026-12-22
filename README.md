@@ -1962,6 +1962,9 @@ cannot settle the same promise. The proposal state is discarded before
 delivery. The square budget reserves space for share indexes before
 changing account sequences.
 
+Run `python tests/simulation_decoder.py` for 19,872 JSON and protobuf
+simulations on the wire corpus, including blob and index envelopes.
+
 Run `python tests/check_decoder.py` for 19,872 admission and recheck replies
 using the complete v9 and v10 wire corpus and a following commit.
 
