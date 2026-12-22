@@ -1066,12 +1066,15 @@ The regular ABCI commands keep snapshot import disabled.
 target/celestia-signed abci-signed-snapshots CHAIN_ID [JOURNAL]
 target/celestia-signed abci-signed-snapshots-tcp CHAIN_ID PORT [JOURNAL]
 python3 tests/snapshots.py
+python3 tests/snapshot_retry.py
 python3 tests/snapshots.py --tcp
 ```
 
 ListSnapshots builds one format-3 image at the latest committed height.
 LoadSnapshotChunk serves up to 10,000,000 bytes per chunk. The receiver
 requires an empty application and a trusted app hash from the caller.
+On a digest mismatch it returns the submitted chunk index and sender
+for retry. The ordered digests determine the position of each chunk.
 It checks chunk digests, the compressed stream digest, IAVL structure,
 the reconstructed multistore root and, when present, the staking history
 header. The signed build uses flate2 for zlib through the verifier library.
