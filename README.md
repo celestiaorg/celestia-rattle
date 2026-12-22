@@ -2218,8 +2218,12 @@ It emits NewBlock, NewSignedBlock, NewBlockHeader, NewBlockEvents,
 NewEvidence, Tx and ValidatorSetUpdates when applicable. Replaying the log
 does not resend old events. Each client has a separate writer with a
 64-frame queue. An event that cannot be queued drops its subscription.
-Reconnect and resubscribe after a disconnect. The observer has no peer
-network or historical block index.
+Reconnect and resubscribe after a disconnect. The observer builds block, consensus and
+transaction indexes in memory as blocks commit, before sending events or
+broadcast results. On restart it rebuilds the indexes from LOG. Historical
+block queries and transaction proofs become available after height one.
+ABCI state queries retain the live node's pruning policy. No peer network
+is started.
 
 Live HTTP and WebSocket clients can use `broadcast_tx_commit`. The server
 admits the transaction to its local pool and waits up to ten seconds for
@@ -2231,7 +2235,8 @@ and blob inclusion.
 
 Build the RPC and nodestore oracles and run `python tests/observer_http.py`
 to compare live frames against the Rust event bus across a restart.
-The test uses six signed blocks including a blob transaction.
+The test uses six signed blocks including a blob transaction and compares
+the live indexes with separately reconstructed archives after every commit.
 
 ### Signed block archives
 
