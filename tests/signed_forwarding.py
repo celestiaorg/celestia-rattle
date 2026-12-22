@@ -11,11 +11,11 @@ from signed_spend import any_msg
 from protocol import msg, num, fields
 
 
-def data(sender, receiver):
+def data(sender, receiver, amount=17000):
     return json.dumps(
         dict(
             denom="utia",
-            amount="17000",
+            amount=str(amount),
             sender=sender.decode(),
             receiver=receiver.decode(),
         ),
@@ -23,7 +23,7 @@ def data(sender, receiver):
     ).encode()
 
 
-def setup(g, a, b, pub, now):
+def setup(g, a, b, pub, now, amount=17000):
     channels(g, a, b)
     ibc = g["ibc"]
     client = "06-solomachine-0"
@@ -49,7 +49,9 @@ def setup(g, a, b, pub, now):
     ch["channels"][1]["ordering"] = "ORDER_UNORDERED"
     ch["commitments"][0]["data"] = encoded(
         sha256(
-            (1700000000000000000).to_bytes(8) + bytes(16) + sha256(data(a, b)).digest()
+            (1700000000000000000).to_bytes(8)
+            + bytes(16)
+            + sha256(data(a, b, amount)).digest()
         ).digest()
     )
     owners = []
@@ -66,21 +68,26 @@ def setup(g, a, b, pub, now):
     g["capability"].update(owners=owners, index="3")
 
 
-def run(net, timeout, nonrefundable, fallback=False, retries=-1, expired=False):
+def run(
+    net, timeout, nonrefundable, fallback=False, retries=-1, expired=False, amount=17000
+):
     now = 1800000000000000000 if expired else 1750000000000000000
     key = Ed25519PrivateKey.generate()
     pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
     def configure(g, a, b):
-        setup(g, a, b, pub, now)
+        setup(g, a, b, pub, now, amount)
+        deposit = amount + 33000
         bank = g["bank"]
         escrow = bech32(sha256(b"ics20-1\0transfer/channel-0").digest()[:20])
         bank["balances"].append(
-            dict(address=escrow.decode(), coins=[dict(denom="utia", amount="50000")])
+            dict(
+                address=escrow.decode(), coins=[dict(denom="utia", amount=str(deposit))]
+            )
         )
-        bank["supply"][1]["amount"] = str(int(bank["supply"][1]["amount"]) + 50000)
-        g["transfer"]["total_escrowed"] = [dict(denom="utia", amount="50000")]
-        original = data(a, b"not-local" if fallback else b)
+        bank["supply"][1]["amount"] = str(int(bank["supply"][1]["amount"]) + deposit)
+        g["transfer"]["total_escrowed"] = [dict(denom="utia", amount=str(deposit))]
+        original = data(a, b"not-local" if fallback else b, amount)
         record = dict(
             original_sender_address=a.decode(),
             refund_channel_id="channel-1",
@@ -106,7 +113,7 @@ def run(net, timeout, nonrefundable, fallback=False, retries=-1, expired=False):
             + msg(3, b"channel-0")
             + msg(4, b"transfer")
             + msg(5, b"channel-8")
-            + msg(6, data(a, b))
+            + msg(6, data(a, b, amount))
             + msg(7)
             + num(8, 1700000000000000000)
         )
@@ -147,7 +154,7 @@ def run(net, timeout, nonrefundable, fallback=False, retries=-1, expired=False):
         for q, r, _ in records
         if next(fields(q))[0] == 6
     ]
-    assert (b"1017000" in values[-1]) == (
+    assert (str(1000000 + amount).encode() in values[-1]) == (
         nonrefundable and not fallback and retries <= 0
     )
 

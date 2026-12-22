@@ -1769,7 +1769,7 @@ impl Keeper<'_> {
     }
 }
 
-use crate::{address, amino::quote, auth, bank, mint::amount, sha256::hash};
+use crate::{address, amino::quote, auth, bank, limits, sha256::hash};
 fn hash_error(s: &str) -> Option<String> {
     if s.len() % 2 != 0 {
         return Some("encoding/hex: odd length hex string".into());
@@ -1943,21 +1943,21 @@ impl Keeper<'_> {
         self.gas += gas::write(key.len(), v.len());
         self.transfer.set(key, Some(v))
     }
-    fn total_escrow(&mut self, denom: &[u8], n: u128, add: bool) -> Res<()> {
+    fn total_escrow(&mut self, denom: &[u8], n: &str, add: bool) -> Res<()> {
         let mut k = b"totalEscrowForDenom/".to_vec();
         k.extend_from_slice(denom);
-        let total = if let Some(v) = self.transfer_read(&k) {
-            amount(Msg::parse(&v)?.b(1))?
+        let old = self.transfer_read(&k);
+        let total = if let Some(v) = &old {
+            Msg::parse(v)?.b(1)
         } else {
-            0
+            b"0"
         };
         let next = if add {
-            total.checked_add(n)
+            limits::add(total, n.as_bytes())?
         } else {
-            total.checked_sub(n)
-        }
-        .ok_or("invalid escrow amount")?;
-        self.transfer_set(k, message(1, next.to_string().as_bytes()));
+            limits::balance_difference(total, n.as_bytes())?.ok_or("invalid escrow amount")?
+        };
+        self.transfer_set(k, message(1, &next));
         Ok(())
     }
     fn move_token(
@@ -1965,17 +1965,17 @@ impl Keeper<'_> {
         from: &[u8],
         to: &[u8],
         d: &[u8],
-        n: u128,
+        n: &str,
         out: &mut Results,
     ) -> Res<()> {
-        let display = if n == 0 {
+        let display = if n == "0" {
             String::new()
         } else {
             format!("{n}{}", text(d)?)
         };
         let payment = |addr: &[u8]| bank::Payment {
             addr: addr.to_vec(),
-            coins: if n == 0 { Vec::new() } else { vec![(d, n)] },
+            coins: if n == "0" { Vec::new() } else { vec![(d, n)] },
             display: display.as_bytes().to_vec(),
         };
         let tx = bank::Transfer {
@@ -2006,7 +2006,7 @@ impl Keeper<'_> {
         );
         Ok(())
     }
-    fn supply(&mut self, d: &[u8], n: u128, mint: bool, out: &mut Results) -> Res<()> {
+    fn supply(&mut self, d: &[u8], n: &str, mint: bool, out: &mut Results) -> Res<()> {
         bank::voucher(
             self.bank,
             self.balances,
@@ -2122,47 +2122,15 @@ impl Keeper<'_> {
             text(d)?.to_string()
         };
         let returning = full.starts_with(&format!("transfer/{}/", text(m.b(2))?));
-        let n = if value == crate::transfer_auth::UNLIMITED {
+        let amount = if value == crate::transfer_auth::UNLIMITED {
             let key = bank::key(&from, d);
-            let balance = self.bank.read(self.balances, &key).unwrap_or_default();
-            self.gas += gas::read(key.len(), balance.len());
-            if balance.is_empty() {
-                0
-            } else {
-                amount(balance)?
-            }
+            let balance = self.bank.read(self.balances, &key);
+            self.gas += gas::read(key.len(), balance.unwrap_or_default().len());
+            balance.unwrap_or(b"0").to_vec()
         } else {
-            // A positive SDK Int wider than a bank balance can never be covered.
-            if let Ok(n) = amount(&value) {
-                n
-            } else {
-                if returning {
-                    self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
-                }
-                let record = auth::signer_record(self.auth, self.accounts, &from).ok();
-                self.gas += gas::read(1 + from.len(), record.unwrap_or_default().len());
-                let key = bank::key(&from, d);
-                let raw = self.bank.read(self.balances, &key).unwrap_or_default();
-                self.gas += gas::read(key.len(), raw.len());
-                let balance = if raw.is_empty() { 0 } else { amount(raw)? };
-                let locked = if let Some(r) = record {
-                    crate::vesting::locked_for(r, self.now / 1000000000, d)?
-                } else {
-                    0
-                };
-                let denom = text(d)?;
-                let available = balance.saturating_sub(locked);
-                let due = text(&value)?;
-                self.failure = Some((
-                    5,
-                    b"sdk",
-                    format!(
-                        "spendable balance {available}{denom} is smaller than {due}{denom}: insufficient funds"
-                    ),
-                ));
-                return Err("insufficient funds");
-            }
+            value.clone()
         };
+        let n = text(&amount)?;
         if returning {
             self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(&from, &hash(TRANSFER.to_vec())[..20], d, n, out)?;
@@ -2334,6 +2302,13 @@ fn trace_metadata(full: &str, d: &[u8], denom: &[u8]) -> Res<Vec<u8>> {
     bytes(&mut raw, 6, text(d)?.to_uppercase().as_bytes());
     Ok(raw)
 }
+fn packet_amount(raw: &[u8]) -> Res<String> {
+    if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
+        return Err("invalid packet amount");
+    }
+    Ok(crate::sdk_math::Value::digits(raw, false)?.text(false))
+}
+
 pub fn import_transfer(raw: &[u8], state: &mut Cache, bank: &mut Cache) -> Res<()> {
     use crate::json::{array, get};
     for row in array(get(raw, b"denom_traces").unwrap_or(b"[]"))? {
@@ -2362,13 +2337,13 @@ pub fn import_transfer(raw: &[u8], state: &mut Cache, bank: &mut Cache) -> Res<(
             packet_field(row, b"denom")?,
         ]
         .concat();
-        let n = amount(packet_field(row, b"amount")?)?;
+        let n = packet_amount(packet_field(row, b"amount")?)?;
         state.set(
             key,
-            if n == 0 {
+            if n == "0" {
                 None
             } else {
-                Some(message(1, n.to_string().as_bytes()))
+                Some(message(1, n.as_bytes()))
             },
         );
     }
@@ -2393,7 +2368,8 @@ impl Keeper<'_> {
             .and_then(bank::account)
             .or_else(|_| address::decode(sender))?;
         let full = packet_field(p.b(6), b"denom")?;
-        let n = amount(packet_field(p.b(6), b"amount")?)?;
+        let amount = packet_amount(packet_field(p.b(6), b"amount")?)?;
+        let n = amount.as_str();
         let local = if full.starts_with(b"transfer/channel-") {
             voucher(full)
         } else {
@@ -2411,7 +2387,8 @@ impl Keeper<'_> {
     }
     fn refund_forward(&mut self, p: &Msg, incoming: &Msg, out: &mut Results) -> Res<()> {
         let full = packet_field(p.b(6), b"denom")?;
-        let n = amount(packet_field(p.b(6), b"amount")?)?;
+        let amount = packet_amount(packet_field(p.b(6), b"amount")?)?;
+        let n = amount.as_str();
         let local = if full.starts_with(b"transfer/channel-") {
             voucher(full)
         } else {
@@ -2596,7 +2573,8 @@ impl Keeper<'_> {
         };
         if timeout || failure.is_some() {
             let to = bank::account(sender)?;
-            let count = amount(n)?;
+            let parsed = packet_amount(n)?;
+            let count = parsed.as_str();
             if text(d)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
                 let v = voucher(d);
                 self.supply(&v, count, true, out)?;
@@ -2891,7 +2869,8 @@ impl Keeper<'_> {
         let receiver = packet_field(data, b"receiver")?;
         let d = packet_field(data, b"denom")?;
         let amount_str = packet_field(data, b"amount")?;
-        let n = amount(amount_str)?;
+        let parsed = packet_amount(amount_str)?;
+        let n = parsed.as_str();
         let decoded = decode_memo(data)?;
         let forward = crate::json::parse(&decoded)
             .and_then(|v| crate::json::get(v, b"forward"))
@@ -2915,7 +2894,7 @@ impl Keeper<'_> {
         } else {
             (receiver, &decoded[..])
         };
-        if n == 0 || sender.is_empty() || receiver.is_empty() || d.is_empty() {
+        if n == "0" || sender.is_empty() || receiver.is_empty() || d.is_empty() {
             return Err("invalid packet data");
         }
         let params = self
@@ -3295,7 +3274,7 @@ impl Keeper<'_> {
             .is_none()
         {
             self.transfer_read(b"params");
-            self.gas += self.bank.send_enabled(self.balances, &[(d, amount(n)?)])?;
+            self.gas += self.bank.send_enabled(self.balances, &[(d, 0)])?;
             self.read(format!("channelEnds/{outgoing}").as_bytes());
             let reason = format!(
                 "packet-forward-middleware error: port ID ({}) channel ID ({}): channel not found: insufficient funds",
