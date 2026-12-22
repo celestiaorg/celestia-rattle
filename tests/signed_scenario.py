@@ -69,6 +69,7 @@ def compare(net, scenario, configure=None):
         reqs.extend(queries(h))
     raw = b"".join(map(frame, reqs))
     expected = oracle(raw)
+    assert len(expected) == len(reqs)
     actual = check_output([exe, "abci-signed"], input=raw)
     failures = []
     codes = []
@@ -97,3 +98,4 @@ def compare(net, scenario, configure=None):
     print(net, codes)
     assert not failures, failures[:9]
     assert codes == want
+    return expected

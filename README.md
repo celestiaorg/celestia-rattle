@@ -1200,3 +1200,8 @@ The checkpoint suite also signs validator storage announcements, compares
 location history and latest-location queries, and checks duplicate handling
 and rollback. The latest query follows the SDK's reverse scan across the
 collection, which can return a different validator's location.
+
+`python tests/signed_spend.py` delegates at height one and votes on
+community-pool spending and bank transfers. It compares successful execution,
+insufficient funds, a transfer disabled by an earlier proposal message,
+and rollback across the bank, auth and distribution stores.

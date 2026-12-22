@@ -610,6 +610,7 @@ fn authority(url: &[u8]) -> Res<usize> {
         | b"/cosmos.upgrade.v1beta1.MsgCancelUpgrade"
         | b"/cosmos.gov.v1.MsgUpdateParams"
         | b"/cosmos.staking.v1beta1.MsgUpdateParams"
+        | crate::distribution::SPEND
         | b"/cosmos.bank.v1beta1.MsgSend"
         | b"/cosmos.consensus.v1.MsgUpdateParams"
         | b"/celestia.fibre.v1.MsgUpdateFibreParams"
@@ -1151,11 +1152,13 @@ fn execute(
     height: usize,
     stores: &[crate::state::Store],
     bank: &mut Cache,
+    auth: &mut Cache,
+    rewards: &mut Cache,
     updates: &mut Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
 ) -> Res<Option<(usize, Vec<u8>)>> {
     use crate::events::{END, block};
     let mut emitted = vec![];
-    let mut settings = Vec::new();
+
     let mut pending: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
     for (index, item) in p.many(2).into_iter().enumerate() {
         let any = Msg::parse(item)?;
@@ -1174,6 +1177,59 @@ fn execute(
                 reason.extend_from_slice(url);
                 return Ok(Some((index, reason)));
             }
+        }
+        if url == crate::distribution::SPEND || url == bank::SEND {
+            let from_pool = url == crate::distribution::SPEND;
+            let module: &[u8] = if from_pool { b"distribution" } else { b"gov" };
+            let dest = bank::account(m.b(2))?;
+            if bank::blocked(&dest) {
+                return Ok(Some((
+                    index,
+                    format!(
+                        "{} is not allowed to receive funds: unauthorized",
+                        String::from_utf8_lossy(m.b(2))
+                    )
+                    .into_bytes(),
+                )));
+            }
+            let mut tx = bank::module_payment(m.b(2), m.many(3), module)?;
+            std::mem::swap(&mut tx.input, &mut tx.outputs[0]);
+            let accounts = store(stores, b"acc")?;
+            let funds = store(stores, b"bank")?;
+            if from_pool
+                && !crate::distribution::spend(
+                    rewards,
+                    store(stores, b"distribution")?,
+                    &tx.input.coins,
+                )?
+            {
+                return Ok(Some((
+                    index,
+                    b"community pool does not have sufficient coins to distribute".to_vec(),
+                )));
+            }
+            let source = crate::auth::signer_record(auth, accounts, &tx.input.addr)?;
+            let mut failure = None;
+            let sent = if from_pool {
+                bank.move_coins(funds, &tx, &mut failure, Some(source), 0, 0)
+            } else {
+                bank.send(funds, &tx, &mut failure, Some(source), 0)
+            };
+            if let Err(e) = sent {
+                if let Some(f) = failure {
+                    return Ok(Some((index, f.reason.into_bytes())));
+                }
+                return Err(e);
+            }
+            gas::receive(auth, accounts, &tx.outputs[0].addr)?;
+            crate::events::block_transfer(
+                &mut emitted,
+                END,
+                &address::encode(&tx.input.addr),
+                m.b(2),
+                &tx.input.display,
+            );
+            continue;
         }
         if url == b"/cosmos.circuit.v1.MsgResetCircuitBreaker" {
             if m.n(2) != 0 || m.many(3).is_empty() {
@@ -1416,19 +1472,23 @@ fn execute(
                     b"use of send_enabled in params is no longer supported".to_vec(),
                 )));
             }
-            settings.push((
+            bank.set(
                 vec![5],
                 Some(if params.n(2) == 0 {
                     vec![]
                 } else {
                     vec![16, 1]
                 }),
-            ));
+            );
             continue;
         }
         if url == b"/cosmos.bank.v1beta1.MsgSetSendEnabled" {
+            let mut settings = Vec::new();
             if let Some(reason) = crate::bank::send_settings(&m, &mut settings)? {
                 return Ok(Some((index, reason)));
+            }
+            for (k, v) in settings {
+                bank.set(k, v);
             }
             continue;
         }
@@ -1467,9 +1527,6 @@ fn execute(
         };
         pending.push((target.to_vec(), k, m.b(2).to_vec()));
     }
-    for (k, v) in settings {
-        bank.set(k, v);
-    }
     out.extend_from_slice(&emitted);
     updates.extend(pending);
     Ok(None)
@@ -1479,7 +1536,8 @@ pub fn finish(
     ibc: &mut Cache,
     cache: &mut Cache,
     stores: &mut [crate::state::Store],
-    auth: &Cache,
+    auth: &mut Cache,
+    rewards: &mut Cache,
     bank: &mut Cache,
     stake: &mut Cache,
     time: &[u8],
@@ -1570,8 +1628,23 @@ pub fn finish(
             cache.set(key, None);
             let record = if t.passed {
                 let count = updates.len();
-                let reason = execute(ibc, out, &p, height, stores, bank, &mut updates)?;
+                // Refunds and tally are final even if the proposal messages fail.
+                let marks = (bank.mark(), auth.mark(), rewards.mark());
+                let reason = execute(
+                    ibc,
+                    out,
+                    &p,
+                    height,
+                    stores,
+                    bank,
+                    auth,
+                    rewards,
+                    &mut updates,
+                )?;
                 let reason = if let Some((index, why)) = reason {
+                    bank.revert(marks.0);
+                    auth.revert(marks.1);
+                    rewards.revert(marks.2);
                     let url = Msg::parse(p.many(2)[index])?.b(1);
                     let mut log = format!("passed, but msg {index} (").into_bytes();
                     log.extend_from_slice(url);
