@@ -735,6 +735,9 @@ a lookup of the current IBC store. A receipt prevents timeout refunds.
 Run `python tests/localhost_packets.py` for a signed voucher round trip,
 missing and mismatched commitments, timeouts, rollback, duplicate relays
 and a single transaction that both opens the channels and settles a packet.
+Governance proposals can receive ICS-20 packets and acknowledge them in
+the same vote. Receiving an ICA packet through governance still requires
+nested message execution and is unsupported.
 
 A failed message rolls back the proposal's packet commitments, sequence
 numbers, capabilities, client records and token movements. The vote tally

@@ -38,6 +38,10 @@ def run(net, kind):
             from signed_transfer_errors import configure as configure_ibc
 
             configure_ibc(g, a, b)
+        if kind == "localhost":
+            from localhost_packets import configure as configure_local
+
+            configure_local(g, a, b)
         if solo_client:
             escrow(g, a, b, key.public_key().public_bytes_raw(), now)
         p = g["gov"]["params"]
@@ -144,6 +148,20 @@ def run(net, kind):
                 ),
             )
             actions = [[invalid], [relay, missing], [relay], [relay]]
+        elif kind == "localhost":
+            from localhost_packets import handshake, payments
+            from signed_transfer_errors import send as transfer
+
+            pay, recv, ack, _ = payments(gov, b)
+            invalid = payments(gov, b, proof=b"incorrect")[1]
+            missing = transfer(gov, chan=b"channel-22")
+            actions = [
+                handshake(gov),
+                [spend(gov, coin(17000)), pay],
+                [invalid],
+                [recv, ack, missing],
+                [recv, ack],
+            ]
         elif kind == "prune":
             from signed_prune import prune
 
@@ -394,8 +412,10 @@ def run(net, kind):
                 [spend(b, coin(0))],
                 [spend(b"bad", coin(1))],
             ]
+        gas = 600000 if kind == "localhost" else 300000
         for i, items in enumerate(actions, 1):
-            cases.extend([[tx(0, i + 1, propose(n, *items), vote(i))], [], []])
+            proposal = tx(0, i + 1, propose(n, *items), vote(i), gas=gas)
+            cases.extend([[proposal], [], []])
         probes = [
             msg(6, msg(2, url))
             for url in (
@@ -411,7 +431,7 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
-        if solo_client or kind in ("clients", "channels"):
+        if solo_client or kind in ("clients", "channels", "localhost"):
             probes.extend(
                 msg(6, msg(2, b"/ibc.core." + path))
                 for path in (
@@ -420,7 +440,7 @@ def run(net, kind):
                     b"channel.v1.Query/Channels",
                 )
             )
-        if kind in ("transfer", "ack", "timeout", "close"):
+        if kind in ("transfer", "ack", "timeout", "close", "localhost"):
             probes.extend(
                 [
                     msg(
@@ -480,6 +500,7 @@ def run(net, kind):
     assert (
         passed
         == {
+            "localhost": [True, True, False, False, True],
             "prune": [False] * 4,
             "open-ack": [False, False, True, True, False],
             "open-confirm": [False, False, True, True, False],
@@ -511,6 +532,7 @@ if __name__ == "__main__":
         for kind in (
             "bank",
             "transfer",
+            "localhost",
             "open-ack",
             "open-confirm",
             "channel-close",
