@@ -829,9 +829,10 @@ impl Funds<'_> {
             input: coin(src),
             outputs: vec![coin(dst)],
         };
-        let sender = crate::auth::signer_record(self.auth, self.accounts, src)?;
+        // Imported module funds can predate the module account.
+        let sender = crate::auth::signer_record(self.auth, self.accounts, src).ok();
         self.bank
-            .move_metered(self.balances, &tx, Some(sender), self.now, gas, None)?;
+            .move_metered(self.balances, &tx, sender, self.now, gas, None)?;
         gas.receive(self.auth, self.accounts, dst)?;
         let mut label = Vec::new();
         for (d, n) in coins {
@@ -1367,29 +1368,53 @@ fn process(
     code: &mut usize,
     legacy: bool,
 ) -> Res<Vec<u8>> {
-    let b = crate::wire::hex(text(
-        m.b(4).strip_prefix(b"0x").ok_or("invalid message hex")?,
-    )?)?;
-    if b.len() != 141 || b[0] != 3 {
-        return Err("invalid Warp payload");
+    let reject = |why: &mut Option<String>, reason: String| {
+        *why = Some(reason);
+        "invalid Hyperlane delivery"
+    };
+    let b = crate::checkpoint::decode(m.b(4))
+        .map_err(|_| reject(why, "failed to decode message".into()))?;
+    if b.is_empty() {
+        return Err(reject(why, "invalid message".into()));
+    }
+    crate::checkpoint::decode(m.b(3))
+        .map_err(|_| reject(why, "failed to decode metadata".into()))?;
+    if b.len() < 77 {
+        return Err(reject(why, "invalid hyperlane message".into()));
+    }
+    if b[0] != 3 {
+        return Err(reject(why, format!("unsupported message version {}", b[0])));
     }
     let origin = u32::from_be_bytes(b[5..9].try_into().unwrap()) as usize;
     let sender = hex(&b[9..41]);
     let dest = u32::from_be_bytes(b[41..45].try_into().unwrap()) as usize;
     let recipient = hex(&b[45..77]);
-    let raw = core.get(&key(&[0, 1], id(m.b(1))?))?;
+    let mailbox = text(m.b(1))?;
+    let raw = core
+        .get(&key(&[0, 1], id(m.b(1))?))
+        .map_err(|_| reject(why, format!("failed to find mailbox with id: {mailbox}")))?;
     let mb = Msg::parse(&raw)?;
-    if dest != mb.n(8) || mb.b(1) != m.b(1) {
-        return Err("incorrect mailbox");
+    if dest != mb.n(8) {
+        return Err(reject(
+            why,
+            format!(
+                "message destination {dest} does not match local domain {}",
+                mb.n(8)
+            ),
+        ));
     }
     let hash = digest(&b)?;
     record(core, &mb, &hash, false, why)?;
-    let tk = key(&[1], id(&recipient)?);
-    let raw = warp.get(&tk)?;
-    let token = Msg::parse(&raw)?;
-    if token.b(1) != recipient || token.b(4) != mb.b(1) {
-        return Err("invalid Warp receiver");
+    if !matches!(&recipient[42..50], b"00000001" | b"00000002") {
+        return Err(reject(why, format!("id {} not found", text(&recipient)?)));
     }
+    let tk = key(&[1], id(&recipient)?);
+    let recipient_id = text(&recipient)?;
+    let token_raw = warp.get(&tk).map_err(|_| {
+        *code = 2;
+        reject(why, format!("{recipient_id}: token not found"))
+    })?;
+    let token = Msg::parse(&token_raw)?;
     let default;
     let ism = if token.b(7).is_empty() {
         default = core.get(&key(&[0, 1], id(token.b(4))?))?;
@@ -1414,9 +1439,23 @@ fn process(
     }
     let raw = warp.get(&tk)?;
     let token = Msg::parse(&raw)?;
-    let raw = warp.get(&domain(key(&[2], id(&recipient)?), origin)?)?;
-    if Msg::parse(&raw)?.b(2) != sender {
-        return Err("unregistered remote sender");
+    if legacy && b.len() != 141 {
+        return Err(reject(why, "payload is invalid".into()));
+    }
+    if b.len() < 141 {
+        return Err(reject(
+            why,
+            "payload is invalid. Expected at least 64 bytes".into(),
+        ));
+    }
+    if token.b(4) != m.b(1) {
+        return Err(reject(why, "invalid origin mailbox address".into()));
+    }
+    let raw = warp
+        .get(&domain(key(&[2], id(&recipient)?), origin)?)
+        .map_err(|_| reject(why, format!("no enrolled router found for origin {origin}")))?;
+    if !Msg::parse(&raw)?.b(2).eq_ignore_ascii_case(&sender) {
+        return Err(reject(why, "invalid receiver contract".into()));
     }
     let user = if b[77..89] == [0; 12] {
         &b[89..109]
@@ -1426,7 +1465,14 @@ fn process(
     let digits = crate::sdk_math::Value::from_uint256(&b[109..141])?.text(false);
     let n = digits.as_str();
     match token.n(3) {
-        1 => collateral(warp, &token, n, false)?,
+        1 => {
+            if let Err(e) = collateral(warp, &token, n, false) {
+                if e == "invalid collateral balance" {
+                    *why = Some("not enough collateral".into());
+                }
+                return Err(e);
+            }
+        }
         2 => bank::voucher_metered(
             funds.bank,
             funds.balances,
@@ -1445,7 +1491,13 @@ fn process(
         out,
         &mut warp.gas.borrow_mut(),
         b"warp",
-        user,
+        // Legacy collateral payments truncate the address, while the
+        // receive event always reports the account in the payload.
+        if legacy && token.n(3) == 1 {
+            &b[89..109]
+        } else {
+            user
+        },
         token.b(5),
         n,
         false,
@@ -1458,7 +1510,7 @@ fn process(
             (b"origin_domain", num(origin)),
             (b"recipient", quote(&address::encode(user))),
             (b"sender", quote(&sender)),
-            (b"token_id", quote(&recipient)),
+            (b"token_id", quote(token.b(1))),
         ],
     );
     event(
