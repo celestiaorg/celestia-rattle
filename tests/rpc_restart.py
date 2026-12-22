@@ -40,9 +40,9 @@ def test(net, tmp, transport=None):
     chain = dict(fields(next(fields(prefix[0][0]))[1]))[2]
     raw = b"".join(frame(q) for q, _, _ in prefix)
 
-    def run(data):
+    def run(data, *flags):
         out = check_output(
-            ["target/oracle", "--sync-chain=" + chain.decode()],
+            ["target/oracle", "--sync-chain=" + chain.decode(), *flags],
             input=data,
             env=dict(os.environ, ORACLE_SNAPSHOT_HOME=str(tmp)),
         )
@@ -50,15 +50,19 @@ def test(net, tmp, transport=None):
         return [r for _, r, _ in zip(it, it, it)]
 
     assert run(raw) == [r for _, r, _ in prefix]
-    responses = run(b"".join(frame(msg(8, msg(1, t))) for t in cases))
-    expected = list(
-        frames(
-            check_output(
-                ["target/rpc_oracle"],
-                input=b"".join(frame(b"check_tx") + frame(r) for r in responses),
+
+    def reference(*flags):
+        responses = run(b"".join(frame(msg(8, msg(1, t))) for t in cases), *flags)
+        return list(
+            frames(
+                check_output(
+                    ["target/rpc_oracle"],
+                    input=b"".join(frame(b"check_tx") + frame(r) for r in responses),
+                )
             )
         )
-    )
+
+    expected = reference()
     path = tmp / "journal"
     check_output([exe, "abci-signed", path], input=raw)
 
@@ -72,6 +76,17 @@ def test(net, tmp, transport=None):
     actual = frames(check_output([exe, "rpc-pool", path], input=stream))
     for i, (x, y) in enumerate(zip(expected, actual, strict=True)):
         assert x == y, (i, x[:310], y[:310])
+    before = path.read_bytes()
+    high = "--minimum-gas-price=1.5"
+    for price in ("0", "0.033333333333333333", "0.033333333333333334", "1.5"):
+        option = "--minimum-gas-price=" + price
+        priced = reference(option)
+        got = list(frames(check_output([exe, "rpc-pool", option, path], input=stream)))
+        assert priced == got, (price, priced[1][:260], got[1][:260])
+        if option == high:
+            assert priced != expected
+            expensive = priced
+    assert path.read_bytes() == before
     good = cases[1]
     key = enc(hashlib.sha256(good).digest())
     replay = (
@@ -86,9 +101,21 @@ def test(net, tmp, transport=None):
     ]
     assert results[0]["code"] == 0 and results[1]["status"] == "PENDING", results[:2]
     assert results[2]["txs"] == [enc(good)] and results[3]["total"] == "1"
+    restricted = [
+        json.loads(x)["result"]
+        for x in frames(
+            check_output(
+                [exe, "rpc-pool", path, high],
+                input=call(0, "broadcast_tx_sync", [enc(good)])
+                + call(1, "num_unconfirmed_txs", []),
+            )
+        )
+    ]
+    assert restricted[0]["code"] == 13 and restricted[1]["total"] == "0", restricted
+    assert path.read_bytes() == before
     if transport:
-        transport(path, stream, expected, replay, results)
-    print(net, len(responses), "Rust restart checks and pending admission passed")
+        transport(path, stream, expected, replay, results, expensive)
+    print(net, 5 * len(expected), "Rust restart checks and pending admission passed")
 
 
 if __name__ == "__main__":

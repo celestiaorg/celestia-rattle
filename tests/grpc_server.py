@@ -11,7 +11,7 @@ from protocol import fields, frame, frames, msg, num
 from rpc import exe, fixture, gzip, json, root
 
 
-def sdk(path):
+def sdk(path, *options):
     history = []
     calls = []
     height = 0
@@ -58,7 +58,7 @@ def sdk(path):
     raw = b"".join(
         map(frame, history + [msg(6, msg(2, p) + num(3, h)) for p, h in latest])
     )
-    responses = frames(check_output(["target/oracle", "--grpc"], input=raw))
+    responses = frames(check_output(["target/oracle", "--grpc", *options], input=raw))
     items = []
     for (p, h), r in zip(calls, responses, strict=True):
         m = dict(fields(r))
@@ -95,7 +95,8 @@ def test(n, path):
             dict(fields(request(c)))[3] for c in cases if c["grpc"].endswith("/Status")
         )
     )
-    cases += sdk(path)
+    options = ["--minimum-gas-price=0.005"] if n == "staking" else []
+    cases += sdk(path, *options)
     cases.extend(
         [
             {
@@ -169,7 +170,9 @@ def test(n, path):
         if item.get("code") or result != [bytes.fromhex(v) for v in item["frames"]]:
             return method, "bytes", len(result[0]), item.get("code")
 
-    with Popen([exe, "grpc", path, store, state, "0", config], stdout=PIPE) as proc:
+    with Popen(
+        [exe, "grpc", path, store, state, "0", config, *options], stdout=PIPE
+    ) as proc:
         try:
             addr = proc.stdout.readline().decode().strip()
             assert addr.startswith("127.0.0.1:")

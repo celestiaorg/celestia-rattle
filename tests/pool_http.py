@@ -45,7 +45,10 @@ def server(path, *archive):
     assert before == path.read_bytes()
 
 
-def signed(path, stream, expected, replay, results):
+def signed(path, stream, expected, replay, results, priced):
+    with server(path, "--minimum-gas-price=1.5") as fetch:
+        for req, want in zip(frames(stream), priced, strict=True):
+            assert fetch(req) == want
     with server(path) as fetch:
         for req, want in zip(frames(stream), expected, strict=True):
             assert fetch(req) == want

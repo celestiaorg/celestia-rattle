@@ -2397,6 +2397,13 @@ The default behavior is unchanged when flags are omitted.
 Run `python tests/node_options.py` after rebuilding the oracle to compare
 the local settings, restart behavior and upgrade plan with celestia-rs.
 
+The RPC, RPC pool, HTTP and gRPC commands also accept
+`--minimum-gas-price=PRICE`. They apply it after replaying the journal.
+The Config query reports the chosen price, and pool admission applies it
+without changing the saved blocks. Run `python tests/rpc_restart.py` for
+checks on either side of the fee rounding boundary, including a rejected
+broadcast that leaves the pool empty.
+
 The two snapshot server commands also accept `--snapshot-interval=N`
 and `--snapshot-keep-recent=K`. With an interval, they advertise format-3
 snapshots at multiples of N and keep the most recent K successful snapshots
