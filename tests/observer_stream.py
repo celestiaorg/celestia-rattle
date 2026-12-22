@@ -16,6 +16,10 @@ def exchange(process, raw, count=1):
         assert n
         data = data[n:]
     process.stdin.flush()
+    return receive(process, count)
+
+
+def receive(process, count=1):
     replies = []
     for _ in range(count):
         assert select([process.stdout], [], [], 10)[0], (

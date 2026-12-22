@@ -2220,6 +2220,16 @@ HTTP and WebSocket clients query the same app and submit to the same local
 pool used when drafting proposals. The caller still supplies the signed
 consensus messages for each height.
 
+Use `--genesis=FILE` on either observer stream command to derive InitChain
+from a genesis JSON file. The first stdout frame remains the InitChain
+reply. In this mode stdin starts with a height or query. With
+`observe-http` the same file supplies the genesis RPC document.
+Pass `--public-config=FILE` to expose node status and validator power
+after the first committed block. The format matches the archive's
+PUBLIC_CONFIG. The network must match the genesis chain ID.
+`python tests/observer_genesis.py` checks three recorded chains over
+HTTP and gRPC, including restarts and a mismatched network.
+
 Add `--grpc-port=0` to bind a second loopback listener for plaintext
 gRPC. Its address is the second line on stderr. SDK reads and block
 streams use the same committed view as HTTP. Block data is available
