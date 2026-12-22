@@ -554,8 +554,10 @@ votes, fixed-point weights and metadata. MsgDeposit tracks utia deposits,
 updates proposal totals, and starts voting when the threshold is reached.
 MsgSubmitProposal verifies authority for known proposal message types, assigns
 proposal IDs, queues deadlines and applies initial utia deposits. Embedded
-message validation is partial. Escaped metadata strings, empty deposits
-and arbitrary proposal payloads are unsupported. MsgCancelProposal checks
+message validation is partial. JSON title and summary checks decode
+escaped keys, strings and surrogate pairs. Opaque metadata is accepted.
+An empty initial deposit must satisfy both configured deposit ratios.
+Run `python tests/signed_gov.py` for signed v9 and v10 submissions. MsgCancelProposal checks
 the proposer, refunds deposits and burns cancellation fees for the default
 empty destination.
 

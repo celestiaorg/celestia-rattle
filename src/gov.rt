@@ -460,14 +460,11 @@ pub fn deposit(
     let expedited = p.n(14) != 0;
     *cost += gas::read(1, params.len());
     let min = utia(cp.many(if expedited { 12 } else { 1 }))?;
-    if input.coins.len() != 1 || input.coins[0].0 != b"utia" {
-        return Err("invalid governance denomination");
-    }
-    let n = input.coins[0].1;
+    let n = check_deposit(input, failure)?;
     let ratio = amount(&params::decimal(cp.b(16))?)?;
     let threshold = crate::staking::mul_div(min, ratio, ONE)?.0;
-    if n < threshold {
-        *failure=Some((16,b"gov",format!("received {n}utia but need at least one of the following: {threshold}utia: minimum deposit is too small").into_bytes()));
+    if ratio != 0 && (n < threshold || input.coins.is_empty()) {
+        *failure=Some((16,b"gov",format!("received {} but need at least one of the following: {threshold}utia: minimum deposit is too small",String::from_utf8_lossy(&input.display)).into_bytes()));
         return Err("deposit too small");
     }
     let total = utia(p.many(7))?.checked_add(n).ok_or("deposit overflow")?;
@@ -498,7 +495,9 @@ pub fn deposit(
     let mut record = Vec::new();
     integer(&mut record, 1, id);
     bytes(&mut record, 2, &address::encode(&input.addr));
-    bytes(&mut record, 3, &coin(sum));
+    if sum > 0 {
+        bytes(&mut record, 3, &coin(sum));
+    }
     *cost += gas::write(k.len(), record.len());
     cache.set(k, Some(record));
     Ok(Some(activate))
@@ -508,39 +507,64 @@ pub const SUBMIT: &[u8] = b"/cosmos.gov.v1.MsgSubmitProposal";
 pub const LEGACY: &[u8] = b"/cosmos.gov.v1beta1.MsgSubmitProposal";
 pub type Failure = (usize, &'static [u8], Vec<u8>);
 
-fn invalid_metadata(m: &Msg) -> Res<Option<Vec<u8>>> {
-    let raw = m.b(4);
-    if raw.first() != Some(&123) {
-        return Ok(None);
+// The SDK compares title and summary only when the complete metadata
+// decodes into ProposalMetadata. Other strings can be URLs or opaque data.
+fn metadata(raw: &[u8]) -> Option<[Vec<u8>; 2]> {
+    use crate::json::{array, parse, raw_entries, unescape};
+    let mut fields = [vec![], vec![]];
+    let decoded = String::from_utf8_lossy(raw);
+    let raw = parse(decoded.as_bytes()).ok()?;
+    if raw == b"null" {
+        return Some(fields);
     }
-    let Ok(fields) = crate::json::entries(raw) else {
-        return Ok(None);
-    };
-    for (name, index) in [("title", 5), ("summary", 6)] {
-        let text = fields
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name.as_bytes()))
-            .map(|(_, v)| *v)
-            .unwrap_or(b"\"\"");
-        if text.len() < 2 || text[0] != 34 || text[text.len() - 1] != 34 {
-            return Ok(None);
+    if !raw.starts_with(b"{") {
+        return None;
+    }
+    for (key, value) in raw_entries(raw).ok()? {
+        if value == b"null" {
+            continue;
         }
-        if text.contains(&92) {
-            return Err("escaped metadata unsupported");
+        let name = unescape(key).ok()?.to_ascii_lowercase();
+        match name.as_slice() {
+            b"authors" => {
+                for author in array(value).ok()? {
+                    if author != b"null" {
+                        unescape(author).ok()?;
+                    }
+                }
+            }
+            b"title" => fields[0] = unescape(value).ok()?,
+            b"summary" => fields[1] = unescape(value).ok()?,
+            b"details" | b"proposal_forum_url" | b"vote_option_context" => {
+                unescape(value).ok()?;
+            }
+            _ => {}
         }
-        let decoded = String::from_utf8_lossy(&text[1..text.len() - 1]);
-        if decoded.as_bytes() != m.b(index) {
+    }
+    Some(fields)
+}
+fn invalid_metadata(m: &Msg) -> Option<Vec<u8>> {
+    let fields = metadata(m.b(4))?;
+    for (i, name) in ["title", "summary"].iter().enumerate() {
+        if fields[i] != m.b(i + 5) {
+            let decoded = String::from_utf8_lossy(&fields[i]);
             let mut reason =
                 format!("metadata {name} '{decoded}' must equal proposal {name} '").into_bytes();
-            reason.extend_from_slice(m.b(index));
+            reason.extend_from_slice(m.b(i + 5));
             reason.extend_from_slice(b"': invalid proposal content");
-            return Ok(Some(reason));
+            return Some(reason);
         }
     }
-    Ok(None)
+    None
 }
 
+fn check_deposit(input: &bank::Payment, failure: &mut Option<Failure>) -> Res<u128> {
+    if input.coins.iter().any(|(d, _)| *d != b"utia") {
+        *failure=Some((23,b"gov",format!("deposited {}, but gov accepts only the following denom(s): [utia]: invalid deposit denom",String::from_utf8_lossy(&input.display)).into_bytes()));
+        return Err("invalid governance denomination");
+    }
+    Ok(input.coins.first().map_or(0, |(_, n)| *n))
+}
 pub fn duration(s: usize) -> String {
     if s >= 3600 {
         format!("{}h{}m{}s", s / 3600, (s / 60) % 60, s % 60)
@@ -626,7 +650,7 @@ pub fn submit(
     if m.many(1).is_empty() && m.b(4).is_empty() {
         return Err("empty proposal");
     }
-    if let Some(reason) = invalid_metadata(m)? {
+    if let Some(reason) = invalid_metadata(m) {
         *failure = Some((5, b"gov", reason));
         return Err("invalid proposal metadata");
     }
@@ -636,12 +660,29 @@ pub fn submit(
         .to_vec();
     let params = Msg::parse(&raw)?;
     *gas += gas::read(1, raw.len());
-    let initial = utia(m.many(2))?;
+    let payment = bank::module_payment(m.b(3), m.many(2), b"gov")?;
+    let initial = payment
+        .input
+        .coins
+        .iter()
+        .find(|(d, _)| *d == b"utia")
+        .map_or(0, |(_, n)| *n);
     let minimum = utia(params.many(if m.n(7) != 0 { 12 } else { 1 }))?;
     let ratio = amount(&params::decimal(params.b(7))?)?;
-    if initial < crate::mint::mul(minimum, ratio)? {
+    let needed = crate::mint::mul(minimum, ratio)?;
+    if ratio != 0 && (initial < needed || payment.input.coins.is_empty()) {
+        *failure = Some((
+            16,
+            b"gov",
+            format!(
+                "was ({}), need ({needed}utia): minimum deposit is too small",
+                String::from_utf8_lossy(&payment.input.display)
+            )
+            .into_bytes(),
+        ));
         return Err("insufficient initial deposit");
     }
+    check_deposit(&payment.input, failure)?;
     if m.b(4).len() > 255 || m.b(5).len() > 255 || m.b(6).len() > 10200 {
         return Err("proposal metadata too long");
     }
