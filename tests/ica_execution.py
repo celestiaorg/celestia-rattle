@@ -50,11 +50,22 @@ def as_json(any_raw):
             timeoutTimestamp=str(values[7]),
             memo=values[8].decode(),
         )
+    elif name == "MsgSubmitProposal":
+        obj.update(
+            messages=[as_json(values[1])],
+            initialDeposit=[amount(values[2])],
+            proposer=values[3].decode(),
+            metadata=values.get(4, b"").decode(),
+            title=values[5].decode(),
+            summary=values[6].decode(),
+        )
+    elif name == "MsgCancelProposal":
+        obj.update(proposalId=str(values[1]), proposer=values[2].decode())
     elif name == "MsgVoteWeighted":
         obj.update(
             proposalId=str(values[1]),
             voter=values[2].decode(),
-            metadata=values[4].decode(),
+            metadata=values.get(4, b"").decode(),
             options=[
                 dict(
                     option=dict(fields(row)).get(1, 0),
@@ -81,7 +92,7 @@ def as_json(any_raw):
                 "VOTE_OPTION_NO",
                 "VOTE_OPTION_NO_WITH_VETO",
             )[values[3]],
-            metadata=values[4].decode(),
+            metadata=values.get(4, b"").decode(),
         )
     elif name == "MsgMultiSend":
         obj.update(
@@ -183,6 +194,10 @@ def as_json(any_raw):
                 obj["amount"] = amount(values[3])
             if 4 in values:
                 obj["creationHeight"] = str(values[4])
+    if "gov.v1beta1" in url:
+        obj.pop("metadata", None)
+        for option in obj.get("options", []):
+            option["weight"] = str(int(option["weight"]) / 10**18)
     return obj
 
 
@@ -210,7 +225,7 @@ def run(net, mode, as_text=False):
                 "account_address": b.decode(),
             }
         ]
-        if mode in ("vote", "weighted"):
+        if mode in ("vote", "weighted", "proposal"):
             g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
         if mode == "exec":
             g["authz"]["authorization"] = [
@@ -228,6 +243,7 @@ def run(net, mode, as_text=False):
             "multi",
             "utf8",
             "weighted",
+            "proposal",
             "authz",
             "periodic",
             "exec",
@@ -513,7 +529,7 @@ def run(net, mode, as_text=False):
                 packet(pay, transfer(b, amount=b"0")),
                 packet(move, move),
             ]
-        if mode in ("vote", "weighted"):
+        if mode in ("vote", "weighted", "proposal"):
             from hashlib import sha256
 
             from signed_check import bech32
@@ -546,6 +562,45 @@ def run(net, mode, as_text=False):
                 packet(vote(0)),
                 packet(vote(2)),
             ]
+            if mode == "proposal":
+                start = []
+                old = b"/cosmos.gov.v1beta1.Msg"
+                base = num(1, 1) + msg(2, b)
+                submit = any_msg(
+                    b"/cosmos.gov.v1.MsgSubmitProposal",
+                    msg(1, send(gov, b, 1))
+                    + msg(2, coin(10000))
+                    + msg(3, b)
+                    + msg(4, b"metadata")
+                    + msg(5, b"title")
+                    + msg(6, b"summary"),
+                )
+                cancel = any_msg(b"/cosmos.gov.v1.MsgCancelProposal", base)
+                deposit = any_msg(old + b"Deposit", base + msg(3, coin(1000)))
+                simple = any_msg(old + b"Vote", base + num(3, 1))
+                split = any_msg(
+                    old + b"VoteWeighted",
+                    base
+                    + b"".join(
+                        msg(3, num(1, n) + msg(2, b"500000000000000000"))
+                        for n in (1, 2)
+                    ),
+                )
+                packets = [
+                    packet(proposal),
+                    packet(submit, over),
+                    packet(submit),
+                    packet(deposit, over),
+                    packet(deposit),
+                    packet(simple),
+                    packet(split, over),
+                    packet(split),
+                    packet(cancel, over),
+                    packet(cancel),
+                    packet(simple),
+                    packet(cancel),
+                    packet(submit),
+                ]
             if mode == "weighted":
 
                 def weighted(*pairs, who=b):
@@ -639,6 +694,7 @@ def run(net, mode, as_text=False):
 
     records = compare(net, scenario, configure)
     successes = {
+        "proposal": [2, 4, 5, 7, 9, 12],
         "vesting": [3, 6, 8, 10],
         "validator": [3, 5, 9, 13, 15],
         "exec": [0, 5, 9],
@@ -681,6 +737,7 @@ if __name__ == "__main__":
             "transfer",
             "vote",
             "weighted",
+            "proposal",
         ):
             for as_text in (False, True):
                 run(net, mode, as_text)

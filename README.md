@@ -1977,7 +1977,8 @@ and edits, unjailing, validator commission withdrawals, reward pool deposits,
 continuous and delayed vesting, grant pruning, basic, periodic and
 message-restricted fee allowances, grant and revoke
 operations, delegated MsgExec batches, community pool contributions, transfers, governance deposits
-and simple or weighted votes. The wildcard configuration
+and simple or weighted votes. Proposal cases cover submission, cancellation,
+legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration
 also checks all multisend input signers before execution. Batch cases compare
 gas charges when a later invalid payment rolls back earlier writes.
 
