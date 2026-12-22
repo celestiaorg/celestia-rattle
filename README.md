@@ -2680,7 +2680,7 @@ The signed ABCI server uses the request header height for transaction
 timeouts, validator updates, IBC and upgrade processing. Store versions
 advance once per successful Commit. The verified chain commands still
 require contiguous signed blocks. Run `python tests/abci_heights.py`
-to compare skipped and repeated heights, a failed block followed by a
+to compare negative, skipped and repeated heights, a failed block followed by a
 later header, CheckTx timeouts and journal recovery against celestia-rs.
 
 The signed server can also commit directly after InitChain. This saves

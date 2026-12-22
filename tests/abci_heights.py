@@ -35,6 +35,13 @@ def run(net):
         [init, first, commit, third, commit, info, fourth, commit, info],
         [init, first, commit, bad, commit, third, commit, info, fourth, commit, info],
     ]
+    for h in [-1, -2, -10001, -(2**62), 2**63 - 1]:
+        cases.extend(
+            [
+                [init, height(first, h % 2**64), commit, info, second, commit, info],
+                [init, first, commit, height(second, h % 2**64), commit, info],
+            ]
+        )
     total = 0
     for i, requests in enumerate(cases):
         expected = [
@@ -89,7 +96,20 @@ def run_tx(net):
     assert dict(fields(actual[5][1]))[1] == 30
     assert dict(fields(dict(fields(actual[6][1]))[2]))[1] == 30
     assert dict(fields(actual[-1][1]))[4] == 3
-    print(net, "timeout checks at headers 10 and 11, store version 3")
+    for h in [-1, -(2**62)]:
+        requests[3] = height(second, h % 2**64)
+        requests[6] = msg(
+            20, msg(1, tx) + next(fields(height(third, (h - 1) % 2**64)))[1]
+        )
+        expected = [
+            next(fields(r)) for _, r, _ in oracle(b"".join(map(frame, requests)))
+        ]
+        actual = execute(requests)
+        for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
+            assert a == b, (net, h, i, a[1][:140], b[1][:140])
+        assert dict(fields(actual[5][1]))[1] == 30
+        assert dict(fields(dict(fields(actual[6][1]))[2]))[1] == 30
+    print(net, "timeout checks at positive and negative heights, store version 3")
 
 
 def batch(net):
