@@ -189,7 +189,7 @@ impl Call {
                         | b"consensus_params" | b"signed_block" => &["height"],
                         b"validators" => &["height", "page", "per_page"],
                         b"genesis_chunked" => &["chunk"],
-                        b"genesis" => &[],
+                        b"genesis" | b"status" | b"net_info" => &[],
                         b"blockchain" => &["minHeight", "maxHeight"],
                         b"tx_status_batch" => &["hashes"],
                         b"check_tx" | b"broadcast_tx_sync" | b"broadcast_tx_async" => &["tx"],
@@ -211,6 +211,8 @@ impl Call {
                                 | b"blockchain"
                                 | b"genesis_chunked"
                                 | b"genesis"
+                                | b"status"
+                                | b"net_info"
                                 | b"block_by_hash"
                                 | b"header_by_hash"
                         )
@@ -392,7 +394,7 @@ fn single(
     blocks: Option<&Store>,
     state: Option<&Archive>,
     pool: Option<&mut Pool>,
-    genesis: Option<&str>,
+    docs: Option<&Documents>,
     raw: &[u8],
 ) -> String {
     let c = match Call::parse(raw) {
@@ -447,8 +449,16 @@ fn single(
         },
 
         (_, _) if c.param_error.is_some() => Err(c.param_error.unwrap()),
-        (_, b"genesis" | b"genesis_chunked") if genesis.is_some() => {
-            let doc = genesis.unwrap();
+        (_, b"status") => docs
+            .and_then(|d| d.status.clone())
+            .ok_or_else(|| "method".to_string()),
+        (_, b"net_info") => docs
+            .map(|d| d.network.clone())
+            .ok_or_else(|| "method".to_string()),
+        (_, b"genesis" | b"genesis_chunked") => {
+            let Some(doc) = docs.and_then(|d| d.genesis.as_ref()) else {
+                return error(&id, -32601, "Method not found", "");
+            };
             let chunks = doc.as_bytes().chunks(16 * 1024 * 1024);
             let total = chunks.len();
             if c.method == b"genesis" {
@@ -665,14 +675,14 @@ pub fn reply(
     blocks: Option<&Store>,
     state: Option<&Archive>,
     mut pool: Option<&mut Pool>,
-    genesis: Option<&str>,
+    docs: Option<&Documents>,
     raw: &[u8],
 ) -> Vec<u8> {
     if raw.starts_with(b"[") {
         if let Ok(calls) = json::array(raw) {
             let output = calls
                 .iter()
-                .map(|c| single(app, blocks, state, pool.as_deref_mut(), genesis, c))
+                .map(|c| single(app, blocks, state, pool.as_deref_mut(), docs, c))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>();
             if output.len() > 1 {
@@ -681,14 +691,60 @@ pub fn reply(
             return output.join("").into_bytes();
         }
     }
-    single(app, blocks, state, pool, genesis, raw).into_bytes()
+    single(app, blocks, state, pool, docs, raw).into_bytes()
+}
+pub struct Documents {
+    genesis: Option<String>,
+    status: Option<String>,
+    network: String,
+}
+
+fn status_json(raw: &[u8]) -> Res<String> {
+    use crate::{block::hex, block_rpc::time};
+    let result = Msg::parse(raw)?;
+    let n = Msg::parse(result.b(1))?;
+    let p = Msg::parse(n.b(1))?;
+    let o = Msg::parse(n.b(8))?;
+    let node = format!(
+        r#"{{"protocol_version":{{"p2p":"{}","block":"{}","app":"{}"}},"id":{},"listen_addr":{},"network":{},"version":{},"channels":"{}","moniker":{},"other":{{"tx_index":{},"rpc_address":{}}}}}"#,
+        p.n(1),
+        p.n(2),
+        p.n(3),
+        quote(n.b(2)),
+        quote(n.b(3)),
+        quote(n.b(4)),
+        quote(n.b(5)),
+        hex(n.b(6)),
+        quote(n.b(7)),
+        quote(o.b(1)),
+        quote(o.b(2))
+    );
+    let s = Msg::parse(result.b(2))?;
+    let mut pairs = vec![];
+    for (i, side) in [(0, "latest"), (4, "earliest")] {
+        pairs.push(format!(r#""{side}_block_hash":"{}","{side}_app_hash":"{}","{side}_block_height":"{}","{side}_block_time":"{}""#,hex(s.b(i+1)),hex(s.b(i+2)),s.n(i+3),time(s.b(i+4))?));
+    }
+    pairs.push(format!(r#""catching_up":{}"#, s.n(9) != 0));
+    let v = Msg::parse(result.b(3))?;
+    let (tag, key) = Msg::parse(v.b(2))?.variant()?;
+    let name = if tag == 1 { "Ed25519" } else { "Secp256k1" };
+    let validator = format!(
+        r#"{{"address":"{}","pub_key":{{"type":"tendermint/PubKey{name}","value":{}}},"voting_power":"{}"}}"#,
+        hex(v.b(1)),
+        b64(key),
+        v.n(3)
+    );
+    Ok(format!(
+        r#"{{"node_info":{node},"sync_info":{{{}}},"validator_info":{validator}}}"#,
+        pairs.join(",")
+    ))
 }
 pub struct Server {
     app: App,
     blocks: Option<Store>,
     pool: Option<Pool>,
     state: Option<Archive>,
-    genesis: Option<String>,
+    docs: Documents,
 }
 impl Server {
     pub fn open(
@@ -696,6 +752,7 @@ impl Server {
         block_path: Option<&str>,
         state_path: Option<&str>,
         genesis_path: Option<&str>,
+        public_path: Option<&str>,
     ) -> Res<Self> {
         let mut app = App::sync_node();
         crate::journal::Journal::read_only(path, &mut app, None)?;
@@ -734,8 +791,36 @@ impl Server {
         } else {
             None
         };
+        let config = match public_path {
+            Some(file) => std::fs::read(file).map_err(|_| "cannot read public node settings")?,
+            None => vec![],
+        };
+        let settings = Msg::parse(&config)?;
+        let status = if public_path.is_some() {
+            let db = blocks.as_ref().ok_or("missing RPC blocks")?;
+            let st = state.as_ref().ok_or("missing RPC state")?;
+            Some(status_json(&crate::block_api::status(
+                db, &st.db, &settings,
+            )?)?)
+        } else {
+            None
+        };
+        let listeners = settings
+            .many(4)
+            .into_iter()
+            .map(|s| quote(s))
+            .collect::<Vec<_>>();
+        let network = format!(
+            r#"{{"listening":{},"listeners":[{}],"n_peers":"0","peers":[]}}"#,
+            !listeners.is_empty(),
+            listeners.join(",")
+        );
         Ok(Self {
-            genesis,
+            docs: Documents {
+                genesis,
+                status,
+                network,
+            },
             state,
             app,
             blocks,
@@ -748,7 +833,7 @@ impl Server {
             self.blocks.as_ref(),
             self.state.as_ref(),
             self.pool.as_mut(),
-            self.genesis.as_deref(),
+            Some(&self.docs),
             raw,
         )
     }
@@ -758,9 +843,10 @@ pub fn run(
     block_path: Option<&str>,
     state_path: Option<&str>,
     genesis: Option<&str>,
+    public: Option<&str>,
     admission: bool,
 ) -> Res<()> {
-    let mut server = Server::open(path, block_path, state_path, genesis)?;
+    let mut server = Server::open(path, block_path, state_path, genesis, public)?;
     if admission {
         server.app.restart_pool();
         server.pool = Some(Pool::new(&[])?)

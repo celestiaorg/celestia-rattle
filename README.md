@@ -2096,3 +2096,17 @@ buffered. There is no live subscription or transaction submission here.
 Use `python tests/grpc_server.py` with grpcio installed and the ABCI
 oracle built to compare wire responses with Go recordings and live
 celestia-rs queries, including malformed metadata and missing heights.
+
+### Archive status
+
+Append PUBLIC_CONFIG after genesis.json for `rpc`, `rpc-pool` or
+`rpc-http` to enable `status`. Use the same binary Status settings as
+gRPC with both DefaultNodeInfo and the public validator key. The app
+version comes from consensus parameters at the tip. Voting power uses
+the tip's validator set during sync and the next set otherwise.
+`python tests/status_rpc.py` exercises a power change against Rust.
+
+`net_info` reports zero peers. Optional repeated strings in field 4
+of PUBLIC_CONFIG describe the archived node's listeners, with listening
+set if any are supplied. These are static settings. No P2P listener
+is started by these commands.
