@@ -78,18 +78,12 @@ impl Bank {
         self.set_coin(addr, b"utia", n);
     }
     pub fn set_coin(&mut self, addr: &[u8], denom: &[u8], n: u128) {
-        self.set(
-            index_key(addr, denom),
-            if n > 0 { Some(Vec::new()) } else { None },
-        );
-        self.set(
-            key(addr, denom),
-            if n > 0 {
-                Some(n.to_string().into_bytes())
-            } else {
-                None
-            },
-        );
+        self.set_digits(addr, denom, n.to_string().into_bytes());
+    }
+    fn set_digits(&mut self, addr: &[u8], denom: &[u8], n: Vec<u8>) {
+        let keep = n != b"0";
+        self.set(index_key(addr, denom), keep.then(Vec::new));
+        self.set(key(addr, denom), keep.then_some(n));
     }
     pub fn issue(&mut self, tree: &Tree, n: u128) -> Res<()> {
         if n == 0 {
@@ -224,10 +218,10 @@ impl Bank {
         self.check_metered(tree, coins, &mut meter)?;
         Ok(meter.used)
     }
-    fn check_metered(
+    fn check_metered<T>(
         &self,
         tree: &Tree,
-        coins: &[(&[u8], u128)],
+        coins: &[(&[u8], T)],
         meter: &mut crate::gas::Meter,
     ) -> Res<()> {
         let params = self.read(tree, &[5]).ok_or("missing bank params")?;
@@ -276,10 +270,10 @@ impl Bank {
         Ok(meter.used)
     }
     // Each output's account lookup precedes the next recipient's balance reads.
-    pub fn move_metered(
+    pub fn move_metered<T: ToString>(
         &mut self,
         tree: &Tree,
-        tx: &Transfer,
+        tx: &Transfer<'_, T>,
         record: Option<&[u8]>,
         now: usize,
         meter: &mut crate::gas::Meter,
@@ -295,21 +289,44 @@ impl Bank {
                 Some(raw) => crate::vesting::locked_for(raw, now, d)?,
                 None => 0,
             };
-            let remaining = debit(old, locked, d, *n, meter.used, meter.failure)?;
-            meter.balance(k.len(), remaining)?;
-            self.set_coin(from, d, remaining);
+            let balance = if old.is_empty() { b"0".as_slice() } else { old };
+            let due = n.to_string();
+            let left = crate::limits::balance_difference(balance, due.as_bytes())?;
+            if let Some(left) = left {
+                if locked == 0
+                    || crate::limits::difference(&left, locked.to_string().as_bytes())?.is_some()
+                {
+                    meter.balance_bytes(k.len(), &left)?;
+                    self.set_digits(from, d, left);
+                    continue;
+                }
+            }
+            let denom = String::from_utf8_lossy(d);
+            let reason = match crate::limits::balance_difference(
+                balance,
+                locked.to_string().as_bytes(),
+            )? {
+                Some(v) => format!(
+                    "spendable balance {}{denom} is smaller than {due}{denom}: insufficient funds",
+                    String::from_utf8_lossy(&v)
+                ),
+                None => format!(
+                    "locked amount exceeds account balance funds: {locked}{denom} > {}{denom}: insufficient funds",
+                    String::from_utf8_lossy(balance)
+                ),
+            };
+            meter.reject(5, reason);
+            return Err("insufficient funds");
         }
         for out in &tx.outputs {
             for (d, n) in &out.coins {
                 let k = key(&out.addr, d);
                 let old = self.read(tree, &k).unwrap_or(&[]);
-                let total = amount(old)
-                    .unwrap_or(0)
-                    .checked_add(*n)
-                    .ok_or("balance overflow")?;
                 meter.read(k.len(), old.len())?;
-                meter.balance(k.len(), total)?;
-                self.set_coin(&out.addr, d, total);
+                let total = crate::limits::add(old, n.to_string().as_bytes())
+                    .map_err(|e| meter.reject(111222, e.to_string()))?;
+                meter.balance_bytes(k.len(), &total)?;
+                self.set_digits(&out.addr, d, total);
             }
             if let Some((auth, accounts)) = receiver.as_mut() {
                 meter.receive(auth, accounts, &out.addr)?;
@@ -562,6 +579,12 @@ fn metadata(row: &[u8]) -> Res<Vec<u8>> {
     Ok(out)
 }
 pub fn coins(raw: &[u8]) -> Res<Vec<(&[u8], u128)>> {
+    digits(raw)?
+        .into_iter()
+        .map(|(d, n)| Ok((d, amount(n)?)))
+        .collect()
+}
+pub fn digits(raw: &[u8]) -> Res<Vec<(&[u8], &[u8])>> {
     let mut result = Vec::new();
     let mut previous = &b""[..];
     for c in json::array(raw)? {
@@ -570,7 +593,16 @@ pub fn coins(raw: &[u8]) -> Res<Vec<(&[u8], u128)>> {
             return Err("unsorted or duplicate coins");
         }
         previous = d;
-        result.push((d, coin(json::text(json::get(c, b"amount")?)?)?));
+        let n = json::text(json::get(c, b"amount")?)?;
+        if n.is_empty()
+            || n[0] == 48
+            || !n.iter().all(u8::is_ascii_digit)
+            || n.len() > crate::limits::UNLIMITED.len()
+            || (n.len() == crate::limits::UNLIMITED.len() && n > crate::limits::UNLIMITED)
+        {
+            return Err("invalid coins");
+        }
+        result.push((d, n));
     }
     Ok(result)
 }
@@ -622,42 +654,47 @@ fn init(bank: &[u8], err: &mut String) -> Res<Bank> {
         if addresses.contains(&addr) {
             return Err("duplicate account");
         }
-        for (d, n) in coins(json::get(row, b"coins")?)? {
+        for (d, n) in digits(json::get(row, b"coins")?)? {
             let k = denom_key(0, d);
             let previous = initial.read(&tree, &k);
             if previous.is_none() {
                 count += 1;
             }
-            let total = amount(previous.unwrap_or(b"0"))?
-                .checked_add(n)
-                .ok_or("supply overflow")?;
-            initial.set(k, Some(total.to_string().into_bytes()));
-            initial.set_coin(&addr, d, n);
+            let total = crate::limits::add(previous.unwrap_or(&[]), n)?;
+            initial.set(k, Some(total));
+            initial.set_digits(&addr, d, n.to_vec());
         }
         addresses.push(addr);
     }
     if let Ok(supply) = json::get(bank, b"supply") {
-        let expected = coins(supply)?;
+        let expected = digits(supply)?;
         let mismatch = expected.len() != count
-            || expected.iter().any(|(d, n)| {
-                initial.read(&tree, &denom_key(0, d)) != Some(n.to_string().as_bytes())
-            });
+            || expected
+                .iter()
+                .any(|(d, n)| initial.read(&tree, &denom_key(0, d)) != Some(*n));
         if !expected.is_empty() && mismatch {
             let mut actual = vec![];
-            for key in initial.prefix_keys(&tree, &[0]) {
-                actual.push((
-                    key[1..].to_vec(),
-                    amount(initial.read(&tree, &key).ok_or("missing supply")?)?,
-                ));
+            let keys = initial.prefix_keys(&tree, &[0]);
+            for key in &keys {
+                actual.push((&key[1..], initial.read(&tree, key).ok_or("missing supply")?));
             }
-            let wanted = expected
-                .into_iter()
-                .map(|(d, n)| (d.to_vec(), n))
-                .collect::<Vec<_>>();
+            let display = |coins: Vec<(&[u8], &[u8])>| {
+                coins
+                    .iter()
+                    .map(|(d, n)| {
+                        format!(
+                            "{}{}",
+                            String::from_utf8_lossy(n),
+                            String::from_utf8_lossy(d)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
             *err = format!(
                 "genesis supply is incorrect, expected {}, got {}: internal logic error",
-                String::from_utf8_lossy(&crate::events::coin_list(&wanted, false)),
-                String::from_utf8_lossy(&crate::events::coin_list(&actual, false))
+                display(expected),
+                display(actual)
             );
             return Err("genesis error");
         }
@@ -707,8 +744,9 @@ fn coin_response(d: &[u8], value: &[u8], record: Option<&[u8]>, time: usize) -> 
     let mut c = message(1, d);
     if let Some(raw) = record {
         let locked = crate::vesting::locked_for(raw, time, d)?;
-        let available = amount(value)?.saturating_sub(locked);
-        bytes(&mut c, 2, available.to_string().as_bytes());
+        let available = crate::limits::balance_difference(value, locked.to_string().as_bytes())?
+            .unwrap_or(vec![48]);
+        bytes(&mut c, 2, &available);
     } else {
         bytes(&mut c, 2, value);
     }
@@ -864,9 +902,9 @@ pub const MULTI: &[u8] = b"/cosmos.bank.v1beta1.MsgMultiSend";
 pub const UPDATE: &[u8] = b"/cosmos.bank.v1beta1.MsgUpdateParams";
 pub const SEND: &[u8] = b"/cosmos.bank.v1beta1.MsgSend";
 
-pub struct Payment<'a> {
+pub struct Payment<'a, T = u128> {
     pub addr: Vec<u8>,
-    pub coins: Vec<(&'a [u8], u128)>,
+    pub coins: Vec<(&'a [u8], T)>,
     pub display: Vec<u8>,
 }
 fn payment<'a>(addr: &[u8], coins: Vec<&'a [u8]>) -> Res<Payment<'a>> {
@@ -900,9 +938,9 @@ fn payment<'a>(addr: &[u8], coins: Vec<&'a [u8]>) -> Res<Payment<'a>> {
         display,
     })
 }
-pub struct Transfer<'a> {
-    pub input: Payment<'a>,
-    pub outputs: Vec<Payment<'a>>,
+pub struct Transfer<'a, T = u128> {
+    pub input: Payment<'a, T>,
+    pub outputs: Vec<Payment<'a, T>>,
 }
 pub fn module_payment<'a>(from: &[u8], coins: Vec<&'a [u8]>, name: &[u8]) -> Res<Transfer<'a>> {
     let input = if name == b"gov" && coins.is_empty() {
@@ -1003,7 +1041,19 @@ pub fn checked_coins(coins: Vec<&[u8]>) -> Result<(Vec<(&[u8], Vec<u8>)>, Vec<u8
     }
     Ok((entries, display))
 }
-fn transfer<'a>(any: &Msg<'a>) -> Result<Transfer<'a>, SendError> {
+fn send_payment<'a>(addr: Vec<u8>, raw: Vec<&'a [u8]>) -> Result<Payment<'a, String>, SendError> {
+    let (entries, display) = checked_coins(raw)?;
+    let coins = entries
+        .into_iter()
+        .map(|(d, n)| (d, String::from_utf8(n).unwrap()))
+        .collect();
+    Ok(Payment {
+        addr,
+        coins,
+        display,
+    })
+}
+fn transfer<'a>(any: &Msg<'a>) -> Result<Transfer<'a, String>, SendError> {
     let raw = Msg::parse(any.b(2)).map_err(malformed)?;
     if crate::vesting::supports(any.b(1)) && any.b(1) != crate::vesting::CREATE {
         let reason = crate::vesting::invalid(any)
@@ -1015,7 +1065,7 @@ fn transfer<'a>(any: &Msg<'a>) -> Result<Transfer<'a>, SendError> {
         let vesting = any.b(1) == crate::vesting::CREATE;
         let from = recipient(raw.b(1), if vesting { "'from'" } else { "from" }, false)?;
         let to = recipient(raw.b(2), if vesting { "'to'" } else { "to" }, false)?;
-        let input = checked_payment(from, raw.many(3))?;
+        let input = send_payment(from, raw.many(3))?;
         if vesting {
             if let Some(reason) = crate::vesting::invalid(any).map_err(malformed)? {
                 return Err((18, b"sdk", format!("{reason}: invalid request")));
@@ -1039,28 +1089,28 @@ fn transfer<'a>(any: &Msg<'a>) -> Result<Transfer<'a>, SendError> {
     if raw.many(2).is_empty() {
         return Err((3, b"bank", "no outputs to send transaction".into()));
     }
-    let row = |value: &'a [u8], role: &str| -> Result<Payment<'a>, SendError> {
+    let row = |value: &'a [u8], role: &str| -> Result<Payment<'a, String>, SendError> {
         let m = Msg::parse(value).map_err(malformed)?;
-        checked_payment(recipient(m.b(1), role, true)?, m.many(2))
+        send_payment(recipient(m.b(1), role, true)?, m.many(2))
     };
     let input = row(raw.b(1), "input")?;
-    let mut remaining = input.coins.clone();
+    let mut totals = std::collections::BTreeMap::<&[u8], Vec<u8>>::new();
     let mut outputs = Vec::new();
-    let mut balanced = true;
     for item in raw.many(2) {
         let output = row(item, "output")?;
         for (d, n) in &output.coins {
-            if let Ok(i) = remaining.binary_search_by(|c| c.0.cmp(d)) {
-                if remaining[i].1 >= *n {
-                    remaining[i].1 -= *n;
-                    continue;
-                }
-            }
-            balanced = false;
+            let old = totals.entry(*d).or_default();
+            *old = crate::limits::add(old, n.as_bytes())
+                .map_err(|e| (111222, b"undefined".as_slice(), e.to_string()))?;
         }
-        outputs.push(output)
+        outputs.push(output);
     }
-    if !balanced || remaining.iter().any(|c| c.1 != 0) {
+    if totals.len() != input.coins.len()
+        || input
+            .coins
+            .iter()
+            .any(|(d, n)| totals.get(d).map(|v| v.as_slice()) != Some(n.as_bytes()))
+    {
         return Err((4, b"bank", "sum inputs != sum outputs".into()));
     }
     Ok(Transfer { input, outputs })
@@ -1072,7 +1122,7 @@ pub fn execute<'a>(
     now: usize,
     mut auth: Option<(&mut crate::cache::Cache, &Tree)>,
     meter: &mut crate::gas::Meter,
-) -> Res<Transfer<'a>> {
+) -> Res<Transfer<'a, String>> {
     let tx = transfer(any).map_err(|(code, space, reason)| {
         *meter.failure = Some(TxFailure {
             code,

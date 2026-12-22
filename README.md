@@ -2144,9 +2144,13 @@ arguments on POST paths as well as GET query strings.
 malformed recipients, module accounts, missing and unsorted coins,
 invalid multisends, vesting dates, disabled transfers, account creation
 and rollback. It compares complete ABCI replies with Rust at successive
-gas boundaries through a vesting payment. The bank keeper still stores
-balances as unsigned 128-bit amounts. It does not cover the SDK's full
-integer range.
+gas boundaries through a vesting payment.
+
+`python tests/wide_bank.py` imports a non-staking denomination at the
+SDK maximum of 2^256 − 1, then checks signed sends, multisends, output
+overflow, insufficient funds, balance and supply queries, and every
+commit. Bank balances use decimal digits. Other keepers still use
+128-bit amounts for operations such as staking and rewards.
 
 ### Simulation coverage
 
