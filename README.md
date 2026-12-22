@@ -726,6 +726,8 @@ OpenTry verifies the proposed remote version and returns the local ICS-20
 version. OpenAck rejects an incompatible version after proof verification.
 Run `python tests/channel_conditions.py` for connection features and states,
 client availability, remote port names and the channel sequence limit.
+`tests/send_conditions.py` checks outgoing packet construction and escrow
+rollback across imported channel states, missing sequences and uint64 wrap.
 Run `python tests/signed_close.py` to compare gas charges, failed proofs,
 missing capabilities and attempts to close the same channel twice.
 
