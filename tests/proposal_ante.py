@@ -21,13 +21,15 @@ def transactions():
 
 def run(net, items):
     requests = history(net)[:3] + [
-        msg(16, num(1, 10000000) + msg(2, raw) + num(5, 2)) for raw in items
+        msg(16, num(1, 10000000) + msg(2, raw) + num(5, 2)) for raw, _ in items
     ]
     expected = oracle(b"".join(map(frame, requests)))[3:]
     actual = execute(requests)[3:]
     diff = [
         name
-        for name, (_, r, _), got in zip(items.values(), expected, actual, strict=True)
+        for name, (_, r, _), got in zip(
+            (name for _, name in items), expected, actual, strict=True
+        )
         if next(fields(r)) != got
     ]
     print(net, len(items), len(diff))
@@ -35,6 +37,6 @@ def run(net, items):
 
 
 if __name__ == "__main__":
-    items = transactions()
+    items = list(transactions().items())
     for net in ("empty", "v9-empty"):
         run(net, items)

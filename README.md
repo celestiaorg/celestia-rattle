@@ -1991,6 +1991,10 @@ simulations, including recursive multisig decoding and incomplete keys.
 Run `python tests/check_ante.py` to compare 12,596 CheckTx and ReCheckTx
 replies against the live Rust app, plus funded timeout and short signer cases.
 
+Run `python tests/proposal_decoder.py` for 9,936 wire vectors and signed
+index and blob envelopes across preparation and processing. Run
+`python tests/proposal_gas.py` for the v9 square parameter read boundary.
+
 Run `python tests/proposal_ante.py` to compare PrepareProposal for 3,149
 distinct transactions from the Rust ante fixtures on each version.
 
