@@ -2539,7 +2539,11 @@ Run `tests/oracle.sh`, `tests/rest_oracle.sh` and `python3 tests/rest.py`
 with the reference checkout. The REST oracle compiles the Rust gateway
 source against the in-memory app. `tests/generate_rest.py` regenerates
 the HTTP bindings and message tables. The tests cover all route templates
-on three chains. JSON conversion is partial, especially for arbitrary
+on three chains. `python3 tests/rest_devnets.py` runs all 181 GET bindings
+against the 32 devnet histories with validator and account addresses
+derived from each genesis. `python3 tests/rest_posts.py` covers all nine
+POST bindings including recorded signed transactions, type checking and
+malformed JSON. JSON conversion is partial, especially for arbitrary
 nested transaction bodies, maps, enums and malformed input.
 
 ### Local gRPC server

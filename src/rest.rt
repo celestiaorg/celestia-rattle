@@ -158,6 +158,7 @@ fn value(
     if matches!(f.3, 9 | 11 | 12) {
         let data = match f.3 {
             9 => s.as_bytes().to_vec(),
+            12 if body => body_bytes(s)?,
             12 => base64(s)?,
             _ => encode_body(f.5, s.as_bytes(), depth + 1)?,
         };
@@ -205,6 +206,57 @@ fn value(
     }
     Ok(())
 }
+// pbjson accepts either alphabet and optional padding. Path/query
+// bytes go through the stricter gateway decoder first.
+fn body_bytes(raw: &str) -> ResultText<Vec<u8>> {
+    let invalid = |i: usize| format!("Invalid byte {}, offset {i}.", raw.as_bytes()[i]);
+    let mut data = raw.as_bytes().to_vec();
+    if data.len() % 4 == 1 {
+        let i = data.len() - 1;
+        if !data[i].is_ascii_alphanumeric() && !b"+/-_=".contains(&data[i]) {
+            return Err(invalid(i));
+        }
+        return Err("Encoded text cannot have a 6-bit remainder.".into());
+    }
+    let len = raw.trim_end_matches('=').len();
+    let url = raw.contains(['-', '_']);
+    for i in 0..len {
+        match data[i] {
+            45 => data[i] = 43,
+            95 => data[i] = 47,
+            43 | 47 if !url => {}
+            n if n.is_ascii_alphanumeric() => {}
+            _ => return Err(invalid(i)),
+        }
+    }
+    if len % 4 == 1 || data.len() - len > 2 || data.len() > len.div_ceil(4) * 4 {
+        return Err(invalid(len.min(data.len() - 1)));
+    }
+    data.resize(data.len().div_ceil(4) * 4, 61);
+    crate::auth::unbase64(&data).map_err(|_| {
+        format!(
+            "Invalid last symbol {}, offset {}.",
+            raw.as_bytes()[len - 1],
+            len - 1
+        )
+    })
+}
+fn unknown(name: &str, key: &str) -> String {
+    let mut names = vec![];
+    for f in schema(name) {
+        names.push(format!("`{}`", f.0));
+        if f.0 != f.1 {
+            names.push(format!("`{}`", f.1));
+        }
+    }
+    let expected = match names.len() {
+        0 => "there are no fields".to_string(),
+        1 => format!("expected {}", names[0]),
+        2 => format!("expected {} or {}", names[0], names[1]),
+        _ => format!("expected one of {}", names.join(", ")),
+    };
+    format!("unknown field `{key}`, {expected}")
+}
 fn encode_body(name: &str, raw: &[u8], depth: usize) -> ResultText<Vec<u8>> {
     if depth > 64 {
         return Err("recursion limit exceeded".into());
@@ -216,50 +268,92 @@ fn encode_body(name: &str, raw: &[u8], depth: usize) -> ResultText<Vec<u8>> {
         return Ok(crate::proto_json::duration(raw)?);
     }
     if name == "google.protobuf.Any" {
-        let url = json::unescape(json::get(raw, b"@type")?)?;
-        let inner = std::str::from_utf8(&url)
-            .map_err(|_| "invalid type URL")?
-            .trim_start_matches('/');
+        let url = json::get(raw, b"@type")
+            .and_then(json::unescape)
+            .map_err(|_| "Any without @type")?;
+        let key = std::str::from_utf8(&url).map_err(|_| "invalid type URL")?;
+        let inner = key.trim_start_matches('/');
+        if TYPES.binary_search_by(|v| v.0.cmp(inner)).is_err() {
+            return Err(format!("unknown Any type {key}"));
+        }
         let mut out = message(1, &url);
-        let encoded = encode_body(inner, raw, depth + 1)?;
+        let encoded = object(inner, raw, depth + 1, true)?;
         if !encoded.is_empty() {
             bytes(&mut out, 2, &encoded)
         }
         return Ok(out);
     }
+    object(name, raw, depth, false)
+}
+fn object(name: &str, raw: &[u8], depth: usize, expanded: bool) -> ResultText<Vec<u8>> {
     if raw.first() != Some(&123) {
-        return Err("unexpected request body".into());
+        if depth == 0 {
+            return Err("unexpected request body".into());
+        }
+        return Err(format!(
+            "invalid type: {}, expected struct {name}",
+            crate::genesis_json::unexpected(raw)?
+        ));
     }
-    let mut obj = BTreeMap::new();
+    let mut fields = BTreeMap::new();
     for (k, v) in json::raw_entries(raw)? {
-        obj.insert(json::unescape(k)?, v);
-    }
-    let mut out = vec![];
-    for f in schema(name) {
-        let Some(v) = obj.get(f.0.as_bytes()).or_else(|| obj.get(f.1.as_bytes())) else {
-            continue;
-        };
-        if *v == b"null" {
+        let key = json::unescape(k)?;
+        if expanded && key == b"@type" {
             continue;
         }
-        for item in if f.4 { json::array(v)? } else { vec![*v] } {
-            let text = if item.first() == Some(&34) {
+        let Some(f) = schema(name)
+            .iter()
+            .find(|f| f.0.as_bytes() == key || f.1.as_bytes() == key)
+        else {
+            return Err(unknown(name, &String::from_utf8_lossy(&key)));
+        };
+        if fields.contains_key(&f.2) {
+            return Err(format!("duplicate field `{}`", f.0));
+        }
+        if v == b"null" && !f.4 && (f.3 == 11 || f.6 != 0) {
+            continue;
+        }
+        let mut out = vec![];
+        if f.4 && v.first() != Some(&91) {
+            return Err(format!(
+                "invalid type: {}, expected a sequence",
+                crate::genesis_json::unexpected(v)?
+            ));
+        }
+        for item in if f.4 { json::array(v)? } else { vec![v] } {
+            let string = item.first() == Some(&34);
+            if !string && matches!(f.3, 9 | 12) {
+                let expected = if f.3 == 9 {
+                    "a string"
+                } else {
+                    "a base64 string"
+                };
+                return Err(format!(
+                    "invalid type: {}, expected {expected}",
+                    crate::genesis_json::unexpected(item)?
+                ));
+            }
+            let text = if string && f.3 != 11 {
                 json::unescape(item)?
             } else {
                 item.to_vec()
             };
-            value(
-                &mut out,
-                name,
-                f,
-                std::str::from_utf8(&text).map_err(|_| "invalid UTF-8")?,
-                false,
-                true,
-                depth,
-            )?;
+            let s = std::str::from_utf8(&text).map_err(|_| "invalid UTF-8")?;
+            if f.3 == 14 && !string {
+                let vars = variants(f.5);
+                if !vars.iter().any(|v| Some(v.0) == s.parse::<usize>().ok()) {
+                    let names = vars.iter().map(|v| v.1).collect::<Vec<_>>();
+                    return Err(format!(
+                        "invalid value: {}, expected expected one of: {names:?}",
+                        crate::genesis_json::unexpected(item)?
+                    ));
+                }
+            }
+            value(&mut out, name, f, s, false, f.3 != 14 || !string, depth)?;
         }
+        fields.insert(f.2, out);
     }
-    Ok(out)
+    Ok(fields.into_values().flatten().collect())
 }
 #[derive(Default)]
 struct Params {
@@ -334,7 +428,7 @@ fn request(
     post: bool,
 ) -> ResultText<Vec<u8>> {
     if post && !body.is_empty() {
-        return encode_body(input, json::parse(body)?, 0);
+        return encode_body(input, &crate::genesis_json::parse(body)?, 0);
     }
     let mut params = Params::default();
     for (name, v) in vars {
