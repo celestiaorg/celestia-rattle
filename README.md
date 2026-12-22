@@ -1928,8 +1928,15 @@ with a slash or a JSON-RPC 2.0 request body. The response frame contains
 compact JSON, or is empty for a notification. Supported methods are
 `health`, `abci_info` and `abci_query`. For the same queries on the
 current observer state, send the URI or JSON in field 6 of an
-`observe-stream` command. This interface handles bodies over stdio.
-HTTP routing, transport headers and WebSockets are outside its scope.
+`observe-stream` command. Both interfaces use stdio.
+
+For HTTP, run `target/celestia-signed rpc-http JOURNAL 0` and use the
+printed loopback address. Replace 0 with a fixed port if needed.
+Send GET requests such as `/abci_info` or POST JSON-RPC to `/` with
+Content-Length. The server loads the journal once, closes each connection
+after one request, limits headers to 16 KiB and bodies to 1,000,000
+bytes, and has no WebSocket, chunked request or TLS support. Run
+`python tests/rpc_http.py` for the three-chain HTTP replay.
 
 Run `tests/rpc_oracle.sh`, `python tests/rpc_queries.py` and
 `python tests/rpc.py` after building the ABCI and nodestore oracles.

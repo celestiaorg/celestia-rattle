@@ -1,0 +1,81 @@
+"""Compare loopback HTTP status, MIME type and bytes against Go recordings."""
+
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+from socket import create_connection
+from subprocess import PIPE, Popen, check_output
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
+from rpc import http_cases, exe, fixture, frames
+
+
+def check(name, path):
+    before = path.read_bytes()
+    with Popen([exe, "rpc-http", path, "0"], stdout=PIPE) as proc:
+        try:
+            host, port = proc.stdout.readline().decode().strip().split(":")
+            assert host == "127.0.0.1"
+            address = (host, int(port))
+
+            def fetch(case):
+                raw, want, status, mime = case
+                conn = HTTPConnection(*address, timeout=10)
+                try:
+                    if raw.startswith(b"/"):
+                        conn.request("GET", raw.decode())
+                    else:
+                        conn.request(
+                            "POST", "/", raw, {"Content-Type": "application/json"}
+                        )
+                    result = conn.getresponse()
+                    body = result.read()
+                    assert (
+                        result.status == status
+                        and result.getheader("Content-Type") == mime
+                        and body == want
+                    ), (
+                        raw[:70],
+                        result.status,
+                        status,
+                        result.getheader("Content-Type"),
+                        mime,
+                        body[:75],
+                        want[:75],
+                    )
+                finally:
+                    conn.close()
+
+            cases = list(http_cases(name))
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(fetch, cases))
+            for header, status in [
+                (b"Content-Length: 1000001", 413),
+                (b"Content-Length: 1\r\nContent-Length: 2", 400),
+                (b"Transfer-Encoding: chunked", 400),
+                (b"Host: localhost", 411),
+            ]:
+                with create_connection(address, timeout=5) as conn:
+                    conn.sendall(b"POST / HTTP/1.1\r\n" + header + b"\r\n\r\n")
+                    assert int(conn.makefile("rb").readline().split()[1]) == status
+            fetch(cases[0])
+            print(name, len(cases), "HTTP responses and framing checks passed")
+        finally:
+            proc.terminate()
+    assert path.read_bytes() == before
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as tmp:
+        for name in ("staking", "ibc", "blob"):
+            path = Path(tmp) / name
+            path.write_bytes(
+                list(
+                    frames(
+                        check_output(
+                            [exe, "import-blocks"], input=b"".join(fixture(name))
+                        )
+                    )
+                )[2]
+            )
+            check(name, path)

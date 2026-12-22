@@ -11,7 +11,7 @@ from protocol import frame, frames
 from rpc_chain import fixture
 
 
-def cases(name):
+def http_cases(name):
     doc = json.loads(
         gzip.decompress(
             (root.parent / "rpccorpus" / name / "corpus.json.gz").read_bytes()
@@ -35,7 +35,17 @@ def cases(name):
                 continue
         else:
             continue
-        yield raw.encode(), item.get("resp","").encode()
+        yield (
+            raw.encode(),
+            item.get("resp", "").encode(),
+            item["status"],
+            item.get("content_type"),
+        )
+
+
+def cases(name):
+    for req, res, _, _ in http_cases(name):
+        yield req, res
 
 
 def compare(name, journal):
