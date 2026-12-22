@@ -1962,6 +1962,9 @@ cannot settle the same promise. The proposal state is discarded before
 delivery. The square budget reserves space for share indexes before
 changing account sequences.
 
+Run `python tests/finalize_wrappers.py` for signed blob and index wrappers
+across five payload sizes and a subsequent bank transfer on v9 and v10.
+
 Run `python tests/finalize_ante.py` for 6,298 transaction results across
 two mixed-failure blocks, including signer lists and subsequent commits.
 
