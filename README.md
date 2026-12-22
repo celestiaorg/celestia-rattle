@@ -605,6 +605,14 @@ the tested scope. Run
 `python3 tests/signed_evidence.py` to compare 13 historical queries,
 including uppercase and lowercase hashes and reverse pagination.
 
+Genesis accepts equivocation records with UTC timestamps. The signed
+`MsgSubmitEvidence` path reproduces the SDK validation and duplicate errors.
+For a valid new report the reference recovers from its unset evidence router.
+Rattle returns the same code 111222 without raising a runtime exception.
+Only consensus misbehavior triggers the slashing path described above.
+Run `python3 tests/submit_evidence.py` for imported records, signed
+submissions, fee effects and missing or malformed evidence hashes.
+
 ### Delegated execution
 
 MsgGrant and MsgRevoke manage authorization records and expiration queues.
