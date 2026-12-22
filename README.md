@@ -2150,7 +2150,7 @@ gas boundaries through a vesting payment.
 SDK maximum of 2^256 − 1, then checks signed sends, multisends, output
 overflow, insufficient funds, balance and supply queries, and every
 commit. Bank balances use decimal digits. Other keepers still use
-128-bit amounts for operations such as staking and rewards.
+128-bit amounts for operations such as staking.
 
 ### Simulation coverage
 
@@ -2244,3 +2244,10 @@ It covers both versions with and without existing reservations.
 and supply through three commits with larger initial allocations.
 The scaled annual value can exceed 128 bits. The amount minted in a
 single block must still fit in 128 bits.
+
+`python tests/wide_rewards.py` exercises reward ratios, the community
+pool, commission, historical distribution queries and repeated claims.
+`python tests/wide_deposits.py` funds the community pool and a validator
+from a 256-bit non-staking balance, including an overdrawn transaction
+and a signed withdrawal. Distribution uses 18-place scaled amounts.
+Staking tokens and shares still have separate 128-bit limits.
