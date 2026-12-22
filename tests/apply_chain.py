@@ -399,6 +399,7 @@ def synthetic(activate=0, secp=False):
         actual = check_output([exe, "apply-chain"], input=frame(init) + raw)
         assert actual == b"".join(frame(reply) for _, reply, _ in rows), height
     observe_chain.compare(init, traces, actual)
+    observe_chain.compare_stores(init, traces, stored, states)
     store_blocks.synchronize(init, stored, states, extensions)
     bad = run(
         [exe, "apply-chain"],

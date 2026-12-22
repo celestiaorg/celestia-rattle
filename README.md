@@ -1859,3 +1859,11 @@ authentication, live transport or outbound gossip.
 application, alternating nil votes and absent validators. Eight of
 twelve power fails to decide even with duplicates. Nine succeeds.
 The test also covers invalid signatures and conflicting peer claims.
+
+`target/celestia-signed observe-store` consumes the same transcript as
+`observe-chain` and outputs three frames. They contain the indexed
+block store (including extended commits after activation), consensus
+state store and ABCI application journal, in the same order as
+`node-recover`. The command writes no files. The signed-chain test
+compares both stores with Rust and the journal with recovery from those
+stores, including secp256k1 extension signatures.

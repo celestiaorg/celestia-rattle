@@ -130,3 +130,35 @@ def packet_trace(height, raw, wrong_channel=False, *, claim_nil=False):
             pol = num(1, height) + msg(3, num(1, 1) + num(2, 1))
             events.append(msg(8, msg(3, b"other") + msg(9, packet(33, msg(4, pol)))))
     return frame(num(3, start) + num(10, 37) + b"".join(events))
+
+
+def compare_stores(init, traces, stored, states):
+    # Preserve the original extension signatures, including randomized
+    # secp256k1 signatures, when asking Rust to save the seen commits.
+    records = []
+    for trace, record in zip(traces, frames(stored), strict=True):
+        for tag, event in fields(next(frames(trace))):
+            if tag != 8:
+                continue
+            vote = dict(fields(dict(fields(event)).get(2, b"")))
+            if not vote.get(10):
+                continue
+            commit = dict(fields(dict(fields(record))[3]))
+            extended = num(1, commit[1]) + msg(3, commit[3])
+            sig = (
+                commit[4] + (msg(5, vote[9]) if vote.get(9) else b"") + msg(6, vote[10])
+            )
+            record += msg(6, extended + msg(4, sig))
+        records.append(frame(record))
+    blocks = check_output(
+        ["target/nodestore_oracle", "--store"], input=b"".join(records)
+    )
+    state = check_output(["target/nodestore_oracle", "--state", "save"], input=states)
+    expected = check_output(
+        [exe, "node-recover"], input=frame(init) + frame(blocks) + frame(state)
+    )
+    traces = frame(init) + b"".join(packet_trace(i, t) for i, t in enumerate(traces, 1))
+    result = check_output([exe, "observe-store"], input=traces)
+    b, s, j = frames(result)
+    assert b == blocks and s == state and j
+    assert result == expected
