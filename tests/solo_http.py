@@ -41,6 +41,7 @@ def live(path):
         f"--solo={home}",
         f"--genesis={document}",
         "--block-ms=250",
+        "--rest-port=0",
     ]
     last = 0
     for seq in range(2):
@@ -50,6 +51,18 @@ def live(path):
                 assert ":" in line, line
                 host, port = line.split(":")
                 peer = (host, int(port))
+                rest = proc.stderr.readline().decode().strip()
+
+                def balance():
+                    raw = rpc(
+                        (rest,),
+                        None,
+                        "/cosmos/bank/v1beta1/balances/"
+                        + a.decode()
+                        + "/by_denom?denom=utia",
+                    )
+                    return int(json.loads(raw)["balance"]["amount"])
+
                 deadline = monotonic() + 8
                 while True:
                     raw = rpc(peer, None, "/status")
@@ -62,6 +75,7 @@ def live(path):
                     sleep(0.05)
                 assert status["validator_info"]["address"] == addr.hex().upper()
                 assert status["validator_info"]["voting_power"] == "2"
+                amount = balance()
                 tx = sign(sender, a, seq=seq, account=2, chain=chain, fee_amount=1200)
                 result = json.loads(rpc(peer, call(tx)))["result"]
                 assert int(result["height"]) > h, result
@@ -72,6 +86,7 @@ def live(path):
                     "result"
                 ]
                 assert int(found["height"]) == last
+                assert balance() == amount - 1237
             finally:
                 proc.terminate()
                 proc.wait()

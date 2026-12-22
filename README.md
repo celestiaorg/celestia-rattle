@@ -2517,6 +2517,16 @@ Go responses over loopback.
 
 ### SDK REST gateway
 
+`target/celestia-signed rest-http JOURNAL PORT` serves the SDK REST API
+on loopback. Port 0 selects a free port and the server prints its address
+on stdout. For a live view add `--rest-port=0` to `observe-http`. The
+REST listener address appears on stderr after the RPC and optional gRPC
+addresses. For example, GET `/cosmos/bank/v1beta1/supply` queries the
+latest committed token supply. Set `x-cosmos-block-height` for a historical
+read. The HTTP adapter accepts fixed-length and chunked requests up to
+64 MiB with one request per connection. `python3 tests/rest_http.py`
+compares HTTP status and JSON bytes with Rust.
+
 `target/celestia-signed rest JOURNAL` loads the committed application and
 accepts framed requests with method (1), URL path and query (2), optional
 `x-cosmos-block-height` text (3) and optional JSON body (4). Replies
