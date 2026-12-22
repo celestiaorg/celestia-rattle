@@ -1740,6 +1740,12 @@ rollback of multi-message payments, staking operations, reward withdrawals,
 fee allowances, community pool contributions, transfers and votes. The wildcard configuration
 also checks all multisend input signers before execution.
 
+`python tests/safe_queries.py` exercises SDK queries through signed
+`MsgModuleQuerySafe` messages. It checks account and module lookups,
+bank metadata, spendable balances, owner indexes, pagination and circuit
+permissions. The transaction cache exposes earlier writes and discards them
+when a later query fails.
+
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
 key. It compares 34 v9 and v10 histories, including acknowledgement error

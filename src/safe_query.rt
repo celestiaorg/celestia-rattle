@@ -1,7 +1,7 @@
 // ICS-27 queries must read the transaction branch, including prior messages
 // in this block. Only the explicitly supported read-only routes are exposed.
 use crate::{
-    Res, bank,
+    Res, address, auth, bank,
     cache::Cache,
     gas,
     proto::{Msg, bytes, integer, message},
@@ -15,17 +15,91 @@ fn read<'a>(c: &'a Cache, t: &'a Tree, k: &[u8], gas: &mut usize) -> Option<&'a 
     *gas += gas::read(k.len(), v.unwrap_or_default().len());
     v
 }
-fn coin(d: &[u8], n: &[u8]) -> Vec<u8> {
-    let mut v = message(1, d);
-    bytes(&mut v, 2, n);
-    v
+fn query_error(why: &mut Option<(usize, String)>, reason: String) -> &'static str {
+    *why = Some((1, reason));
+    "safe query failed"
+}
+fn not_found(why: &mut Option<(usize, String)>, reason: String) -> &'static str {
+    query_error(why, format!("rpc error: code = NotFound desc = {reason}"))
+}
+fn invalid(why: &mut Option<(usize, String)>, reason: String) -> &'static str {
+    let msg = reason
+        .strip_suffix(": invalid request")
+        .or_else(|| reason.strip_suffix(": unknown request"))
+        .unwrap_or(&reason);
+    query_error(why, msg.to_string())
+}
+fn page(
+    cache: &Cache,
+    tree: &Tree,
+    prefix: &[u8],
+    raw: &[u8],
+    gas: &mut usize,
+) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
+    let p = Msg::parse(raw)?;
+    let cursor = p.b(1);
+    let offset = p.n(2);
+    if offset != 0 && !cursor.is_empty() {
+        return Err("invalid request, either offset or key is expected, got both");
+    }
+    let limit = if p.n(3) == 0 { 100 } else { p.n(3) };
+    let totals = cursor.is_empty() && (p.n(3) == 0 || p.n(4) != 0);
+    let reverse = p.n(5) != 0;
+    let mut keys = cache.prefix_keys(tree, prefix);
+    if reverse {
+        keys.reverse();
+    }
+    let mut count = 0;
+    let mut selected = vec![];
+    let mut response = vec![];
+    *gas += 30;
+    for key in keys {
+        let k = &key[prefix.len()..];
+        if !cursor.is_empty()
+            && (if reverse {
+                k > cursor && !k.starts_with(cursor)
+            } else {
+                k < cursor
+            })
+        {
+            continue;
+        }
+        let v = cache.read(tree, &key).ok_or("missing query value")?;
+        // Opening the iterator charges the first row. Next charges its
+        // current row again, except when returning the cursor without advancing.
+        let size = 3 * (key.len() + v.len());
+        if count == 0 {
+            *gas += size;
+        }
+        if count == offset.saturating_add(limit) && !totals {
+            bytes(&mut response, 1, k);
+            break;
+        }
+        *gas += 30 + size;
+        count += 1;
+        if count <= offset {
+            continue;
+        }
+        if count == offset.saturating_add(limit).saturating_add(1) {
+            bytes(&mut response, 1, k);
+        }
+        if selected.len() < limit {
+            selected.push(key);
+        }
+    }
+    if totals && offset <= count {
+        integer(&mut response, 2, count);
+    }
+    Ok((selected, response))
 }
 pub fn execute(
     stores: &[Store],
     bank: &Cache,
     auth: &mut Cache,
     stake: &Cache,
+    circuit: &Cache,
     height: usize,
+    now: usize,
     m: &Msg,
     gas: &mut usize,
     why: &mut Option<(usize, String)>,
@@ -45,91 +119,233 @@ pub fn execute(
     for raw in m.many(2) {
         let req = Msg::parse(raw)?;
         let path = std::str::from_utf8(req.b(1)).map_err(|_| "invalid query path")?;
-        let Ok(q) = Msg::parse(req.b(2)) else {
-            *why = Some((1, "unexpected EOF".to_string()));
-            return Err("malformed query");
-        };
+        // Only decode a request after matching an allowed route.
+        let mut query =
+            || Msg::parse(req.b(2)).map_err(|_| query_error(why, "unexpected EOF".into()));
         let mut reply = vec![];
         match path {
-            "/cosmos.auth.v1beta1.Query/Account" => {
-                let mut k = vec![1];
-                k.extend_from_slice(&bank::account(q.b(1))?);
-                let Some(v) = read(auth, accounts, &k, gas) else {
-                    let a = std::str::from_utf8(q.b(1)).map_err(|_| "invalid account")?;
-                    *why = Some((
-                        1,
-                        format!("rpc error: code = NotFound desc = account {a} not found"),
-                    ));
-                    return Err("account not found");
-                };
-                bytes(&mut reply, 1, v);
-            }
-            "/cosmos.bank.v1beta1.Query/Balance" | "/cosmos.bank.v1beta1.Query/SupplyOf" => {
-                let supply = path.ends_with("SupplyOf");
-                let d = bank::denom(q.b(if supply { 1 } else { 2 }))?;
-                let k = if supply {
-                    [&[0][..], d].concat()
+            "/cosmos.auth.v1beta1.Query/Account" | "/cosmos.auth.v1beta1.Query/AccountInfo" => {
+                let q = query()?;
+                let method = path.rsplit('/').next().unwrap();
+                let addr = auth::query_address(method, &q)
+                    .map_err(|(_, why_raw)| invalid(why, why_raw))?;
+                let raw =
+                    read(auth, accounts, &auth::account_key(&addr), gas).ok_or_else(|| {
+                        not_found(
+                            why,
+                            format!("account {} not found", String::from_utf8_lossy(q.b(1))),
+                        )
+                    })?;
+                if method == "AccountInfo" {
+                    reply = auth::account_info(q.b(1), raw)?;
                 } else {
-                    bank::key(&bank::account(q.b(1))?, d)
+                    bytes(&mut reply, 1, raw);
+                }
+            }
+            "/cosmos.auth.v1beta1.Query/AccountAddressByID" => {
+                let q = query()?;
+                auth::query_address("AccountAddressByID", &q).map_err(|(_, e)| invalid(why, e))?;
+                let addr =
+                    read(auth, accounts, &auth::number_key(q.n(2)), gas).ok_or_else(|| {
+                        not_found(
+                            why,
+                            format!("account address not found with account number {}", q.n(2)),
+                        )
+                    })?;
+                bytes(&mut reply, 1, &address::encode(addr));
+            }
+            "/cosmos.auth.v1beta1.Query/Accounts" => {
+                let q = query()?;
+                let (keys, p) = page(auth, accounts, &[1], q.b(1), gas)
+                    .map_err(|e| query_error(why, e.into()))?;
+                for k in keys {
+                    bytes(
+                        &mut reply,
+                        1,
+                        auth.read(accounts, &k).ok_or("account not found")?,
+                    );
+                }
+                bytes(&mut reply, 2, &p);
+            }
+            "/cosmos.auth.v1beta1.Query/ModuleAccounts"
+            | "/cosmos.auth.v1beta1.Query/ModuleAccountByName" => {
+                let q = query()?;
+                let one = path.ends_with("ByName");
+                if one {
+                    auth::query_address("ModuleAccountByName", &q)
+                        .map_err(|(_, e)| invalid(why, e))?;
+                }
+                for &name in auth::MODULE_NAMES {
+                    let name = name.as_bytes();
+                    if one && name != q.b(1)
+                        || name == b"fibre" && !stores.iter().any(|s| s.name == b"fibre")
+                    {
+                        continue;
+                    }
+                    *gas += gas::module_account(auth, accounts, name)?;
+                    let raw = auth::signer_record(auth, accounts, &hash(name.to_vec())[..20])?;
+                    bytes(&mut reply, 1, raw);
+                }
+                if reply.is_empty() {
+                    return Err(not_found(
+                        why,
+                        format!("account {} not found", String::from_utf8_lossy(q.b(1))),
+                    ));
+                }
+            }
+            "/cosmos.bank.v1beta1.Query/Balance"
+            | "/cosmos.bank.v1beta1.Query/SpendableBalanceByDenom"
+            | "/cosmos.bank.v1beta1.Query/SpendableBalances"
+            | "/cosmos.bank.v1beta1.Query/DenomMetadata"
+            | "/cosmos.bank.v1beta1.Query/DenomMetadataByQueryString"
+            | "/cosmos.bank.v1beta1.Query/SendEnabled"
+            | "/cosmos.bank.v1beta1.Query/DenomOwners"
+            | "/cosmos.bank.v1beta1.Query/DenomOwnersByQuery"
+            | "/cosmos.bank.v1beta1.Query/AllBalances"
+            | "/cosmos.bank.v1beta1.Query/TotalSupply"
+            | "/cosmos.bank.v1beta1.Query/DenomsMetadata"
+            | "/cosmos.bank.v1beta1.Query/SupplyOf" => {
+                let q = query()?;
+                let method = path.rsplit('/').next().unwrap();
+                let addr = bank::query_address(method, &q).map_err(|(_, e)| invalid(why, e))?;
+                let account = |gas: &mut usize| {
+                    if method.starts_with("Spendable") {
+                        read(auth, accounts, &auth::account_key(&addr), gas)
+                    } else {
+                        None
+                    }
                 };
+                match method {
+                    "Balance" | "SpendableBalanceByDenom" | "SupplyOf" => {
+                        let supply = method == "SupplyOf";
+                        let d = q.b(if supply { 1 } else { 2 });
+                        let k = if supply {
+                            bank::denom_key(0, d)
+                        } else {
+                            bank::key(&addr, d)
+                        };
+                        let v = read(bank, funds, &k, gas).unwrap_or(b"0");
+                        bytes(
+                            &mut reply,
+                            1,
+                            &bank::coin_response(d, v, account(gas), now)?,
+                        );
+                    }
+                    "DenomMetadata" | "DenomMetadataByQueryString" => {
+                        let d = q.b(1);
+                        let v =
+                            read(bank, funds, &bank::denom_key(1, d), gas).ok_or_else(|| {
+                                not_found(
+                                    why,
+                                    format!(
+                                        "client metadata for denom {}",
+                                        String::from_utf8_lossy(d)
+                                    ),
+                                )
+                            })?;
+                        bytes(&mut reply, 1, v);
+                    }
+                    "SendEnabled" if !q.many(1).is_empty() => {
+                        for d in q.many(1) {
+                            if let Some(v) = read(bank, funds, &bank::denom_key(4, d), gas) {
+                                bank::send_entry(&mut reply, d, v);
+                            }
+                        }
+                    }
+                    _ => {
+                        let (prefix, tag) = match method {
+                            "AllBalances" | "SpendableBalances" => (bank::key(&addr, b""), 2),
+                            "TotalSupply" => (vec![0], 1),
+                            "DenomsMetadata" => (vec![1], 1),
+                            "SendEnabled" => (vec![4], 99),
+                            _ => {
+                                let mut k = bank::denom_key(3, q.b(1));
+                                k.push(0);
+                                (k, 2)
+                            }
+                        };
+                        let (keys, resp) =
+                            page(bank, funds, &prefix, q.b(tag), gas).map_err(|e| {
+                                let reason = match method {
+                                    "AllBalances" | "SpendableBalances" => format!(
+                                        "rpc error: code = InvalidArgument desc = paginate: {e}"
+                                    ),
+                                    "DenomOwners" | "DenomOwnersByQuery" => e.to_string(),
+                                    _ => format!("rpc error: code = Internal desc = {e}"),
+                                };
+                                query_error(why, reason)
+                            })?;
+                        if method == "SpendableBalances" {
+                            // The keeper separately scans all balances to compute spendable coins.
+                            page(bank, funds, &prefix, b"", gas)?;
+                        }
+                        let account = account(gas);
+                        for k in keys {
+                            let d = &k[prefix.len()..];
+                            let v = bank.read(funds, &k).ok_or("missing query value")?;
+                            match prefix[0] {
+                                1 => bytes(&mut reply, 1, v),
+                                3 => {
+                                    let owner = d.get(1..).ok_or("invalid owner index")?;
+                                    let mut row = message(1, &address::encode(owner));
+                                    let amount = read(bank, funds, &bank::key(owner, q.b(1)), gas)
+                                        .unwrap_or(b"0");
+                                    bytes(
+                                        &mut row,
+                                        2,
+                                        &bank::coin_response(q.b(1), amount, None, now)?,
+                                    );
+                                    bytes(&mut reply, 1, &row);
+                                }
+                                4 => bank::send_entry(&mut reply, d, v),
+                                _ => {
+                                    let mut display = d;
+                                    if method == "AllBalances" && q.n(3) != 0 {
+                                        if let Some(meta) =
+                                            read(bank, funds, &bank::denom_key(1, d), gas)
+                                        {
+                                            display = Msg::parse(meta)?.b(4);
+                                        }
+                                    }
+                                    bytes(
+                                        &mut reply,
+                                        1,
+                                        &bank::coin_response(display, v, account, now)?,
+                                    );
+                                }
+                            }
+                        }
+                        bytes(&mut reply, if tag == 99 { 99 } else { 2 }, &resp);
+                    }
+                }
+            }
+            "/cosmos.auth.v1beta1.Query/Params" => {
+                query()?;
                 bytes(
                     &mut reply,
                     1,
-                    &coin(d, read(bank, funds, &k, gas).unwrap_or(b"0")),
+                    read(auth, accounts, &[0], gas).ok_or("auth params")?,
                 );
             }
-            "/cosmos.bank.v1beta1.Query/AllBalances"
-            | "/cosmos.bank.v1beta1.Query/TotalSupply"
-            | "/cosmos.bank.v1beta1.Query/DenomsMetadata" => {
-                let all = path.ends_with("AllBalances");
-                let meta = path.ends_with("DenomsMetadata");
-                if !q.b(if all { 2 } else { 1 }).is_empty() || q.n(3) != 0 {
-                    return Err("unsupported query pagination");
-                }
-                let prefix = if all {
-                    bank::key(&bank::account(q.b(1))?, b"")
-                } else {
-                    vec![meta as u8]
-                };
-                let keys = bank.prefix_keys(funds, &prefix);
-                let mut page = vec![];
-                *gas += 30;
-                for (i, k) in keys.iter().enumerate() {
-                    let v = bank.read(funds, k).ok_or("missing query value")?;
-                    *gas += 30 + 3 * (k.len() + v.len()) * (if i == 0 { 2 } else { 1 });
-                    let d = &k[prefix.len()..];
-                    if i == 100 {
-                        bytes(&mut page, 1, d);
-                    }
-                    if i >= 100 {
-                        continue;
-                    }
-                    if meta {
-                        bytes(&mut reply, 1, v);
-                    } else {
-                        bytes(&mut reply, 1, &coin(d, v));
-                    }
-                }
-                integer(&mut page, 2, keys.len());
-                bytes(&mut reply, 2, &page);
+            "/cosmos.bank.v1beta1.Query/Params" => {
+                query()?;
+                bytes(
+                    &mut reply,
+                    1,
+                    read(bank, funds, &[5], gas).ok_or("bank params")?,
+                );
             }
-            "/cosmos.auth.v1beta1.Query/Params" => bytes(
-                &mut reply,
-                1,
-                read(auth, accounts, &[0], gas).ok_or("auth params")?,
-            ),
-            "/cosmos.bank.v1beta1.Query/Params" => bytes(
-                &mut reply,
-                1,
-                read(bank, funds, &[5], gas).ok_or("bank params")?,
-            ),
-            "/cosmos.staking.v1beta1.Query/Params" => bytes(
-                &mut reply,
-                1,
-                read(stake, validators, &[0x51], gas).ok_or("staking params")?,
-            ),
+            "/cosmos.staking.v1beta1.Query/Params" => {
+                query()?;
+                bytes(
+                    &mut reply,
+                    1,
+                    read(stake, validators, &[0x51], gas).ok_or("staking params")?,
+                );
+            }
             "/cosmos.staking.v1beta1.Query/Validator"
             | "/cosmos.staking.v1beta1.Query/Delegation" => {
+                let q = query()?;
                 let delegation = path.ends_with("Delegation");
                 let op = staking::operator(q.b(if delegation { 2 } else { 1 }))?;
                 let mut key = vec![0x21, op.len() as u8];
@@ -146,6 +362,7 @@ pub fn execute(
                 }
             }
             "/cosmos.staking.v1beta1.Query/Pool" => {
+                query()?;
                 read(stake, validators, &[0x51], gas).ok_or("missing params")?;
                 let mut pool = vec![];
                 for (i, name) in ["not_bonded_tokens_pool", "bonded_tokens_pool"]
@@ -162,11 +379,41 @@ pub fn execute(
                 }
                 bytes(&mut reply, 1, &pool);
             }
+            "/cosmos.circuit.v1.Query/Account" => {
+                let q = query()?;
+                let addr =
+                    address::signer(q.b(1), "celestia").map_err(|(_, e)| query_error(why, e))?;
+                let mut k = vec![1];
+                k.extend_from_slice(&addr);
+                let perm=read(circuit,tree(b"circuit")?,&k,gas).ok_or_else(||{
+ let hex:String=addr.iter().map(|x|format!("{x:02x}")).collect();
+ query_error(why,format!("collections: not found: key 'hexBytes:{hex}' of type github.com/cosmos/gogoproto/cosmos.circuit.v1.Permissions"))
+ })?;
+                bytes(&mut reply, 1, perm);
+            }
+            "/cosmos.circuit.v1.Query/Accounts" => {
+                let q = query()?;
+                let t = tree(b"circuit")?;
+                let (keys, p) =
+                    page(circuit, t, &[1], q.b(1), gas).map_err(|e| query_error(why, e.into()))?;
+                for k in keys {
+                    let mut row = message(1, &address::encode(&k[1..]));
+                    bytes(
+                        &mut row,
+                        2,
+                        circuit.read(t, &k).ok_or("missing permission")?,
+                    );
+                    bytes(&mut reply, 1, &row);
+                }
+                bytes(&mut reply, 2, &p);
+            }
             "/cosmos.circuit.v1.Query/DisabledList" => {
+                query()?;
                 let t = tree(b"circuit")?;
                 *gas += 30;
-                for (i, (k, v)) in t.prefix(t.root, &[2]).enumerate() {
-                    *gas += 30 + 3 * (k.len() + v.len()) * (if i == 0 { 2 } else { 1 });
+                for (i, k) in circuit.prefix_keys(t, &[2]).iter().enumerate() {
+                    let v = circuit.read(t, k).ok_or("missing disabled entry")?;
+                    *gas += 30 + 3 * (k.len() + v.len()) * if i == 0 { 2 } else { 1 };
                     bytes(&mut reply, 1, &k[1..]);
                 }
             }
