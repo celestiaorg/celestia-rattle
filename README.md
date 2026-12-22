@@ -1745,6 +1745,8 @@ also checks all multisend input signers before execution.
 bank metadata, spendable balances, owner indexes, pagination and circuit
 permissions. The transaction cache exposes earlier writes and discards them
 when a later query fails.
+`python tests/safe_staking.py` compares staking queries with the keeper before
+and after signed delegation, unbonding and redelegation messages.
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine

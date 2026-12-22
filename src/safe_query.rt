@@ -36,6 +36,26 @@ fn page(
     raw: &[u8],
     gas: &mut usize,
 ) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
+    page_rows(cache, tree, prefix, raw, gas, None)
+}
+fn stake_page(
+    cache: &Cache,
+    tree: &Tree,
+    prefix: &[u8],
+    raw: &[u8],
+    gas: &mut usize,
+    status: usize,
+) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
+    page_rows(cache, tree, prefix, raw, gas, Some(status))
+}
+fn page_rows(
+    cache: &Cache,
+    tree: &Tree,
+    prefix: &[u8],
+    raw: &[u8],
+    gas: &mut usize,
+    status: Option<usize>,
+) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
     let p = Msg::parse(raw)?;
     let cursor = p.b(1);
     let offset = p.n(2);
@@ -49,6 +69,7 @@ fn page(
     if reverse {
         keys.reverse();
     }
+    let mut first = true;
     let mut count = 0;
     let mut selected = vec![];
     let mut response = vec![];
@@ -68,7 +89,8 @@ fn page(
         // Opening the iterator charges the first row. Next charges its
         // current row again, except when returning the cursor without advancing.
         let size = 3 * (key.len() + v.len());
-        if count == 0 {
+        if first {
+            first = false;
             *gas += size;
         }
         if count == offset.saturating_add(limit) && !totals {
@@ -76,6 +98,11 @@ fn page(
             break;
         }
         *gas += 30 + size;
+        if let Some(n) = status {
+            if n != 0 && Msg::parse(v)?.n(4) != n {
+                continue;
+            }
+        }
         count += 1;
         if count <= offset {
             continue;
@@ -87,10 +114,160 @@ fn page(
             selected.push(key);
         }
     }
-    if totals && offset <= count {
+    if totals && (status.is_some() || offset <= count) {
         integer(&mut response, 2, count);
     }
     Ok((selected, response))
+}
+fn staking_query(
+    method: &str,
+    q: &Msg,
+    stake: &Cache,
+    t: &Tree,
+    gas: &mut usize,
+    why: &mut Option<(usize, String)>,
+) -> Res<Vec<u8>> {
+    use crate::{redelegate, unbond};
+    let internal = |s: &str| format!("rpc error: code = Internal desc = {s}");
+    let addr = staking::query_addresses(method, q).map_err(|(_, reason)| invalid(why, reason))?;
+    let value = |key: &[u8], cost: &mut usize| read(stake, t, key, cost);
+    let validator =
+        |op: &[u8], cost: &mut usize| value(&redelegate::val(op), cost).ok_or("missing validator");
+    let delegation = |record: &[u8], cost: &mut usize| -> Res<Vec<u8>> {
+        let op = staking::operator(Msg::parse(record)?.b(2))?;
+        let val = validator(&op, cost)?;
+        if method == "DelegatorValidator" || method == "DelegatorValidators" {
+            return Ok(val.to_vec());
+        }
+        value(&[0x51], cost).ok_or("missing params")?;
+        staking::delegation_response(val, record)
+    };
+    let name = |k| String::from_utf8_lossy(q.b(k));
+    match method {
+        "HistoricalInfo" => {
+            *gas += gas::HAS;
+            let h = q.n(1);
+            let raw = value(&staking::historical_key(h), gas).ok_or_else(|| {
+                not_found(why, format!("historical info for height {h} not found"))
+            })?;
+            return Ok(message(1, raw));
+        }
+        "Validator" => {
+            let val = validator(&addr[0], gas)
+                .map_err(|_| not_found(why, format!("validator {} not found", name(1))))?;
+            return Ok(message(1, val));
+        }
+        "Delegation" | "DelegatorValidator" | "UnbondingDelegation" => {
+            let unbond = method == "UnbondingDelegation";
+            let key = unbond::pair_key(if unbond { 0x32 } else { 0x31 }, &addr[0], &addr[1]);
+            let Some(raw) = value(&key, gas) else {
+                if method == "DelegatorValidator" {
+                    return Err(query_error(
+                        why,
+                        internal("no delegation for (address, validator) tuple"),
+                    ));
+                }
+                let kind = if unbond {
+                    "unbonding delegation"
+                } else {
+                    "delegation"
+                };
+                return Err(not_found(
+                    why,
+                    format!(
+                        "{kind} with delegator {} not found for validator {}",
+                        name(1),
+                        name(2)
+                    ),
+                ));
+            };
+            return if unbond {
+                Ok(message(1, raw))
+            } else {
+                Ok(message(1, &delegation(raw, gas)?))
+            };
+        }
+        _ => {}
+    }
+    let mut out = vec![];
+    if method == "Redelegations" {
+        let response = |raw: &[u8], cost: &mut usize| -> Res<Vec<u8>> {
+            let op = staking::operator(Msg::parse(raw)?.b(3))?;
+            redelegate::encode_response(raw, validator(&op, cost)?)
+        };
+        if !addr[2].is_empty() {
+            let k = redelegate::triple(0x34, &addr[0], &addr[1], &addr[2]);
+            let raw=value(&k,gas).ok_or_else(||query_error(why,internal(&format!("rpc error: code = NotFound desc = redelegation not found for delegator address {} from validator address {}",name(1),name(2)))))?;
+            return Ok(message(1, &response(raw, gas)?));
+        }
+        let source = addr[0].is_empty();
+        let a = &addr[source as usize];
+        let mut prefix = vec![if source { 0x35 } else { 0x34 }, a.len() as u8];
+        prefix.extend_from_slice(a);
+        let (keys, p) = stake_page(stake, t, &prefix, q.b(4), gas, 0)
+            .map_err(|e| query_error(why, internal(e)))?;
+        for k in keys {
+            let raw = if source {
+                let (del, dst) = redelegate::source_parts(&k[prefix.len()..])?;
+                value(&redelegate::triple(0x34, del, a, dst), gas)
+            } else {
+                stake.read(t, &k)
+            }
+            .ok_or("missing redelegation")?;
+            bytes(&mut out, 1, &response(raw, gas)?);
+        }
+        bytes(&mut out, 2, &p);
+        return Ok(out);
+    }
+    let kind = match method {
+        "Validators" => 0x21,
+        "ValidatorDelegations" => 0x71,
+        "ValidatorUnbondingDelegations" => 0x33,
+        "DelegatorDelegations" | "DelegatorValidators" => 0x31,
+        "DelegatorUnbondingDelegations" => 0x32,
+        _ => return Err("unsupported staking query"),
+    };
+    let mut prefix = vec![kind];
+    let mut status = 0;
+    if kind == 0x21 {
+        status = match q.b(1) {
+            b"" => 0,
+            b"BOND_STATUS_UNBONDED" => 1,
+            b"BOND_STATUS_UNBONDING" => 2,
+            b"BOND_STATUS_BONDED" => 3,
+            _ => {
+                return Err(query_error(
+                    why,
+                    format!(
+                        "rpc error: code = InvalidArgument desc = invalid validator status {}",
+                        name(1)
+                    ),
+                ));
+            }
+        };
+    } else {
+        prefix.push(addr[0].len() as u8);
+        prefix.extend_from_slice(&addr[0]);
+    }
+    let (keys, p) = stake_page(stake, t, &prefix, q.b(2), gas, status)
+        .map_err(|e| query_error(why, internal(e)))?;
+    for k in keys {
+        let raw = if matches!(kind, 0x71 | 0x33) {
+            let suffix = &k[prefix.len()..];
+            let primary = staking::delegation_primary(kind, suffix, &prefix);
+            value(&primary, gas)
+        } else {
+            stake.read(t, &k)
+        }
+        .ok_or("missing staking query row")?;
+        if matches!(kind, 0x71 | 0x31) {
+            bytes(&mut out, 1, &delegation(raw, gas)?);
+        } else {
+            bytes(&mut out, 1, raw);
+        }
+    }
+    bytes(&mut out, 2, &p);
+    Ok(out)
 }
 pub fn execute(
     stores: &[Store],
@@ -344,22 +521,25 @@ pub fn execute(
                 );
             }
             "/cosmos.staking.v1beta1.Query/Validator"
-            | "/cosmos.staking.v1beta1.Query/Delegation" => {
-                let q = query()?;
-                let delegation = path.ends_with("Delegation");
-                let op = staking::operator(q.b(if delegation { 2 } else { 1 }))?;
-                let mut key = vec![0x21, op.len() as u8];
-                key.extend_from_slice(&op);
-                let val = read(stake, validators, &key, gas).ok_or("unknown validator")?;
-                if delegation {
-                    read(stake, validators, &[0x51], gas).ok_or("missing params")?;
-                    let delegator = bank::account(q.b(1))?;
-                    let k = crate::unbond::pair_key(0x31, &delegator, &op);
-                    let record = read(stake, validators, &k, gas).ok_or("unknown delegation")?;
-                    bytes(&mut reply, 1, &staking::delegation_response(val, record)?);
-                } else {
-                    bytes(&mut reply, 1, val);
-                }
+            | "/cosmos.staking.v1beta1.Query/Validators"
+            | "/cosmos.staking.v1beta1.Query/Delegation"
+            | "/cosmos.staking.v1beta1.Query/DelegatorValidator"
+            | "/cosmos.staking.v1beta1.Query/UnbondingDelegation"
+            | "/cosmos.staking.v1beta1.Query/DelegatorDelegations"
+            | "/cosmos.staking.v1beta1.Query/DelegatorUnbondingDelegations"
+            | "/cosmos.staking.v1beta1.Query/DelegatorValidators"
+            | "/cosmos.staking.v1beta1.Query/ValidatorDelegations"
+            | "/cosmos.staking.v1beta1.Query/ValidatorUnbondingDelegations"
+            | "/cosmos.staking.v1beta1.Query/HistoricalInfo"
+            | "/cosmos.staking.v1beta1.Query/Redelegations" => {
+                reply = staking_query(
+                    path.rsplit('/').next().unwrap(),
+                    &query()?,
+                    stake,
+                    validators,
+                    gas,
+                    why,
+                )?;
             }
             "/cosmos.staking.v1beta1.Query/Pool" => {
                 query()?;
