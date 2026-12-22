@@ -708,9 +708,11 @@ register and edit a validator, request unjailing, signal a version,
 attempt an upgrade or register a Fibre provider. They can also deposit,
 vote, vote with weights and request cancellation on another proposal.
 Imported MsgExec proposals can use grant-authorized bank sends, staking
-delegations, vesting, selected distribution and escrow operations, and
+delegations, validator updates, version signals, provider registration,
+deposits, votes, cancellation, vesting, distribution and escrow operations, and
 grant mutations. Run `python tests/gov_exec.py` to check v9 and v10 grant
 consumption, nested event indexes and rollback after a later action fails.
+Run `python tests/gov_exec_routes.py` for delegated validator and voting cases.
 Imported proposals support up to eight nested MsgExec levels, each with
 its own grant checks. Deeper proposals and unsupported delegated routes
 can halt execution. The ante rule for new transactions is unchanged.
