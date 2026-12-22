@@ -1816,6 +1816,9 @@ MsgTripCircuitBreaker and MsgResetCircuitBreaker. Permissions and disabled
 URLs participate in message rollback. `python tests/signed_circuit.py`
 compares signed v9 and v10 permission grants, URL restrictions, duplicate
 operations and intra-block visibility against the live Rust app.
+`python tests/exec_circuit.py` and `python tests/ica_execution.py` cover
+changes across blocks, including a paused delegated send, a reset rolled
+back by a later failure, and a reset followed by a successful send.
 
 Fee allowances retain separate balances per denomination. V9 can sponsor
 mixed fees. V10 requires fees in utia even when other allowance balances

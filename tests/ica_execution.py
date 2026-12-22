@@ -33,7 +33,21 @@ def as_json(any_raw):
         r = dict(fields(raw))
         return {"address": r[1].decode(), "coins": [amount(r[2])]}
 
-    if name == "MsgSend":
+    if name == "MsgAuthorizeCircuitBreaker":
+        permission = dict(fields(values[3]))
+        obj.update(
+            granter=values[1].decode(),
+            grantee=values[2].decode(),
+            permissions=dict(
+                level=permission[1], limitTypeUrls=[permission[2].decode()]
+            ),
+        )
+    elif name in ("MsgTripCircuitBreaker", "MsgResetCircuitBreaker"):
+        obj.update(
+            authority=values[1].decode(),
+            msgTypeUrls=[v.decode() for tag, v in fields(data) if tag != 1],
+        )
+    elif name == "MsgSend":
         obj.update(
             from_address=values[1].decode(),
             toAddress=values[2].decode(),
@@ -297,6 +311,10 @@ def run(net, mode, as_text=False):
                 "account_address": b.decode(),
             }
         ]
+        if mode == "circuit":
+            g["circuit"]["account_permissions"] = [
+                dict(address=b.decode(), permissions=dict(level="LEVEL_SUPER_ADMIN"))
+            ]
         if mode == "promise":
             from cryptography.hazmat.primitives.asymmetric import ec
             from hashlib import sha256
@@ -339,6 +357,7 @@ def run(net, mode, as_text=False):
                 )
             ]
         if mode in (
+            "circuit",
             "promise",
             "wildcard",
             "multi",
@@ -408,6 +427,38 @@ def run(net, mode, as_text=False):
                 packet(timeout, over),
                 packet(timeout),
                 packet(timeout),
+            ]
+        if mode == "circuit":
+            target = b"/cosmos.bank.v1beta1.MsgSend"
+            names = b"/cosmos.circuit.v1.Msg"
+            grant = any_msg(
+                names + b"AuthorizeCircuitBreaker",
+                msg(1, b) + msg(2, a) + msg(3, num(1, 1) + msg(2, target)),
+            )
+
+            def change(trip, who=b):
+                name = b"Trip" if trip else b"Reset"
+                return any_msg(
+                    names + name + b"CircuitBreaker",
+                    msg(1, who) + msg(2 if trip else 3, target),
+                )
+
+            trip = change(True)
+            reset = change(False)
+            packets = [
+                packet(change(True, a)),
+                packet(grant, over),
+                packet(grant),
+                packet(reset),
+                packet(trip, pay),
+                packet(pay),
+                packet(trip),
+                packet(pay),
+                packet(trip),
+                packet(reset, over),
+                packet(pay),
+                packet(reset, pay),
+                packet(pay),
             ]
         if mode == "utf8":
             from safe_queries import request
@@ -966,12 +1017,25 @@ def run(net, mode, as_text=False):
                     if mode == "warp"
                     else []
                 )
+                + (
+                    [
+                        msg(6, msg(2, b"/cosmos.circuit.v1.Query/DisabledList")),
+                        msg(
+                            6,
+                            msg(1, msg(1, a))
+                            + msg(2, b"/cosmos.circuit.v1.Query/Account"),
+                        ),
+                    ]
+                    if mode == "circuit"
+                    else []
+                )
             ),
         )
 
     records = compare(net, scenario, configure)
     successes = {
         "promise": [6, 9],
+        "circuit": [2, 5, 6, 11, 12],
         "celestia": [2, 4, 5] + ([7, 10, 12, 14] if net == "empty" else []),
         "warp": [1, 3, 4, 6, 7, 10, 13],
         "proposal": [2, 4, 5, 7, 9, 12],
@@ -1010,6 +1074,7 @@ if __name__ == "__main__":
         run(net, "expiration", True)
         for mode in (
             "normal",
+            "circuit",
             "batch",
             "wildcard",
             "allowance",
