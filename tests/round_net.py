@@ -32,17 +32,21 @@ def large_blob(key, addr, chain):
     return msg(1, tx) + msg(2, dict(fields(sample(size)))[2]) + msg(3, b"BLOB")
 
 
-def check(path, enable):
+def check(path, enable, missing=False):
     nodes, init, _, tx = setup(path, 4, enable, make_tx=large_blob if enable else None)
+    absent = min(nodes, key=lambda k: sha256(k).digest()[:20]) if missing else None
+    active = [v for k, v in nodes.items() if k != absent]
     for end in (2, 6):
         with ExitStack() as stack:
             peers = []
-            for i, (home, log) in enumerate(nodes.values()):
+            for i, (home, log) in enumerate(active):
                 options = [
                     f"--validator={home}",
                     "--block-ms=250",
                     f"--stop-height={end}",
                 ]
+                if missing:
+                    options.append(f"--round-size={len(active)}")
                 if i == 0:
                     options.extend(["--cat-port=0", "--round-port=0"])
                 else:
@@ -71,8 +75,8 @@ def check(path, enable):
                 (p.poll(), p.stderr.read() if p.poll() is not None else b"running")
                 for p in peers
             ]
-        logs = [log.read_bytes() for _, log in nodes.values()]
-        assert logs.count(logs[0]) == 4
+        logs = [log.read_bytes() for _, log in active]
+        assert logs.count(logs[0]) == len(active)
         assert len(list(frames(logs[0]))) == end + 1
     members = sorted((sha256(k).digest()[:20], k) for k in nodes)
     vals = [msg(1, a) + msg(2, msg(1, p)) + num(3, 2) for a, p in members]
@@ -80,14 +84,20 @@ def check(path, enable):
     records = []
     elected = set()
     txs = []
+    rounds = []
     for h, raw in enumerate(list(frames(logs[0]))[1:], 1):
         d = dict(fields(dict(fields(raw))[7]))
         assert (3 in d) == bool(enable and h >= enable)
+        rounds.append(dict(fields(d[2])).get(2, 0))
+        signatures = [dict(fields(v)) for tag, v in fields(d[2]) if tag == 4]
+        assert len(signatures) == 4
+        assert sum(item[1] == 1 for item in signatures) == int(missing)
         block = dict(fields(d[1]))
         txs.extend(v for k, v in fields(block[2]) if k == 1)
         elected.add(dict(fields(block[1]))[14])
         records.append(frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2])))
-    assert len(elected) == 4 and txs == [tx], (len(elected), len(txs))
+    assert rounds == ([1, 0, 0, 0, 1, 0] if missing else [0] * 6), rounds
+    assert len(elected) == len(active) and txs == [tx], (len(elected), len(txs))
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
     answers = oracle(
         frame(init)
@@ -98,11 +108,50 @@ def check(path, enable):
     ]
     print(
         enable,
-        "four independent validators, six commits, four proposers, one RPC transaction and restart matched Rust",
+        len(active),
+        "active validators, rounds",
+        rounds,
+        "RPC transaction and restart matched Rust",
+    )
+
+
+def minority(path, absent):
+    nodes, init, _, _ = setup(path, 4, 2)
+    ordered = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
+    active = [nodes[k] for k in ordered[int(absent) : int(absent) + 2]]
+    with ExitStack() as stack:
+        peers = []
+        for i, (home, log) in enumerate(active):
+            endpoint = "--round-port=0" if not i else f"--round-peer={relay}"
+            proc, _ = stack.enter_context(
+                node(
+                    log,
+                    init,
+                    f"--validator={home}",
+                    "--round-size=2",
+                    "--stop-height=1",
+                    "--block-ms=100",
+                    endpoint,
+                )
+            )
+            if not i:
+                relay = proc.stderr.readline().decode().strip()
+            peers.append(proc)
+        for p in peers:
+            assert p.wait(timeout=12) == 2
+            assert b"missing block majority" in p.stderr.read()
+        assert all(log.read_bytes() == frame(init) for _, log in active)
+    print(
+        "Two of four validators lacked voting power, no commit, absent proposer", absent
     )
 
 
 if __name__ == "__main__":
+    for absent in (False, True):
+        with TemporaryDirectory() as tmp:
+            minority(Path(tmp), absent)
     for enable in [0, 2]:
         with TemporaryDirectory() as tmp:
             check(Path(tmp), enable)
+        with TemporaryDirectory() as tmp:
+            check(Path(tmp), enable, True)

@@ -11,9 +11,9 @@ including genesis, transaction execution, versioned commits and state sync.
 It also provides offline consensus, evidence, block propagation and light
 client checks. The smaller executable includes data availability tools and
 an unsigned simulator. Loopback peers support authenticated block sync and
-CAT transaction gossip. A fixed validator group can run round zero over
-loopback. Peer discovery, autonomous multi-round consensus and some SDK
-message routes remain incomplete.
+CAT transaction gossip. A fixed group can rotate past an absent proposer
+using signed nil rounds on loopback. Peer discovery, locked-block
+reproposal and some SDK message routes remain incomplete.
 
 ## Build
 
@@ -1230,7 +1230,7 @@ does not implement a multi-validator reactor. `python3 tests/solo.py`
 checks interrupted heights and compares execution with the Rust node
 store and application oracles.
 
-## Independent round-zero validators
+## Independent validators
 
 `target/celestia-signed observe-stream LOG --validator=DIR` runs one
 participant with its own validator-init directory, application, pool and
@@ -1249,20 +1249,27 @@ target/celestia-signed observe-http 26657 first.log --genesis=genesis.json --val
 target/celestia-signed observe-http 26658 second.log --genesis=genesis.json --validator=second --round-peer=ID@127.0.0.1:PORT
 ```
 
-The relay waits for one connection from each other validator. All nodes
-must start at the same height and stay connected. Only use trusted local
-peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
+The relay waits for one connection from each other participant. By default
+every validator participates. To run three of four validators, pass
+`--round-size=3` to all three nodes. The group size includes the relay.
+Quorum still requires more than two thirds of the full committee's voting
+power. All participants must start at the same height and round and stay
+connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
 precommits on channels 0x20 through 0x22. Each validator checks the parts,
 committee, signed votes, parent and ProcessProposal before advancing.
-The fixed group waits for every vote and stops on errors. It has no
-proposer failover, nil voting, round changes or peer discovery. A regular
-CometBFT node does not follow this fixed exchange schedule.
+If no participant offers the elected proposal, the group signs nil prevotes
+and nil precommits. Each node verifies both majorities and checkpoints the
+next round before rotating to the next proposer. A block checkpoint prevents
+a nil transition. The relay waits for all configured participants and stops
+on exchange errors. This does not handle arbitrary disconnects, locked
+blocks, peer discovery or the asynchronous schedule of a CometBFT node.
 
 Use `--block-ms=1000` for the default delay and `--stop-height=HEIGHT`
 for an inclusive stop after commit. Start every validator again with its
 original log and key and the new relay address. Use the separate CAT
 options for transaction relay. Run `python tests/round_net.py` with the
-nodestore and application oracles to check four validators and restart.
+nodestore and application oracles to check full and partial groups, missing
+proposers, minority refusal and restart.
 
 ### Coordinated stdin
 
