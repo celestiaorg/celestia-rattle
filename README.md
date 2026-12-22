@@ -699,7 +699,12 @@ proposals can deposit into Fibre escrow or request a withdrawal. A failed
 proposal discards the staged balances, parameters, withdrawals and events.
 The ante handler still rejects new proposals that embed those escrow
 operations. Run `python tests/gov_escrow.py` for imported voting deadlines
-and the rollback cases. Unsupported passed messages can halt
+and the rollback cases. Voted messages for the governance account can
+register and edit a validator, request unjailing, signal a version,
+attempt an upgrade or register a Fibre provider. They can also deposit,
+vote, vote with weights and request cancellation on another proposal.
+Run `python tests/gov_payouts.py` and `python tests/gov_actions.py` for
+v9 and v10 comparisons. Unsupported passed messages can halt
 the application. Block-level events and arbitrary SDK routing remain incomplete.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 
