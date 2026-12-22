@@ -655,6 +655,8 @@ addresses and totals against Rust at every height of both ICS-20 networks.
 Run `python3 tests/packet_queries.py` for individual connections and channels,
 packet commitments, acknowledgements, receipts, next sequences and ordered
 ICA upgrade records. The ICA run uses the expanded fixture limit.
+Run `python3 tests/client_queries.py` for client status, consensus state
+heights, connection and channel lookups and filtered pagination.
 
 Fresh chains can create Tendermint and solo-machine clients, apply Ed25519
 Tendermint headers, rotate solo keys, freeze solo clients on signed conflicting

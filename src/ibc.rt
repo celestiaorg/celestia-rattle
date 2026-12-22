@@ -2512,7 +2512,208 @@ fn missing(why: String) -> Reply {
     ))
 }
 
+fn status(tree: &Tree, root: usize, id: &str, raw: &[u8], now: i128) -> Res<&'static [u8]> {
+    let any = Msg::parse(raw)?;
+    let kind = match any.b(1) {
+        TM_STATE => TM,
+        SOLO_STATE => SOLO,
+        _ => "09-localhost",
+    };
+    let allowed = Msg::parse(tree.at(root, b"clientParams").unwrap_or_default())?.many(1);
+    if allowed != [b"*"] && !allowed.contains(&kind.as_bytes()) {
+        return Ok(b"Unauthorized");
+    }
+    let c = Msg::parse(any.b(2))?;
+    if kind == TM {
+        let frozen = Msg::parse(c.b(6))?;
+        if frozen.n(1) != 0 || frozen.n(2) != 0 {
+            return Ok(b"Frozen");
+        }
+        let key = format!("clients/{id}/consensusStates/{}", latest(&c)?);
+        let Some(v) = tree.at(root, key.as_bytes()) else {
+            return Ok(b"Expired");
+        };
+        let state = Msg::parse(Msg::parse(v)?.b(2))?;
+        if duration(state.b(1))? + duration(c.b(3))? <= now {
+            return Ok(b"Expired");
+        }
+    } else if kind == SOLO && c.n(2) != 0 {
+        return Ok(b"Frozen");
+    }
+    Ok(b"Active")
+}
+
+// The Rust SDK's filtered callbacks append each hit they visit, including
+// hits inspected while finding a page boundary or counting the total.
+fn client_list(tree: &Tree, root: usize, method: &str, q: &Msg) -> Res<Reply> {
+    let clients = method == "ClientStates";
+    let (prefix, page) = if clients {
+        (b"clients".to_vec(), q.b(1))
+    } else {
+        let id = text(q.b(1))?;
+        if let Some(reason) = bad_id(id, 9, 64) {
+            return Ok(invalid(reason));
+        }
+        (
+            format!("clients/{id}/consensusStates/").into_bytes(),
+            q.b(2),
+        )
+    };
+    let mut entries = vec![];
+    let (_, next) = crate::state::keyed_page(tree, root, &prefix, page, false, |k, v| {
+        if clients {
+            let Some(id) = k
+                .strip_prefix(b"/")
+                .and_then(|k| k.strip_suffix(b"/clientState"))
+            else {
+                return Ok(false);
+            };
+            entries.push((id.to_vec(), wrapped(id, v)));
+        } else {
+            if k.contains(&47) {
+                return Ok(false);
+            }
+            let (rev, h) = text(k)?.split_once('-').ok_or("bad consensus height")?;
+            let mut height = vec![];
+            integer(&mut height, 1, rev.parse().map_err(|_| "bad revision")?);
+            integer(&mut height, 2, h.parse().map_err(|_| "bad height")?);
+            let row = if method == "ConsensusStates" {
+                wrapped(&height, v)
+            } else {
+                height
+            };
+            entries.push((vec![], row));
+        }
+        Ok(true)
+    })?;
+    if clients {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let mut result = vec![];
+    for (_, row) in entries {
+        bytes(&mut result, 1, &row);
+    }
+    bytes(&mut result, 2, &next);
+    Ok(Ok(result))
+}
+
+fn client_query(
+    tree: &Tree,
+    root: usize,
+    path: &str,
+    q: &Msg,
+    height: &[u8],
+    now: i128,
+) -> Res<Reply> {
+    let method = path.rsplit('/').next().ok_or("missing method")?;
+    if matches!(
+        method,
+        "ClientStates" | "ConsensusStates" | "ConsensusStateHeights"
+    ) {
+        return client_list(tree, root, method, q);
+    }
+    let mut result = vec![];
+    let mut tag = 3;
+    let channel = path.starts_with("channel.");
+    let indirect = channel || method.starts_with("Connection");
+    let mut id = text(q.b(1))?;
+    if indirect {
+        if channel {
+            let chan = text(q.b(2))?;
+            if let Some(why) = bad_id(id, 2, 128).or_else(|| bad_id(chan, 8, 64)) {
+                return Ok(invalid(why));
+            }
+            let Some(ch) = tree.at(
+                root,
+                format!("channelEnds/ports/{id}/channels/{chan}").as_bytes(),
+            ) else {
+                let sep = if method == "ChannelClientState" {
+                    ":"
+                } else {
+                    ""
+                };
+                return Ok(missing(format!(
+                    "port-id: {id}, channel-id{sep} {chan}: channel not found"
+                )));
+            };
+            id = text(Msg::parse(ch)?.b(4))?;
+        } else if let Some(why) = bad_id(id, 10, 64) {
+            return Ok(invalid(why));
+        }
+        let Some(conn) = tree.at(root, format!("connections/{id}").as_bytes()) else {
+            return Ok(missing(format!(
+                "connection-id: {id}: connection not found"
+            )));
+        };
+        id = text(Msg::parse(conn)?.b(1))?;
+    } else if let Some(why) = bad_id(id, 9, 64) {
+        return Ok(invalid(why));
+    }
+    if method == "ClientConnections" {
+        let Some(v) = tree.at(root, format!("clients/{id}/connections").as_bytes()) else {
+            return Ok(missing(format!(
+                "{id}: light client connection paths not found"
+            )));
+        };
+        result.extend_from_slice(v);
+    } else if method.ends_with("ConsensusState") {
+        let at = if channel { 3 } else { 2 };
+        let requested = format!("{}-{}", q.n(at), q.n(at + 1));
+        let mut pos = requested.clone();
+        if !indirect && q.n(4) != 0 {
+            if let Some(raw) = tree.at(root, &client_path(id)) {
+                let any = Msg::parse(raw)?;
+                let c = Msg::parse(any.b(2))?;
+                pos = match any.b(1) {
+                    TM_STATE => latest(&c)?,
+                    SOLO_STATE => format!("0-{}", c.n(1)),
+                    _ => {
+                        let h = Msg::parse(c.b(1))?;
+                        format!("{}-{}", h.n(1), h.n(2))
+                    }
+                };
+            }
+        } else if !indirect && q.n(3) == 0 {
+            return Ok(invalid("consensus state height cannot be 0".into()));
+        }
+        let Some(v) = tree.at(
+            root,
+            format!("clients/{id}/consensusStates/{pos}").as_bytes(),
+        ) else {
+            let extra = if indirect {
+                String::new()
+            } else {
+                format!(", height: {requested}")
+            };
+            return Ok(missing(format!(
+                "client-id: {id}{extra}: consensus state not found"
+            )));
+        };
+        bytes(&mut result, 1, v);
+        if indirect {
+            bytes(&mut result, 2, id.as_bytes());
+            tag = 4;
+        }
+    } else {
+        let Some(v) = tree.at(root, &client_path(id)) else {
+            let prefix = if indirect { "client-id: " } else { "" };
+            return Ok(missing(format!("{prefix}{id}: light client not found")));
+        };
+        if method == "ClientStatus" {
+            return Ok(Ok(message(1, status(tree, root, id, v, now)?)));
+        }
+        if indirect {
+            bytes(&mut result, 1, &wrapped(id.as_bytes(), v));
+        } else {
+            bytes(&mut result, 1, v);
+        }
+    }
+    bytes(&mut result, tag, height);
+    Ok(Ok(result))
+}
+
 pub fn query(
+    now: i128,
     tree: &Tree,
     root: usize,
     chain: &[u8],
@@ -2525,6 +2726,22 @@ pub fn query(
     let mut height = vec![];
     integer(&mut height, 1, revision(chain)?);
     integer(&mut height, 2, at);
+    if matches!(
+        path,
+        "client.v1.Query/ClientState"
+            | "client.v1.Query/ClientStates"
+            | "client.v1.Query/ConsensusState"
+            | "client.v1.Query/ConsensusStates"
+            | "client.v1.Query/ConsensusStateHeights"
+            | "client.v1.Query/ClientStatus"
+            | "connection.v1.Query/ClientConnections"
+            | "connection.v1.Query/ConnectionClientState"
+            | "connection.v1.Query/ConnectionConsensusState"
+            | "channel.v1.Query/ChannelClientState"
+            | "channel.v1.Query/ChannelConsensusState"
+    ) {
+        return client_query(tree, root, path, &q, &height, now);
+    }
     let mut tag = 3;
     if path == "connection.v1.Query/Connection" {
         let id = text(q.b(1))?;
@@ -2645,38 +2862,7 @@ fn list_query(
     integer(&mut height, 1, revision(chain)?);
     integer(&mut height, 2, at);
     let mut height_tag = 3;
-    let get = |key: &[u8]| tree.at(root, key).ok_or("missing IBC query record");
     match path {
-        "client.v1.Query/ClientStates" => {
-            let (rows, page) =
-                crate::state::keyed_page(tree, root, b"clients/", q.b(1), false, |k, _| {
-                    Ok(k.ends_with(b"/clientState"))
-                })?;
-            for (k, v) in rows {
-                let mut row = message(1, &k[..k.len() - 12]);
-                bytes(&mut row, 2, v);
-                bytes(&mut result, 1, &row);
-            }
-            bytes(&mut result, 2, &page);
-            return Ok(result);
-        }
-        "client.v1.Query/ConsensusState" => {
-            let id = text(q.b(1))?;
-            let pos = if q.n(4) != 0 {
-                let any = Msg::parse(get(&client_path(id))?)?;
-                if any.b(1) != TM_STATE {
-                    return Err("unsupported consensus state");
-                }
-                latest(&Msg::parse(any.b(2))?)?
-            } else {
-                format!("{}-{}", q.n(2), q.n(3))
-            };
-            bytes(
-                &mut result,
-                1,
-                get(format!("clients/{id}/consensusStates/{pos}").as_bytes())?,
-            );
-        }
         "connection.v1.Query/Connections" => {
             let (rows, page) = crate::state::page(tree, root, b"connections/", q.b(1), false)?;
             for (id, v) in rows {
@@ -2720,14 +2906,6 @@ fn list_query(
                 bytes(&mut result, 1, &row);
             }
             bytes(&mut result, 2, &next);
-        }
-        "channel.v1.Query/ChannelClientState" => {
-            let path = channel_path(q.b(1), q.b(2))?;
-            let ch = Msg::parse(get(format!("channelEnds/{path}").as_bytes())?)?;
-            let conn = Msg::parse(get(format!("connections/{}", text(ch.b(4))?).as_bytes())?)?;
-            let mut row = message(1, conn.b(1));
-            bytes(&mut row, 2, get(&client_path(text(conn.b(1))?))?);
-            bytes(&mut result, 1, &row);
         }
         "channel.v1.Query/PacketCommitments" | "channel.v1.Query/PacketAcknowledgements" => {
             let ack = path.ends_with("Acknowledgements");
