@@ -1,0 +1,137 @@
+// ABCI proposal admission. The version-specific byte filter precedes
+// lane separation. Only accepted candidates consume message capacity.
+use crate::{Res, proto::Msg, state::Store, wire};
+
+pub struct Candidate<'a> {
+    pub tx: &'a [u8],
+    pub lane: usize,
+    pub execute: bool,
+    weight: usize,
+}
+fn framed_size(tx: &[u8]) -> usize {
+    let mut n = tx.len();
+    let mut size = n + 1;
+    while n >= 128 {
+        size += 1;
+        n >>= 7
+    }
+    size
+}
+fn candidate<'a>(tx: &'a [u8], legacy: bool, stores: &[Store]) -> Res<Candidate<'a>> {
+    if tx.len() > 8388608 {
+        return Err("oversized proposal tx");
+    }
+    let raw = Msg::parse(tx)?;
+    let blob = raw.b(3) == b"BLOB";
+    let sdk = if blob { Msg::parse(raw.b(1))? } else { raw };
+    let body = Msg::parse(sdk.b(1))?;
+    let msgs = body.many(1);
+    let mut lane = blob as usize;
+    let mut execute = false;
+    let mut weight = 0;
+    for item in &msgs {
+        let any = Msg::parse(item)?;
+        let url = any.b(1);
+        if !blob && url == crate::payment::URL {
+            return Err("unwrapped payment");
+        }
+        if !legacy && !blob {
+            if url == crate::promise::PAY {
+                if msgs.len() != 1 {
+                    return Err("mixed Fibre transaction");
+                }
+                lane = 2;
+                execute = true
+            }
+            if url == crate::promise::TIMEOUT || url == crate::fibre::DEPOSIT {
+                execute = true
+            }
+            weight += crate::ibc::weight(&any, stores)?;
+        } else {
+            weight += 1
+        }
+        if weight > 600 {
+            break;
+        }
+    }
+    Ok(Candidate {
+        tx,
+        lane,
+        execute,
+        weight,
+    })
+}
+pub fn candidates<'a>(
+    req: &Msg<'a>,
+    prepare: bool,
+    legacy: bool,
+    stores: &[Store],
+) -> Res<Vec<Candidate<'a>>> {
+    let limit = req.n(1) as i64;
+    let mut used = 0usize;
+    let mut result = vec![];
+    for tx in req.many(if prepare { 2 } else { 1 }) {
+        if prepare && limit > 0 {
+            let size = if legacy {
+                tx.len()
+            } else {
+                1 + framed_size(tx)
+            };
+            if size > limit as usize - used {
+                continue;
+            }
+            used += size
+        }
+        match candidate(tx, legacy, stores) {
+            Ok(c) => result.push(c),
+            Err(_) if prepare => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if prepare {
+        result.sort_by_key(|c| c.lane)
+    }
+    Ok(result)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Budget {
+    weights: [usize; 3],
+    compact: [usize; 3],
+    sparse: usize,
+}
+impl Budget {
+    pub fn add(mut self, c: &Candidate, limit: usize) -> Res<Self> {
+        self.weights[c.lane] += c.weight;
+        if self.weights[c.lane] > [600, 200, 200][c.lane] {
+            return Err("proposal message limit");
+        }
+        if c.lane == 1 {
+            let blob = wire::wrapper(c.tx)?;
+            // IndexWrapper reserves three varint bytes per entry until layout.
+            let indexes = vec![16384usize; blob.items.len()];
+            self.compact[1] += framed_size(&wire::indexed(&blob.tx, &indexes));
+            for item in blob.items {
+                let shares = wire::blob(&item)?.len() / 512;
+                let (_, width) = crate::square::dimensions(shares, 64)?;
+                self.sparse += shares + width - 1;
+            }
+        } else {
+            self.compact[c.lane] += framed_size(c.tx);
+            if c.lane == 2 {
+                self.sparse += 1
+            }
+        }
+        if self
+            .compact
+            .iter()
+            .map(|&n| crate::builder::count(n))
+            .sum::<usize>()
+            + self.sparse
+            > limit * limit
+        {
+            return Err("proposal square full");
+        }
+        Ok(self)
+    }
+}

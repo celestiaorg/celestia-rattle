@@ -1504,3 +1504,18 @@ The application separately checks proposal size, using raw transaction
 lengths on v9 and protobuf sizes on v10. This local driver uses arrival
 order and block TTL. Peer gossip and concurrent admissions are separate
 work.
+
+Proposal admission tracks separate budgets for 600 SDK messages, 200
+blob payments and 200 Fibre payments. Preparation orders the lanes before
+ante checks. V10 counts nested authorization and ICA actions. Deposits,
+timeouts and Fibre settlements run in temporary state so a second payment
+cannot settle the same promise. The proposal state is discarded before
+delivery. The square budget reserves space for share indexes before
+changing account sequences.
+
+Run `python tests/proposal_limits.py`, `python tests/proposal_blobs.py`,
+`python tests/proposal_square.py` and `python tests/proposal_fibre.py`
+for differential boundary checks, lane ordering, duplicate settlement
+and fee rollback. The signed boundary cases cover 600/601 SDK messages
+and 200/201 blob payments. Fibre coverage uses a recorded certificate
+with two fresh outer signatures.
