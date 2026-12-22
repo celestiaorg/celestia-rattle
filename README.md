@@ -482,7 +482,7 @@ commit visibility across connections, partial frames and reconnects.
 For fresh v9 and v10 genesis with a capability module, `abci-signed` mounts
 the SDK stores and derives the initial state, including the module version
 map, localhost IBC connection, port capabilities and module parameters.
-This path assumes empty auxiliary modules. Imported channels, prior grants,
+Genesis accepts authz grants and equivocation records. Imported channels,
 custom Hyperlane state and migrations from before v9 are outside its scope.
 Validator signals accumulate bonded voting power by version. At the
 threshold, MsgTryUpgrade schedules a version change and a software plan.
@@ -616,13 +616,16 @@ submissions, fee effects and missing or malformed evidence hashes.
 ### Delegated execution
 
 MsgGrant and MsgRevoke manage authorization records and expiration queues.
-MsgExec handles generic grants for supported routes, utia send limits,
+MsgExec handles generic grants for supported routes, multi-denomination send limits,
 staking limits and validator lists. Nested MsgExec is disallowed. Executed
 messages share the transaction rollback boundary. Indexed nested events
 and empty response values are included in the signed comparisons.
 Fees can include additional sorted denominations alongside utia.
 
-Fee sponsorship supports basic, periodic and message-restricted utia
+Run `python3 tests/import_grants.py` to exercise authorization replacement,
+expiration, recipient restrictions and staking limits from genesis.
+
+Fee sponsorship supports basic, periodic and message-restricted
 allowances. CheckTx tracks its own reservations, proposal checks discard
 theirs, and a successful ante commits allowance use even if a message
 fails. Expiration queues are pruned at the module's block boundary.

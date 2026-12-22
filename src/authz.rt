@@ -122,11 +122,10 @@ pub fn change(
         return Err("grantee and granter must differ");
     }
     let add = any.b(1) == GRANT;
-    let mut exp = &b""[..];
     let url = if add {
         let grant = Msg::parse(m.b(3))?;
         let authorization = Msg::parse(grant.b(1))?;
-        exp = grant.b(2);
+        let exp = grant.b(2);
         if !grant.many(2).is_empty() && queue(exp, &[])? <= queue(now, &[])? {
             return Err("grant expired");
         }
@@ -158,9 +157,32 @@ pub fn change(
         return Ok(Some((29, b"sdk", reason)));
     }
     let k = key(&from, &to, url);
+    if let Some(failure) = save(
+        cache,
+        tree,
+        k,
+        url,
+        if add { Some(m.b(3)) } else { None },
+        gas,
+    )? {
+        return Ok(Some(failure));
+    }
+    result.grant(any.b(1), m.b(1), m.b(2), url);
+    Ok(None)
+}
+
+fn save(
+    cache: &mut Cache,
+    tree: &Tree,
+    k: Vec<u8>,
+    url: &[u8],
+    grant: Option<&[u8]>,
+    gas: &mut usize,
+) -> Res<Option<crate::gov::Failure>> {
+    let exp = Msg::parse(grant.unwrap_or_default())?.b(2);
     let old = cache.read(tree, &k);
     *gas += read(k.len(), old.unwrap_or(&[]).len());
-    if !add && old.is_none() {
+    if grant.is_none() && old.is_none() {
         let mut log = b"failed to delete grant with key ".to_vec();
         log.extend_from_slice(&k);
         log.extend_from_slice(b": authorization not found");
@@ -175,14 +197,13 @@ pub fn change(
             update_queue(cache, tree, &k, url, exp, true, gas)?;
         }
     }
-    if add {
-        *gas += write(k.len(), m.b(3).len());
-        cache.set(k, Some(m.b(3).to_vec()));
+    if let Some(data) = grant {
+        *gas += write(k.len(), data.len());
+        cache.set(k, Some(data.to_vec()));
     } else {
         *gas += gas::DELETE;
         cache.set(k, None);
     }
-    result.grant(any.b(1), m.b(1), m.b(2), url);
     Ok(None)
 }
 
@@ -274,10 +295,8 @@ pub fn authorize(
     match authorization.b(1) {
         GENERIC => return Ok(None),
         SEND => {
-            if a.many(1).len() != 1 || m.many(3).len() != 1 {
-                return Err("expected one spend denomination");
-            }
-            let Some(left) = coin(a.b(1))?.checked_sub(coin(m.b(3))?) else {
+            let amounts = bank::limit(m.many(3))?;
+            let Some(left) = bank::subtract(&bank::limit(a.many(1))?, &amounts) else {
                 return Ok(Some((
                     5,
                     b"sdk",
@@ -290,8 +309,8 @@ pub fn authorize(
                 why.extend_from_slice(b" address: unauthorized");
                 return Ok(Some((4, b"sdk", why)));
             }
-            delete = left == 0;
-            bytes(&mut next, 1, &remaining(left));
+            delete = left.is_empty();
+            bank::put(&mut next, 1, &left);
             for addr in a.many(2) {
                 bytes(&mut next, 2, addr);
             }
@@ -301,13 +320,33 @@ pub fn authorize(
             for tag in 2..=3 {
                 let list = Msg::parse(a.b(tag))?.many(1);
                 if !list.is_empty() && contains(list, m.b(i), gas) != (tag == 2) {
-                    return Err("unauthorized validator");
+                    let why = format!(
+                        "cannot delegate/undelegate to {} validator: unauthorized",
+                        String::from_utf8_lossy(m.b(i))
+                    );
+                    return Ok(Some((4, b"sdk", why.into_bytes())));
                 }
             }
             if !a.b(1).is_empty() {
-                let left = coin(a.b(1))?
-                    .checked_sub(coin(m.b(i + 1))?)
-                    .ok_or("stake authorization exhausted")?;
+                let max = Msg::parse(a.b(1))?;
+                let requested = Msg::parse(m.b(i + 1))?;
+                if max.b(1) != requested.b(1) {
+                    let why = format!(
+                        "invalid coin denoms: {}, {}",
+                        String::from_utf8_lossy(max.b(1)),
+                        String::from_utf8_lossy(requested.b(1))
+                    );
+                    return Ok(Some((1, b"undefined", why.into_bytes())));
+                }
+                let cap = coin(a.b(1))?;
+                let n = coin(m.b(i + 1))?;
+                let Some(left) = cap.checked_sub(n) else {
+                    return Ok(Some((
+                        1,
+                        b"undefined",
+                        format!("negative coin amount: -{}utia", n - cap).into_bytes(),
+                    )));
+                };
                 delete = left == 0;
                 bytes(&mut next, 1, &remaining(left));
             }
@@ -472,4 +511,98 @@ pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>
     }
     bytes(&mut out, 2, &next);
     Ok(out)
+}
+
+pub fn genesis(section: &[u8], now: &[u8]) -> Res<Cache> {
+    use crate::json::{array, get, text};
+    let mut cache = Cache::new();
+    let tree = Tree::new();
+    for row in array(get(section, b"authorization").unwrap_or(b"[]"))? {
+        let expires = crate::genesis::grant_time(row)?;
+        if let Some(exp) = &expires {
+            let at = queue(exp, &[])?;
+            let start = queue(now, &[])?;
+            if at < start {
+                continue;
+            }
+            if at == start {
+                return Err("grant expires at genesis");
+            }
+        }
+        let from = bank::account(text(get(row, b"granter")?)?)?;
+        let to = bank::account(text(get(row, b"grantee")?)?)?;
+        let raw = get(row, b"authorization")?;
+        let ty = text(get(raw, b"@type")?)?;
+        let mut body = vec![];
+        match ty {
+            GENERIC => bytes(&mut body, 1, text(get(raw, b"msg")?)?),
+            SEND => {
+                crate::genesis::grant_coins(&mut body, 1, raw, b"spend_limit")?;
+                if let Ok(list) = get(raw, b"allow_list") {
+                    if list != b"null" {
+                        for addr in array(list)? {
+                            bytes(&mut body, 2, text(addr)?);
+                        }
+                    }
+                }
+            }
+            STAKE => {
+                if let Ok(max) = get(raw, b"max_tokens") {
+                    if max != b"null" {
+                        let mut c = message(1, bank::denom(text(get(max, b"denom")?)?)?);
+                        bytes(
+                            &mut c,
+                            2,
+                            crate::mint::amount(text(get(max, b"amount")?)?)?
+                                .to_string()
+                                .as_bytes(),
+                        );
+                        bytes(&mut body, 1, &c);
+                    }
+                }
+                let mut policy = false;
+                for (tag, key) in [(2, b"allow_list".as_slice()), (3, b"deny_list".as_slice())] {
+                    if let Ok(list) = get(raw, key) {
+                        if list == b"null" {
+                            continue;
+                        }
+                        if policy {
+                            return Err("multiple validator policies");
+                        }
+                        policy = true;
+                        let mut addrs = vec![];
+                        for addr in array(get(list, b"address")?)? {
+                            bytes(&mut addrs, 1, text(addr)?);
+                        }
+                        bytes(&mut body, tag, &addrs);
+                    }
+                }
+                let kind = match get(raw, b"authorization_type")? {
+                    b"1" | br#""AUTHORIZATION_TYPE_DELEGATE""# => 1,
+                    b"2" | br#""AUTHORIZATION_TYPE_UNDELEGATE""# => 2,
+                    b"3" | br#""AUTHORIZATION_TYPE_REDELEGATE""# => 3,
+                    b"4" | br#""AUTHORIZATION_TYPE_CANCEL_UNBONDING_DELEGATION""# => 4,
+                    _ => return Err("invalid staking authorization"),
+                };
+                integer(&mut body, 4, kind);
+            }
+            _ => return Err("unknown genesis authorization"),
+        }
+        let mut any = message(1, ty);
+        bytes(&mut any, 2, &body);
+        let url = target(&Msg::parse(&any)?)?;
+        let mut grant = message(1, &any);
+        if let Some(exp) = expires {
+            bytes(&mut grant, 2, &exp);
+        }
+        save(
+            &mut cache,
+            &tree,
+            key(&from, &to, url),
+            url,
+            Some(&grant),
+            &mut 0,
+        )?;
+    }
+    Ok(cache)
 }
