@@ -53,10 +53,34 @@ fn main() {
     let export = std::env::args().any(|arg| arg == "--export");
     let mut keys = BTreeMap::new();
     let mut regular = false;
+    let grpc = std::env::args().any(|a| a == "--grpc");
     for req in requests {
         let Some(value) = req.value.clone() else {
             continue;
         };
+        if grpc && let request::Value::Query(q) = &value {
+            let response = match app.grpc_query(&q.path, &q.data, q.height) {
+                Ok((value, h)) => celestia_core_proto::abci::ResponseQuery {
+                    value,
+                    height: h,
+                    ..Default::default()
+                },
+                Err(err) => {
+                    let (code, log) = err.grpc_status();
+                    celestia_core_proto::abci::ResponseQuery {
+                        code: code as u32,
+                        log,
+                        ..Default::default()
+                    }
+                }
+            };
+            emit(&response.encode_to_vec());
+            continue;
+        }
+        if grpc {
+            app.handle(value);
+            continue;
+        }
         if let request::Value::FinalizeBlock(ref b) = value {
             regular = b.txs.is_empty() && b.misbehavior.is_empty();
         }

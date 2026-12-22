@@ -16,3 +16,8 @@ data = base64.b64encode(
 ).decode()
 with Path("src/interfaces.rt").open("a") as file:
     file.write('pub const DESCRIPTORS: &str = "' + data + '";\n')
+    file.write("pub const V2: &[(&str,&str)] = &[\n")
+    for path in sorted((source / "reflection_v2alpha1").glob("*.bin")):
+        encoded = base64.b64encode(path.read_bytes()).decode()
+        file.write(f'    ("{path.stem}", "{encoded}"),\n')
+    file.write("];\n")

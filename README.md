@@ -2064,3 +2064,20 @@ settings are DefaultNodeInfo in field 1, the public validator key in
 field 2 and a catching-up flag in field 3. Without settings, Status only
 reports the archive's sync information. `python tests/block_api.py`
 checks recorded calls, including errors and proof options.
+
+### Local gRPC server
+
+Run `target/celestia-signed grpc JOURNAL BLOCKS STATE PORT [PUBLIC_CONFIG]`
+with matching archive files. Port 0 prints an automatically assigned
+loopback address. PUBLIC_CONFIG contains the optional binary Status
+settings described above. The server checks the chain, committed height,
+block ID and app hash on startup and serves a fixed view of the archive.
+
+The signed build uses Rust tonic and Tokio for plaintext HTTP/2 on
+127.0.0.1. Rattle dispatches the block services above and SDK queries
+including historical reads via `x-cosmos-block-height`. Requests are
+limited to 4 MiB. Execution is serialized and streaming replies are
+buffered. There is no live subscription or transaction submission here.
+Use `python tests/grpc_server.py` with grpcio installed and the ABCI
+oracle built to compare wire responses with Go recordings and live
+celestia-rs queries, including malformed metadata and missing heights.
