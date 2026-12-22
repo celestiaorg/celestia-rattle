@@ -1146,3 +1146,7 @@ Fee allowances retain separate balances per denomination. V9 can sponsor
 mixed fees. V10 requires fees in utia even when other allowance balances
 remain. `python tests/signed_allowances.py` checks basic, periodic and
 message-restricted grants, failed deductions and subsequent successful use.
+
+`tests/signal_queries.py` covers historical mint rates, provisions,
+genesis time, scheduled upgrades, version tallies and missing validator
+monikers, including the v9 to v10 transition.
