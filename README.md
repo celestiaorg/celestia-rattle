@@ -2355,6 +2355,10 @@ does not authenticate signatures or guarantee admission. Blob gas
 estimates use the signed message's declarations without a DA wrapper.
 Non-empty response types still require explicit JSON encoding support.
 
+`python tests/simulate_ica.py` compares repeated gRPC and JSON simulations
+of module queries and channel upgrades. It verifies that later transactions
+can still consume each simulated proof.
+
 `python tests/simulate_devnets.py` inserts both queries before recorded
 transactions and compares every reply and subsequent commit with the
 Rust app. It exercises 841 transactions in the devnet corpus.
