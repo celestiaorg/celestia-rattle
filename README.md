@@ -2356,3 +2356,20 @@ cover IBC clients, channel initialization, native and voucher transfers,
 Warp collateral, gas payments and claims. The signed delivery tests in
 `tests/signed_process.py` and `tests/collateral_receive.py` also exercise
 the v9 and v10 differences in payload length and recipient handling.
+
+### Local ABCI options
+
+The signed server accepts these flags after the command name in stdio,
+TCP and snapshot modes. Replaying a journal ignores local halt settings.
+The default behavior is unchanged when flags are omitted.
+
+| Flag | Effect |
+| --- | --- |
+| `--halt-height=N` | Reject FinalizeBlock at height N and above. Zero disables it. |
+| `--halt-time=N` | Reject FinalizeBlock at or after Unix second N. Zero disables it. |
+| `--min-retain-blocks=N` | Report a retention height in Commit. Zero requests no block pruning. The journal remains intact. |
+| `--minimum-gas-price=0.005` | Set the local CheckTx floor in utia per gas and report it in Config. The network fee rule still applies. |
+| `--home=DIR` | Write `DIR/data/upgrade-info.json` when an upgrade requires another binary. |
+
+Run `python tests/node_options.py` after rebuilding the oracle to compare
+the local settings, restart behavior and upgrade plan with celestia-rs.

@@ -22,7 +22,7 @@ fn main() {
     if std::env::args().any(|a| a == "--ibc-fixture") {
         app::ibc::set_max_block_parts_count(10_000);
     }
-    let backend = if let Some(chain) =
+    let mut backend = if let Some(chain) =
         std::env::args().find_map(|s| s.strip_prefix("--sync-chain=").map(str::to_owned))
     {
         let options = app::AppOptions {
@@ -33,6 +33,17 @@ fn main() {
     } else {
         app::App::new()
     };
+    let opt = |name: &str| std::env::args().find_map(|s| s.strip_prefix(name).map(str::to_owned));
+    let number = |name: &str| opt(name).map_or(0, |s| s.parse::<u64>().unwrap());
+    backend.set_node_options(app::NodeOptions {
+        halt_height: number("--halt-height="),
+        halt_time: number("--halt-time="),
+        min_retain_blocks: number("--min-retain-blocks="),
+        home: opt("--home=").map(Into::into),
+    });
+    if let Some(price) = opt("--minimum-gas-price=") {
+        backend.set_node_min_gas_price(Some(price.parse().unwrap()));
+    }
     let app = app::AbciApp::new(backend);
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input).unwrap();

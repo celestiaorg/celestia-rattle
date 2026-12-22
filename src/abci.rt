@@ -122,6 +122,7 @@ pub struct App {
     genesis: Vec<u8>,
     chain: Vec<u8>,
     height: usize,
+    node_price: Option<u128>,
     check_height: usize,
     delivery_height: Option<usize>,
     now: usize,
@@ -166,6 +167,7 @@ impl App {
             genesis: Vec::new(),
             chain: Vec::new(),
             height: 0,
+            node_price: None,
             check_height: 0,
             delivery_height: None,
             now: 0,
@@ -412,7 +414,15 @@ impl App {
             }
             if q.b(2).starts_with(b"/cosmos.base.node.") {
                 if q.b(2).ends_with(b"/Config") {
-                    let mut config = message(2, self.keep_recent.to_string().as_bytes());
+                    let mut config = Vec::new();
+                    if let Some(price) = self.node_price {
+                        bytes(
+                            &mut config,
+                            1,
+                            format!("{}utia", crate::events::decimal(price)).as_bytes(),
+                        );
+                    }
+                    bytes(&mut config, 2, self.keep_recent.to_string().as_bytes());
                     bytes(&mut config, 3, b"1");
                     bytes(&mut out, 7, &config);
                 } else {
@@ -1829,12 +1839,13 @@ impl App {
                     if checking || simulation {
                         crate::gas::Context {
                             unflushed,
+                            node_price: self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE),
                             ..crate::gas::Context::checking(&self.stores, recheck)?
                         }
                     } else {
                         crate::gas::Context::default()
                     },
-                    crate::params::minimum(&self.stores, false)?,
+                    crate::params::minimum(&self.stores)?,
                     !self.stores.iter().any(|s| s.name == b"valaddr"),
                 ))
             },
@@ -1991,7 +2002,7 @@ impl App {
                 self.stores.iter().any(|s| s.name == b"fibre"),
                 self.stores.iter().any(|s| s.name == b"valaddr"),
                 self.stores.iter().any(|s| s.name == b"gov"),
-                crate::params::minimum(&self.stores, false)?,
+                crate::params::minimum(&self.stores)?,
                 now,
                 &self.chain,
                 self.delivery_height.unwrap_or(self.height + 1),
@@ -4123,14 +4134,76 @@ pub fn receive(input: &mut impl Read) -> Res<Option<Vec<u8>>> {
     Ok(Some(frame))
 }
 
+#[derive(Default, Clone)]
+pub struct NodeOptions {
+    halt_height: usize,
+    halt_time: usize,
+    min_retain_blocks: usize,
+    minimum_gas_price: Option<u128>,
+    home: Option<String>,
+}
+impl NodeOptions {
+    pub fn parse(args: &mut Vec<String>) -> Res<Self> {
+        let mut node = Self::default();
+        let mut i = 2;
+        while i < args.len() {
+            if !args[i].starts_with("--") {
+                i += 1;
+                continue;
+            }
+            let flag = args.remove(i);
+            let (name, value) = flag.split_once('=').ok_or("expected --option=value")?;
+            let number = || value.parse::<usize>().map_err(|_| "invalid node option");
+            match name {
+                "--halt-height" => node.halt_height = number()?,
+                "--halt-time" => node.halt_time = number()?,
+                "--min-retain-blocks" => node.min_retain_blocks = number()?,
+                "--minimum-gas-price" => {
+                    node.minimum_gas_price = Some(crate::mint::amount(&crate::params::decimal(
+                        value.as_bytes(),
+                    )?)?)
+                }
+                "--home" if !value.is_empty() => node.home = Some(value.to_string()),
+                _ => return Err("unknown ABCI node option"),
+            }
+        }
+        Ok(node)
+    }
+    fn halt(&self, req: &Msg) -> Res<Option<String>> {
+        let h = req.n(5);
+        let time = Msg::parse(req.b(6))?.n(1) as i64;
+        if (self.halt_height > 0 && h <= i64::MAX as usize && h >= self.halt_height)
+            || (self.halt_time > 0 && time >= self.halt_time.min(i64::MAX as usize) as i64)
+        {
+            return Ok(Some(format!(
+                "halt per configuration height {} time {}: internal logic error",
+                self.halt_height, self.halt_time
+            )));
+        }
+        Ok(None)
+    }
+}
+fn write_upgrade_info(home: &str, info: &[u8]) -> std::io::Result<()> {
+    let dir = std::path::Path::new(home).join("data");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("upgrade-info.json"), info)
+}
+
 struct Session {
+    node: NodeOptions,
+
     sync: Option<crate::snapshot::Sync>,
     app: App,
     journal: Option<crate::journal::Journal>,
 }
 
 impl Session {
-    fn open(simulation: bool, path: Option<&str>, chain: Option<&str>) -> Res<Self> {
+    fn open(
+        simulation: bool,
+        path: Option<&str>,
+        chain: Option<&str>,
+        node: NodeOptions,
+    ) -> Res<Self> {
         if let Some(id) = chain {
             if id.is_empty()
                 || id.len() > 128
@@ -4150,7 +4223,12 @@ impl Session {
             None => None,
         };
         let sync = chain.map(crate::snapshot::Sync::new);
-        Ok(Self { app, journal, sync })
+        Ok(Self {
+            app,
+            journal,
+            sync,
+            node,
+        })
     }
 
     fn exchange(&mut self, raw: &[u8], extra: Option<&[u8]>) -> Res<Vec<u8>> {
@@ -4180,12 +4258,45 @@ impl Session {
                 }
             }
         }
+        // Apply local policy only on live requests, after any journal replay.
+        self.app.node_price = self.node.minimum_gas_price;
+        let (kind, body) = Msg::parse(raw)
+            .and_then(|m| m.variant())
+            .unwrap_or((0, &[]));
+        if kind == 20 && (self.node.halt_height > 0 || self.node.halt_time > 0) {
+            if let Ok(header) = Msg::parse(body)
+                && let Ok(Some(reason)) = self.node.halt(&header)
+            {
+                let mut framed = Vec::new();
+                wire::frame(&mut framed, &self.app.exception(&reason)?);
+                return Ok(framed);
+            }
+        }
         let reply = match self.app.handle(raw, extra) {
             Ok(answer) => {
                 if let Some(journal) = &mut self.journal {
                     journal.record(raw, &self.app.committed)?;
                 }
-                answer
+                if kind == 11 && self.node.min_retain_blocks > 0 {
+                    let mut commit = Vec::new();
+                    integer(
+                        &mut commit,
+                        3,
+                        self.app.height.saturating_sub(self.node.min_retain_blocks),
+                    );
+                    message(12, &commit)
+                } else {
+                    answer
+                }
+            }
+            Err("missing upgrade handler") if self.node.home.is_some() && kind == 20 => {
+                let info = crate::signal::upgrade_info(&self.app.stores, Msg::parse(body)?.n(5))?;
+                match write_upgrade_info(self.node.home.as_ref().unwrap(), &info) {
+                    Ok(()) => self.app.exception("missing upgrade handler")?,
+                    Err(e) => self.app.exception(&format!(
+                        "unable to write upgrade info to filesystem: {e}: internal logic error"
+                    ))?,
+                }
             }
             Err(err) => self.app.exception(err)?,
         };
@@ -4204,7 +4315,14 @@ pub fn serve_with_proofs(
     path: Option<&str>,
     latest: bool,
 ) -> Res<()> {
-    stdio(replay, simulation, path, latest, None)
+    stdio(
+        replay,
+        simulation,
+        path,
+        latest,
+        None,
+        NodeOptions::default(),
+    )
 }
 pub fn stdio(
     replay: bool,
@@ -4212,8 +4330,9 @@ pub fn stdio(
     path: Option<&str>,
     latest: bool,
     chain: Option<&str>,
+    node: NodeOptions,
 ) -> Res<()> {
-    let mut session = Session::open(simulation, path, chain)?;
+    let mut session = Session::open(simulation, path, chain, node)?;
     session.app.latest_proofs = latest;
     let mut input = std::io::stdin();
     let mut output = std::io::stdout();
@@ -4233,14 +4352,19 @@ pub fn stdio(
 // One shared state machine, one reader per ABCI connection. Neither a
 // partial request nor a slow reader holds the application lock.
 pub fn local(port: &str, path: Option<&str>) -> Res<()> {
-    local_with_sync(port, path, None)
+    local_with_sync(port, path, None, NodeOptions::default())
 }
-pub fn local_with_sync(port: &str, path: Option<&str>, chain: Option<&str>) -> Res<()> {
+pub fn local_with_sync(
+    port: &str,
+    path: Option<&str>,
+    chain: Option<&str>,
+    node: NodeOptions,
+) -> Res<()> {
     use std::sync::{Arc, Mutex};
     let n = port.parse::<u16>().map_err(|_| "invalid TCP port")?;
     let server =
         std::net::TcpListener::bind(("127.0.0.1", n)).map_err(|_| "loopback bind failed")?;
-    let mut session = Session::open(true, path, chain)?;
+    let mut session = Session::open(true, path, chain, node)?;
     session.app.latest_proofs = crate::verifier().is_some();
     let session = Arc::new(Mutex::new(session));
     let addr = server
@@ -4570,6 +4694,7 @@ impl App {
                 .len(),
             crate::gas::Context {
                 genesis: genesis_check,
+                node_price: self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE),
                 ..crate::gas::Context::checking(&self.stores, recheck)?
             },
             &mut failure,
@@ -4579,7 +4704,8 @@ impl App {
             self.stores.iter().any(|s| s.name == b"fibre"),
             self.stores.iter().any(|s| s.name == b"valaddr"),
             self.stores.iter().any(|s| s.name == b"gov"),
-            crate::params::minimum(&self.stores, true)?,
+            crate::params::minimum(&self.stores)?
+                .max(self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE)),
             self.now,
             &self.chain,
             if genesis_check {
@@ -4612,8 +4738,10 @@ impl App {
                         paid = crate::mint::amount(c.b(2))?;
                     }
                 }
-                let node = 4_000_000_000_000_000u128;
-                let required = (node * fee.n(2) as u128).div_ceil(1_000_000_000_000_000_000);
+                let node = self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE);
+                let price = crate::events::decimal(node);
+                let price = price.trim_end_matches('0').trim_end_matches('.');
+                let required = crate::gas::required_fee(node, fee.n(2))?;
                 if paid < required {
                     let mut gas = messages.len() * crate::gas::HAS + 10 * inner.len();
                     if !body.b(2).is_empty() {
@@ -4625,7 +4753,7 @@ impl App {
                         13,
                         b"sdk",
                         &format!(
-                            "insufficient minimum gas price for this node; got: {paid}utia, required: {required}utia (min gas price: 0.004 utia/gas): insufficient fee"
+                            "insufficient minimum gas price for this node; got: {paid}utia, required: {required}utia (min gas price: {price} utia/gas): insufficient fee"
                         ),
                         limit,
                         gas,
