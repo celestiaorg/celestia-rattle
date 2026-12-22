@@ -52,10 +52,23 @@ def check(net, mode):
         return (
             cases,
             [0] * 3,
-            lambda h: [
-                msg(6, msg(1, msg(1, addr)) + msg(2, PREFIX.encode() + b"Query/" + m))
-                for m, addr in methods
-            ],
+            lambda h: (
+                [
+                    msg(
+                        6,
+                        msg(1, msg(1, addr)) + msg(2, PREFIX.encode() + b"Query/" + m),
+                    )
+                    for m, addr in methods
+                ]
+                + [
+                    msg(
+                        6,
+                        msg(1, msg(1, src) + msg(2, dst))
+                        + msg(2, PREFIX.encode() + b"Query/Allowance"),
+                    )
+                    for src, dst in [(a, b), (a.upper(), b.upper()), (b, a)]
+                ]
+            ),
         )
 
     compare(net, scenario, configure)
