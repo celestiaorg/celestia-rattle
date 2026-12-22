@@ -1253,6 +1253,17 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         return Err("initialization failed");
     }
     let mut chain = Chain::init(&init, &Msg::parse(reply.b(6))?)?;
+    let mut signer = if let Some(dir) = node.solo.as_ref() {
+        if path.is_none() {
+            return Err("local validator requires an observer log");
+        }
+        Some(crate::privval::Signer::open(
+            std::path::Path::new(dir),
+            init.b(2),
+        )?)
+    } else {
+        None
+    };
     let mut ctx = Observed::new();
     let pool = crate::mempool::Pool::new(&[])?;
     let genesis = if port.is_some() {
@@ -1343,7 +1354,13 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
             req.check_tags(&[34], &[])?;
             out = chain.draft(app, &ctx, pool, &Msg::parse(req.b(4))?)?;
         } else {
-            let step = chain.advance(app, &mut ctx, &req)?;
+            let raw = if let Some(signer) = &mut signer {
+                req.check_tags(&[66], &[])?;
+                chain.solo(app, &ctx, pool, signer, req.b(8))?
+            } else {
+                raw
+            };
+            let step = chain.advance(app, &mut ctx, &Msg::parse(&raw)?)?;
             ctx.inbox.finish()?;
             pool.committed(app, &step.request)?;
             if let Some(file) = &mut log {
@@ -1402,5 +1419,138 @@ impl Chain {
             &mut ctx.seen.clone(),
             Some(pool),
         )
+    }
+}
+
+// One trusted local validator, round zero only. Persist each input to the
+// next signing step before advancing the signer's monotonic position.
+impl Chain {
+    fn solo(
+        &self,
+        app: &mut App,
+        ctx: &Observed,
+        pool: &crate::mempool::Pool,
+        signer: &mut crate::privval::Signer,
+        stamp: &[u8],
+    ) -> Res<Vec<u8>> {
+        let set = self.current.encode();
+        let elected = Msg::parse(Msg::parse(&set)?.b(2))?;
+        if self.current.len() != 1 || Msg::parse(elected.b(2))?.b(1) != signer.public() {
+            return Err("expected sole local validator");
+        }
+        let saved = signer.load_round()?;
+        let prior = Msg::parse(&saved)?;
+        if prior.n(1) > self.height {
+            return Err("validator ahead of log");
+        }
+        let mut checkpoint = if prior.n(1) == self.height {
+            saved
+        } else {
+            let ts = Msg::parse(stamp)?;
+            ts.check_tags(&[8, 16], &[])?;
+            let draft = self.draft(app, ctx, pool, &Msg::parse(&[])?)?;
+            let mut r = Reader { rest: &draft };
+            r.bytes()?;
+            r.bytes()?;
+            let mut raw = vec![];
+            integer(&mut raw, 1, self.height);
+            bytes(&mut raw, 2, r.bytes()?);
+            bytes(&mut raw, 3, stamp);
+            raw
+        };
+        let snapshot = checkpoint.clone();
+        let pending = Msg::parse(&snapshot)?;
+        let block = pending.b(2);
+        let stamp = pending.b(3);
+        let ts = Msg::parse(stamp)?;
+        let b = Msg::parse(block)?;
+        let h = Msg::parse(b.b(1))?;
+        if h.n(3) != self.height
+            || h.b(2) != self.chain
+            || h.b(5) != ctx.prior_id
+            || h.b(14) != elected.b(1)
+            || !b.b(3).is_empty()
+        {
+            return Err("invalid local proposal");
+        }
+        if crate::promise::timestamp(&ts)? <= crate::promise::timestamp(&Msg::parse(h.b(4))?)? {
+            return Err("vote time must follow block time");
+        }
+        let record = message(1, block);
+        let mut calls = vec![];
+        pair(&Msg::parse(&record)?, &ctx.parent, &mut calls)?;
+        let mut r = Reader { rest: &calls };
+        let process = r.bytes()?;
+        let req = Msg::parse(Msg::parse(r.bytes()?)?.b(20))?;
+        let now = self.check(&req, &Msg::parse(Msg::parse(process)?.b(17))?)?;
+        self.validate_block(&Msg::parse(&record)?, &[], &mut ctx.seen.clone(), now)?;
+        if Msg::parse(Msg::parse(&app.handle(process, None)?)?.b(18))?.n(1) != 1 {
+            return Err("rejected local proposal");
+        }
+        let mut q = vec![];
+        integer(&mut q, 1, 65536);
+        bytes(&mut q, 2, block);
+        let encoded = crate::propagation::parts(&Msg::parse(&q)?)?;
+        let parts = Msg::parse(&encoded)?;
+        let mut header = vec![];
+        integer(&mut header, 1, parts.many(2).len());
+        bytes(&mut header, 2, parts.b(1));
+        let mut bid = message(1, &crate::light::header_hash(&h));
+        bytes(&mut bid, 2, &header);
+        let mut trace = vec![];
+        integer(&mut trace, 3, ts.n(1));
+        let mut start = vec![];
+        let delay = crate::params::duration_nanos(&Msg::parse(Msg::parse(&self.timeouts)?.b(7))?);
+        if delay < 0 || delay > i64::MAX as i128 {
+            return Err("invalid commit timeout");
+        }
+        integer(
+            &mut start,
+            1,
+            if delay == 0 {
+                1_000_000_000
+            } else {
+                delay as usize
+            },
+        );
+        bytes(&mut trace, 8, &start);
+        let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
+        for (kind, field) in [(32, 4), (1, 5), (2, 6)] {
+            let mut unsigned = vec![];
+            integer(&mut unsigned, 1, kind);
+            integer(&mut unsigned, 2, self.height);
+            if kind == 32 {
+                integer(&mut unsigned, 4, usize::MAX);
+                bytes(&mut unsigned, 5, &bid);
+                bytes(&mut unsigned, 6, stamp);
+            } else {
+                bytes(&mut unsigned, 4, &bid);
+                bytes(&mut unsigned, 5, stamp);
+                bytes(&mut unsigned, 6, elected.b(1));
+            }
+            let mut signed = if pending.b(field).is_empty() {
+                signer.save_round(&checkpoint)?;
+                let result = signer.consensus(&unsigned, kind == 32)?;
+                bytes(&mut checkpoint, field, &result);
+                result
+            } else {
+                pending.b(field).to_vec()
+            };
+            if kind == 32 {
+                bytes(&mut trace, 8, &message(4, &signed));
+                for part in parts.many(2) {
+                    let mut event = message(5, part);
+                    integer(&mut event, 6, self.height);
+                    bytes(&mut trace, 8, &event);
+                }
+            } else {
+                if kind == 2 && (enable == 0 || self.height < enable) {
+                    bytes(&mut unsigned, 8, Msg::parse(&signed)?.b(8));
+                    signed = unsigned;
+                }
+                bytes(&mut trace, 8, &message(2, &signed));
+            }
+        }
+        Ok(trace)
     }
 }

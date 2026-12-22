@@ -1173,6 +1173,27 @@ signer or roll the directory back. Local checks cannot detect a restored
 older valid state. Run `tests/privval_oracle.sh` then `python3 tests/privval.py`
 to compare with Rust FilePv and exercise lock contention and write failures.
 
+### Single-validator development chain
+
+Start `target/celestia-signed observe-stream LOG --solo=DIR` or
+`observe-http PORT LOG --solo=DIR` with the validator directory above.
+Use a genesis with exactly that validator. The usual observer initialization,
+queries, mempool and draft commands are available. In this mode a framed
+field 8 containing a protobuf Timestamp requests one height. Supply a vote
+time later than genesis and increase it on every height. External decisions
+and peer traces are disabled.
+
+Each step prepares a proposal from the pool, runs ProcessProposal before
+signing, signs the round-zero proposal, prevote and precommit and feeds
+the parts and votes into the observer. A successful height returns the
+usual three framed ABCI replies. The log holds the signed transcript and
+can be replayed with `observe-chain`. Restart with the same genesis, log
+and directory. If a signing round was interrupted, the next step resumes
+its saved block and timestamp. A torn observer log fails closed. This mode
+does not implement a multi-validator reactor. `python3 tests/solo.py`
+checks interrupted heights and compares execution with the Rust node
+store and application oracles.
+
 ## Commit verification
 
 `target/celestia-signed verify-commit CHAIN_ID VALIDATOR_ROOT_HEX` accepts
