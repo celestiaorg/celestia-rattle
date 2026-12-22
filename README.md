@@ -986,3 +986,17 @@ and vote-extension activation. The governance handler shares consensus
 validation and activation-height transition rules while retaining the SDK
 restrictions on changing block gas limits. The `consensus parameters`
 command takes framed requests as encoded by the test.
+
+## Signed vote collection
+
+`consensus votes` reports structural validation, canonical bytes, signature
+checks and normal and extended commit signatures. `consensus vote-set`
+collects votes for one height, round and type against a trusted validator
+root. Peer majority claims allow tracking alternative votes from a signer
+who already voted. Claims do not contribute power. The collector emits a
+commit only for a non-nil precommit majority.
+
+Run `python3 tests/votes.py` and `python3 tests/vote_set.py` for the vote
+and proposal corpus, reconstruction of 50 recorded commits, signed split
+votes, peer claims, duplicate votes and extension activation. These are
+offline framed commands, with request encoders in the two tests.

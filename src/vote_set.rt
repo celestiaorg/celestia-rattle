@@ -1,0 +1,238 @@
+// One height, round and vote type. A peer majority claim allows conflicting
+// votes to be tracked separately without counting a validator twice.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer, message},
+    wire,
+};
+
+struct Candidate {
+    id: Vec<u8>,
+    claimed: bool,
+    votes: Vec<(usize, Vec<u8>)>,
+    power: usize,
+}
+struct Round<'a> {
+    chain: &'a [u8],
+    height: usize,
+    round: usize,
+    kind: usize,
+    extensions: bool,
+    members: Vec<Msg<'a>>,
+    total: usize,
+    seen: usize,
+    votes: Vec<Vec<u8>>,
+    blocks: Vec<Candidate>,
+    majority: Option<usize>,
+    peers: Vec<(Vec<u8>, usize)>,
+}
+fn key(bid: &[u8]) -> Res<Vec<u8>> {
+    let id = crate::validator::block(bid)?;
+    if id.is_empty() {
+        return Ok(message(2, &[]));
+    }
+    if Msg::parse(Msg::parse(&id)?.b(2))?.n(1) > 2049 {
+        return Err("too many block parts");
+    }
+    Ok(id)
+}
+fn absent() -> Vec<u8> {
+    let mut zero = vec![];
+    integer(&mut zero, 1, -62135596800i64 as usize);
+    let mut entry = vec![8, 1];
+    bytes(&mut entry, 3, &zero);
+    entry
+}
+impl<'a> Round<'a> {
+    fn new(req: &Msg<'a>) -> Res<Self> {
+        let set = Msg::parse(req.b(5))?;
+        if req.b(1).is_empty()
+            || req.n(2) == 0
+            || req.n(2) > i64::MAX as usize
+            || req.n(3) > i32::MAX as usize
+            || !matches!(req.n(4), 1 | 2)
+            || crate::consensus::set_root(&set)? != req.b(6)
+        {
+            return Err("invalid vote set");
+        }
+        let mut members = vec![];
+        let mut total = 0;
+        for val in set.many(1) {
+            let v = Msg::parse(val)?;
+            total += v.n(3);
+            members.push(v);
+        }
+        let enable = req.n(7) as i64;
+        if enable < 0 {
+            return Err("invalid extension height");
+        }
+        Ok(Self {
+            chain: req.b(1),
+            height: req.n(2),
+            round: req.n(3),
+            kind: req.n(4),
+            extensions: crate::params::activation(enable, req.n(2) as i64)
+                .map_err(|_| "invalid height")?,
+            votes: vec![vec![]; members.len()],
+            members,
+            total,
+            seen: 0,
+            blocks: vec![],
+            peers: vec![],
+            majority: None,
+        })
+    }
+    fn candidate(&mut self, id: Vec<u8>) -> usize {
+        if let Some(i) = self.blocks.iter().position(|v| v.id == id) {
+            return i;
+        }
+        self.blocks.push(Candidate {
+            id,
+            claimed: false,
+            power: 0,
+            votes: vec![],
+        });
+        self.blocks.len() - 1
+    }
+    fn claim(&mut self, peer: &[u8], raw: &[u8]) -> Res<bool> {
+        let id = key(raw)?;
+        if let Some((_, i)) = self.peers.iter().find(|v| v.0 == peer) {
+            if self.blocks[*i].id != id {
+                return Err("conflicting peer claim");
+            }
+            return Ok(false);
+        }
+        let idx = self.candidate(id);
+        self.peers.push((peer.to_vec(), idx));
+        self.blocks[idx].claimed = true;
+        Ok(true)
+    }
+    fn add(&mut self, raw: &[u8], result: &mut Vec<u8>) -> Res<bool> {
+        let m = Msg::parse(raw)?;
+        if m.n(2) != self.height || m.n(3) != self.round || m.n(1) != self.kind {
+            return Err("unexpected step");
+        }
+        let i = m.n(7);
+        let val = self.members.get(i).ok_or("invalid validator index")?;
+        if m.b(6) != val.b(1) {
+            return Err("address mismatch");
+        }
+        let power = val.n(3);
+        let id = key(m.b(4))?;
+        let mut req = message(1, self.chain);
+        bytes(&mut req, 2, raw);
+        bytes(&mut req, 4, val.b(2));
+        let report = crate::votes::report(&Msg::parse(&req)?)?;
+        let checks = Msg::parse(&report)?;
+        if !checks.b(1).is_empty() || !checks.b(2).is_empty() || checks.n(4) != 1 {
+            return Err("invalid vote");
+        }
+        if self.extensions && checks.n(7) != 1
+            || !self.extensions && (!m.b(9).is_empty() || !m.b(10).is_empty())
+        {
+            return Err("invalid extension");
+        }
+        let existing = self.blocks.iter().position(|b| b.id == id);
+        if let Some(k) = existing {
+            if let Some(v) = self.blocks[k].votes.iter().find(|v| v.0 == i) {
+                if Msg::parse(&v.1)?.b(8) != m.b(8) {
+                    return Err("non-deterministic signature");
+                }
+                return Ok(false);
+            }
+        }
+        let conflict = !self.votes[i].is_empty();
+        if conflict {
+            bytes(result, 6, &self.votes[i]);
+            let Some(k) = existing else {
+                return Err("conflicting vote");
+            };
+            if self.majority == Some(k) {
+                self.votes[i] = raw.to_vec();
+            }
+            if !self.blocks[k].claimed {
+                return Err("conflicting vote");
+            }
+        } else {
+            self.votes[i] = raw.to_vec();
+            self.seen += power;
+        }
+        let k = self.candidate(id);
+        let candidate = &mut self.blocks[k];
+        candidate.votes.push((i, raw.to_vec()));
+        candidate.power += power;
+        if self.majority.is_none() && candidate.power > self.total * 2 / 3 {
+            self.majority = Some(k);
+            for (j, v) in &candidate.votes {
+                self.votes[*j] = v.clone();
+            }
+        }
+        if conflict {
+            bytes(result, 2, b"conflicting vote");
+        }
+        Ok(true)
+    }
+    fn commit(&self, majority: usize, extended: bool) -> Res<Vec<u8>> {
+        let id = &self.blocks[majority].id;
+        let mut out = vec![];
+        integer(&mut out, 1, self.height);
+        integer(&mut out, 2, self.round);
+        bytes(&mut out, 3, id);
+        for raw in &self.votes {
+            if raw.is_empty() {
+                bytes(&mut out, 4, &absent());
+                continue;
+            }
+            let m = Msg::parse(raw)?;
+            let voted = key(m.b(4))?;
+            let nil = voted == [18, 0];
+            if !nil && voted != *id {
+                bytes(&mut out, 4, &absent());
+                continue;
+            }
+            let mut sig = vec![8, if nil { 3 } else { 2 }];
+            bytes(&mut sig, 2, m.b(6));
+            bytes(&mut sig, 3, m.b(5));
+            bytes(&mut sig, 4, m.b(8));
+            if extended {
+                wire::field(&mut sig, 42, m.b(9));
+                wire::field(&mut sig, 50, m.b(10));
+            }
+            bytes(&mut out, 4, &sig);
+        }
+        Ok(out)
+    }
+}
+
+pub fn run(req: &Msg) -> Res<Vec<u8>> {
+    let mut round = Round::new(req)?;
+    let mut out = vec![];
+    for raw in req.many(8) {
+        let op = Msg::parse(raw)?;
+        let mut result = vec![];
+        let action = if op.b(2).is_empty() {
+            round.add(op.b(1), &mut result)
+        } else {
+            round.claim(op.b(2), op.b(3))
+        };
+        match action {
+            Ok(added) => integer(&mut result, 1, added as usize),
+            Err(e) => bytes(&mut result, 2, e.as_bytes()),
+        }
+        integer(&mut result, 3, round.seen);
+        integer(&mut result, 4, (round.seen > round.total * 2 / 3) as usize);
+        if let Some(index) = round.majority {
+            bytes(&mut result, 5, &round.blocks[index].id);
+        }
+        bytes(&mut out, 1, &result);
+    }
+    if let Some(index) = round.majority {
+        let id = &round.blocks[index].id;
+        bytes(&mut out, 2, id);
+        if round.kind == 2 && id != &[18, 0] {
+            bytes(&mut out, 3, &round.commit(index, false)?);
+            bytes(&mut out, 4, &round.commit(index, true)?);
+        }
+    }
+    Ok(out)
+}
