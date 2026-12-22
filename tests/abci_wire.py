@@ -1,4 +1,4 @@
-"""Round-trip ABCI requests with the actual celestia-core-proto decoder."""
+"""Round-trip ABCI requests and responses with the actual celestia-core-proto decoder."""
 
 import random
 from subprocess import check_output
@@ -8,7 +8,7 @@ from protocol import frame, frames, msg, num
 from signed_redelegation import history
 
 
-def cases():
+def cases(response=False):
     types = schema()
 
     def walk(index, prefix):
@@ -56,7 +56,10 @@ def cases():
                     ]:
                         yield wrap(num(1, s % 2**64) + num(2, n % 2**64))
 
-    yield from walk(0, lambda x: x)
+    yield from walk(int(response), lambda x: x)
+    if response:
+        for packed in [b"", b"\0\1", b"\x80", b"\xff" * 9 + b"\x01"]:
+            yield msg(16, num(2, 0) + msg(2, packed) + num(2, 5) + msg(2, b"\x07"))
     for payload in [
         b"\x23\x2c",
         b"\x63\x2c",
@@ -73,7 +76,12 @@ def cases():
         yield msg(5, payload)
         yield msg(5, msg(1, payload))
     for n in ["empty", "evidence"]:
-        for q in history(n):
+        records = history(n)
+        if response:
+            from protocol import oracle
+
+            records = [reply for _, reply, _ in oracle(b"".join(map(frame, records)))]
+        for q in records:
             yield q
             yield q + msg(2)
             yield q + q
@@ -83,8 +91,9 @@ def cases():
             yield q[:5]
 
 
-def run():
-    seeds = list(cases())
+def run(response=False):
+    command = "abci-response" if response else "abci-wire"
+    seeds = list(cases(response))
     rng = random.Random(9245)
     rows = list(dict.fromkeys(seeds))
     for _ in range(20000):
@@ -94,8 +103,8 @@ def run():
         j = rng.randrange(len(raw))
         rows.append(raw[:j] + bytes([rng.randrange(256)]) + raw[j + 1 :])
     data = b"".join(map(frame, rows))
-    expected = frames(check_output(["target/oracle", "--abci-wire"], input=data))
-    got = frames(check_output(["./celestia", "abci-wire"], input=data))
+    expected = frames(check_output(["target/oracle", "--" + command], input=data))
+    got = frames(check_output(["./celestia", command], input=data))
     diff = [
         (r[:32].hex(), a[:28].hex(), b[:28].hex())
         for r, a, b in zip(rows, expected, got, strict=True)
@@ -107,3 +116,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+    run(True)

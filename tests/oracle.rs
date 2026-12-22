@@ -13,7 +13,8 @@ fn emit(data: &[u8]) {
 }
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--abci-wire") {
+    let response_wire = std::env::args().nth(1).as_deref() == Some("--abci-response");
+    if response_wire || std::env::args().nth(1).as_deref() == Some("--abci-wire") {
         let mut input = vec![];
         std::io::stdin().read_to_end(&mut input).unwrap();
         let mut src = input.as_slice();
@@ -21,10 +22,15 @@ fn main() {
             let size = prost::decode_length_delimiter(&mut src).unwrap();
             let (raw, next) = src.split_at(size);
             src = next;
-            match Request::decode(raw) {
-                Ok(req) => {
+            let decoded = if response_wire {
+                Response::decode(raw).map(|r| r.encode_to_vec())
+            } else {
+                Request::decode(raw).map(|r| r.encode_to_vec())
+            };
+            match decoded {
+                Ok(data) => {
                     let mut row = vec![1];
-                    req.encode(&mut row).unwrap();
+                    row.extend(data);
                     emit(&row);
                 }
                 Err(_) => emit(&[]),

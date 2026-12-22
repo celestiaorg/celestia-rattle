@@ -1,4 +1,4 @@
-"""Extract request field types from the pinned celestia-core-proto bindings."""
+"""Extract request and response field types from the pinned celestia-core-proto bindings."""
 
 import os
 import re
@@ -12,7 +12,7 @@ def schema():
         n: (gen / f"tendermint.{n}.rs").read_text()
         for n in ("abci", "crypto", "types", "version")
     }
-    queue = ["abci.Request"]
+    queue = ["abci.Request", "abci.Response"]
     result = []
     for name in queue:
         module, struct = name.split(".")
@@ -22,7 +22,11 @@ def schema():
         if oneof:
             body = text.split(
                 "pub mod "
-                + ("request" if struct == "Request" else "public_key")
+                + (
+                    struct.lower()
+                    if struct in ("Request", "Response")
+                    else "public_key"
+                )
                 + " {",
                 1,
             )[1].split("}", 1)[0]
