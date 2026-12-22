@@ -1378,3 +1378,10 @@ proof fields and open/close handshakes with multiple simultaneous errors.
 `python tests/signed_connection_errors.py` checks all four connection
 handshake steps, including version presence, feature lists, counterparty
 identifiers, prefixes and proof requirements.
+
+`python tests/signed_client_errors.py` compares 100 signed transactions
+and 216 client queries across v9 and v10. Client creation checks parameters
+and consensus data before fees. Execution checks the allowlist, frozen or
+expired status and matching solo-machine consensus state. Failures roll
+back the client sequence. BeginBlock advances the localhost client when
+the allowlist includes it explicitly or via the wildcard.
