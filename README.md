@@ -261,7 +261,7 @@ and delegation mutations. EndBlock consumes
 changed validator records from the reference, ranks unjailed operators
 by whole TIA, and computes promotions, power changes and removals.
 Rattle encodes genesis staking parameters with whole-second durations.
-It maintains Ed25519 consensus-address indexes and operator rankings.
+It maintains consensus-address indexes and operator rankings.
 It writes last validator powers, total power and validator updates. The harness omits those keys at every height. The reference
 still executes delegation, slashing, bonding and unbonding.
 
@@ -407,7 +407,7 @@ Run `python3 tests/test_bonded.py` to compare auth, bank, mint and staking
 commitments against live Rust keepers with no external state writes.
 That comparison excludes distribution and slashing hooks.
 
-With slashing genesis, Rattle builds the Ed25519 consensus key index
+With slashing genesis, Rattle builds the consensus key index
 and signing records for newly bonded genesis validators. It counts
 absent votes in a rolling bitmap and skips previously jailed validators
 in replay. Genesis accepts exported signing info, jail times and missed
@@ -611,8 +611,13 @@ interval, governance floor, Celestia ceiling and validator limits. Run
 `python3 tests/signed_edit.py` to check the signed replies and state roots.
 The utf8 and v9-utf8 recordings cover invalid bytes and oversized fields.
 
-MsgCreateValidator supports Ed25519 registration, self-delegation, initial
-reward periods, slashing indexes and promotion into the active set.
+MsgCreateValidator checks the consensus key allowlist, commission rates,
+description, operator and public key uniqueness, denomination and minimum
+self-delegation. The signed binary supports Ed25519 and secp256k1 validator
+addresses in the staking and slashing indexes. Registration sets up
+initial reward periods and promotion into the active set.
+`python tests/signed_registration.py` compares 70 v9/v10 registrations,
+including SDK and staking rejection codes, logs and gas.
 
 MsgCancelUnbondingDelegation restores shares by creation height, adjusts
 both balances on partial cancellation and transfers funds between staking
@@ -1180,7 +1185,7 @@ the chain, skips live wall-clock checks and leaves no persistent store.
 After building both executables and the ABCI oracle, run
 `tests/nodestore_oracle.sh` and `python tests/apply_chain.py`.
 The test compares 100 requests from 50 signed blocks with the Rust
-node store and executes a six-block chain with fresh test keys, bank
+node store and executes six-block chains with fresh Ed25519 and secp256k1 test keys, bank
 sends and a blob payment. It also checks rejection of changed signatures,
 wrong roots, versions and timestamps, and invalid or repeated evidence.
 
@@ -1192,7 +1197,7 @@ one framed candidate message and zero or more signed records in the
 raw transactions (2), optional EvidenceList (3) and repeated extensions
 (4). Supply transactions in mempool selection order. When vote extensions
 are active at the last committed height, include one extension message per
-validator in commit order. Each contains payload (1) and Ed25519 signature
+validator in commit order. Each contains payload (1) and validator signature
 (2), or is empty for a non-commit vote.
 
 The command replays the prefix, calculates proposal time and capacity,
@@ -1210,7 +1215,7 @@ extension signatures, duplicate candidates and the resulting block bytes.
 and each commit. The records include three generations of validator sets,
 proposer priorities, parameter and validator change heights, timeouts,
 block IDs and application and result hashes. Genesis uses height one.
-Consensus validator updates currently support Ed25519 keys.
+Consensus validator updates support Ed25519 and secp256k1 keys.
 
 For trusted transition tests, `target/celestia-signed consensus state`
 instead reads framed RequestInitChain and ResponseInitChain bodies,

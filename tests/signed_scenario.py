@@ -9,7 +9,7 @@ from signed_check import address, sign
 from signed_redelegation import history, values
 
 
-def compare(net, scenario, configure=None):
+def compare(net, scenario, configure=None, consensus=None):
     records = history(net)
     init = dict(fields(next(fields(records[0]))[1]))
     g = json.loads(init[5])
@@ -44,7 +44,7 @@ def compare(net, scenario, configure=None):
             5,
             msg(1, init[1])
             + msg(2, init[2])
-            + msg(3, init[3])
+            + msg(3, consensus(init[3]) if consensus else init[3])
             + msg(5, json.dumps(g).encode())
             + num(6, init[6]),
         )

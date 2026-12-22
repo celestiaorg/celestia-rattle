@@ -2,16 +2,17 @@
 
 import json
 from base64 import b64encode
-from hashlib import sha256
+from hashlib import new, sha256
 from subprocess import check_output, run
 
 import store_blocks
 from commit_vectors import corpus, exe
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, utils
 from import_grants import when
 from linked_blocks import payload
 from protocol import fields, frame, frames, msg, num, oracle
-from signed_check import address, bech32, sign
+from signed_check import address, bech32, public, sign
 from signed_gas import blobs
 from signed_redelegation import history, values
 from signed_rewards import operator
@@ -46,14 +47,19 @@ def real(net):
     )
 
 
-def genesis(pk, a):
+def genesis(pk, a, consensus_addr):
     records = history("empty")
     init = dict(fields(next(fields(records[0]))[1]))
     h = dict(fields(dict(fields(next(fields(records[1]))[1]))[20]))
     g = json.loads(init[5])
     original = g["genutil"]["gen_txs"].pop()["body"]["messages"][0]
     op = operator(a).decode()
-    cons = operator(bech32(sha256(pk).digest()[:20]), b"celestiavalcons").decode()
+    if len(pk) == 33:
+        original["pubkey"]["@type"] = "/cosmos.crypto.secp256k1.PubKey"
+        cp = dict(fields(init[3]))
+        cp[3] += msg(1, b"secp256k1")
+        init[3] = encode(cp)
+    cons = operator(bech32(consensus_addr), b"celestiavalcons").decode()
     g["slashing"]["signing_infos"] = [
         {
             "address": cons,
@@ -120,13 +126,25 @@ def genesis(pk, a):
     return msg(5, encode(init)), h, dict(fields(init[1]))
 
 
-def synthetic(activate=0):
-    key = ed25519.Ed25519PrivateKey.generate()
-    pk = key.public_key().public_bytes_raw()
-    addr = sha256(pk).digest()[:20]
+def synthetic(activate=0, secp=False):
+    if secp:
+        key = ec.generate_private_key(ec.SECP256K1())
+        pk = public(key)
+        addr = new("ripemd160", sha256(pk).digest()).digest()
+
+        def signature_for(doc):
+            r, s = utils.decode_dss_signature(key.sign(doc, ec.ECDSA(hashes.SHA256())))
+            return r.to_bytes(32, "big") + min(s, key.curve.group_order - s).to_bytes(
+                32, "big"
+            )
+    else:
+        key = ed25519.Ed25519PrivateKey.generate()
+        pk = key.public_key().public_bytes_raw()
+        addr = sha256(pk).digest()[:20]
+        signature_for = key.sign
     sender = ec.generate_private_key(ec.SECP256K1())
     a = address(sender)
-    init, h, time = genesis(pk, a)
+    init, h, time = genesis(pk, a, addr)
     if activate:
         body = dict(fields(next(fields(init))[1]))
         cp = dict(fields(body[3]))
@@ -137,7 +155,7 @@ def synthetic(activate=0):
     states = frame(next(fields(init))[1]) + frame(next(fields(reply))[1])
     assert next(fields(reply))[0] == 6, reply[:200]
     resp = dict(fields(next(fields(reply))[1]))
-    val = msg(1, addr) + msg(2, msg(1, pk)) + num(3, 2)
+    val = msg(1, addr) + msg(2, msg(2 if secp else 1, pk)) + num(3, 2)
     vals = msg(1, val) + msg(2, val)
     root = check_output([exe, "consensus", "validator_set"], input=vals)
     empty = sha256(b"").digest()
@@ -202,7 +220,10 @@ def synthetic(activate=0):
                 + msg(6, h[2])
             )
             sig = (
-                num(1, 2) + msg(2, addr) + msg(3, stamp) + msg(4, key.sign(frame(doc)))
+                num(1, 2)
+                + msg(2, addr)
+                + msg(3, stamp)
+                + msg(4, signature_for(frame(doc)))
             )
             commit = num(1, height) + msg(3, bid) + msg(4, sig)
             return (
@@ -242,7 +263,7 @@ def synthetic(activate=0):
                     + num(2, 1)
                     + body
                     + msg(6, addr)
-                    + msg(8, key.sign(frame(doc)))
+                    + msg(8, signature_for(frame(doc)))
                 )
 
             votes = msg(1, vote(1)) + msg(2, vote(2)) + num(3, 2) + num(4, 2)
@@ -267,7 +288,7 @@ def synthetic(activate=0):
                 + (height - 1).to_bytes(8, "little")
                 + msg(4, h[2])
             )
-            signature = key.sign(frame(doc))
+            signature = signature_for(frame(doc))
             q += msg(4, msg(1, payload) + msg(2, signature))
             extended = dict(fields(previous))
             extended[4] += (msg(5, payload) if payload else b"") + msg(6, signature)
@@ -380,7 +401,7 @@ def synthetic(activate=0):
     )
     assert bad.returncode == 2 and not bad.stdout
     print(
-        f"extension activation {activate}, seven proposals and six signed blocks matched"
+        f"secp={secp}, extension activation {activate}, seven proposals and six signed blocks matched"
     )
 
 
@@ -389,3 +410,4 @@ if __name__ == "__main__":
         real(n)
     synthetic()
     synthetic(2)
+    synthetic(2, True)
