@@ -1124,3 +1124,9 @@ checks read-only module account creation and versioned permissions.
 `python tests/redelegation_queries.py` checks indexed and exact
 Redelegations lookups, including historical destination share conversion,
 pagination and absent records.
+
+Governance supports historical v1 and v1beta1 tally queries. Open proposals
+use the selected staking and bank roots. Completed proposals use the stored
+tally. Legacy votes use integer-scaled weights. Run
+`python tests/governance_queries.py` to compare the v9 and v10 voting,
+deposit, query error and final tally responses.
