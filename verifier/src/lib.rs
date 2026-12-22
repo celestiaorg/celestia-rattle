@@ -429,3 +429,26 @@ pub unsafe extern "C" fn ics23_subroot(
     true
 }
 mod transport;
+
+/// RFC 6455 opening handshake. SHA-1 is required by this wire format.
+///
+/// # Safety
+/// Rattle supplies disjoint, valid input and output slices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn websocket_accept(
+    key: *const u8,
+    len: usize,
+    out: *mut u8,
+    n: usize,
+) -> bool {
+    if n != 20 || len == 0 {
+        return false;
+    }
+    let key = unsafe { std::slice::from_raw_parts(key, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, n) };
+    let mut digest = sha1::Sha1::new();
+    digest.update(key);
+    digest.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    out.copy_from_slice(&digest.finalize());
+    true
+}

@@ -1,0 +1,183 @@
+// RFC 6455 transport for the loopback archive. Keep the HTTP reader so
+// that a first frame arriving with the upgrade headers is not discarded.
+use crate::rpc::Server;
+use std::{
+    collections::BTreeSet,
+    io::{self, BufReader, Read, Write},
+    net::TcpStream,
+    sync::Mutex,
+    time::Duration,
+};
+
+pub fn accept(head: &str) -> Option<String> {
+    let mut key = None;
+    let (mut connection, mut upgrade, mut version) = (false, false, false);
+    let mut lines = head.split("\r\n");
+    let request = lines.next()?;
+    if !request.starts_with("GET ") || !request.ends_with(" HTTP/1.1") {
+        return None;
+    }
+    for line in lines.take_while(|l| !l.is_empty()) {
+        let (name, value) = line.split_once(':')?;
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "upgrade" => upgrade = value.eq_ignore_ascii_case("websocket"),
+            "connection" => {
+                connection |= value
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+            }
+            "sec-websocket-version" => version = value == "13",
+            "sec-websocket-key" => {
+                if key.is_some() || crate::auth::unbase64(value.as_bytes()).ok()?.len() != 16 {
+                    return None;
+                }
+                key = Some(value.as_bytes());
+            }
+            "transfer-encoding" => return None,
+            "content-length" if value != "0" => return None,
+            _ => {}
+        }
+    }
+    let mut digest = [0u8; 20];
+    if !connection || !upgrade || !version || !crate::websocket_accept(key?, &mut digest) {
+        return None;
+    }
+    String::from_utf8(crate::payment::base64(&digest)).ok()
+}
+
+fn send(s: &mut TcpStream, op: u8, data: &[u8]) -> io::Result<()> {
+    let mut head = vec![128 | op];
+    match data.len() {
+        n @ 0..=125 => head.push(n as u8),
+        n @ 126..=65535 => {
+            head.push(126);
+            head.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            head.push(127);
+            head.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    s.write_all(&head)?;
+    s.write_all(data)
+}
+fn close(s: &mut TcpStream, code: u16) -> io::Result<()> {
+    send(s, 8, &code.to_be_bytes())
+}
+pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) -> io::Result<()> {
+    let s = input.get_mut();
+    s.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {key}\r\n\r\n").as_bytes())?;
+    s.set_read_timeout(Some(Duration::from_secs(27)))?;
+    let mut subscriptions = BTreeSet::new();
+    let mut body = Vec::new();
+    let mut mode = 0;
+    let mut ping = false;
+    loop {
+        let mut h = [0u8; 2];
+        // Only retry a timeout before the start of a frame.
+        if let Err(e) = input.read_exact(&mut h[..1]) {
+            if !ping
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                )
+            {
+                send(input.get_mut(), 9, &[])?;
+                ping = true;
+                continue;
+            }
+            return Err(e);
+        }
+        input.read_exact(&mut h[1..])?;
+        let fin = h[0] & 128 != 0;
+        let op = h[0] & 15;
+        let short = h[1] & 127;
+        if h[0] & 112 != 0 || h[1] & 128 == 0 || (op >= 8 && (!fin || short > 125)) {
+            return close(input.get_mut(), 1002);
+        }
+        match op {
+            0 if mode != 0 => {}
+            1 | 2 if mode == 0 => mode = op,
+            8..=10 => {}
+            _ => return close(input.get_mut(), 1002),
+        }
+        let length = match short {
+            126 => {
+                let mut buf = [0; 2];
+                input.read_exact(&mut buf)?;
+                let n = u16::from_be_bytes(buf);
+                if n < 126 {
+                    return close(input.get_mut(), 1002);
+                }
+                n as usize
+            }
+            127 => {
+                let mut buf = [0; 8];
+                input.read_exact(&mut buf)?;
+                let n = u64::from_be_bytes(buf);
+                if n < 65536 || n > i64::MAX as u64 {
+                    return close(input.get_mut(), 1002);
+                }
+                n as usize
+            }
+            n => n as usize,
+        };
+        if op < 8 && length > crate::http::BODY_LIMIT - body.len() {
+            return close(input.get_mut(), 1009);
+        }
+        let mut mask = [0; 4];
+        input.read_exact(&mut mask)?;
+        let mut data = vec![0; length];
+        input.read_exact(&mut data)?;
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        match op {
+            8 => {
+                if data.len() == 1 {
+                    return close(input.get_mut(), 1002);
+                }
+                if data.len() >= 2 {
+                    let code = u16::from_be_bytes([data[0], data[1]]);
+                    if !matches!(code,1000..=1003|1007..=1014|3000..=4999) {
+                        return close(input.get_mut(), 1002);
+                    }
+                    if std::str::from_utf8(&data[2..]).is_err() {
+                        return close(input.get_mut(), 1007);
+                    }
+                }
+                return send(input.get_mut(), 8, &data);
+            }
+            9 => {
+                send(input.get_mut(), 10, &data)?;
+                continue;
+            }
+            10 => {
+                ping = false;
+                continue;
+            }
+            _ => body.extend_from_slice(&data),
+        }
+        if !fin {
+            continue;
+        }
+        if mode == 1 && std::str::from_utf8(&body).is_err() {
+            return close(input.get_mut(), 1007);
+        }
+        let reply = {
+            let Ok(mut server) = app.lock() else {
+                return close(input.get_mut(), 1011);
+            };
+            server.websocket(
+                String::from_utf8_lossy(&body).as_bytes(),
+                &mut subscriptions,
+            )
+        };
+        mode = 0;
+        body.clear();
+        if !reply.is_empty() {
+            send(input.get_mut(), 1, reply.as_bytes())?;
+        }
+    }
+}

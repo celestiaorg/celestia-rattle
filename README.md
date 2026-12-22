@@ -2234,11 +2234,20 @@ address. Both RPC interfaces serve historical queries from retained journal
 roots. Run `python tests/rpc_index.py` after building the RPC oracle to
 compare the index with Rust route definitions.
 Send GET requests such as `/abci_info` or POST JSON-RPC to `/` with
-Content-Length or HTTP/1.1 chunked encoding. The server loads the journal once, closes each connection
+Content-Length or HTTP/1.1 chunked encoding. The server loads the journal once, closes each ordinary HTTP connection
 after one request, limits headers to 16 KiB and bodies to 1,000,000
-decoded bytes, and has no WebSocket or TLS support. Oversized bodies return
+decoded bytes, and serves plaintext on loopback. Oversized bodies return
 HTTP 400 with the celestia-rs JSON-RPC error. Run
 `python tests/rpc_http.py` for the three-chain HTTP replay.
+
+Connect to `ws://127.0.0.1:PORT/websocket` for persistent JSON-RPC.
+The archive accepts up to 100 WebSocket sessions and five subscriptions per
+session. Subscription state is connection-local. A static journal has no
+new commits to publish. The signed build uses RustCrypto SHA-1 for the
+RFC 6455 opening handshake. Frame parsing, RPC dispatch and subscription
+handling run in Rattle. Run `python tests/rpc_websocket.py` for three
+recorded Go sessions, fragmented messages, notification handling and
+parallel HTTP and WebSocket clients.
 
 Run `tests/rpc_oracle.sh`, `python tests/rpc_queries.py` and
 `python tests/rpc.py` after building the ABCI and nodestore oracles.
