@@ -31,6 +31,21 @@ fn main() {
     let mut input = vec![];
     std::io::stdin().read_to_end(&mut input).unwrap();
     let mut data = &input[..];
+    if std::env::args().nth(1).as_deref() == Some("--sync-check") {
+        use blocksync::msgs::{MAX_MSG_SIZE, validate_block_sync_bytes, validate_msg};
+        let mut out = std::io::stdout().lock();
+        while !data.is_empty() {
+            let n = prost::decode_length_delimiter(&mut data).unwrap();
+            let (raw, rest) = data.split_at(n);
+            data = rest;
+            let valid = raw.len() <= MAX_MSG_SIZE
+                && validate_block_sync_bytes(raw).is_ok()
+                && ctypes::gogo_decode::<ctypes::proto::blocksync::Message>(raw)
+                    .is_ok_and(|m| validate_msg(&m).is_ok());
+            out.write_all(&[1, valid as u8]).unwrap();
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--genesis") {
         let doc =
             nodestore::GenesisDoc::from_json(data, ctypes::Time::from_unix(1700000000, 0)).unwrap();
@@ -233,7 +248,17 @@ fn store(mut data: &[u8]) {
         let mut block = Block::from_proto(&record.block).unwrap();
         let parts = block.make_part_set(ctypes::BLOCK_PART_SIZE_BYTES).unwrap();
         let commit = ctypes::Commit::from_proto(&record.commit.unwrap()).unwrap();
-        store.save_block(&mut block, &parts, &commit).unwrap();
+        if let Some(ext) = record.extended {
+            store
+                .save_block_with_extended_commit(
+                    &mut block,
+                    &parts,
+                    &ctypes::ExtendedCommit::from_proto(&ext).unwrap(),
+                )
+                .unwrap();
+        } else {
+            store.save_block(&mut block, &parts, &commit).unwrap();
+        }
         if let Some(res) = record.result {
             store.save_tx_info(&block, &res.tx_results).unwrap();
         }

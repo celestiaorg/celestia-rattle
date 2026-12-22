@@ -191,6 +191,7 @@ def synthetic(activate=0, secp=False):
         + msg(3, b"BLOB")
     )
     stored = b""
+    extensions = {}
     stream = frame(init)
     params = dict(fields(dict(fields(next(fields(init))[1]))[3]))
     maximum = dict(fields(params[1]))[1]
@@ -292,6 +293,7 @@ def synthetic(activate=0, secp=False):
             q += msg(4, msg(1, payload) + msg(2, signature))
             extended = dict(fields(previous))
             extended[4] += (msg(5, payload) if payload else b"") + msg(6, signature)
+            extensions[height - 1] = encode(extended)
             extra = msg(6, encode(extended)) + num(7, activate)
             bad = run(
                 [exe, "propose-chain"],
@@ -393,6 +395,7 @@ def synthetic(activate=0, secp=False):
         )
         actual = check_output([exe, "apply-chain"], input=frame(init) + raw)
         assert actual == b"".join(frame(reply) for _, reply, _ in rows), height
+    store_blocks.synchronize(init, stored, states, extensions)
     bad = run(
         [exe, "apply-chain"],
         input=frame(init) + raw[:-1] + bytes([raw[-1] ^ 1]),

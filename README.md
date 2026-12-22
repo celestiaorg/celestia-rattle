@@ -1305,6 +1305,33 @@ repair a database in place. The signed chain tests compare journal bytes
 with normal ABCI execution, reopen the journal and check rejection of
 corrupted data and incompatible heights.
 
+### Offline block sync
+
+`target/celestia-signed block-sync` reads a framed trusted InitChain
+request followed by at least two framed channel 0x40 BlockResponse
+messages. It derives validator sets from ABCI, authenticates each parent
+with the child's LastCommit and emits the same two database frames as
+`node-store`. The last block provides the final commit and is not applied.
+The implementation checks the child link and verifies individual
+extension signatures in addition to the Rust reactor's commit checks.
+It requires an extended commit at each applied height where extensions
+are active. The signed-record commands also accept an optional protobuf
+ExtendedCommit in field 6 corresponding to the seen commit in field 3.
+
+`sync-serve` takes a framed trusted block database export and framed
+channel 0x40 status and block requests. It returns a framed reply per
+request and includes stored extended commits when present. Exports made
+without extensions cannot supply them to a syncing node.
+`sync-check` takes framed channel messages and returns a framed byte
+per message (1 for success, 0 for failure) for envelope, height, size
+and signature-count checks. Full verification requires `block-sync`.
+These commands use stdio and do not connect to peers.
+
+Run `python tests/blocksync.py` to compare 153 message and count
+boundaries with the Rust blocksync crate. The three signed histories in
+`tests/apply_chain.py` compare the synced databases against the Rust
+node store and exercise block serving and journal recovery.
+
 ## Historical state reads
 
 `./celestia state-query` takes one frame containing the existing `state`

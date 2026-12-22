@@ -150,3 +150,55 @@ def recovery(init, blocks, db, states, stream):
         db,
         b"invalid stored block parts",
     )
+
+
+def synchronize(init, stored, states, extensions):
+    packets = []
+    expected = b""
+    for height, record in enumerate(frames(stored), 1):
+        body = msg(1, dict(fields(record))[1])
+        if height in extensions:
+            body += msg(2, extensions[height])
+            record += msg(6, extensions[height])
+        packets.append(msg(3, body))
+        if height < 6:
+            expected += frame(record)
+    cmd = [exe, "block-sync"]
+
+    def payload(items):
+        return frame(init) + b"".join(map(frame, items))
+
+    actual = check_output(cmd, input=payload(packets))
+    blocks, state = frames(actual)
+    assert blocks == check_output(
+        ["target/nodestore_oracle", "--store"], input=expected
+    )
+    prefix = b"".join(map(frame, list(frames(states))[:-3]))
+    assert state == check_output(
+        ["target/nodestore_oracle", "--state", "save"], input=prefix
+    )
+    requests = [msg(4)] + [msg(1, num(1, h)) for h in range(1, 7)]
+    replies = check_output(
+        [exe, "sync-serve"], input=frame(blocks) + b"".join(map(frame, requests))
+    )
+    assert list(frames(replies)) == [
+        msg(5, num(1, 5) + num(2, 1)),
+        *packets[:5],
+        msg(2, num(1, 6)),
+    ]
+    restored = check_output([exe, "node-recover"], input=frame(init) + actual)
+    assert list(frames(restored))[:2] == [blocks, state]
+
+    def reject(items):
+        result = run(cmd, input=payload(items), capture_output=True, check=False)
+        assert result.returncode == 2 and not result.stdout, result.stderr
+
+    reject(packets[:1])
+    reject(packets[:1] + packets[2:])
+    reject(packets[:-1] + [packets[-1][:-1] + bytes([packets[-1][-1] ^ 1])])
+    if extensions:
+        reject(
+            packets[:1] + [packets[1][:-1] + bytes([packets[1][-1] ^ 1])] + packets[2:]
+        )
+        second = dict(fields(next(fields(packets[1]))[1]))
+        reject(packets[:1] + [msg(3, msg(1, second[1]))] + packets[2:])
