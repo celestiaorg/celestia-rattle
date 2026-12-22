@@ -37,6 +37,25 @@ def scenario(a, b, keys, tx, legacy):
     )
 
 
+def enabled(g, a, b):
+    g["circuit"]["disabled_type_urls"] = []
+
+
+def upgrades(a, b, keys, tx, legacy):
+    raw = []
+    for i, name in enumerate([b"SoftwareUpgrade", b"CancelUpgrade"]):
+        item = any_msg(b"/cosmos.upgrade.v1beta1.Msg" + name, msg(1, a))
+        raw.append(tx(0, i, item))
+
+    def probe(h):
+        if h != 1:
+            return []
+        return [q for t in raw for q in [*queries(t), msg(8, msg(1, t))]]
+
+    return [[], raw + [tx(0, 2, send(a, b, 1))]], [6, 6, 0], probe
+
+
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         compare(net, scenario)
+        compare(net, upgrades, enabled)
