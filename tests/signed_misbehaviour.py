@@ -10,14 +10,7 @@ from signed_scenario import compare
 NOW = 1750000000000000000
 
 
-def run(net, action):
-    key = Ed25519PrivateKey.generate()
-
-    def configure(g, a, b):
-        setup(
-            g, a, b, key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw), NOW
-        )
-
+def evidence_for(key, a, action):
     def signed(value, time=NOW, path=msg(1, b"ibc") + msg(1, b"key"), corrupt=False):
         doc = (
             num(1, 1) + num(2, time) + msg(3, b"tester") + msg(4, path) + msg(5, value)
@@ -27,19 +20,33 @@ def run(net, action):
         )
         return msg(1, signature) + msg(2, path) + msg(3, value) + num(4, time)
 
+    client = b"06-solomachine-0"
+    one = signed(b"one")
+    two = signed(b"two")
+
+    def evidence(left=one, right=two, seq=1, ident=client):
+        raw = num(1, seq) + msg(2, left) + msg(3, right)
+        item = any_msg(b"/ibc.lightclients.solomachine.v3.Misbehaviour", raw)
+        return any_msg(
+            b"/ibc.core.client.v1.Msg" + action,
+            msg(1, ident) + msg(2, item) + msg(3, a),
+        )
+
+    return signed, evidence
+
+
+def run(net, action):
+    key = Ed25519PrivateKey.generate()
+
+    def configure(g, a, b):
+        setup(
+            g, a, b, key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw), NOW
+        )
+
     def scenario(a, b, keys, tx, legacy):
-        client = b"06-solomachine-0"
+        signed, evidence = evidence_for(key, a, action)
         one = signed(b"one")
-        two = signed(b"two")
-
-        def evidence(left=one, right=two, seq=1, ident=client):
-            raw = num(1, seq) + msg(2, left) + msg(3, right)
-            item = any_msg(b"/ibc.lightclients.solomachine.v3.Misbehaviour", raw)
-            return any_msg(
-                b"/ibc.core.client.v1.Msg" + action,
-                msg(1, ident) + msg(2, item) + msg(3, a),
-            )
-
+        client = b"06-solomachine-0"
         invalid = [
             evidence(seq=0),
             evidence(left=msg(2, b"x")),

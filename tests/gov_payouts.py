@@ -11,7 +11,7 @@ from signed_spend import any_msg, coin
 def run(net, kind):
     n = 2**196 + 77
     validator = None
-    if kind in ("ack", "timeout", "close"):
+    if kind in ("ack", "timeout", "close", "freeze", "update", "rotate"):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from signed_forwarding import settlement, escrow
 
@@ -27,7 +27,7 @@ def run(net, kind):
             from signed_transfer_errors import configure as configure_ibc
 
             configure_ibc(g, a, b)
-        if kind in ("ack", "timeout", "close"):
+        if kind in ("ack", "timeout", "close", "freeze", "update", "rotate"):
             escrow(g, a, b, key.public_key().public_bytes_raw(), now)
         p = g["gov"]["params"]
         p["min_deposit"][0]["amount"] = str(n)
@@ -133,6 +133,49 @@ def run(net, kind):
                 ),
             )
             actions = [[invalid], [relay, missing], [relay], [relay]]
+        elif kind == "rotate":
+            from signed_transfer_errors import send as transfer
+
+            def rotate(old, new, seq, div, next_div):
+                public = any_msg(
+                    b"/cosmos.crypto.ed25519.PubKey",
+                    msg(1, new.public_key().public_bytes_raw()),
+                )
+                value = msg(1, public) + msg(2, next_div)
+                doc = (
+                    num(1, seq)
+                    + num(2, now + seq)
+                    + msg(3, div)
+                    + msg(4, b"solomachine:header")
+                    + msg(5, value)
+                )
+                signature = msg(1, num(1, 1) + msg(2, old.sign(doc)))
+                header = any_msg(
+                    b"/ibc.lightclients.solomachine.v3.Header",
+                    num(1, now + seq)
+                    + msg(2, signature)
+                    + msg(3, public)
+                    + msg(4, next_div),
+                )
+                return any_msg(
+                    b"/ibc.core.client.v1.MsgUpdateClient",
+                    msg(1, b"06-solomachine-0") + msg(2, header) + msg(3, gov),
+                )
+
+            other_key = Ed25519PrivateKey.generate()
+            first = rotate(key, other_key, 1, b"tester", b"rotated")
+            second = rotate(other_key, key, 2, b"rotated", b"third")
+            missing = transfer(gov, chan=b"channel-22")
+            actions = [[first, second, missing], [first], [first], [second]]
+        elif kind in ("freeze", "update"):
+            from signed_misbehaviour import evidence_for
+            from signed_transfer_errors import send as transfer
+
+            action = b"UpdateClient" if kind == "update" else b"SubmitMisbehaviour"
+            signed, evidence = evidence_for(key, gov, action)
+            invalid = evidence(left=signed(b"one", corrupt=True))
+            missing = transfer(gov, chan=b"channel-22")
+            actions = [[invalid], [evidence(), missing], [evidence()], [evidence()]]
         elif kind == "channels":
             from signed_transfer_errors import send as transfer
 
@@ -319,7 +362,7 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
-        if kind in ("clients", "channels"):
+        if kind in ("clients", "channels", "freeze", "update", "rotate"):
             probes.extend(
                 msg(6, msg(2, b"/ibc.core." + path))
                 for path in (
@@ -388,6 +431,9 @@ def run(net, kind):
     assert (
         passed
         == {
+            "rotate": [False, True, False, True],
+            "freeze": [False, False, True, False],
+            "update": [False, False, True, False],
             "ack": [False, False, True, True],
             "timeout": [False, False, True, True],
             "close": [False, False, True, True],
@@ -411,6 +457,9 @@ if __name__ == "__main__":
         for kind in (
             "bank",
             "transfer",
+            "rotate",
+            "freeze",
+            "update",
             "ack",
             "timeout",
             "close",
