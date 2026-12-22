@@ -2178,6 +2178,9 @@ Run `python tests/query_wire.py` for 9,800 requests covering wrong wire types,
 truncated data, nested field errors, repeated pagination, groups and unknown
 fields. The decoder preserves the inner-to-outer field order in SDK errors.
 
+Run `python tests/service_wire.py` for 528 protobuf encoding cases on the
+node and transaction services, including embedded transactions.
+
 Run `python tests/query_routes.py` to compare all 175 registered paths
 with empty arguments, each advertised interface, and selected malformed
 and absent records against both v9 and v10. The interface list and
