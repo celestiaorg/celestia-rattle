@@ -10,6 +10,7 @@ use crate::{
 pub struct Node<'a> {
     pub blocks: &'a block_store::Store,
     pub state: &'a state_store::Store,
+    pub archive: &'a crate::search::Archive,
     pub pool: &'a Pool,
     pub config: &'a [u8],
 }
@@ -23,6 +24,38 @@ fn rpc_error(why: &str) -> Vec<u8> {
             "error in json rpc client, with http response metadata: (Status: 200 OK, Protocol HTTP/1.1). RPC error -32603 - Internal error: {why}"
         ),
     )
+}
+fn legacy(header: &[u8]) -> Res<bool> {
+    Ok(Msg::parse(Msg::parse(header)?.b(1))?.n(2) == 9)
+}
+fn decode_tx(raw: &[u8], legacy: bool) -> Res<Vec<u8>> {
+    let data =
+        crate::txdecode::query(&message(1, raw), true, legacy).map_err(|_| "invalid indexed tx")?;
+    Ok(Msg::parse(&data)?.b(1).to_vec())
+}
+fn logs(out: &mut Vec<u8>, raw: &[u8]) {
+    use crate::json;
+    for item in json::array(raw).unwrap_or_default() {
+        let mut log = vec![];
+        if let Ok(i) = json::get(item, b"msg_index").and_then(json::unsigned) {
+            if i <= u32::MAX as usize {
+                integer(&mut log, 1, i)
+            }
+        }
+        let _ = json::string(&mut log, 2, item, b"log");
+        for e in json::rows(item, b"events").unwrap_or_default() {
+            let mut event = vec![];
+            let _ = json::string(&mut event, 1, e, b"type");
+            for attr in json::rows(e, b"attributes").unwrap_or_default() {
+                let mut pair = vec![];
+                let _ = json::string(&mut pair, 1, attr, b"key");
+                let _ = json::string(&mut pair, 2, attr, b"value");
+                bytes(&mut event, 2, &pair);
+            }
+            bytes(&mut log, 3, &event)
+        }
+        bytes(out, 7, &log)
+    }
 }
 impl Node<'_> {
     fn validators(&self, h: usize, raw: &[u8]) -> Res<Vec<u8>> {
@@ -153,9 +186,131 @@ impl Node<'_> {
         }
         Ok(message(1, &out))
     }
-    pub fn query(&self, path: &str, q: &Msg) -> Res<Option<Vec<u8>>> {
+    fn block_txs(&self, h: usize, q: &Msg) -> Res<Vec<u8>> {
+        let block = self.block(h)?;
+        let projected = Msg::parse(Msg::parse(&block)?.b(1))?;
+        let core = Msg::parse(projected.b(2))?;
+        let txs = Msg::parse(core.b(2))?.many(1);
+        let n = txs.len();
+        let p = Msg::parse(q.b(2))?;
+        let offset = p.n(2);
+        let limit = if q.many(2).is_empty() { 100 } else { p.n(3) };
+        if n > 0 && offset >= n {
+            return Ok(failure(
+                2,
+                &format!(
+                    "codespace sdk code 18: invalid request: out of range: cannot paginate {n} txs with offset {offset} and limit {limit}"
+                ),
+            ));
+        }
+        let mut out = vec![];
+        let legacy = legacy(core.b(1))?;
+        let mut push = |raw: &[u8]| {
+            let (inner, kind) = crate::txproof::inner(raw);
+            if let Ok(tx) = decode_tx(if kind == 2 { inner } else { raw }, legacy) {
+                bytes(&mut out, 1, &tx);
+            }
+        };
+        if p.n(5) != 0 {
+            // The SDK reverse cursor is inclusive and stops before index zero.
+            if n > 0 {
+                for i in (1..=offset).rev().take(limit) {
+                    push(txs[i])
+                }
+            }
+        } else {
+            for raw in txs.iter().skip(offset).take(limit) {
+                push(raw)
+            }
+        }
+        bytes(&mut out, 2, projected.b(1));
+        bytes(&mut out, 3, projected.b(2));
+        let mut page = vec![];
+        integer(&mut page, 2, n);
+        bytes(&mut out, 4, &page);
+        Ok(message(1, &out))
+    }
+    fn result(&self, hash: &[u8]) -> Res<(Vec<u8>, Vec<u8>)> {
+        let (block, h, i, result) = crate::tx_rpc::lookup(self.blocks, self.state, hash)?;
+        let core = Msg::parse(&block)?;
+        let header = Msg::parse(core.b(1))?;
+        let raw = Msg::parse(core.b(2))?.many(1)[i];
+        let tx = decode_tx(crate::txproof::inner(raw).0, legacy(core.b(1))?)?;
+        let r = Msg::parse(result)?;
+        let mut out = vec![];
+        integer(&mut out, 1, h);
+        bytes(&mut out, 2, crate::block::hex(hash).as_bytes());
+        wire::field(&mut out, 26, r.b(8));
+        integer(&mut out, 4, r.n(1));
+        wire::field(&mut out, 42, crate::block::hex(r.b(2)).as_bytes());
+        wire::field(&mut out, 50, r.b(3));
+        logs(&mut out, r.b(3));
+        wire::field(&mut out, 66, r.b(4));
+        integer(&mut out, 9, r.n(5));
+        integer(&mut out, 10, r.n(6));
+        let mut any = message(1, b"/cosmos.tx.v1beta1.Tx");
+        bytes(&mut any, 2, &tx);
+        bytes(&mut out, 11, &any);
+        let mut stamp = vec![];
+        integer(&mut stamp, 1, Msg::parse(header.b(4))?.n(1));
+        bytes(&mut out, 12, crate::block_rpc::time(&stamp)?.as_bytes());
+        for event in r.many(7) {
+            bytes(&mut out, 13, event)
+        }
+        Ok((tx, out))
+    }
+    fn search(&self, q: &Msg) -> Res<Vec<u8>> {
+        let expr = std::str::from_utf8(q.b(6)).map_err(|_| "query")?;
+        let page = (q.n(4) as i64).max(1);
+        let limit = match q.n(5) as i64 {
+            n if n > 0 => n,
+            _ => 100,
+        };
+        let order = if q.n(3) == 2 { "desc" } else { "asc" };
+        let (hashes, total) = match self.archive.tx_page(expr, page, limit, order) {
+            Ok(x) => x,
+            Err(e) => {
+                let err = rpc_error(&e);
+                let m = Msg::parse(&err)?;
+                return Ok(failure(
+                    13,
+                    &format!(
+                        "failed to search for txs: {}",
+                        String::from_utf8_lossy(m.b(3))
+                    ),
+                ));
+            }
+        };
+        let mut out = vec![];
+        let mut responses = vec![];
+        for hash in hashes {
+            let (tx, response) = self.result(hash)?;
+            bytes(&mut out, 1, &tx);
+            bytes(&mut responses, 2, &response)
+        }
+        out.extend(responses);
+        integer(&mut out, 4, total);
+        Ok(message(1, &out))
+    }
+    pub fn query(&self, height: usize, path: &str, q: &Msg) -> Res<Option<Vec<u8>>> {
         let method = path.rsplit('/').next().unwrap_or("");
         let result = match method {
+            "GetBlockWithTxs" if q.n(1) > 0 && q.n(1) <= height => self.block_txs(q.n(1), q)?,
+            "GetTxsEvent" if !q.b(6).is_empty() => self.search(q)?,
+            "GetTx" if !q.b(1).is_empty() => {
+                let key = std::str::from_utf8(q.b(1)).map_err(|_| "hash")?;
+                if wire::hex_problem(key).is_some() {
+                    return Ok(None);
+                }
+                let hash = wire::hex(key)?;
+                if self.blocks.transaction(&hash).is_none() {
+                    return Ok(Some(failure(5, &format!("tx not found: {key}"))));
+                }
+                let (tx, response) = self.result(&hash)?;
+                let mut out = message(1, &tx);
+                bytes(&mut out, 2, &response);
+                message(1, &out)
+            }
             "TxStatus" | "TxStatusBatch" => self.statuses(q, method == "TxStatusBatch")?,
             "GetSyncing" => {
                 let mut out = vec![];

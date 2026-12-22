@@ -2526,7 +2526,10 @@ an RPC client return the offline status. `python3 tests/node_services.py`
 checks v9 and v10 against the in-memory Rust application.
 
 The live observer also answers SDK block, validator-set, sync and
-transaction-status queries through REST and gRPC after a commit.
+transaction-status queries through REST and gRPC after a commit. GetTx,
+GetTxsEvent and GetBlockWithTxs use the same block and transaction
+indexes as JSON-RPC. The SDK returns decoded transactions, paginated
+results and the block timestamp at whole-second precision.
 GetNodeInfo uses the configured public identity and identifies this
 build as celestia-rattle. The SDK block projection omits Data.hash,
 as in Rust's JSON-RPC conversion. The CometBFT BlockAPI stream retains

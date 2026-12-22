@@ -29,13 +29,34 @@ def requests(pairs):
     for h in range(len(pairs) + 2):
         for kind in ("blocks", "validatorsets"):
             yield request(base + kind + "/" + str(h))
+        yield request("/cosmos/tx/v1beta1/txs/block/" + str(h))
+    for params in (
+        "query=tx.height%3E0",
+        "query=tx.height%3E0&limit=2&page=2&order_by=ORDER_BY_DESC",
+        "query=tx.height%3D999999",
+        "query=bad",
+        "query=tx.height%3E0&page=999",
+    ):
+        yield request("/cosmos/tx/v1beta1/txs?" + params)
     ids = ["00" * 32]
-    for block, _ in pairs:
+    first = True
+    for h, (block, _) in enumerate(pairs, 1):
         for k, tx in fields(dict(fields(block))[2]):
             if k == 1:
-                ids.append(sha256(tx).hexdigest())
+                if first:
+                    for params in (
+                        "pagination.offset=123",
+                        "pagination.limit=1",
+                        "pagination.reverse=true&pagination.limit=1",
+                    ):
+                        yield request(f"/cosmos/tx/v1beta1/txs/block/{h}?{params}")
+                    first = False
+                obj = dict(fields(tx))
+                inner = obj[1] if obj.get(3) in (b"INDX", b"BLOB") else tx
+                ids.append(sha256(inner).hexdigest())
     for key in ids[:15] + ["ab", "xyz"]:
         yield request("/celestia/core/v1/tx/" + key)
+        yield request("/cosmos/tx/v1beta1/txs/" + key)
     yield request(
         "/celestia/core/v1/tx/batch", "POST", json.dumps({"tx_ids": ids[:15]}).encode()
     )
