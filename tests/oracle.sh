@@ -38,4 +38,8 @@ subprocess.run(args,check=True)
 args[2]="tests/sign_oracle.rs"
 args[4]="target/sign_oracle"
 subprocess.run(args,check=True)
+args[2]="tests/corpus_oracle.rs"
+args[4]="target/corpus_oracle"
+args.extend(["--extern","hex="+libs["hex"]])
+subprocess.run(args,check=True)
 PY

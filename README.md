@@ -774,3 +774,14 @@ before persisting any signer updates.
 The Fibre certificate test compares five complete CheckTx replies against
 the Rust app. It also signs four modified bodies with an ephemeral relayer
 so an invalid outer signature cannot mask a certificate error.
+
+### Historical mainnet transactions
+
+Run `tests/oracle.sh` and `python3 tests/mainnet_ante.py` to execute all
+1,062 signed transactions in the celestia-rs mainnet ante corpus. The
+Rust harness initializes each case from the recorded accounts and balances
+and exports the pre-transaction keeper bytes. Rattle independently computes
+the result. The test checks current SDK acceptance, gas, priority, event
+names and attributes, account records and balances, plus the original v6
+signer sequences and balances. This checks authorization and fee handling
+only. It does not reconstruct historical blocks or compare v6 gas.
