@@ -80,6 +80,7 @@ def run(
     expected=0,
     sweep=False,
     on_close=False,
+    alter=None,
 ):
     now = 1800000000000000000 if expired else 1750000000000000000
     key = Ed25519PrivateKey.generate()
@@ -138,7 +139,8 @@ def run(
             doc = num(1, seq) + num(2, time) + msg(3, b"tester") + msg(4, path)
             if value:
                 doc += msg(5, value)
-            return msg(1, msg(1, num(1, 1) + msg(2, key.sign(doc)))) + num(2, time)
+            proof = msg(1, msg(1, num(1, 1) + msg(2, key.sign(doc)))) + num(2, time)
+            return alter(seq, proof) if alter else proof
 
         channel = b"/ports/transfer/channels/channel-8"
         suffix = channel + b"/sequences/7"
@@ -218,7 +220,7 @@ def run(
             make,
             limit=64000,
         )
-    if direct_ack is not None:
+    if direct_ack is not None or alter:
         return records
     values = [
         dict(fields(next(fields(r))[1]))[7]
