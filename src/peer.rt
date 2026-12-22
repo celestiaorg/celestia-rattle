@@ -1,0 +1,197 @@
+// Offline peer metadata. Addresses are numeric literals only, with no DNS.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer, message},
+    wire::{self, Reader},
+};
+use std::net::{IpAddr, SocketAddr};
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn address(input: &str) -> Res<Vec<u8>> {
+    let (id, endpoint) = input
+        .split_once("://")
+        .map_or(input, |x| x.1)
+        .split_once('@')
+        .ok_or("missing ID")?;
+    if !valid_id(id) {
+        return Err("invalid ID");
+    }
+    let socket: SocketAddr = endpoint.parse().map_err(|_| "invalid socket address")?;
+    let ip = socket.ip().to_canonical();
+    let port = socket.port();
+    let dial = SocketAddr::new(ip, port);
+    let (invalid, local, reserved) = match ip {
+        IpAddr::V4(a) => (
+            a.is_broadcast(),
+            a.is_loopback() || a.octets()[0] == 0,
+            a.is_private() || a.is_link_local(),
+        ),
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            (
+                s[0] == 0x2001 && s[1] == 0xdb8,
+                a.is_loopback(),
+                s[0] & 0xfe00 == 0xfc00
+                    || s[0] & 0xffc0 == 0xfe80
+                    || s[0] == 0x2001 && s[1] & 0xfff0 == 0x10,
+            )
+        }
+    };
+    let valid = !ip.is_unspecified() && !invalid;
+    let id = id.to_ascii_lowercase();
+    let mut out = message(1, format!("{id}@{dial}").as_bytes());
+    bytes(&mut out, 2, dial.to_string().as_bytes());
+    integer(&mut out, 3, valid as usize);
+    integer(&mut out, 4, (valid && !local && !reserved) as usize);
+    integer(&mut out, 5, local as usize);
+    let mut net = message(1, id.as_bytes());
+    bytes(&mut net, 2, ip.to_string().as_bytes());
+    integer(&mut net, 3, port as usize);
+    bytes(&mut out, 6, &net);
+    Ok(out)
+}
+
+fn text(b: &[u8]) -> Res<&str> {
+    std::str::from_utf8(b).map_err(|_| "invalid peer text")
+}
+fn printable(s: &str) -> bool {
+    s.bytes().all(|b| (32..=126).contains(&b)) && !s.trim().is_empty()
+}
+
+fn validate(m: &Msg) -> Res<String> {
+    let id = text(m.b(2))?;
+    let listen = text(m.b(3))?;
+    let endpoint = listen.split_once("://").map_or(listen, |x| x.1);
+    if id.is_empty() {
+        return Ok(format!("invalid address (@{endpoint}): no ID"));
+    }
+    if !valid_id(id) {
+        return Ok("invalid node ID".into());
+    }
+    let Some((_, port)) = endpoint.rsplit_once(':') else {
+        return Ok(format!(
+            "invalid address ({endpoint}): address {endpoint}: missing port in address"
+        ));
+    };
+    if port.parse::<u16>().is_err() {
+        let why = if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            "value out of range"
+        } else {
+            "invalid syntax"
+        };
+        return Ok(format!(
+            "invalid address ({port}): strconv.ParseUint: parsing \"{port}\": {why}"
+        ));
+    }
+    if endpoint.parse::<SocketAddr>().is_err() {
+        return Ok("invalid numeric listen address".into());
+    }
+    let v = text(m.b(5))?;
+    if !v.is_empty() && !printable(v) {
+        return Ok(format!(
+            "info.Version must be valid ASCII text without tabs, but got {v}"
+        ));
+    }
+    let ch = m.b(6);
+    if ch.len() > 16 {
+        return Ok(format!(
+            "info.Channels is too long ({}). Max is 16",
+            ch.len()
+        ));
+    }
+    for (i, b) in ch.iter().enumerate() {
+        if ch[..i].contains(b) {
+            return Ok(format!("info.Channels contains duplicate channel id {b}"));
+        }
+    }
+    let name = text(m.b(7))?;
+    if !printable(name) {
+        return Ok(format!(
+            "info.Moniker must be valid non-empty ASCII text without tabs, but got {name}"
+        ));
+    }
+    let other = Msg::parse(m.b(8))?;
+    let tx = text(other.b(1))?;
+    if !matches!(tx, "" | "on" | "off") {
+        return Ok(format!(
+            "info.Other.TxIndex should be either 'on', 'off', or empty string, got '{tx}'"
+        ));
+    }
+    let rpc = text(other.b(2))?;
+    if !rpc.is_empty() && !printable(rpc) {
+        return Ok(format!(
+            "info.Other.RPCAddress={rpc} must be valid ASCII text without tabs"
+        ));
+    }
+    Ok(String::new())
+}
+
+fn channels(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02X}")).collect()
+}
+fn compatible(a: &Msg, b: &Msg) -> Res<String> {
+    let av = Msg::parse(a.b(1))?.n(2);
+    let bv = Msg::parse(b.b(1))?.n(2);
+    if av != bv {
+        return Ok(format!(
+            "peer is on a different Block version. Got {bv}, expected {av}"
+        ));
+    }
+    if a.b(4) != b.b(4) {
+        return Ok(format!(
+            "peer is on a different network. Got {}, expected {}",
+            text(b.b(4))?,
+            text(a.b(4))?
+        ));
+    }
+    if !a.b(6).is_empty() && !a.b(6).iter().any(|x| b.b(6).contains(x)) {
+        return Ok(format!(
+            "peer has no common channels. Our channels: {} ; Peer channels: {}",
+            channels(a.b(6)),
+            channels(b.b(6))
+        ));
+    }
+    Ok(String::new())
+}
+
+fn node(q: &Msg) -> Res<Vec<u8>> {
+    let m = Msg::parse(q.b(1))?;
+    let version = Msg::parse(m.b(1))?;
+    let mut v = vec![];
+    for k in 1..=3 {
+        integer(&mut v, k, version.n(k))
+    }
+    let mut encoded = message(1, &v);
+    for k in 2..=7 {
+        wire::field(&mut encoded, (k * 8 + 2) as u8, m.b(k))
+    }
+    let other = Msg::parse(m.b(8))?;
+    let mut o = vec![];
+    wire::field(&mut o, 10, other.b(1));
+    wire::field(&mut o, 18, other.b(2));
+    bytes(&mut encoded, 8, &o);
+    let mut out = message(1, &encoded);
+    bytes(&mut out, 2, validate(&m)?.as_bytes());
+    for peer in q.many(2) {
+        bytes(&mut out, 3, compatible(&m, &Msg::parse(peer)?)?.as_bytes())
+    }
+    Ok(out)
+}
+
+pub fn run(mode: &str, raw: &[u8]) -> Res<Vec<u8>> {
+    let mut r = Reader { rest: raw };
+    let mut out = vec![];
+    while !r.rest.is_empty() {
+        let data = r.bytes()?;
+        let reply = match mode {
+            "address" => address(text(data)?).unwrap_or_else(|e| message(7, e.as_bytes())),
+            "info" => node(&Msg::parse(data)?)?,
+            _ => return Err("unknown peer operation"),
+        };
+        wire::frame(&mut out, &reply);
+    }
+    Ok(out)
+}

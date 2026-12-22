@@ -1099,3 +1099,11 @@ re-encodes individual packets and `size` emits the maximum packet size as
 a varint. LIMIT is the payload size in bytes. Total pending data is capped
 at 128 MiB. No peer connections are opened. `python tests/packets.py`
 checks encodings, fragmentation and interleaving.
+
+`./celestia peer address` parses framed numeric peer addresses and reports
+canonical socket strings, validity, locality, routability and NetAddress
+protobuf. `./celestia peer info` accepts framed requests with a local
+DefaultNodeInfo in field 1 and optional comparison records in repeated
+field 2. Replies give the canonical encoding, validation diagnostic and
+directed compatibility diagnostics. The address parser performs no DNS
+lookups. See `tests/peer.py` for the Go interoperability cases.
