@@ -1,0 +1,471 @@
+// Local CAT pool. Only the application supplies priority, gas and signer
+// information. Sequence ties and priority ties preserve arrival order.
+use crate::{
+    Res,
+    abci::{self, App},
+    block::{hex, tx_hash},
+    proto::{Msg, integer, message},
+    wire::frame,
+};
+use std::{collections::BTreeMap, io::Write};
+
+type Key = Vec<u8>;
+struct Tx {
+    raw: Vec<u8>,
+    key: Key,
+    gas: i64,
+    priority: i64,
+    sequence: usize,
+    height: usize,
+    arrival: usize,
+}
+#[derive(Default)]
+struct Totals {
+    gas: i64,
+    weighted: i64,
+    bytes: i64,
+}
+impl Totals {
+    fn add(&mut self, t: &Tx) {
+        self.gas = self.gas.wrapping_add(t.gas);
+        self.weighted = self.weighted.wrapping_add(t.gas.wrapping_mul(t.priority));
+        self.bytes += t.raw.len() as i64;
+    }
+    fn priority(&self) -> i64 {
+        if self.gas > 0 {
+            self.weighted / self.gas
+        } else {
+            0
+        }
+    }
+    fn fits(&self, b: i64, g: i64) -> bool {
+        (b < 0 || self.bytes <= b) && (g < 0 || self.gas <= g)
+    }
+}
+#[derive(Default)]
+struct Bundle {
+    txs: Vec<Tx>,
+    sum: Totals,
+    first: usize,
+    height: usize,
+}
+impl Bundle {
+    fn push(&mut self, tx: Tx) {
+        if self.txs.is_empty() {
+            self.first = tx.arrival;
+            self.height = tx.height
+        }
+        self.sum.add(&tx);
+        let pos = self.txs.partition_point(|t| t.sequence <= tx.sequence);
+        self.txs.insert(pos, tx)
+    }
+    fn remove(&mut self, key: &[u8]) {
+        self.txs.retain(|t| t.key != key);
+        self.sum = Totals::default();
+        self.first = usize::MAX;
+        self.height = usize::MAX;
+        for t in &self.txs {
+            self.first = self.first.min(t.arrival);
+            self.height = self.height.min(t.height);
+            self.sum.add(t)
+        }
+        if self.sum.gas <= 0 {
+            self.first = 0;
+            self.height = 0
+        }
+    }
+    fn prefix(&self, b: i64, g: i64) -> &[Tx] {
+        if b == 0 || g == 0 {
+            return &[];
+        }
+        if self.sum.fits(b, g) {
+            return &self.txs;
+        }
+        // CAT tests each member against the original remaining budget when a
+        // bundle only partly fits. This can return more than a cumulative cap.
+        let n = self
+            .txs
+            .iter()
+            .take_while(|t| t.raw.len() as i64 <= b && (g < 0 || t.gas <= g))
+            .count();
+        &self.txs[..n]
+    }
+}
+
+struct Cache {
+    max: usize,
+    clock: usize,
+    order: BTreeMap<usize, Key>,
+    items: BTreeMap<Key, (usize, u32, Vec<u8>)>,
+}
+impl Cache {
+    fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            clock: 0,
+            order: BTreeMap::new(),
+            items: BTreeMap::new(),
+        }
+    }
+    fn push(&mut self, k: &[u8], code: usize, log: &[u8]) {
+        self.clock += 1;
+        if let Some(entry) = self.items.get_mut(k) {
+            self.order.remove(&entry.0);
+            entry.0 = self.clock
+        } else {
+            if self.items.len() >= self.max {
+                if let Some((_, old)) = self.order.pop_first() {
+                    self.items.remove(&old);
+                }
+            }
+            self.items
+                .insert(k.to_vec(), (self.clock, code as u32, log.to_vec()));
+        }
+        self.order.insert(self.clock, k.to_vec());
+    }
+}
+
+struct Pool {
+    height: usize,
+    clock: usize,
+    used: usize,
+    capacity: usize,
+    limit: usize,
+    ttl: usize,
+    count: usize,
+    owners: BTreeMap<Key, Key>,
+    groups: BTreeMap<Key, Bundle>,
+    rejected: Cache,
+    evicted: Cache,
+}
+fn error(reason: &str) -> Vec<u8> {
+    message(1, &message(1, reason.as_bytes()))
+}
+fn apply(app: &mut App, raw: &[u8]) -> Res<Vec<u8>> {
+    match app.handle(raw, None) {
+        Ok(reply) => Ok(reply),
+        Err(e) => app.exception(e),
+    }
+}
+fn check(app: &mut App, raw: &[u8], again: bool) -> Res<Vec<u8>> {
+    let mut req = message(1, raw);
+    integer(&mut req, 2, again as usize);
+    apply(app, &message(8, &req))
+}
+impl Pool {
+    fn new(args: &[String]) -> Res<Self> {
+        let mut options = [400 << 20, 8 << 20, 36, 5000, 10000];
+        if !args.is_empty() && args.len() != options.len() {
+            return Err("expected mempool [BYTES MAX_TX_BYTES TTL_BLOCKS COUNT CACHE]");
+        }
+        for (i, v) in args.iter().enumerate() {
+            options[i] = v.parse::<usize>().map_err(|_| "invalid pool setting")?
+        }
+        let [capacity, limit, ttl, count, cache] = options;
+        Ok(Self {
+            height: 0,
+            clock: 0,
+            used: 0,
+            capacity,
+            limit,
+            ttl,
+            count,
+            owners: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            rejected: Cache::new(cache),
+            evicted: Cache::new(cache / 5),
+        })
+    }
+    fn ordered(&self) -> Vec<&Bundle> {
+        let mut sets: Vec<_> = self.groups.values().collect();
+        sets.sort_by(|a, b| {
+            b.sum
+                .priority()
+                .cmp(&a.sum.priority())
+                .then(a.first.cmp(&b.first))
+        });
+        sets
+    }
+    fn remove(&mut self, key: &[u8]) {
+        if let Some(owner) = self.owners.remove(key) {
+            if let Some(set) = self.groups.get_mut(&owner) {
+                let prev = set.sum.bytes;
+                set.remove(key);
+                self.used -= (prev - set.sum.bytes) as usize;
+                if set.txs.is_empty() {
+                    self.groups.remove(&owner);
+                }
+            }
+        }
+    }
+    fn evict(&mut self, key: &[u8]) {
+        self.remove(key);
+        self.evicted.push(key, 0, b"")
+    }
+    fn admit(&mut self, app: &mut App, raw: &[u8]) -> Res<Vec<u8>> {
+        let size = raw.len();
+        if size > self.limit {
+            return Ok(error(&format!(
+                "Tx too large. Max size is {}, but got {size}",
+                self.limit
+            )));
+        }
+        let key = tx_hash(raw);
+        if self.owners.contains_key(&key) {
+            return Ok(error("tx already exists in mempool"));
+        }
+        let response = check(app, raw, false)?;
+        let msg = Msg::parse(&response)?;
+        let data = msg.b(9);
+        if msg.many(9).is_empty() {
+            return Ok(response);
+        }
+        let r = Msg::parse(data)?;
+        if r.n(1) != 0 {
+            self.rejected.push(&key, r.n(1), r.b(3));
+            return Ok(response);
+        }
+        self.clock += 1;
+        let tx = Tx {
+            key: key.clone(),
+            raw: raw.to_vec(),
+            sequence: r.n(17),
+            priority: r.n(16) as i64,
+            gas: r.n(5) as i64,
+            height: self.height,
+            arrival: self.clock,
+        };
+        let owner = if r.b(15).is_empty() {
+            message(2, &key)
+        } else {
+            message(1, r.b(15))
+        };
+        if self.used + size > self.capacity || self.owners.len() > self.count {
+            let new_priority = if let Some(group) = self.groups.get(&owner) {
+                let mut sum = Totals {
+                    gas: group.sum.gas,
+                    weighted: group.sum.weighted,
+                    bytes: group.sum.bytes,
+                };
+                sum.add(&tx);
+                sum.priority()
+            } else {
+                tx.priority
+            };
+            let mut freed = 0;
+            let mut victims = vec![];
+            for set in self.ordered().into_iter().rev() {
+                if set.sum.priority() >= new_priority {
+                    break;
+                }
+                for t in set.txs.iter().rev() {
+                    freed += t.raw.len();
+                    victims.push(t.key.clone())
+                }
+                if freed >= size {
+                    break;
+                }
+            }
+            if victims.is_empty() || freed < size {
+                self.evicted.push(&key, 0, b"");
+                let label = hex(format!("TxKey{{{}}}", hex(&key)).as_bytes());
+                return Ok(error(&format!(
+                    "rejected valid incoming transaction; mempool is full ({label}). Size: ({}:{})",
+                    self.owners.len(),
+                    self.used
+                )));
+            }
+            for victim in victims {
+                if self.used + size <= self.capacity {
+                    break;
+                }
+                self.evict(&victim)
+            }
+        }
+        self.used += size;
+        self.owners.insert(key, owner.clone());
+        self.groups.entry(owner).or_default().push(tx);
+        Ok(response)
+    }
+    fn update(&mut self, app: &mut App, h: usize, keys: &[Key]) -> Res<()> {
+        self.height = h;
+        for k in keys {
+            self.remove(k);
+            self.rejected.push(k, 0, b"")
+        }
+        let mut expired = vec![];
+        for bundle in self.ordered() {
+            if self.ttl != 0 && bundle.height < h.saturating_sub(self.ttl) {
+                for tx in &bundle.txs {
+                    expired.push(tx.key.clone())
+                }
+            }
+        }
+        for k in expired {
+            self.evict(&k)
+        }
+        let mut invalid = vec![];
+        for bundle in self.ordered() {
+            for tx in &bundle.txs {
+                let reply = check(app, &tx.raw, true)?;
+                let msg = Msg::parse(&reply)?;
+                let data = msg.b(9);
+                if !msg.many(9).is_empty() {
+                    let m = Msg::parse(data)?;
+                    if m.n(1) != 0 {
+                        invalid.push((tx.key.clone(), m.n(1), m.b(3).to_vec()))
+                    }
+                }
+            }
+        }
+        for (k, code, log) in invalid {
+            self.remove(&k);
+            self.rejected.push(&k, code, &log)
+        }
+        Ok(())
+    }
+    fn reap(&self, mut bytes: i64, mut gas: i64) -> Vec<u8> {
+        let mut result = vec![];
+        let sorted = self.ordered();
+        for (i, set) in sorted.iter().enumerate() {
+            if set.sum.fits(bytes, gas) {
+                for tx in &set.txs {
+                    frame(&mut result, &tx.raw)
+                }
+                bytes = bytes.wrapping_sub(set.sum.bytes);
+                gas = gas.wrapping_sub(set.sum.gas);
+                continue;
+            }
+            // Choose the highest weighted suffix that fits, breaking at the first
+            // partial bundle for each possible starting point.
+            let mut best = None;
+            for start in i..sorted.len() {
+                let mut totals = Totals::default();
+                let mut candidate = vec![];
+                for next in &sorted[start..] {
+                    let slice = next.prefix(
+                        bytes.wrapping_sub(totals.bytes),
+                        gas.wrapping_sub(totals.gas),
+                    );
+                    for t in slice {
+                        totals.add(t);
+                        candidate.push(t)
+                    }
+                    if slice.len() != next.txs.len() {
+                        break;
+                    }
+                }
+                let p = totals.priority();
+                if best.as_ref().is_none_or(|(v, _)| p > *v) {
+                    best = Some((p, candidate))
+                }
+            }
+            if let Some((_, txs)) = best {
+                for t in txs {
+                    frame(&mut result, &t.raw)
+                }
+            }
+            break;
+        }
+        result
+    }
+    fn status(&self, raw: &[u8]) -> Vec<u8> {
+        let k = tx_hash(raw);
+        let rejected = self.rejected.items.get(&k);
+        let mut out = vec![
+            self.owners.contains_key(&k) as u8,
+            self.evicted.items.contains_key(&k) as u8,
+            rejected.is_some() as u8,
+        ];
+        out.extend_from_slice(&rejected.map_or(0, |t| t.1).to_be_bytes());
+        if let Some((_, _, log)) = rejected {
+            out.extend_from_slice(log)
+        }
+        out
+    }
+}
+fn limit(b: &[u8]) -> Res<i64> {
+    Ok(i64::from_be_bytes(b.try_into().map_err(|_| "bad limit")?))
+}
+pub fn run(args: &[String]) -> Res<()> {
+    let mut app = App::sync_node();
+    let mut pool = Pool::new(args)?;
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut pending = None;
+    while let Some(op) = abci::receive(&mut input)? {
+        let (&kind, b) = op.split_first().ok_or("empty pool request")?;
+        let out = match kind {
+            0 => {
+                let (tag, body) = Msg::parse(b)?.variant()?;
+                let reply = apply(&mut app, b)?;
+                if Msg::parse(&reply)?.many(1).is_empty() {
+                    if tag == 20 {
+                        let m = Msg::parse(body)?;
+                        pending = Some((
+                            m.n(5),
+                            m.many(1).into_iter().map(tx_hash).collect::<Vec<_>>(),
+                        ))
+                    }
+                    if tag == 11 {
+                        let (h, keys) = pending.take().ok_or("commit without block")?;
+                        pool.update(&mut app, h, &keys)?
+                    }
+                }
+                reply
+            }
+            1 => pool.admit(&mut app, b)?,
+            2 if b.len() == 16 => pool.reap(limit(&b[..8])?, limit(&b[8..])?),
+            3 => {
+                let k = tx_hash(b);
+                pool.remove(&k);
+                pool.rejected.push(&k, 0, b"");
+                vec![]
+            }
+            4 => {
+                let height = pool.height;
+                pool = Pool::new(args)?;
+                pool.height = height;
+                vec![]
+            }
+            5 => pool.status(b),
+            6 => {
+                let n = limit(b)?;
+                let mut txs = vec![];
+                for t in pool
+                    .ordered()
+                    .into_iter()
+                    .flat_map(|s| s.txs.iter())
+                    .take(n as usize)
+                {
+                    frame(&mut txs, &t.raw)
+                }
+                txs
+            }
+            7 => [
+                pool.height.to_be_bytes(),
+                pool.owners.len().to_be_bytes(),
+                pool.used.to_be_bytes(),
+            ]
+            .concat(),
+            8 if b.len() >= 16 => {
+                let selected = pool.reap(limit(&b[..8])?, limit(&b[8..16])?);
+                let mut request = b[16..].to_vec();
+                if !Msg::parse(&request)?.many(2).is_empty() {
+                    return Err("prepare template must omit txs");
+                }
+                let mut r = crate::wire::Reader { rest: &selected };
+                while !r.rest.is_empty() {
+                    crate::proto::bytes(&mut request, 2, r.bytes()?)
+                }
+                apply(&mut app, &message(16, &request))?
+            }
+            _ => return Err("invalid pool request"),
+        };
+        let mut reply = vec![];
+        frame(&mut reply, &out);
+        output.write_all(&reply).map_err(|_| "write pool reply")?;
+        output.flush().map_err(|_| "flush pool reply")?;
+    }
+    Ok(())
+}

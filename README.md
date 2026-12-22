@@ -1469,3 +1469,38 @@ never create files. An uncommitted FinalizeBlock is excluded. Run
 `python tests/export.py` for the 32 devnet histories and four historical
 exports, `python tests/export_imports.py` for six imported states and
 `python tests/export_journal.py` for journal and snapshot recovery.
+
+## Local signed mempool
+
+`target/celestia-signed mempool [BYTES MAX_TX_BYTES TTL_BLOCKS COUNT CACHE]`
+runs the CAT pool and signed ABCI app in one process. The defaults match
+the v10 app profile. Build the comparison program with
+`tests/mempool_oracle.sh`. Run `python tests/mempool.py` for 2,650
+signed operations with different capacity and retention settings, and
+`python tests/mempool_devnets.py` for 19,152 operations from 32 devnets.
+Both tests use the Rust TxPool attached to the reference application.
+
+Each command and reply is a varint-length frame. Commands start with one
+opcode byte. Limits use signed 64-bit big-endian integers, with negative
+limits meaning unlimited. Lists contain individually framed transactions.
+
+| Opcode | Command payload | Reply |
+| --- | --- | --- |
+| 0 | ABCI Request | ABCI Response, updating the pool after Commit |
+| 1 | Raw transaction | ABCI CheckTx response or exception |
+| 2 | Byte limit and gas limit | Candidate list |
+| 3 | Raw transaction to remove | Empty |
+| 4 | Empty | Empty after flushing pool and caches |
+| 5 | Raw transaction | Present, evicted and rejected flag bytes, big-endian u32 rejection code and log |
+| 6 | Count limit | Ordered transaction list |
+| 7 | Empty | Height, count and bytes as three big-endian u64 values |
+| 8 | Byte and gas limits followed by a RequestPrepareProposal without txs | ABCI response after selecting candidates and running PrepareProposal |
+
+CAT groups transactions by signer and orders each group by sequence.
+It ranks groups by gas-weighted priority. Partial groups follow the Rust
+pool's per-transaction comparison against the remaining budget, which can
+exceed a cumulative limit. Reaping alone does not validate a proposal.
+The application separately checks proposal size, using raw transaction
+lengths on v9 and protobuf sizes on v10. This local driver uses arrival
+order and block TTL. Peer gossip and concurrent admissions are separate
+work.
