@@ -443,6 +443,8 @@ client creation, key rotations and connection initiation at height zero.
 `python tests/genesis_channels.py` compares 60 signed channel handshakes and
 closures before the transfer and ICA port bindings, then 36 deliveries after
 InitChain with imported capabilities.
+`python tests/genesis_upgrades.py` covers 48 signed channel upgrade requests
+with and without restored capability owners.
 `python tests/genesis_packets.py` compares 40 signed packet deliveries with
 restored channel owners and escrow balances. `python tests/refund_balance.py`
 checks retry after failed refunds and negative escrow totals at height two.
