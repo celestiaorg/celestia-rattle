@@ -1737,7 +1737,7 @@ wire types, invalid lengths and the version-specific SDK message registry.
 `python tests/ica_execution.py` runs protobuf and proto3json packets through
 the same scenarios to check signer validation, allow lists and
 rollback of multi-message payments, staking operations, reward withdrawals,
-fee allowances and community pool contributions. The wildcard configuration
+fee allowances, community pool contributions, transfers and votes. The wildcard configuration
 also checks all multisend input signers before execution.
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and

@@ -11,6 +11,7 @@ from signed_allowances import pack
 from signed_forwarding import setup
 from signed_scenario import compare
 from signed_spend import any_msg, coin
+from signed_transfer_errors import send as transfer
 from test_bank import send
 
 
@@ -37,6 +38,30 @@ def as_json(any_raw):
             from_address=values[1].decode(),
             toAddress=values[2].decode(),
             amount=[amount(values[3])],
+        )
+    elif name == "MsgTransfer":
+        obj.update(
+            sourcePort=values[1].decode(),
+            sourceChannel=values[2].decode(),
+            token=amount(values[3]),
+            sender=values[4].decode(),
+            receiver=values[5].decode(),
+            timeoutHeight={},
+            timeoutTimestamp=str(values[7]),
+            memo=values[8].decode(),
+        )
+    elif name == "MsgVote":
+        obj.update(
+            proposalId=str(values[1]),
+            voter=values[2].decode(),
+            option=(
+                "VOTE_OPTION_UNSPECIFIED",
+                "VOTE_OPTION_YES",
+                "VOTE_OPTION_ABSTAIN",
+                "VOTE_OPTION_NO",
+                "VOTE_OPTION_NO_WITH_VETO",
+            )[values[3]],
+            metadata=values[4].decode(),
         )
     elif name == "MsgMultiSend":
         obj.update(
@@ -94,6 +119,8 @@ def run(net, mode, as_text=False):
                 "account_address": b.decode(),
             }
         ]
+        if mode == "vote":
+            g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
         if mode in ("wildcard", "multi"):
             state["params"]["allow_messages"] = ["*"]
 
@@ -195,15 +222,61 @@ def run(net, mode, as_text=False):
                 packet(multi(b)),
                 packet(multi()),
             ]
+        start = []
+        if mode == "transfer":
+            move = transfer(b, memo=b"hello")
+            packets = [
+                packet(move),
+                packet(move, over),
+                packet(transfer(a)),
+                packet(transfer(b, chan=b"channel-9")),
+                packet(transfer(b, amount=b"0")),
+                packet(transfer(b, recipient=b" ")),
+                packet(pay, transfer(b, amount=b"0")),
+                packet(move, move),
+            ]
+        if mode == "vote":
+            from hashlib import sha256
+
+            from signed_check import bech32
+
+            gov = bech32(sha256(b"gov").digest()[:20])
+            proposal = any_msg(
+                b"/cosmos.gov.v1.MsgSubmitProposal",
+                msg(1, send(gov, b, 1))
+                + msg(2, coin(10000))
+                + msg(3, a)
+                + msg(4, b"metadata")
+                + msg(5, b"title")
+                + msg(6, b"summary"),
+            )
+            start = [tx(0, 0, proposal)]
+
+            def vote(opt, who=b, id=1):
+                return any_msg(
+                    b"/cosmos.gov.v1.MsgVote",
+                    num(1, id) + msg(2, who) + num(3, opt) + msg(4, b"metadata"),
+                )
+
+            packets = [
+                packet(vote(1)),
+                packet(vote(2), over),
+                packet(vote(3)),
+                packet(vote(4)),
+                packet(vote(1, a)),
+                packet(vote(1, id=2)),
+                packet(vote(0)),
+                packet(vote(2)),
+            ]
         return (
             [
-                [],
+                start,
                 *[
-                    [tx(0, i, receive(key, a, 8 + i, 1 + i, p))]
+                    [tx(0, i + len(start), receive(key, a, 8 + i, 1 + i, p))]
                     for i, p in enumerate(packets)
                 ],
             ],
-            [0] * len(packets),
+            [0] * (len(packets) + len(start)),
             lambda h: [
                 msg(6, msg(1, HOST) + msg(2, b"/ibc.core.channel.v1.Query/" + name))
                 for name in (b"NextSequenceReceive", b"PacketAcknowledgements")
@@ -215,6 +288,14 @@ def run(net, mode, as_text=False):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for mode in ("normal", "wildcard", "allowance", "stake", "multi"):
+        for mode in (
+            "normal",
+            "wildcard",
+            "allowance",
+            "stake",
+            "multi",
+            "transfer",
+            "vote",
+        ):
             for as_text in (False, True):
                 run(net, mode, as_text)
