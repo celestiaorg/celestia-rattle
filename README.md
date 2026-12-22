@@ -416,7 +416,11 @@ signature, and uses account number zero at height zero. It supports a
 single genesis signer per transaction. Genesis still needs to come from
 a trusted source. Run `python tests/genesis_signatures.py` to compare
 freshly signed validator registrations, modified transactions and
-journal recovery against celestia-rs.
+journal recovery against celestia-rs. In a full signed genesis, the same
+ante handler used for block transactions checks fees and signer records
+with the SDK's unlimited genesis meter. Run
+`python tests/genesis_validators.py` for fee limits, commission bounds,
+self-delegations, duplicate operators and sequence errors.
 
 The simulator checks both staking pool balances and rejects initial unbonding and redelegation queues. It tracks
 the header and validator set for the configured historical window.

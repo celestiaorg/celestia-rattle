@@ -124,11 +124,10 @@ def run(net):
     print(net, len(cases), "genesis authorization cases matched")
 
 
-def fresh(net):
+def fixture(net):
     """An independently signed gentx uses account zero, even for account one."""
     from cryptography.hazmat.primitives.asymmetric import ec
-    from signed_check import address, public, sign
-    from signed_registration import register
+    from signed_check import address, public
     from signed_rewards import operator
 
     init, first, commit = history(net)[:3]
@@ -152,6 +151,16 @@ def fresh(net):
     signer = tx["auth_info"]["signer_infos"][0]
     signer["sequence"] = "1"
     signer["public_key"]["key"] = base64.b64encode(public(key)).decode()
+    return body, raw, app, key, sender, first, commit
+
+
+def fresh(net):
+    from signed_check import sign
+    from signed_registration import register
+
+    body, raw, app, key, sender, first, commit = fixture(net)
+    tx = app["genutil"]["gen_txs"][0]
+    item = tx["body"]["messages"][0]
     message = register(
         sender,
         base64.b64decode(item["pubkey"]["key"]),

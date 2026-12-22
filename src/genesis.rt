@@ -401,3 +401,169 @@ pub fn grant_time(raw: &[u8]) -> Res<Option<Vec<u8>>> {
         _ => Ok(None),
     }
 }
+// At height zero the SDK delivers each genesis transaction with an
+// unlimited meter. Keep all changes local until the entire genesis passes.
+pub fn accounts(
+    app: &[u8],
+    req: &Msg,
+    parameters: &[Store],
+    detail: &mut String,
+) -> Res<(Cache, Cache)> {
+    let mut balances = crate::bank::init(get(app, b"bank")?, detail)?;
+    let mut accounts = Cache::new();
+    let empty = Tree::new();
+    let present = |module: &[u8]| get(app, module).is_ok_and(|s| s != b"null");
+    crate::auth::init(
+        &mut accounts,
+        &empty,
+        get(app, b"auth")?,
+        present(b"gov"),
+        true,
+        true,
+        present(b"mint"),
+    )?;
+    let cp = Msg::parse(req.b(3))?;
+    let v = Msg::parse(cp.b(4))?.n(1);
+    let legacy = (1..10).contains(&v);
+    let stamp = Msg::parse(req.b(1))?;
+    let network = parameters
+        .iter()
+        .find(|s| s.name == b"minfee")
+        .and_then(|s| s.tree.at(s.tree.root, b"params"));
+    let ctx = crate::gas::Context {
+        genesis: true,
+        unflushed: network.is_none(),
+        ..Default::default()
+    };
+    let network_len = network.unwrap_or_default().len();
+    let minimum = if network.is_some() {
+        crate::params::minimum(parameters)?
+    } else {
+        0
+    };
+    let mut staking = Cache::new();
+    staking.set(
+        vec![0x51],
+        Some(crate::staking::encode_params(get(
+            get(app, b"staking")?,
+            b"params",
+        )?)?),
+    );
+    let mut grants = Cache::new();
+    for gentx in gen_txs(app)? {
+        let wire = crate::proto_json::gentx(gentx)?;
+        let raw = Msg::parse(&wire)?;
+        let body = Msg::parse(raw.b(1))?;
+        let info = Msg::parse(raw.b(2))?;
+        if let Some(failure) = crate::ante::basic(
+            &wire,
+            0,
+            false,
+            false,
+            req.b(3),
+            None,
+            None,
+            &accounts,
+            &empty,
+            &balances,
+            &empty,
+            network_len,
+            Some((ctx, minimum, legacy)),
+            stamp.n(1),
+            stamp.n(2),
+        )? {
+            let failure = Msg::parse(&failure)?;
+            let reason = String::from_utf8_lossy(failure.b(3));
+            *detail = if failure.n(1) == 111222 {
+                reason.into_owned()
+            } else {
+                format!("failed to deliver gentx (ante): {reason}")
+            };
+            return Err("genesis error");
+        }
+        for signer in info.many(1) {
+            if Msg::parse(signer)?.b(2).is_empty() {
+                return Err("failed to deliver gentx (ante): got empty SignatureData");
+            }
+        }
+        let mut failure = None;
+        if let Err(reason) = crate::auth::ante(
+            &mut grants,
+            Some(&empty),
+            stamp.n(2),
+            &mut accounts,
+            &empty,
+            &mut balances,
+            &empty,
+            &wire,
+            None,
+            network_len,
+            ctx,
+            &mut failure,
+            &mut 0,
+            true,
+            true,
+            !legacy,
+            !legacy,
+            true,
+            minimum,
+            stamp.n(1),
+            req.b(2),
+            0,
+        ) {
+            let why = match failure {
+                Some(f) if f.code == 5 => format!("{}: insufficient funds", f.reason),
+                Some(f) => f.reason,
+                None => reason.to_string(),
+            };
+            *detail = format!("failed to deliver gentx (ante): {why}");
+            return Err("genesis error");
+        }
+        for (index, item) in body.many(1).into_iter().enumerate() {
+            let any = Msg::parse(item)?;
+            if any.b(1) != crate::staking::CREATE {
+                return Err("unsupported genesis message");
+            }
+            let m = Msg::parse(any.b(2))?;
+            let mut meter = crate::gas::Meter {
+                used: 0,
+                limit: usize::MAX,
+                failure: &mut failure,
+            };
+            let prefix = format!(
+                "failed to deliver gentx: failed to execute message; message index: {index}: "
+            );
+            if let Some((code, why)) =
+                crate::staking::registration_error(&staking, &empty, &m, &cp, &mut meter)?
+            {
+                let suffix = if code == 18 { ": invalid request" } else { "" };
+                *detail = format!("{prefix}{why}{suffix}");
+                return Err("genesis error");
+            }
+            let op = crate::staking::operator(m.b(5))?;
+            let n = crate::mint::amount(Msg::parse(m.b(7))?.b(2))?;
+            if let Err(reason) = balances.bond(&empty, &op, n, true) {
+                if reason != "insufficient funds" {
+                    return Err(reason);
+                }
+                let available = balances
+                    .read(&empty, &crate::bank::balance_key(&op))
+                    .unwrap_or(b"0");
+                *detail = format!(
+                    "{prefix}failed to delegate; {}utia is smaller than {n}utia: insufficient funds",
+                    String::from_utf8_lossy(available)
+                );
+                return Err("genesis error");
+            }
+            // Check subsequent registrations against the earlier indexes.
+            // Set::genesis builds the final records once voting power is known.
+            let mut operator = vec![0x21, op.len() as u8];
+            operator.extend_from_slice(&op);
+            let mut key = vec![0x22, 20];
+            key.extend_from_slice(&crate::staking::consensus_address(m.b(6))?);
+            staking.set(operator, Some(item.to_vec()));
+            staking.set(key, Some(op));
+        }
+    }
+    Ok((accounts, balances))
+}
