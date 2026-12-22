@@ -2147,3 +2147,19 @@ and rollback. It compares complete ABCI replies with Rust at successive
 gas boundaries through a vesting payment. The bank keeper still stores
 balances as unsigned 128-bit amounts. It does not cover the SDK's full
 integer range.
+
+### Simulation coverage
+
+The signed server uses the delivery message router for
+`/cosmos.tx.v1beta1.Service/Simulate` and `/app/simulate` at the latest
+committed height. It discards message and ante writes. Simulation
+does not authenticate signatures or guarantee admission. Blob gas
+estimates use the signed message's declarations without a DA wrapper.
+Non-empty response types still require explicit JSON encoding support.
+
+`python tests/simulate_devnets.py` inserts both queries before recorded
+transactions and compares every reply and subsequent commit with the
+Rust app. It exercises 841 transactions in the devnet corpus.
+`python tests/simulation_routes.py` repeats identical requests before
+committing a transfer and vesting creation. It covers both successful
+and failing circuit changes, blob payments and mixed transactions.
