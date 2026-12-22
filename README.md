@@ -652,6 +652,9 @@ including invalid allowlists, timeout heights, unauthorized updates, empty
 parameter records and rollback after a later proposal message fails.
 Run `python3 tests/transfer_queries.py` to compare denom traces, escrow
 addresses and totals against Rust at every height of both ICS-20 networks.
+Run `python3 tests/packet_queries.py` for individual connections and channels,
+packet commitments, acknowledgements, receipts, next sequences and ordered
+ICA upgrade records. The ICA run uses the expanded fixture limit.
 
 Fresh chains can create Tendermint and solo-machine clients, apply Ed25519
 Tendermint headers, rotate solo keys, freeze solo clients on signed conflicting

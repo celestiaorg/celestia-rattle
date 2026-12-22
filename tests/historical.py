@@ -4,7 +4,7 @@ from commit_vectors import check_output, exe
 from protocol import fields, frame, frames, msg, num, oracle
 
 
-def compare_history(records, methods):
+def compare_history(records, methods, *, ibc_fixture=False):
     requests, probes = [], []
     height = 0
     for r in records:
@@ -17,11 +17,14 @@ def compare_history(records, methods):
             requests.append(q)
             probes.append(q)
     # The reference in-memory store discards older versions after each commit.
-    expected = oracle(b"".join(map(frame, requests)))
-    expected.sort(key=lambda row: next(fields(row[0]))[0] == 6)
-    actual = check_output(
-        [exe, "abci-signed"], input=b"".join(map(frame, records + probes))
-    )
+    expected = oracle(b"".join(map(frame, requests)), ibc_fixture=ibc_fixture)
+    if ibc_fixture:
+        mode = "abci-signed-ibc-fixture"
+    else:
+        mode = "abci-signed"
+        expected.sort(key=lambda row: next(fields(row[0]))[0] == 6)
+        requests = records + probes
+    actual = check_output([exe, mode], input=b"".join(map(frame, requests)))
     for i, ((q, a, _), r) in enumerate(zip(expected, frames(actual), strict=True)):
         assert a == r, (i, q[:155], a[:220], r[:220])
     return [a for q, a, _ in expected if next(fields(q))[0] == 6]

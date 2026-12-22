@@ -2498,7 +2498,140 @@ impl Keeper<'_> {
 
 // Queries use one historical IAVL root throughout, including cross-record
 // channel -> connection -> client lookups.
+type Reply = Result<Vec<u8>, (usize, String)>;
+fn invalid(why: String) -> Reply {
+    Err((
+        18,
+        format!("rpc error: code = InvalidArgument desc = {why}: invalid request"),
+    ))
+}
+fn missing(why: String) -> Reply {
+    Err((
+        22,
+        format!("rpc error: code = NotFound desc = {why}: key not found"),
+    ))
+}
+
 pub fn query(
+    tree: &Tree,
+    root: usize,
+    chain: &[u8],
+    at: usize,
+    path: &str,
+    raw: &[u8],
+) -> Res<Reply> {
+    let q = Msg::parse(raw)?;
+    let mut result = vec![];
+    let mut height = vec![];
+    integer(&mut height, 1, revision(chain)?);
+    integer(&mut height, 2, at);
+    let mut tag = 3;
+    if path == "connection.v1.Query/Connection" {
+        let id = text(q.b(1))?;
+        if let Some(reason) = bad_id(id, 10, 64) {
+            return Ok(invalid(reason));
+        }
+        let Some(v) = tree.at(root, format!("connections/{id}").as_bytes()) else {
+            return Ok(missing(format!("{id}: connection not found")));
+        };
+        bytes(&mut result, 1, v);
+    } else if let Some(method) = path.strip_prefix("channel.v1.Query/").filter(|m| {
+        matches!(
+            *m,
+            "Channel"
+                | "NextSequenceSend"
+                | "NextSequenceReceive"
+                | "Upgrade"
+                | "UpgradeError"
+                | "PacketCommitment"
+                | "PacketReceipt"
+                | "PacketAcknowledgement"
+        )
+    }) {
+        let port = text(q.b(1))?;
+        let id = text(q.b(2))?;
+        if let Some(reason) = bad_id(port, 2, 128).or_else(|| bad_id(id, 8, 64)) {
+            return Ok(invalid(reason));
+        }
+        let key = channel_path(q.b(1), q.b(2))?;
+        let get = |s: String| tree.at(root, s.as_bytes());
+        let label = format!("port-id: {port}, channel-id {id}");
+        if method.starts_with("Packet") {
+            let seq = q.n(3);
+            if seq == 0 {
+                return Ok(invalid("packet sequence cannot be 0".into()));
+            }
+            let prefix = match method {
+                "PacketReceipt" => "receipts",
+                "PacketCommitment" => "commitments",
+                _ => "acks",
+            };
+            let record = get(format!("{prefix}/{key}/sequences/{seq}"));
+            if method == "PacketReceipt" {
+                integer(&mut result, 2, record.is_some() as usize);
+                tag = 4;
+            } else if let Some(v) = record.filter(|v| !v.is_empty()) {
+                bytes(&mut result, 1, v);
+            } else {
+                let name = if prefix == "acks" {
+                    "acknowledgement"
+                } else {
+                    "commitment"
+                };
+                return Ok(missing(format!("packet {name} hash not found")));
+            }
+        } else {
+            let channel = get(format!("channelEnds/{key}"));
+            if channel.is_none() && method != "NextSequenceSend" {
+                return Ok(missing(format!("{label}: channel not found")));
+            }
+            let ch = channel.unwrap_or_default();
+            match method {
+                "Channel" => bytes(&mut result, 1, ch),
+                "Upgrade" | "UpgradeError" => {
+                    let (kind, reason) = if method == "Upgrade" {
+                        ("upgrades", format!("{label}: upgrade not found"))
+                    } else {
+                        (
+                            "upgradeError",
+                            format!(
+                                "port-id {port}, channel-id {id}: upgrade error receipt not found"
+                            ),
+                        )
+                    };
+                    let Some(v) = get(format!("channelUpgrades/{kind}/{key}")) else {
+                        return Ok(missing(reason));
+                    };
+                    bytes(&mut result, 1, v);
+                }
+                _ => {
+                    let send = method == "NextSequenceSend";
+                    if send || Msg::parse(ch)?.n(2) != 1 {
+                        let (kind, name) = if send {
+                            ("Send", "send")
+                        } else {
+                            ("Recv", "receive")
+                        };
+                        let Some(v) = get(format!("nextSequence{kind}/{key}")) else {
+                            return Ok(missing(format!("{label}: sequence {name} not found")));
+                        };
+                        integer(
+                            &mut result,
+                            1,
+                            usize::from_be_bytes(v.try_into().map_err(|_| "bad sequence")?),
+                        );
+                    }
+                }
+            }
+        }
+    } else {
+        return Ok(Ok(list_query(tree, root, chain, at, path, raw)?));
+    }
+    bytes(&mut result, tag, &height);
+    Ok(Ok(result))
+}
+
+fn list_query(
     tree: &Tree,
     root: usize,
     chain: &[u8],
@@ -3787,27 +3920,31 @@ fn invalid_trace(trace: &str) -> Option<String> {
         return Some("base denomination cannot be blank".into());
     }
     for j in (0..i).step_by(2) {
-        let id = parts[j];
-        let len = id.len();
-        let why = if id.trim().is_empty() {
-            "identifier cannot be blank".to_string()
-        } else if len < 2 || len > 128 {
-            format!("identifier {id} has invalid length: {len}, must be between 2-128 characters")
-        } else if !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".+_-#[]<>".contains(&b))
-        {
-            format!(
-                "identifier {id} must contain only alphanumeric or the following characters: '.', '_', '+', '-', '#', '[', ']', '<', '>'"
-            )
-        } else {
-            continue;
-        };
-        return Some(format!(
-            "invalid port ID at position {j}: {why}: invalid identifier"
-        ));
+        if let Some(why) = bad_id(parts[j], 2, 128) {
+            return Some(format!("invalid port ID at position {j}: {why}"));
+        }
     }
     None
+}
+fn bad_id(id: &str, min: usize, max: usize) -> Option<String> {
+    let len = id.len();
+    let why = if id.trim().is_empty() {
+        "identifier cannot be blank".to_string()
+    } else if id.contains('/') {
+        format!("identifier {id} cannot contain separator '/'")
+    } else if len < min || len > max {
+        format!("identifier {id} has invalid length: {len}, must be between {min}-{max} characters")
+    } else if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".+_-#[]<>".contains(&b))
+    {
+        format!(
+            "identifier {id} must contain only alphanumeric or the following characters: '.', '_', '+', '-', '#', '[', ']', '<', '>'"
+        )
+    } else {
+        return None;
+    };
+    Some(format!("{why}: invalid identifier"))
 }
 
 pub fn transfer_query(
@@ -3818,12 +3955,6 @@ pub fn transfer_query(
 ) -> Res<Result<Vec<u8>, (usize, String)>> {
     let q = Msg::parse(raw)?;
     let input = q.b(1);
-    let invalid = |why: String| {
-        Err((
-            18,
-            format!("rpc error: code = InvalidArgument desc = {why}: invalid request"),
-        ))
-    };
     let mut result = Vec::new();
     match method {
         "EscrowAddress" => {
