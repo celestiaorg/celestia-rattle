@@ -314,6 +314,7 @@ def run(net, mode, as_text=False):
             "weighted",
             "proposal",
             "authz",
+            "expiration",
             "periodic",
             "exec",
             "validator",
@@ -565,7 +566,7 @@ def run(net, mode, as_text=False):
                 packet(act()),
                 packet(act(pay)),
             ]
-        if mode == "authz":
+        if mode in ("authz", "expiration"):
             pair = msg(1, b) + msg(2, a)
             prefix = b"/cosmos.authz.v1beta1."
             route = b"/cosmos.bank.v1beta1.MsgSend"
@@ -581,6 +582,30 @@ def run(net, mode, as_text=False):
                 packet(revoke),
                 packet(grant, revoke),
             ]
+            if mode == "expiration":
+
+                def dated(stamp, empty_coin=False):
+                    action = as_json(grant)
+                    action["grant"]["expiration"] = stamp
+                    if empty_coin:
+                        action["grant"]["authorization"] = {
+                            "@type": "/cosmos.bank.v1beta1.SendAuthorization",
+                            "spend_limit": [None],
+                        }
+                    raw = json.dumps(dict(messages=[action])).encode()
+                    return b'{"type":1,"data":"' + b64encode(raw) + b'"}'
+
+                packets = [
+                    dated("2099-01-01T1:00:00,5+24:60"),
+                    packet(revoke),
+                    dated("2099-01-01T00:00:00.123456789012-07:30"),
+                    packet(revoke),
+                    dated("2099-02-29T00:00:00Z"),
+                    dated("2099-01-01T00:00:00+25:00"),
+                    dated("2099-01-01T1:00:00,5+24:60", True),
+                    dated(None),
+                    packet(revoke),
+                ]
         if mode == "periodic":
             pair = msg(1, b) + msg(2, a)
             basic = msg(1, coin(20000))
@@ -794,7 +819,7 @@ def run(net, mode, as_text=False):
                             + msg(2, b"/cosmos.authz.v1beta1.Query/GranteeGrants"),
                         )
                     ]
-                    if mode in ("authz", "exec")
+                    if mode in ("authz", "exec", "expiration")
                     else []
                 )
                 + (
@@ -885,6 +910,7 @@ def run(net, mode, as_text=False):
         "validator": [3, 5, 9, 13, 15],
         "exec": [0, 5, 9],
         "weighted": [0, 5, 8],
+        "expiration": [0, 1, 2, 3, 7, 8],
         "authz": [3, 5, 6],
         "periodic": [1, 3, 4, 6],
     }
@@ -908,6 +934,7 @@ def run(net, mode, as_text=False):
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         run(net, "utf8")
+        run(net, "expiration", True)
         for mode in (
             "normal",
             "batch",

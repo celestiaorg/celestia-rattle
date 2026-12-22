@@ -1981,7 +1981,8 @@ and edits, unjailing, validator commission withdrawals, reward pool deposits,
 continuous and delayed vesting, grant pruning, basic, periodic and
 message-restricted fee allowances, grant and revoke
 operations, delegated MsgExec batches, community pool contributions, transfers, governance deposits
-and simple or weighted votes. Proposal cases cover submission, cancellation,
+and simple or weighted votes. Grant cases compare timezone offsets,
+fractional timestamps, null coins and invalid dates. Proposal cases cover submission, cancellation,
 legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration
 also checks all multisend input signers before execution. Celestia cases cover
 version signals, upgrade attempts and, on v10, provider registration and Fibre
