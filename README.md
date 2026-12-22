@@ -1574,6 +1574,9 @@ both apps on v9 and v10. A synthetic format-3 snapshot sets the ICA
 pruning range to [1, 15) and includes sparse packet receipts and
 acknowledgements. Both servers restore the same state before comparing
 gas, events, response counts, query results and roots after each batch.
+Voted pruning uses the same range. The first proposal rolls back a
+partial batch, and subsequent votes drain the range while preserving
+the receipt at sequence 15.
 The Rust oracle opens a temporary database for the state-sync tests.
 
 `python tests/import_forwarding.py` imports packet-forward middleware

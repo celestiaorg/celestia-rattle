@@ -26,12 +26,17 @@ def errors(a, b, keys, tx, legacy):
     return [[], cases], [38, 2, 18, 41], lambda h: []
 
 
-def upgraded(net):
+def upgraded(net, voted=False):
     def scenario(a, b, keys, tx, legacy):
         cases = [[]] + [[tx(0, i, prune(a, n))] for i, n in enumerate([4, 20, 2])]
         return cases, [41] * 3, lambda h: []
 
-    baseline = compare(net, scenario)
+    if voted:
+        from gov_payouts import run
+
+        baseline = run(net, "prune")
+    else:
+        baseline = compare(net, scenario)
     reqs = [q for q, _, _ in baseline]
     chain = dict(fields(next(fields(reqs[0]))[1]))[2]
     path = b"ports/icahost/channels/channel-2"
@@ -59,13 +64,33 @@ def upgraded(net):
     expected = reference(chain, requests)
     actual = serve(chain, requests)
     reports = []
+    passed = []
+    receipts = []
     for i, (q, r, got) in enumerate(zip(requests, expected, actual, strict=True)):
         assert got == r, (i, got[:145], r[:145])
+        if voted:
+            if next(fields(q))[0] == 20:
+                for tag, event in fields(next(fields(r))[1]):
+                    if tag == 1 and b"active_proposal" in event:
+                        passed.append(b"proposal_passed" in event)
+            if b"/ibc.core.channel.v1.Query/PacketReceipt" in q:
+                body = dict(fields(next(fields(r))[1])).get(7, b"")
+                receipts.append(bool(dict(fields(body)).get(2)))
+            continue
         if next(fields(q))[0] == 20:
             result = dict(fields(values(next(fields(r))[1], 2)[0]))
             assert not result.get(1), result
             resp = dict(fields(values(result[2], 2)[0])).get(2, b"")
             reports.append(dict(fields(resp)))
+    if voted:
+        assert passed == [False, True, True, True], passed
+        rows = [receipts[i : i + 5] for i in range(0, len(receipts), 5)]
+        assert (
+            rows[2] == [True] * 5
+            and rows[5] == [False, False, True, True, True]
+            and rows[8] == rows[11] == [False] * 4 + [True]
+        ), rows
+        return
     assert reports == [{1: 4, 2: 10}, {1: 10}, {}]
     del records[b"recvStartSequence/" + path]
     missing = (
@@ -80,3 +105,4 @@ if __name__ == "__main__":
     for net in ["empty", "v9-empty"]:
         compare(net, errors)
         upgraded(net)
+        upgraded(net, True)

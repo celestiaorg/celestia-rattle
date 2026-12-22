@@ -133,6 +133,15 @@ def run(net, kind):
                 ),
             )
             actions = [[invalid], [relay, missing], [relay], [relay]]
+        elif kind == "prune":
+            from signed_prune import prune
+
+            actions = [
+                [prune(gov, 4), prune(gov, 1, channel=b"channel-9")],
+                [prune(gov, 4)],
+                [prune(gov, 20)],
+                [prune(gov, 2)],
+            ]
         elif kind == "rotate":
             from signed_transfer_errors import send as transfer
 
@@ -431,6 +440,7 @@ def run(net, kind):
     assert (
         passed
         == {
+            "prune": [False] * 4,
             "rotate": [False, True, False, True],
             "freeze": [False, False, True, False],
             "update": [False, False, True, False],
@@ -450,6 +460,7 @@ def run(net, kind):
             "funding": [True, False, False, False, True],
         }[kind]
     ), passed
+    return records
 
 
 if __name__ == "__main__":
