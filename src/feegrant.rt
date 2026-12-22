@@ -46,22 +46,37 @@ fn queue(exp: &[u8], k: &[u8]) -> Res<Vec<u8>> {
     q.extend_from_slice(k);
     Ok(q)
 }
-fn limit(coins: Vec<&[u8]>) -> Res<Option<u128>> {
-    if coins.is_empty() {
-        return Ok(None);
+type Limits = std::collections::BTreeMap<Vec<u8>, u128>;
+
+fn limit(coins: Vec<&[u8]>) -> Res<Limits> {
+    let mut result = Limits::new();
+    let mut previous = &[][..];
+    for raw in coins {
+        let c = Msg::parse(raw)?;
+        let d = bank::denom(c.b(1))?;
+        let n = amount(c.b(2))?;
+        if n == 0 || d <= previous {
+            return Err("invalid allowance coins");
+        }
+        result.insert(d.to_vec(), n);
+        previous = d;
     }
-    let coin = Msg::parse(coins[0])?;
-    let n = amount(coin.b(2))?;
-    if coins.len() != 1 || coin.b(1) != b"utia" || n == 0 {
-        return Err("invalid utia allowance");
-    }
-    Ok(Some(n))
+    Ok(result)
 }
-fn put(out: &mut Vec<u8>, tag: usize, n: u128) {
-    if n > 0 {
-        let mut coin = message(1, b"utia");
+fn subtract(balance: &Limits, fee: &Limits) -> Option<Limits> {
+    let mut left = balance.clone();
+    for (d, n) in fee {
+        let available = left.get_mut(d)?;
+        *available = available.checked_sub(*n)?;
+    }
+    left.retain(|_, n| *n > 0);
+    Some(left)
+}
+fn put(out: &mut Vec<u8>, tag: usize, coins: &Limits) {
+    for (denom, n) in coins {
+        let mut coin = message(1, denom);
         bytes(&mut coin, 2, n.to_string().as_bytes());
-        bytes(out, tag, &coin);
+        bytes(out, tag, &coin)
     }
 }
 fn expiration(raw: &[u8], nested: bool) -> Res<Option<&[u8]>> {
@@ -71,7 +86,7 @@ fn expiration(raw: &[u8], nested: bool) -> Res<Option<&[u8]>> {
         ALLOWED if !nested && !data.many(2).is_empty() => return expiration(data.b(1), true),
         BASIC => data,
         PERIODIC => {
-            if time(data.b(2))? <= 0 || limit(data.many(3))?.is_none() {
+            if time(data.b(2))? <= 0 || limit(data.many(3))?.is_empty() {
                 return Err("invalid allowance period");
             }
             limit(data.many(4))?;
@@ -181,7 +196,7 @@ pub fn change(
 
 fn accept(
     raw: &[u8],
-    n: u128,
+    fee: &Limits,
     body: &Msg,
     now: i128,
     gas: &mut usize,
@@ -196,10 +211,10 @@ fn accept(
         for item in body.many(1) {
             *gas += 10;
             if !list.contains(&Msg::parse(item)?.b(1)) {
-                return Err("message not covered by allowance");
+                return Err("message does not exist in allowed messages: message not allowed");
             }
         }
-        let Some(updated) = accept(data.b(1), n, body, now, gas, true)? else {
+        let Some(updated) = accept(data.b(1), fee, body, now, gas, true)? else {
             return Ok(None);
         };
         bytes(&mut out, 1, &updated);
@@ -216,11 +231,9 @@ fn accept(
         };
         let total = limit(basic.many(1))?;
         let mut next = Vec::new();
-        let mut remove = false;
-        if let Some(max) = total {
-            let left = max.checked_sub(n).ok_or("fee limit exceeded")?;
-            remove = left == 0;
-            put(&mut next, 1, left);
+        let balance = subtract(&total, fee);
+        if let Some(left) = &balance {
+            put(&mut next, 1, left)
         }
         if !basic.many(2).is_empty() {
             bytes(&mut next, 2, basic.b(2));
@@ -230,31 +243,67 @@ fn accept(
         } else {
             let mut reset = time(data.b(5))?;
             let period = time(data.b(2))?;
-            let max = limit(data.many(3))?.ok_or("missing periodic limit")?;
-            let mut available = limit(data.many(4))?.unwrap_or(0);
+            let max = limit(data.many(3))?;
+            let mut available = limit(data.many(4))?;
             if now >= reset {
-                available = max.min(total.unwrap_or(max));
+                // The SDK falls back to the entire absolute balance if any
+                // periodic denomination exceeds its remaining allowance.
+                available = if !total.is_empty() && subtract(&total, &max).is_none() {
+                    total.clone()
+                } else {
+                    max.clone()
+                };
                 reset += period;
                 if now > reset {
                     reset = now + period;
                 }
             }
-            let left = available
-                .checked_sub(n)
-                .ok_or("periodic fee limit exceeded")?;
+            let left = subtract(&available, fee).ok_or("period limit: fee limit exceeded")?;
             bytes(&mut out, 1, &next);
             bytes(&mut out, 2, data.b(2));
-            put(&mut out, 3, max);
-            put(&mut out, 4, left);
+            put(&mut out, 3, &max);
+            put(&mut out, 4, &left);
             bytes(&mut out, 5, &timestamp(reset)?);
         }
-        if remove {
-            return Ok(None);
+        if !total.is_empty() {
+            let left = balance.ok_or(if a.b(1) == BASIC {
+                "basic allowance: fee limit exceeded"
+            } else {
+                "absolute limit: fee limit exceeded"
+            })?;
+            if left.is_empty() {
+                return Ok(None);
+            }
         }
     }
     let mut packed = message(1, a.b(1));
     bytes(&mut packed, 2, &out);
     Ok(Some(packed))
+}
+
+// Read-only ante validation. Failed fee grants do not incur the second
+// keeper read and write used by a successful allowance update.
+pub fn rejection(
+    raw: &[u8],
+    fee: &Msg,
+    body: &Msg,
+    now: i128,
+    cost: &mut usize,
+) -> Res<Option<(usize, &'static str)>> {
+    let grant = Msg::parse(raw)?;
+    let coins = limit(fee.many(1))?;
+    match accept(grant.b(3), &coins, body, now, cost, false) {
+        Ok(_) => Ok(None),
+        Err(
+            e @ ("basic allowance: fee limit exceeded"
+            | "absolute limit: fee limit exceeded"
+            | "period limit: fee limit exceeded"),
+        ) => Ok(Some((2, e))),
+        Err(e @ "message does not exist in allowed messages: message not allowed") => {
+            Ok(Some((7, e)))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn use_fee(
@@ -276,8 +325,8 @@ pub fn use_fee(
         }
     }
     let mut gas = 2 * read(k.len(), raw.len());
-    let n = limit(fee.many(1))?.unwrap_or(0);
-    let updated = accept(grant.b(3), n, body, now, &mut gas, false)?;
+    let coins = limit(fee.many(1))?;
+    let updated = accept(grant.b(3), &coins, body, now, &mut gas, false)?;
     if let Some(a) = updated {
         let mut next = message(1, grant.b(1));
         bytes(&mut next, 2, grant.b(2));

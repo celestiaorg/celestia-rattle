@@ -1141,3 +1141,8 @@ MsgTripCircuitBreaker and MsgResetCircuitBreaker. Permissions and disabled
 URLs participate in message rollback. `python tests/signed_circuit.py`
 compares signed v9 and v10 permission grants, URL restrictions, duplicate
 operations and intra-block visibility against the live Rust app.
+
+Fee allowances retain separate balances per denomination. V9 can sponsor
+mixed fees. V10 requires fees in utia even when other allowance balances
+remain. `python tests/signed_allowances.py` checks basic, periodic and
+message-restricted grants, failed deductions and subsequent successful use.
