@@ -559,7 +559,8 @@ escaped keys, strings and surrogate pairs. Opaque metadata is accepted.
 An empty initial deposit must satisfy both configured deposit ratios.
 Run `python tests/signed_gov.py` for signed v9 and v10 submissions. MsgCancelProposal checks
 the proposer, refunds deposits and burns cancellation fees for the default
-empty destination.
+empty destination. A configured destination can receive the fee as a bank
+transfer or as a contribution to the distribution community pool.
 
 EndBlock tallies bonded validator power with delegator overrides, weighted
 options, abstentions, quorum and veto checks. It settles deposits, converts

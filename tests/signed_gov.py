@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from protocol import msg
+from protocol import msg, num
 from signed_check import bech32
 from signed_scenario import compare
 from test_bank import send
@@ -88,8 +88,54 @@ def empty(a, b, keys, tx, legacy):
     return [[tx(0, 0, proposal(a, 0))]], [0], lambda h: []
 
 
+def cancel_scenario(a, b, keys, tx, legacy):
+    def cancel(who, id):
+        return msg(1, b"/cosmos.gov.v1.MsgCancelProposal") + msg(
+            2, num(1, id) + msg(2, who)
+        )
+
+    def deposit(id):
+        coin = msg(1, b"utia") + msg(2, b"3003")
+        return msg(1, b"/cosmos.gov.v1.MsgDeposit") + msg(
+            2, num(1, id) + msg(2, b) + msg(3, coin)
+        )
+
+    cases = [
+        [tx(0, 0, proposal(a, 1001))],
+        [tx(1, 0, deposit(1))],
+        [tx(1, 1, cancel(b, 1))],
+        [tx(0, 1, cancel(a, 1))],
+        [tx(0, 2, proposal(a, 100000))],
+        [tx(0, 3, cancel(a, 2))],
+    ]
+    queries = [
+        msg(6, msg(2, url))
+        for url in (
+            b"/cosmos.gov.v1.Query/Proposals",
+            b"/cosmos.distribution.v1beta1.Query/CommunityPool",
+        )
+    ]
+    return cases, [0, 0, 18, 0, 0, 0], lambda h: queries
+
+
+def destination(dest):
+    def setup(g, a, b):
+        configure(g, a, b)
+        if dest:
+            account = (
+                b
+                if dest == "account"
+                else bech32(hashlib.sha256(dest.encode()).digest()[:20])
+            )
+            g["gov"]["params"]["proposal_cancel_dest"] = account.decode()
+
+    return setup
+
+
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         compare(net, scenario, configure)
         compare(net, minimums, initial)
         compare(net, empty, free)
+        for dest in ("", "account", "unfunded", "distribution"):
+            compare(net, cancel_scenario, destination(dest))
