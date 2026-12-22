@@ -1625,6 +1625,14 @@ checks the chain and available range, then downloads through HEIGHT + 1
 to authenticate and execute blocks 1 through HEIGHT. It writes the same
 two framed database exports as `block-sync`.
 
+Use `--sync-from=ID@127.0.0.1:PORT/HEIGHT` with `observe-stream` or
+`observe-http` to catch up before accepting live input. The observer
+replays its log first and skips the connection when already caught up.
+With a log path, each verified decision is synced to disk before fetching
+the next block. The peer must have the first missing block through
+HEIGHT + 1. Run `python3 tests/peer_resume.py` to check restart and
+vote extension handling.
+
 Rattle handles the SecretConnection exchange and stream, NodeInfo,
 MConnection packets and block lookup. The signed adapter uses
 x25519-dalek, Merlin, HKDF-SHA256, ed25519-dalek and ChaCha20-Poly1305.

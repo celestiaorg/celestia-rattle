@@ -922,6 +922,7 @@ pub fn fetch(peer: &str, target: &str) -> Res<Vec<u8>> {
     let mut source = crate::peer_link::Source::open(
         peer,
         &chain.chain,
+        chain.height,
         target.parse().map_err(|_| "invalid sync height")?,
     )?;
     chain.synchronize(&mut app, || source.next())
@@ -940,6 +941,44 @@ fn sync_response(packet: &[u8]) -> Res<Msg<'_>> {
 }
 
 impl Chain {
+    fn sync_decision(&self, previous: &[u8], next: &[u8]) -> Res<Vec<u8>> {
+        let first = sync_response(previous)?;
+        let second = sync_response(next)?;
+        let child = Msg::parse(second.b(1))?;
+        let header = Msg::parse(child.b(1))?;
+        if header.n(3) != self.height + 1 {
+            return Err("nonconsecutive sync blocks");
+        }
+        if Msg::parse(child.b(4))?.b(3) != header.b(5) {
+            return Err("wrong sync child link");
+        }
+        let mut decision = message(1, first.b(1));
+        let enabled = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
+        let active = enabled != 0 && self.height >= enabled;
+        if active != !first.many(2).is_empty() {
+            return Err("sync extension presence mismatch");
+        }
+        if active {
+            // The child's LastCommit may have a different signer subset.
+            // Verify it independently of the locally stored extended commit.
+            let current = self.current.encode();
+            let mut proof = message(1, &current);
+            bytes(&mut proof, 2, child.b(4));
+            integer(&mut proof, 3, self.height);
+            bytes(&mut proof, 4, header.b(5));
+            crate::consensus::verify(&Msg::parse(&proof)?, &self.chain, &self.current.root())?;
+            let commit = verify_extended(first.b(2), &current, &self.chain, self.height, enabled)?;
+            if Msg::parse(&commit)?.b(3) != header.b(5) {
+                return Err("wrong sync extended commit");
+            }
+            bytes(&mut decision, 2, &commit);
+            bytes(&mut decision, 3, first.b(2));
+        } else {
+            bytes(&mut decision, 2, child.b(4));
+        }
+        Ok(message(7, &decision))
+    }
+
     // Like the reactor, keep the last block as lookahead. Its LastCommit
     // authenticates the preceding block, never the lookahead itself.
     fn synchronize(
@@ -951,90 +990,17 @@ impl Chain {
         let mut states = crate::state_store::Store::default();
         let mut blocks = crate::block_store::Store::default();
         states.save(&self.state(&message(2, &[]))?, None, false)?;
-        let mut history: Vec<Vec<u8>> = vec![];
-        let mut seen = std::collections::BTreeSet::new();
-        let mut prior_id = message(2, &[]);
-        let mut parent = vec![];
+        let mut ctx = Observed::new();
         while let Some(next) = receive()? {
-            let first = sync_response(&previous)?;
-            let second = sync_response(&next)?;
-            let child = Msg::parse(second.b(1))?;
-            let child_header = Msg::parse(child.b(1))?;
-            if child_header.n(3) != self.height + 1 {
-                return Err("nonconsecutive sync blocks");
-            }
-            let block = Msg::parse(first.b(1))?;
-            let header = Msg::parse(block.b(1))?;
-            if header.b(5) != prior_id {
-                return Err("invalid sync parent");
-            }
-            if self.height == 1 && block.b(4) != message(3, &prior_id) {
-                return Err("unexpected genesis commit");
-            }
-            let current = self.current.encode();
-            let mut record = message(1, first.b(1));
-            bytes(&mut record, 2, &current);
-            bytes(&mut record, 3, child.b(4));
-            let id = crate::block::verify(
-                &Msg::parse(&record)?,
-                &self.chain,
-                &self.current.root(),
-                self.height,
-            )?;
-            if child_header.b(5) != id {
-                return Err("wrong sync child link");
-            }
-            let enabled = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-            let active = enabled != 0 && self.height >= enabled;
-            if active != !first.many(2).is_empty() {
-                return Err("sync extension presence mismatch");
-            }
-            if active {
-                let commit =
-                    verify_extended(first.b(2), &current, &self.chain, self.height, enabled)?;
-                record = message(1, first.b(1));
-                bytes(&mut record, 2, &current);
-                bytes(&mut record, 3, &commit);
-                bytes(&mut record, 6, first.b(2));
-                let mut proof = message(1, &current);
-                bytes(&mut proof, 2, &commit);
-                integer(&mut proof, 3, self.height);
-                bytes(&mut proof, 4, &id);
-                crate::consensus::verify(&Msg::parse(&proof)?, &self.chain, &self.current.root())?;
-            }
-            let r = Msg::parse(&record)?;
-            let mut requests = vec![];
-            pair(&r, &parent, &mut requests)?;
-            let mut pair = Reader { rest: &requests };
-            let proposal = pair.bytes()?;
-            let raw = pair.bytes()?;
-            let req = Msg::parse(Msg::parse(raw)?.b(20))?;
-            let now = self.check(&req, &Msg::parse(Msg::parse(proposal)?.b(17))?)?;
-            if self.height > 1 {
-                let (seconds, nanos) = median(&Msg::parse(&parent)?, &Msg::parse(block.b(4))?)?;
-                if now != seconds as i128 * 1000000000 + nanos as i128 {
-                    return Err("wrong sync median time");
-                }
-            }
-            let past = if block.b(3).is_empty() {
-                vec![]
-            } else {
-                history
-                    .iter()
-                    .map(|row| Msg::parse(row))
-                    .collect::<Res<Vec<_>>>()?
-            };
-            self.validate_block(&r, &past, &mut seen, now)?;
-            let (_, result, _) = self.execute(app, proposal, raw, &req, now)?;
-            let response = Msg::parse(&result)?.b(21);
-            blocks.save(&r, Some(&Msg::parse(response)?))?;
-            states.save(&self.state(&id)?, Some(response), false)?;
-            history.push(record);
-            prior_id = id;
-            parent = current;
+            let decision = self.sync_decision(&previous, &next)?;
+            let step = self.advance(app, &mut ctx, &Msg::parse(&decision)?)?;
+            let record = ctx.history.last().ok_or("missing sync block")?;
+            let response = Msg::parse(&step.result)?.b(21);
+            blocks.save(&Msg::parse(record)?, Some(&Msg::parse(response)?))?;
+            states.save(&self.state(&ctx.prior_id)?, Some(response), false)?;
             previous = next;
         }
-        if history.is_empty() {
+        if ctx.history.is_empty() {
             return Err("need two sync blocks");
         }
         let mut out = vec![];
@@ -1319,6 +1285,20 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         &chain.current.encode(),
     )?;
     drop(document);
+    let mut replay = |chain: &mut Chain, height: &[u8]| -> Res<()> {
+        let step = chain.advance(&mut local.app, &mut ctx, &Msg::parse(height)?)?;
+        local
+            .pool
+            .as_mut()
+            .ok_or("missing observer pool")?
+            .committed(&mut local.app, &step.request)?;
+        if port.is_some() {
+            let record = ctx.history.last().ok_or("missing observer block")?;
+            local.observe(&genesis, record, &chain.state(&ctx.prior_id)?, &step.result)?;
+        }
+        ctx.inbox.finish()?;
+        Ok(())
+    };
     let mut log = None;
     if let Some(path) = path {
         let mut file = std::fs::OpenOptions::new()
@@ -1333,22 +1313,32 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
                 return Err("observer genesis mismatch");
             }
             while let Some(height) = receive(&mut file)? {
-                let step = chain.advance(&mut local.app, &mut ctx, &Msg::parse(&height)?)?;
-                local
-                    .pool
-                    .as_mut()
-                    .ok_or("missing observer pool")?
-                    .committed(&mut local.app, &step.request)?;
-                if port.is_some() {
-                    let record = ctx.history.last().ok_or("missing observer block")?;
-                    local.observe(&genesis, record, &chain.state(&ctx.prior_id)?, &step.result)?;
-                }
-                ctx.inbox.finish()?;
+                replay(&mut chain, &height)?;
             }
         } else {
             append(&mut file, &first)?;
         }
         log = Some(file);
+    }
+    if let Some(spec) = &node.sync_from {
+        let (peer, height) = spec.rsplit_once('/').ok_or("expected peer/height")?;
+        let target = height.parse::<usize>().map_err(|_| "invalid sync height")?;
+        if target == 0 {
+            return Err("invalid sync height");
+        }
+        if target >= chain.height {
+            let mut source =
+                crate::peer_link::Source::open(peer, &chain.chain, chain.height, target)?;
+            let mut previous = source.next()?.ok_or("missing sync block")?;
+            while let Some(next) = source.next()? {
+                let raw = chain.sync_decision(&previous, &next)?;
+                replay(&mut chain, &raw)?;
+                if let Some(file) = &mut log {
+                    append(file, &raw)?;
+                }
+                previous = next;
+            }
+        }
     }
     node.configure(&mut local.app);
     let server = std::sync::Arc::new(std::sync::Mutex::new(local));
