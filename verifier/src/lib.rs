@@ -303,3 +303,55 @@ pub unsafe extern "C" fn snapshot_zlib(
     }
     encoder.total_out() as usize
 }
+
+/// Restore GF(2^16) shards using the same SIMD library as celestia-rs.
+///
+/// # Safety
+/// The first slice must be exclusively writable for the entire call and
+/// disjoint from the readable presence flags supplied by Rattle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn restore_large_parts(
+    data: *mut u8,
+    len: usize,
+    flags: *const u8,
+    count: usize,
+) -> bool {
+    const SIZE: usize = 65536;
+    if !(258..=4098).contains(&count) || count % 2 != 0 || len != SIZE * count {
+        return false;
+    }
+    let data = unsafe { std::slice::from_raw_parts_mut(data, len) };
+    let flags = unsafe { std::slice::from_raw_parts(flags, count) };
+    let n = count / 2;
+    let (original, parity) = data.split_at_mut(n * SIZE);
+    if flags[..n].contains(&0) {
+        let result = reed_solomon_simd::decode(
+            n,
+            n,
+            original
+                .chunks_exact(SIZE)
+                .enumerate()
+                .filter(|(i, _)| flags[*i] != 0),
+            parity
+                .chunks_exact(SIZE)
+                .enumerate()
+                .filter(|(i, _)| flags[n + *i] != 0),
+        );
+        let Ok(recovered) = result else {
+            return false;
+        };
+        for (i, bytes) in recovered {
+            original[i * SIZE..(i + 1) * SIZE].copy_from_slice(&bytes);
+        }
+    }
+    let Ok(encoded) = reed_solomon_simd::encode(n, n, original.chunks_exact(SIZE)) else {
+        return false;
+    };
+    for (i, shard) in parity.chunks_exact_mut(SIZE).enumerate() {
+        if flags[n + i] != 0 && shard != encoded[i] {
+            return false;
+        }
+        shard.copy_from_slice(&encoded[i]);
+    }
+    true
+}

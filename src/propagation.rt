@@ -1,0 +1,267 @@
+// Original and parity part trees use the CometBFT simple Merkle algorithm.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer},
+    square::digest,
+    wire::{self, Reader},
+};
+const SIZE: usize = 65536;
+const LIMIT: usize = 2049;
+
+fn tree(leaves: &[Vec<u8>], proofs: &mut [Vec<u8>]) -> Vec<u8> {
+    if leaves.len() == 1 {
+        return leaves[0].clone();
+    }
+    let mid = leaves.len().next_power_of_two() / 2;
+    let (lp, rp) = proofs.split_at_mut(mid);
+    let left = tree(&leaves[..mid], lp);
+    let right = tree(&leaves[mid..], rp);
+    for p in lp {
+        bytes(p, 4, &right);
+    }
+    for p in rp {
+        bytes(p, 4, &left);
+    }
+    digest(1, &left, &right)
+}
+
+fn proofs(leaves: &[Vec<u8>]) -> Res<Vec<u8>> {
+    if leaves.is_empty() || leaves.len() > LIMIT || leaves.iter().any(|l| l.len() != 32) {
+        return Err("invalid part hashes");
+    }
+    let mut proofs = vec![];
+    for (i, l) in leaves.iter().enumerate() {
+        let mut p = vec![];
+        integer(&mut p, 1, leaves.len());
+        integer(&mut p, 2, i);
+        bytes(&mut p, 3, l);
+        proofs.push(p);
+    }
+    let mut out = vec![];
+    bytes(&mut out, 1, &tree(leaves, &mut proofs));
+    for p in proofs {
+        bytes(&mut out, 2, &p);
+    }
+    Ok(out)
+}
+
+fn complete(
+    mut data: Vec<u8>,
+    flags: &[u8],
+    last: usize,
+    expected: Option<(&[u8], &[u8])>,
+) -> Res<Vec<u8>> {
+    let n = flags.len() / 2;
+    if flags.iter().filter(|x| **x != 0).count() < n {
+        return Err("insufficient parts");
+    }
+    if n <= 128 {
+        crate::erasure::block_parts(&mut data, flags, SIZE)?;
+    } else if !crate::restore_large_parts(&mut data, flags) {
+        return Err("failed to recover large block");
+    }
+    let end = (n - 1) * SIZE + last;
+    if data[end..n * SIZE].iter().any(|b| *b != 0) {
+        return Err("invalid part padding");
+    }
+    let original = &data[..end];
+    let parity = &data[n * SIZE..];
+    let hashes =
+        |parts: &[u8]| -> Vec<Vec<u8>> { parts.chunks(SIZE).map(|p| digest(0, p, &[])).collect() };
+    let left = proofs(&hashes(original))?;
+    let right = proofs(&hashes(parity))?;
+    if let Some((orig, extra)) = expected {
+        if Msg::parse(&left)?.b(1) != orig || Msg::parse(&right)?.b(1) != extra {
+            return Err("unexpected part root");
+        }
+        return Ok(original.to_vec());
+    }
+    let mut out = vec![];
+    integer(&mut out, 1, last);
+    bytes(&mut out, 2, &left);
+    bytes(&mut out, 3, &right);
+    for chunk in parity.chunks(SIZE) {
+        bytes(&mut out, 4, chunk);
+    }
+    Ok(out)
+}
+
+pub fn run(args: &[String], data: &[u8]) -> Res<Vec<u8>> {
+    match args[0].as_str() {
+        "parts-compact" if args.len() == 3 => compact(data, &args[1], &wire::hex(&args[2])?),
+        "parts-txs" if args.len() == 2 => {
+            from_txs(data, args[1].parse().map_err(|_| "invalid length")?)
+        }
+        "parts-proofs" if args.len() == 1 => {
+            proofs(&data.chunks(32).map(|s| s.to_vec()).collect::<Vec<_>>())
+        }
+        "parts-encode" if args.len() == 1 => {
+            if data.is_empty() || data.len() > LIMIT * SIZE {
+                return Err("invalid block size");
+            }
+            let n = (data.len() + SIZE - 1) / SIZE;
+            let mut block = data.to_vec();
+            block.resize(n * 2 * SIZE, 0);
+            let mut flags = vec![1; n];
+            flags.resize(n * 2, 0);
+            complete(block, &flags, data.len() - (n - 1) * SIZE, None)
+        }
+        "parts-decode" if args.len() == 4 => {
+            let last = args[1]
+                .parse::<usize>()
+                .map_err(|_| "invalid last part length")?;
+            let orig = wire::hex(&args[2])?;
+            let extra = wire::hex(&args[3])?;
+            let mut r = Reader { rest: data };
+            let mut parts = vec![];
+            while !r.rest.is_empty() {
+                if parts.len() >= 2 * LIMIT {
+                    return Err("too many parts");
+                }
+                parts.push(r.bytes()?);
+            }
+            let n = parts.len() / 2;
+            if n == 0
+                || parts.len() != n * 2
+                || last == 0
+                || last > SIZE
+                || orig.len() != 32
+                || extra.len() != 32
+            {
+                return Err("invalid part header");
+            }
+            let mut block = vec![0; n * 2 * SIZE];
+            let mut flags = vec![0; n * 2];
+            for (i, p) in parts.iter().enumerate() {
+                if p.is_empty() {
+                    continue;
+                }
+                if p.len() != if i + 1 == n { last } else { SIZE } {
+                    return Err("incorrect part length");
+                }
+                flags[i] = 1;
+                block[i * SIZE..i * SIZE + p.len()].copy_from_slice(p);
+            }
+            complete(block, &flags, last, Some((&orig, &extra)))
+        }
+        _ => Err("unknown block parts command"),
+    }
+}
+
+// Authenticate the outer CompactBlock. A consensus consumer must separately
+// authenticate the embedded proposal and check the roots before using parts.
+fn compact(data: &[u8], chain: &str, key: &[u8]) -> Res<Vec<u8>> {
+    let outer = Msg::parse(data)?;
+    outer.check_tags(&[10], &[])?;
+    let cb = Msg::parse(outer.b(1))?;
+    cb.check_tags(&[10, 26, 34, 40], &[18, 50])?;
+    let proposal = Msg::parse(cb.b(4))?;
+    let id = Msg::parse(proposal.b(5))?;
+    let header = Msg::parse(id.b(2))?;
+    let count = header.n(1);
+    if chain.is_empty()
+        || proposal.n(1) != 32
+        || proposal.n(2) > i64::MAX as usize
+        || proposal.n(3) > i32::MAX as usize
+        || (proposal.n(4) > i32::MAX as usize && proposal.n(4) != usize::MAX)
+        || id.b(1).len() != 32
+        || header.b(2).len() != 32
+        || count == 0
+        || count > LIMIT
+        || proposal.b(7).is_empty()
+        || proposal.b(7).len() > 64
+    {
+        return Err("invalid compact proposal");
+    }
+    let hashes = cb.many(6);
+    if cb.b(1).len() != 32
+        || hashes.len() != 2 * count
+        || hashes.iter().any(|h| h.len() != 32)
+        || cb.n(5) == 0
+        || cb.n(5) > SIZE
+    {
+        return Err("invalid compact block parts");
+    }
+    let mut unsigned = vec![];
+    bytes(&mut unsigned, 1, cb.b(1));
+    let mut ranges = vec![];
+    for raw in cb.many(2) {
+        let tx = Msg::parse(raw)?;
+        tx.check_tags(&[10, 16, 24], &[])?;
+        if tx.b(1).len() != 32 || tx.n(2) >= tx.n(3) || tx.n(3) > (count - 1) * SIZE + cb.n(5) {
+            return Err("invalid transaction metadata");
+        }
+        ranges.push((tx.n(2), tx.n(3)));
+        bytes(&mut unsigned, 2, raw);
+    }
+    ranges.sort();
+    for i in 1..ranges.len() {
+        if ranges[i].0 < ranges[i - 1].1 {
+            return Err("overlapping transaction ranges");
+        }
+    }
+    bytes(&mut unsigned, 4, cb.b(4));
+    integer(&mut unsigned, 5, cb.n(5));
+    for h in hashes {
+        bytes(&mut unsigned, 6, h);
+    }
+    let mut doc = vec![];
+    wire::frame(&mut doc, &unsigned);
+    let mut request = vec![];
+    bytes(&mut request, 1, chain.as_bytes());
+    bytes(&mut request, 2, &doc);
+    bytes(&mut request, 3, b"compactBlock");
+    let mut raw = b"COMET::RAW_BYTES::SIGN".to_vec();
+    wire::frame(&mut raw, &request);
+    if !crate::validator_signature(key, &raw, cb.b(3)) {
+        return Err("invalid compact block signature");
+    }
+    Ok(raw)
+}
+
+// Reassemble just the fully covered parts from non-overlapping mempool ranges.
+fn from_txs(data: &[u8], length: usize) -> Res<Vec<u8>> {
+    if length == 0 || length > LIMIT * SIZE {
+        return Err("invalid block length");
+    }
+    let mut ranges = vec![];
+    for b in Msg::parse(data)?.many(1) {
+        let tx = Msg::parse(b)?;
+        let (start, end) = (tx.n(1), tx.n(2));
+        if start >= end || end > length || end - start != tx.b(3).len() {
+            return Err("invalid transaction range");
+        }
+        ranges.push((start, end, tx.b(3)));
+    }
+    ranges.sort();
+    let mut out = vec![];
+    let mut buf = vec![];
+    let mut boundary = 0;
+    for (start, end, raw) in ranges {
+        if start < boundary {
+            return Err("overlapping transaction ranges");
+        }
+        if start != boundary {
+            buf.clear();
+        }
+        let mut offset = start;
+        if buf.is_empty() && offset % SIZE != 0 {
+            offset += SIZE - offset % SIZE;
+        }
+        while offset < end {
+            let cap = ((offset / SIZE + 1) * SIZE).min(length);
+            let stop = end.min(cap);
+            buf.extend_from_slice(&raw[offset - start..stop - start]);
+            if stop == cap {
+                let mut part = vec![];
+                integer(&mut part, 1, offset / SIZE);
+                bytes(&mut part, 2, &buf);
+                bytes(&mut out, 1, &part);
+                buf.clear();
+            }
+            offset = stop;
+        }
+        boundary = end;
+    }
+    Ok(out)
+}

@@ -836,3 +836,28 @@ from the signed ABCI journal. They read stdin and never edit log files.
 Run `python3 tests/wal.py` for the celestia-rs corpus. These tools check
 framing and message envelopes. Full consensus message validation and
 replay into a running consensus engine are still outstanding.
+
+## Block propagation
+
+The signed build includes offline block-part commands. These operate on
+64 KiB consensus parts. The GF(256) path uses Rattle interpolation in
+the polynomial basis for up to 128 original parts. Larger sets use
+reed-solomon-simd via the Rust adapter, with a cap of 2,049 original parts.
+
+- `parts-encode` reads block bytes. The output protobuf contains final
+  part length (1), original and parity proof sets (2 and 3), and repeated
+  parity bytes (4). A proof set contains root (1) and repeated proofs (2).
+- `parts-decode LAST_LENGTH ORIGINAL_ROOT PARITY_ROOT` accepts trusted
+  hex roots and varint-framed original then parity parts. Empty frames
+  indicate missing parts. Output is the recovered block after checking
+  both roots.
+- `parts-proofs` builds a proof set from concatenated 32-byte leaf hashes.
+- `parts-compact CHAIN_ID PUBLIC_KEY_HEX` verifies the outer compact
+  block signature and returns the domain-separated document. Consensus
+  proposal authentication and part root checks are separate steps.
+- `parts-txs BLOCK_LENGTH` accepts repeated field 1 messages containing
+  start offset (1), exclusive end (2) and transaction bytes (3). It emits
+  fully covered parts as repeated field 1 with index (1) and bytes (2).
+
+Run `python3 tests/propagation.py` for the reference propagation corpus.
+These commands do not connect to peers.
