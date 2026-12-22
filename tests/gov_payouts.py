@@ -20,6 +20,8 @@ def run(net, kind):
         "rotate",
         "channel-close",
         "open-ack",
+        "connection-ack",
+        "connection-confirm",
         "open-confirm",
     )
     if solo_client:
@@ -171,11 +173,14 @@ def run(net, kind):
                 [prune(gov, 20)],
                 [prune(gov, 2)],
             ]
-        elif kind in ("open-ack", "open-confirm"):
-            from channel_handshake import handshake
+        elif kind in ("open-ack", "open-confirm", "connection-ack", "connection-confirm"):
+            if kind.startswith("connection-"):
+                from connection_handshake import handshake
+            else:
+                from channel_handshake import handshake
             from signed_transfer_errors import send as transfer
 
-            responder = kind == "open-confirm"
+            responder = kind.endswith("-confirm")
             first, second = handshake(key, gov, responder)
             _, invalid = handshake(key, gov, responder, 3 if responder else 2)
             missing = transfer(gov, chan=b"channel-22")
@@ -502,6 +507,8 @@ def run(net, kind):
         == {
             "localhost": [True, True, False, False, True],
             "prune": [False] * 4,
+            "connection-ack": [False, False, True, True, False],
+            "connection-confirm": [False, False, True, True, False],
             "open-ack": [False, False, True, True, False],
             "open-confirm": [False, False, True, True, False],
             "channel-close": [False] * 4 + [True, False],
@@ -535,6 +542,8 @@ if __name__ == "__main__":
             "localhost",
             "open-ack",
             "open-confirm",
+            "connection-ack",
+            "connection-confirm",
             "channel-close",
             "rotate",
             "freeze",
