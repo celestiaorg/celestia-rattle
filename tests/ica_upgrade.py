@@ -55,7 +55,7 @@ def host(g, addr):
         ch[kind + "_sequences"].append(dict(ids, sequence="8"))
 
 
-def actions(key, signer, addr, mode):
+def actions(key, signer, addr, mode, bad=0):
     def proof(seq, path, value):
         time = NOW + seq
         doc = (
@@ -65,7 +65,9 @@ def actions(key, signer, addr, mode):
             + msg(4, path + PEER)
             + msg(5, value)
         )
-        return msg(1, msg(1, num(1, 1) + msg(2, key.sign(doc)))) + num(2, time)
+        return msg(
+            1, msg(1, num(1, 1) + msg(2, key.sign(doc + (b"." if seq == bad else b""))))
+        ) + num(2, time)
 
     original = version(addr, "proto3")
     new = version(addr, "proto3json")
