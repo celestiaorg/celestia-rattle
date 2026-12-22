@@ -129,7 +129,7 @@ def genesis(pk, a, consensus_addr):
     return msg(5, encode(init)), h, dict(fields(init[1]))
 
 
-def synthetic(activate=0, secp=False):
+def synthetic(activate=0, secp=False, observe=None):
     if secp:
         key = ec.generate_private_key(ec.SECP256K1())
         pk = public(key)
@@ -404,6 +404,8 @@ def synthetic(activate=0, secp=False):
         )
         actual = check_output([exe, "apply-chain"], input=frame(init) + raw)
         assert actual == b"".join(frame(reply) for _, reply, _ in rows), height
+    if observe:
+        return observe(init, traces, actual, stored)
     observe_chain.compare(init, traces, actual)
     indexed = observe_chain.compare_stores(init, traces, stored, states)
     observer_pool.compare(init, traces, indexed)

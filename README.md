@@ -2202,6 +2202,29 @@ and rechecks pending ones. Uncommitted transactions are held in memory
 and must be resubmitted after restart. Build both the nodestore and
 mempool test oracles before running the signed or weighted chain tests.
 
+### Live observer RPC
+
+`target/celestia-signed observe-http 0 [LOG]` accepts the same inputs as
+`observe-stream`. Send InitChain first. After replaying the log it prints
+its loopback address to stderr and keeps stdout for framed ABCI replies.
+HTTP and WebSocket clients query the same app and submit to the same local
+pool used when drafting proposals. The caller still supplies the signed
+consensus messages for each height.
+
+Subscribe on `/websocket` with a JSON-RPC request such as
+`{"id":42,"method":"subscribe","params":{"query":"tm.event='Tx'"}}`.
+The observer publishes after Commit, pool recheck and any log sync.
+It emits NewBlock, NewSignedBlock, NewBlockHeader, NewBlockEvents,
+NewEvidence, Tx and ValidatorSetUpdates when applicable. Replaying the log
+does not resend old events. Each client has a separate writer with a
+64-frame queue. An event that cannot be queued drops its subscription.
+Reconnect and resubscribe after a disconnect. The observer has no peer
+network or historical block index.
+
+Build the RPC and nodestore oracles and run `python tests/observer_http.py`
+to compare live frames against the Rust event bus across a restart.
+The test uses six signed blocks including a blob transaction.
+
 ### Signed block archives
 
 `target/celestia-signed apply-blocks` reads a framed ABCI InitChain

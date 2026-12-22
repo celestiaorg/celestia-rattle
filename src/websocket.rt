@@ -2,10 +2,9 @@
 // that a first frame arriving with the upgrade headers is not discarded.
 use crate::rpc::Server;
 use std::{
-    collections::BTreeSet,
     io::{self, BufReader, Read, Write},
     net::TcpStream,
-    sync::Mutex,
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -46,7 +45,7 @@ pub fn accept(head: &str) -> Option<String> {
     String::from_utf8(crate::payment::base64(&digest)).ok()
 }
 
-fn send(s: &mut TcpStream, op: u8, data: &[u8]) -> io::Result<()> {
+fn write_frame(s: &mut TcpStream, op: u8, data: &[u8]) -> io::Result<()> {
     let mut head = vec![128 | op];
     match data.len() {
         n @ 0..=125 => head.push(n as u8),
@@ -62,14 +61,36 @@ fn send(s: &mut TcpStream, op: u8, data: &[u8]) -> io::Result<()> {
     s.write_all(&head)?;
     s.write_all(data)
 }
-fn close(s: &mut TcpStream, code: u16) -> io::Result<()> {
+fn send(out: &crate::rpc_events::Output, op: u8, data: &[u8]) -> io::Result<()> {
+    out.try_send((op, data.to_vec()))
+        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+}
+fn close(s: &crate::rpc_events::Output, code: u16) -> io::Result<()> {
     send(s, 8, &code.to_be_bytes())
 }
 pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) -> io::Result<()> {
     let s = input.get_mut();
     s.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {key}\r\n\r\n").as_bytes())?;
     s.set_read_timeout(Some(Duration::from_secs(27)))?;
-    let mut subscriptions = BTreeSet::new();
+    // One bounded writer serializes replies, control frames and events.
+    // Never block consensus or hold the app lock during socket writes.
+    let mut writer = s.try_clone()?;
+    let (out, rx) = mpsc::sync_channel::<(u8, Vec<u8>)>(64);
+    let client = Arc::new(Mutex::new(crate::rpc_events::Client {
+        queries: vec![],
+        output: out.clone(),
+    }));
+    if let Ok(mut server) = app.lock() {
+        server.bus.register(&client);
+    }
+    std::thread::spawn(move || {
+        while let Ok((op, data)) = rx.recv() {
+            if write_frame(&mut writer, op, &data).is_err() || op == 8 {
+                break;
+            }
+        }
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+    });
     let mut body = Vec::new();
     let mut mode = 0;
     let mut ping = false;
@@ -83,7 +104,7 @@ pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) ->
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 )
             {
-                send(input.get_mut(), 9, &[])?;
+                send(&out, 9, &[])?;
                 ping = true;
                 continue;
             }
@@ -94,13 +115,13 @@ pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) ->
         let op = h[0] & 15;
         let short = h[1] & 127;
         if h[0] & 112 != 0 || h[1] & 128 == 0 || (op >= 8 && (!fin || short > 125)) {
-            return close(input.get_mut(), 1002);
+            return close(&out, 1002);
         }
         match op {
             0 if mode != 0 => {}
             1 | 2 if mode == 0 => mode = op,
             8..=10 => {}
-            _ => return close(input.get_mut(), 1002),
+            _ => return close(&out, 1002),
         }
         let length = match short {
             126 => {
@@ -108,7 +129,7 @@ pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) ->
                 input.read_exact(&mut buf)?;
                 let n = u16::from_be_bytes(buf);
                 if n < 126 {
-                    return close(input.get_mut(), 1002);
+                    return close(&out, 1002);
                 }
                 n as usize
             }
@@ -117,14 +138,14 @@ pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) ->
                 input.read_exact(&mut buf)?;
                 let n = u64::from_be_bytes(buf);
                 if n < 65536 || n > i64::MAX as u64 {
-                    return close(input.get_mut(), 1002);
+                    return close(&out, 1002);
                 }
                 n as usize
             }
             n => n as usize,
         };
         if op < 8 && length > crate::http::BODY_LIMIT - body.len() {
-            return close(input.get_mut(), 1009);
+            return close(&out, 1009);
         }
         let mut mask = [0; 4];
         input.read_exact(&mut mask)?;
@@ -136,21 +157,21 @@ pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) ->
         match op {
             8 => {
                 if data.len() == 1 {
-                    return close(input.get_mut(), 1002);
+                    return close(&out, 1002);
                 }
                 if data.len() >= 2 {
                     let code = u16::from_be_bytes([data[0], data[1]]);
                     if !matches!(code,1000..=1003|1007..=1014|3000..=4999) {
-                        return close(input.get_mut(), 1002);
+                        return close(&out, 1002);
                     }
                     if std::str::from_utf8(&data[2..]).is_err() {
-                        return close(input.get_mut(), 1007);
+                        return close(&out, 1007);
                     }
                 }
-                return send(input.get_mut(), 8, &data);
+                return send(&out, 8, &data);
             }
             9 => {
-                send(input.get_mut(), 10, &data)?;
+                send(&out, 10, &data)?;
                 continue;
             }
             10 => {
@@ -163,21 +184,25 @@ pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) ->
             continue;
         }
         if mode == 1 && std::str::from_utf8(&body).is_err() {
-            return close(input.get_mut(), 1007);
+            return close(&out, 1007);
         }
-        let reply = {
+        {
             let Ok(mut server) = app.lock() else {
-                return close(input.get_mut(), 1011);
+                return close(&out, 1011);
             };
-            server.websocket(
+            let Ok(mut reader) = client.lock() else {
+                return close(&out, 1011);
+            };
+            let reply = server.websocket(
                 String::from_utf8_lossy(&body).as_bytes(),
-                &mut subscriptions,
-            )
-        };
+                &mut reader.queries,
+            );
+            if !reply.is_empty() {
+                out.try_send((1, reply.into_bytes()))
+                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            }
+        }
         mode = 0;
         body.clear();
-        if !reply.is_empty() {
-            send(input.get_mut(), 1, reply.as_bytes())?;
-        }
     }
 }

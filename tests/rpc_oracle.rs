@@ -1,4 +1,5 @@
 // Apply celestia-rs RPC encoding to live Rust ABCI results.
+mod rpc_events;
 use ctypes::proto::abci::{Response, response};
 use prost::Message;
 use rpc::{
@@ -28,6 +29,9 @@ fn main() {
     }
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
+    if std::env::args().nth(1).as_deref() == Some("--events") {
+        return rpc_events::run(&data);
+    }
     let mut rd = &data[..];
     let mut out = std::io::stdout().lock();
     if std::env::args().nth(1).as_deref() == Some("--genesis") {

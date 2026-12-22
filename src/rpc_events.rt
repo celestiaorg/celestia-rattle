@@ -1,0 +1,306 @@
+// EventBus publication after a verified block has been committed.
+use crate::{
+    Res,
+    amino::quote,
+    block_rpc,
+    proto::{Msg, bytes, integer, message},
+    rpc::b64,
+    search_query, state_rpc, tx_rpc,
+};
+use std::collections::BTreeMap;
+type Attributes = BTreeMap<String, Vec<String>>;
+
+pub struct Event {
+    attributes: Attributes,
+    payload: String,
+}
+
+impl Event {
+    fn new(kind: &str, body: String, mut attributes: Attributes) -> Self {
+        attributes
+            .entry("tm.event".into())
+            .or_default()
+            .push(kind.into());
+        let fields = attributes
+            .iter()
+            .map(|(k, vs)| {
+                let values = vs
+                    .iter()
+                    .map(|v| quote(v.as_bytes()))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{}:[{}]", quote(k.as_bytes()), values)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let payload = format!(
+            r#""data":{{"type":"tendermint/event/{kind}","value":{body}}},"events":{{{fields}}}"#
+        );
+        Self {
+            attributes,
+            payload,
+        }
+    }
+
+    pub fn frame(&self, id: &str, query: &str) -> Option<String> {
+        let conditions = search_query::predicates(query).ok()?;
+        if !conditions.iter().all(|c| {
+            self.attributes
+                .get(c.tag)
+                .is_some_and(|values| values.iter().any(|v| c.event_matches(v)))
+                || (c.event_matches("")
+                    && self
+                        .attributes
+                        .keys()
+                        .any(|name| name.rsplit_once('.').is_some_and(|(typ, _)| typ == c.tag)))
+        }) {
+            return None;
+        }
+        Some(format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"query":{},{}}}}}"#,
+            quote(query.as_bytes()),
+            self.payload
+        ))
+    }
+}
+fn attributes(events: Vec<&[u8]>) -> Res<Attributes> {
+    let mut out = Attributes::new();
+    for raw in events {
+        let event = Msg::parse(raw)?;
+        if event.b(1).is_empty() {
+            continue;
+        }
+        for a in event.many(2) {
+            let attr = Msg::parse(a)?;
+            if attr.b(1).is_empty() {
+                continue;
+            }
+            let tag = format!(
+                "{}.{}",
+                String::from_utf8_lossy(event.b(1)),
+                String::from_utf8_lossy(attr.b(1))
+            );
+            out.entry(tag)
+                .or_default()
+                .push(String::from_utf8_lossy(attr.b(2)).into_owned());
+        }
+    }
+    Ok(out)
+}
+fn events(raw: Vec<&[u8]>) -> Res<String> {
+    Ok(state_rpc::array(
+        raw.into_iter()
+            .map(|e| tx_rpc::event(e, true))
+            .collect::<Res<Vec<_>>>()?,
+    ))
+}
+fn finalize(result: &Msg, list: &str) -> Res<String> {
+    let mut f = vec![];
+    if list != "null" {
+        f.push(format!(r#""events":{list}"#));
+    }
+    let txs = result
+        .many(2)
+        .into_iter()
+        .map(state_rpc::transaction)
+        .collect::<Res<Vec<_>>>()?;
+    if !txs.is_empty() {
+        f.push(format!(r#""tx_results":[{}]"#, txs.join(",")));
+    }
+    let changes = result
+        .many(3)
+        .into_iter()
+        .map(state_rpc::update)
+        .collect::<Res<Vec<_>>>()?;
+    f.push(format!(
+        r#""validator_updates":{}"#,
+        state_rpc::array(changes)
+    ));
+    if !result.many(4).is_empty() {
+        f.push(format!(
+            r#""consensus_param_updates":{}"#,
+            state_rpc::params(&Msg::parse(result.b(4))?, true)?
+        ));
+    }
+    if !result.b(5).is_empty() {
+        f.push(format!(r#""app_hash":{}"#, b64(result.b(5))));
+    }
+    f.push(crate::rpc::timeout_field(result.b(6))?);
+    Ok(format!("{{{}}}", f.join(",")))
+}
+
+// Tx subscriptions use cmtjson omitempty fields, unlike NewBlock's jsonpb.
+fn transaction(height: usize, index: usize, raw: &[u8], m: &Msg) -> Res<Event> {
+    let (inner, kind) = crate::txproof::inner(raw);
+    let tx = if kind == 2 { inner } else { raw };
+    let mut a = attributes(m.many(7))?;
+    a.entry("tx.hash".into())
+        .or_default()
+        .push(crate::block::hex(&crate::block::tx_hash(tx)));
+    a.entry("tx.height".into())
+        .or_default()
+        .push(height.to_string());
+    let mut fields = vec![format!(r#""height":"{height}""#)];
+    if index != 0 {
+        fields.push(format!(r#""index":{index}"#));
+    }
+    if !tx.is_empty() {
+        fields.push(format!(r#""tx":{}"#, b64(tx)));
+    }
+    let mut f = vec![];
+    if m.n(1) != 0 {
+        f.push(format!(r#""code":{}"#, m.n(1)));
+    }
+    if !m.b(2).is_empty() {
+        f.push(format!(r#""data":{}"#, b64(m.b(2))));
+    }
+    for (i, name) in [(3, "log"), (4, "info")] {
+        if !m.b(i).is_empty() {
+            f.push(format!(r#""{name}":{}"#, quote(m.b(i))));
+        }
+    }
+    for (i, name) in [(5, "gas_wanted"), (6, "gas_used")] {
+        if m.n(i) != 0 {
+            f.push(format!(r#""{name}":"{}""#, m.n(i) as i64));
+        }
+    }
+    if !m.many(7).is_empty() {
+        f.push(format!(r#""events":{}"#, events(m.many(7))?));
+    }
+    if !m.b(8).is_empty() {
+        f.push(format!(r#""codespace":{}"#, quote(m.b(8))));
+    }
+    let signers = m.many(9).into_iter().map(quote).collect::<Vec<_>>();
+    if !signers.is_empty() {
+        f.push(format!(r#""signers":[{}]"#, signers.join(",")));
+    }
+    fields.push(format!(r#""result":{{{}}}"#, f.join(",")));
+    Ok(Event::new(
+        "Tx",
+        format!(r#"{{"TxResult":{{{}}}}}"#, fields.join(",")),
+        a,
+    ))
+}
+
+pub fn committed(record: &Msg, validators: &[u8], result: &Msg) -> Res<Vec<Event>> {
+    let block = Msg::parse(record.b(1))?;
+    let header = Msg::parse(block.b(1))?;
+    let height = header.n(3);
+    let data = Msg::parse(block.b(2))?;
+    let txs = data.many(1);
+    let commit = Msg::parse(record.b(3))?;
+    let list = events(result.many(1))?;
+    let a = attributes(result.many(1))?;
+    let h = block_rpc::header(&header)?;
+    let mut all = vec![
+        Event::new(
+            "NewBlock",
+            format!(
+                r#"{{"block":{},"block_id":{},"result_finalize_block":{}}}"#,
+                block_rpc::block(&block)?,
+                block_rpc::id(commit.b(3))?,
+                finalize(result, &list)?
+            ),
+            a.clone(),
+        ),
+        Event::new(
+            "NewSignedBlock",
+            format!(
+                r#"{{"header":{h},"commit":{},"validator_set":{},"data":{}}}"#,
+                block_rpc::commit(record.b(3))?,
+                crate::round_rpc::validators(&Msg::parse(validators)?)?,
+                block_rpc::data(&data)
+            ),
+            Attributes::new(),
+        ),
+        Event::new(
+            "NewBlockHeader",
+            format!(r#"{{"header":{h}}}"#),
+            Attributes::new(),
+        ),
+        Event::new(
+            "NewBlockEvents",
+            format!(
+                r#"{{"height":"{height}","events":{list},"num_txs":"{}"}}"#,
+                txs.len()
+            ),
+            a,
+        ),
+    ];
+    for raw in Msg::parse(block.b(3))?.many(1) {
+        all.push(Event::new(
+            "NewEvidence",
+            format!(
+                r#"{{"height":"{height}","evidence":{}}}"#,
+                block_rpc::evidence(&Msg::parse(raw)?)?
+            ),
+            Attributes::new(),
+        ));
+    }
+    let results = result.many(2);
+    if results.len() != txs.len() {
+        return Err("inconsistent committed transaction results");
+    }
+    for (i, raw) in txs.iter().enumerate() {
+        all.push(transaction(height, i, raw, &Msg::parse(results[i])?)?);
+    }
+    let mut updates = vec![];
+    for raw in result.many(3) {
+        let update = Msg::parse(raw)?;
+        let (_, addr) = crate::consensus::key_address(&Msg::parse(update.b(1))?)?;
+        let mut val = message(1, &addr);
+        bytes(&mut val, 2, update.b(1));
+        integer(&mut val, 3, update.n(2));
+        updates.push(block_rpc::validator(&val)?);
+    }
+    if !updates.is_empty() {
+        all.push(Event::new(
+            "ValidatorSetUpdates",
+            format!(r#"{{"validator_updates":[{}]}}"#, updates.join(",")),
+            Attributes::new(),
+        ));
+    }
+    Ok(all)
+}
+
+use std::sync::{Arc, Mutex, Weak, mpsc::SyncSender};
+pub type Output = SyncSender<(u8, Vec<u8>)>;
+pub struct Client {
+    pub queries: Vec<(String, String, String)>,
+    pub output: Output,
+}
+#[derive(Default)]
+pub struct Bus(Vec<Weak<Mutex<Client>>>);
+impl Bus {
+    pub fn register(&mut self, client: &Arc<Mutex<Client>>) {
+        self.0.retain(|c| c.upgrade().is_some());
+        self.0.push(Arc::downgrade(client));
+    }
+    pub fn publish(&mut self, record: &[u8], validators: &[u8], response: &[u8]) -> Res<()> {
+        self.0.retain(|c| c.upgrade().is_some());
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let events = committed(
+            &Msg::parse(record)?,
+            validators,
+            &Msg::parse(Msg::parse(response)?.b(21))?,
+        )?;
+        for entry in &self.0 {
+            if let Some(peer) = entry.upgrade()
+                && let Ok(mut client) = peer.lock()
+            {
+                let output = client.output.clone();
+                for event in &events {
+                    client.queries.retain(|(_, id, q)| {
+                        let Some(json) = event.frame(id, q) else {
+                            return true;
+                        };
+                        output.try_send((1, json.into_bytes())).is_ok()
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
