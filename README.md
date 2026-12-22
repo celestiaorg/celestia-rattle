@@ -2296,3 +2296,6 @@ voting period activation and both ordinary and weighted ballots.
 `tests/gov_cancel.py` covers cancellation with outstanding votes and
 multiple deposits, burning the fee, paying another account or crediting
 the community pool. It also checks missing and closed proposals.
+`tests/wide_gov.py` repeats the deposit and cancellation paths with
+250-bit amounts. It compares proposals, deposits, both account balances,
+total supply and community pool queries after each commit.
