@@ -2554,6 +2554,10 @@ celestia-rs. Before InitChain, signed CheckTx runs the SDK checks against
 empty stores. PrepareProposal returns the candidates unchanged and
 ProcessProposal rejects the proposal. The tests also reopen both journals.
 
+Run `python tests/query_heights.py` to compare all 175 SDK routes across
+startup, InitChain and the first two blocks. The signed server distinguishes
+uncommitted IAVL stores from unknown stores before initialization.
+
 Run `python tests/simulation_stages.py` to compare both simulation endpoints
 through the first two blocks. The app route reads current CheckTx state
 even when the query specifies a different height. The SDK service applies
