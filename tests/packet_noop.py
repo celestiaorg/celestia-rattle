@@ -7,30 +7,31 @@ from signed_spend import any_msg
 from signed_transfer_errors import configure
 
 
-def scenario(a, b, keys, tx, legacy):
-    def packet(kind, seq):
-        p = (
-            num(1, seq)
-            + msg(2, b"transfer")
-            + msg(3, b"channel-0")
-            + msg(4, b"transfer")
-            + msg(5, b"channel-8")
-            + msg(6, b"x")
-            + msg(7)
-            + num(8, 1700000000000000000)
-        )
-        ht = num(2, 1)
-        if kind == b"Acknowledgement":
-            body = msg(2, b"x") + msg(3, b"x") + msg(4, ht) + msg(5, a)
-        elif kind == b"Timeout":
-            body = msg(2, b"x") + msg(3, ht) + num(4, 1) + msg(5, a)
-        else:
-            body = msg(2, b"x") + msg(3, b"x") + msg(4, ht) + num(5, 1) + msg(6, a)
-        return any_msg(b"/ibc.core.channel.v1.Msg" + kind, msg(1, p) + body)
+def packet(a, kind, seq):
+    p = (
+        num(1, seq)
+        + msg(2, b"transfer")
+        + msg(3, b"channel-0")
+        + msg(4, b"transfer")
+        + msg(5, b"channel-8")
+        + msg(6, b"x")
+        + msg(7)
+        + num(8, 1700000000000000000)
+    )
+    ht = num(2, 1)
+    if kind == b"Acknowledgement":
+        body = msg(2, b"x") + msg(3, b"x") + msg(4, ht) + msg(5, a)
+    elif kind == b"Timeout":
+        body = msg(2, b"x") + msg(3, ht) + num(4, 1) + msg(5, a)
+    else:
+        body = msg(2, b"x") + msg(3, b"x") + msg(4, ht) + num(5, 1) + msg(6, a)
+    return any_msg(b"/ibc.core.channel.v1.Msg" + kind, msg(1, p) + body)
 
+
+def scenario(a, b, keys, tx, legacy):
     kinds = (b"Acknowledgement", b"Timeout", b"TimeoutOnClose")
-    noop = [packet(k, 11) for k in kinds]
-    wrong = [packet(k, 7) for k in kinds]
+    noop = [packet(a, k, 11) for k in kinds]
+    wrong = [packet(a, k, 7) for k in kinds]
 
     def checks(h):
         if h != 1:

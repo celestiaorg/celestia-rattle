@@ -88,7 +88,7 @@ limit, including repeated withdrawals in a single transaction. Unsigned simulati
 
 Signed journals have a distinct format. Only use trusted genesis and
 isolated test inputs. This experiment lacks the full Cosmos ante chain,
-full gas metering, multisig, other signing modes and complete transaction
+full gas metering, some signing modes and complete transaction
 validation. The ordinary abci-sim commands continue to accept unsigned
 transactions. Neither executable is suitable for a validator.
 
@@ -753,6 +753,15 @@ timeout, governance circuit resets and the consensus state written before
 a planned software upgrade. The recording ends before that software
 upgrade activates. JSON decoding and upgrade negotiation cover a subset
 of the upstream types.
+
+The signed mempool evaluates packet relays against staged channel state.
+It rejects a batch of redundant packets with channel code 22. Block execution
+returns no-op results for previously settled commitments. Receive rechecks
+apply ordered or unordered replay protection without re-verifying proofs.
+The v9-to-v10 switch clears in-memory capabilities at Commit. BeginBlock
+restores them before the next Commit replaces the zero CheckTx header.
+Run the upgrade_check, relay_check, packet_noop, receive_recheck, packet_time
+and packet_gas Python tests in tests/ for the Rust comparisons.
 
 The two standard IBC networks exercise unordered ICS-20 channel creation,
 native token escrow, voucher mint and burn, proof verification, acknowledgements,
