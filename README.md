@@ -728,6 +728,9 @@ Run `python tests/channel_conditions.py` for connection features and states,
 client availability, remote port names and the channel sequence limit.
 `tests/send_conditions.py` checks outgoing packet construction and escrow
 rollback across imported channel states, missing sequences and uint64 wrap.
+`tests/receive_conditions.py` covers ordered and unordered receives,
+duplicate acknowledgements and the counterparty sequence boundary
+during a channel upgrade restored from a snapshot.
 Run `python tests/signed_close.py` to compare gas charges, failed proofs,
 missing capabilities and attempts to close the same channel twice.
 

@@ -18,6 +18,7 @@ def run(
     disabled=False,
     codes=None,
     gas=300000,
+    customize=None,
 ):
     key = Ed25519PrivateKey.generate()
     now = 1750000000000000000
@@ -27,6 +28,8 @@ def run(
             g, a, b, key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw), now
         )
 
+        if customize:
+            customize(g)
         if disabled:
             g["transfer"]["params"]["receive_enabled"] = False
 
