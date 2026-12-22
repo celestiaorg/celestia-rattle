@@ -1,0 +1,133 @@
+"""Differential signed Hyperlane dispatch through required and optional hooks."""
+
+import hashlib
+from functools import partial
+from signed_check import bech32
+from signed_warp import setup_warp, deliver, check
+from protocol import msg, num
+
+
+def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False):
+    setup, create, enroll, packet, mailbox, warp = setup_warp(a, keys, identifier, call)
+    noop = identifier(b"router_post_dispatch")
+    tree = identifier(b"router_post_dispatch", 3, 1)
+    igp = identifier(b"router_post_dispatch", 4, 2)
+    recipient = b"0x" + packet[9:41].hex().encode()
+    token = identifier(b"router_app", 2)
+    unit = b"atom" if alternate else b"utia"
+    cfg = (
+        num(1, 6)
+        + msg(2, msg(1, b"10000000000") + msg(2, b"2" if not alternate else b"1"))
+        + msg(3, b"10")
+    )
+    register = call(b"core.post_dispatch", (b"CreateIgp", msg(2, unit)))
+    config = call(
+        b"core.post_dispatch", (b"SetDestinationGasConfig", msg(2, igp) + msg(3, cfg))
+    )
+
+    def transfer(hook, md, cap=b"5000"):
+        fee = msg(1, b"utia") + msg(2, cap)
+        return warp(
+            b"RemoteTransfer",
+            num(3, 6)
+            + msg(4, recipient)
+            + msg(5, b"5")
+            + (msg(6, hook) if hook else b"")
+            + msg(7, b"1000")
+            + msg(8, fee)
+            + msg(9, md),
+        )
+
+    def forward(addr, md, denom=b"utia", cap=b"5000"):
+        fee = msg(1, denom) + msg(2, cap)
+        return msg(1, b"/celestia.forwarding.v1.MsgForward") + msg(
+            2,
+            msg(1, a)
+            + msg(2, addr)
+            + num(3, 6)
+            + msg(4, recipient)
+            + msg(5, token)
+            + msg(6, fee)
+            + msg(7, noop)
+            + msg(8, md),
+        )
+
+    def sha(data):
+        return hashlib.sha256(data).digest()
+
+    bound = (
+        (6).to_bytes(32, "big")
+        + packet[9:41]
+        + packet[45:77]
+        + bytes.fromhex(noop[2:].decode())
+        + bytes.fromhex("cafE")
+    )
+    addr = sha(sha(b"module") + b"forwarding\0" + sha(b"\1" + sha(bound)))[:20]
+    deposit = (
+        packet[:1]
+        + (1).to_bytes(4, "big")
+        + packet[5:77]
+        + addr.rjust(32, b"\0")
+        + packet[-32:]
+    )
+    items = [setup, [create, enroll, register, config], [deliver(a, mailbox, packet)]]
+    items.extend(
+        [
+            [transfer(hook, md)]
+            for hook, md in [
+                (noop, b"0xdeadbeef"),
+                (b"", b"CAFE"),
+                (tree, b"12"),
+                (igp, b"0xab"),
+                (noop, b"zz"),
+            ]
+        ]
+    )
+    both = call(b"core", (b"SetMailbox", msg(2, mailbox) + msg(4, igp) + msg(5, igp)))
+    items.extend(
+        [
+            [both],
+            [transfer(igp, b"aa")],
+            [transfer(igp, b"aa", b"4039")],
+            [transfer(igp, b"aa", b"1")],
+            [transfer(igp, b"aa", b"2020")],
+        ]
+    )
+    want = [0] * 7 + [1, 0, 0, 1, 1, 1]
+    if alternate:
+        # SDK Int treats a leading zero as octal and persists decimal digits.
+        low = cfg.replace(b"10000000000", b"01000000000")
+        cheaper = call(
+            b"core.post_dispatch",
+            (b"SetDestinationGasConfig", msg(2, igp) + msg(3, low)),
+        )
+        items = items[:3] + [
+            [both, cheaper],
+            [deliver(a, mailbox, deposit)],
+            [forward(bech32(addr), b"cafe", unit)],
+        ]
+        want = [0] * 6
+    elif not legacy:
+        want.extend([1, 1, 1, 0, 1, 1, 0])
+        items.extend(
+            [
+                [forward(b, b"f")],
+                [forward(b, b"0xzz")],
+                [forward(b, b"CAFE")],
+                [deliver(a, mailbox, deposit)],
+                [forward(bech32(addr), b"0xcafe", b"atom")],
+                [forward(bech32(addr), b"0xcafe", cap=b"2019")],
+                [forward(bech32(addr), b"0xcafe")],
+            ]
+        )
+    return (
+        [[tx(0, i, *messages)] for i, messages in enumerate(items)],
+        want,
+        lambda h: [],
+    )
+
+
+if __name__ == "__main__":
+    for net in ("empty", "v9-empty"):
+        check(net, hooks)
+    check("empty", partial(hooks, alternate=True))

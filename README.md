@@ -651,7 +651,10 @@ test networks only. Message ID and Merkle Root multisig ISMs check ordered
 checkpoint signatures with RustCrypto k256. Version 10 governance can create
 native synthetic tokens and enroll remote routers. Failed proposals revert
 Warp data and shared router counters. Version 9 rejects the native token
-message during decoding. Execution with custom hook metadata remains unsupported.
+message during decoding. Required and selected hooks run in order against a
+shared cap. Built-in hooks accept opaque metadata, which also binds the
+forwarding address. Run `python tests/signed_hooks.py` for signed dispatch,
+synthetic forwarding, metadata errors, alternate fees and rollback tests.
 
 Forwarding derives the address from the destination, recipient, token and
 optional hook. The relayer covers quoted gas. The zkISM keeper tracks
