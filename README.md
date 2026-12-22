@@ -1968,6 +1968,9 @@ message rollback, exact exhaustion and unlimited execution with celestia-rs.
 Run `python tests/simulation_decoder.py` for 19,872 JSON and protobuf
 simulations on the wire corpus, including blob and index envelopes.
 
+Run `python tests/validator_reports.py` and `python tests/evidence_age.py`
+for missing validators and evidence expiry at duration and height limits.
+
 Run `python tests/consensus_wire.py` and `python tests/commit_wire.py` for
 InitChain parameter encoding, split validator votes, and evidence delivery.
 
