@@ -17,7 +17,7 @@ from signed_redelegation import history
 from signed_scenario import compare
 
 
-def test(net, tmp):
+def test(net, tmp, transport=None):
     cases = []
     init = dict(fields(next(fields(history(net)[0]))[1]))
 
@@ -86,6 +86,8 @@ def test(net, tmp):
     ]
     assert results[0]["code"] == 0 and results[1]["status"] == "PENDING", results[:2]
     assert results[2]["txs"] == [enc(good)] and results[3]["total"] == "1"
+    if transport:
+        transport(path, stream, expected, replay, results)
     print(net, len(responses), "Rust restart checks and pending admission passed")
 
 

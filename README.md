@@ -2110,3 +2110,17 @@ the tip's validator set during sync and the next set otherwise.
 of PUBLIC_CONFIG describe the archived node's listeners, with listening
 set if any are supplied. These are static settings. No P2P listener
 is started by these commands.
+
+### Local transaction admission over HTTP
+
+`target/celestia-signed rpc-pool-http JOURNAL PORT [BLOCKS [STATE [GENESIS [PUBLIC_CONFIG]]]]`
+uses the same transient pool and restarted CheckTx context as `rpc-pool`.
+Requests share a single admission queue on loopback. There is no peer
+broadcast, block production or durable queue. Use only in a trusted
+local environment. `rpc-http` remains read-only.
+
+`python tests/pool_http.py` compares signed checks against a reopened
+Rust app, races identical submissions, verifies restart behavior and
+replays Go pool requests. Nine decoder messages use the reference
+suite's formatting normalization. The separate gRPC service follows
+celestia-rs in returning UNIMPLEMENTED for BroadcastAPI BroadcastTx.

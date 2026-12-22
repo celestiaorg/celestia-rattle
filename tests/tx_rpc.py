@@ -18,6 +18,15 @@ methods = {
 }
 
 
+def normalize(raw):
+    # Same two formatting differences as celestia-rs rpc/tests/corpus.rs.
+    return re.sub(
+        rb" \[celestiaorg/[^\]]+\]",
+        b"",
+        raw.replace(b"proto:\xc2\xa0", b"").replace(b"proto: ", b""),
+    )
+
+
 def test(name, path):
     store = path.with_suffix(".blocks")
     if not store.exists():
@@ -31,14 +40,6 @@ def test(name, path):
     actual = frames(check_output([exe, "rpc-pool", path, store], input=raw))
     errors = []
     normalized = 0
-
-    def normalize(raw):
-        # Same two formatting differences as celestia-rs rpc/tests/corpus.rs.
-        return re.sub(
-            rb" \[celestiaorg/[^\]]+\]",
-            b"",
-            raw.replace(b"proto:\xc2\xa0", b"").replace(b"proto: ", b""),
-        )
 
     for (req, expected, *_), got in zip(cases, actual, strict=True):
         if (

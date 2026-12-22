@@ -99,6 +99,11 @@ def test(n, path):
     cases.extend(
         [
             {
+                "grpc": "/tendermint.rpc.grpc.BroadcastAPI/BroadcastTx",
+                "code": 12,
+                "message": "BroadcastTx: use broadcast_tx_commit",
+            },
+            {
                 "grpc": "/unknown.Service/Missing",
                 "code": 12,
                 "message": "unknown service unknown.Service",
