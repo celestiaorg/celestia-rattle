@@ -31,10 +31,18 @@ def lookups(records):
             key=msg(1,addr)
             yield service,"Mailbox" if method=="Mailboxes" else method[:-1],key
             if service==WARP:
+                yield CORE,"RecipientIsm",key
+                yield service,"QuoteRemoteTransfer",key+msg(2,b"1")
+                yield "celestia.forwarding","QuoteForwardingFee",num(1,1)+msg(2,addr)
+                for hook,meta in [(b"",b""),(b"00"*32,b""),(b"0x"+b"22"*32,b"ff00"),(b"",b"1234")]:
+                    yield "celestia.forwarding","DeriveForwardingAddress",num(1,1)+msg(2,b"11"*32)+msg(3,addr)+msg(4,hook)+msg(5,meta)
                 yield service,"RemoteRouters",key
                 yield service,"BridgedSupply",key
             if service==CORE:yield service,"Delivered",key+msg(2,b"00"*32)
-            if method=="Igps":yield service,"DestinationGasConfigs",key
+            if method=="Igps":
+                yield service,"DestinationGasConfigs",key
+                for limit in (b"0",b"200000",b"987654321"):
+                    yield service,"QuoteGasPayment",key+msg(2,b"1")+msg(3,limit)
             if service==ZK:
                 yield service,"Messages",key
                 yield service,"Messages",key+msg(2,num(3,1)+num(5,1))
@@ -63,7 +71,7 @@ def check(net):
     for (q,a,_),r in zip(expected,frames(actual),strict=True):
         if a!=r:
             path=dict(fields(next(fields(q))[1])).get(2)
-            errors.setdefault(path,(len(a),len(r),a[:40],r[:40]))
+            errors.setdefault(path,(len(a),len(r),a[:160],r[:160]))
     assert not errors,errors
     print(net,len(probes),"Hyperlane queries matched")
 

@@ -1159,5 +1159,7 @@ covers four recorded promises, changed signatures and empty requests.
 `python tests/hyper_queries.py` compares Hyperlane mailbox, delivery,
 security module, gas configuration and hook reads, Warp collateral tokens
 and routers, and zkISM records. Hyperlane reverse cursors are exclusive.
+It also compares recipient security modules, remote transfer and gas quotes,
+forwarding fees and address derivation with optional hooks and metadata.
 The signed executable uses the Keccak backend to derive Merkle hook roots.
 Synthetic token supply is outside the supported collateral path.
