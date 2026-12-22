@@ -7,7 +7,7 @@ from signed_spend import any_msg
 from signed_transfer_errors import configure
 
 
-def packet(a, kind, seq):
+def packet(a, kind, seq, ack=b"x"):
     p = (
         num(1, seq)
         + msg(2, b"transfer")
@@ -20,7 +20,7 @@ def packet(a, kind, seq):
     )
     ht = num(2, 1)
     if kind == b"Acknowledgement":
-        body = msg(2, b"x") + msg(3, b"x") + msg(4, ht) + msg(5, a)
+        body = msg(2, ack) + msg(3, b"x") + msg(4, ht) + msg(5, a)
     elif kind == b"Timeout":
         body = msg(2, b"x") + msg(3, ht) + num(4, 1) + msg(5, a)
     else:
