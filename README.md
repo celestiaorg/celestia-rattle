@@ -711,7 +711,9 @@ Imported MsgExec proposals can use grant-authorized bank sends, staking
 delegations, vesting, selected distribution and escrow operations, and
 grant mutations. Run `python tests/gov_exec.py` to check v9 and v10 grant
 consumption, nested event indexes and rollback after a later action fails.
-Recursive MsgExec and arbitrary delegated routes remain unsupported.
+Imported proposals support up to eight nested MsgExec levels, each with
+its own grant checks. Deeper proposals and unsupported delegated routes
+can halt execution. The ante rule for new transactions is unchanged.
 Run `python tests/gov_payouts.py` and `python tests/gov_actions.py` for
 v9 and v10 comparisons. Unsupported passed messages can halt
 the application. Block-level events and arbitrary SDK routing remain incomplete.

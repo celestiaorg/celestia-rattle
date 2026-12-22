@@ -9,7 +9,7 @@ from signed_scenario import compare
 from gov_escrow import proposals
 
 
-def run(net, staking=False):
+def run(net, staking=False, depth=0):
     gov = bech32(sha256(b"gov").digest()[:20])
     validator = None
 
@@ -84,6 +84,26 @@ def run(net, staking=False):
                 [execute(send(15000), stake(30000))],
                 [execute(stake(5000)), execute(send(1))],
             ]
+        if depth == 1:
+            # The outer grant only permits the module to act as b. The
+            # spend limit on a -> b is checked by the second dispatcher.
+            g["authz"]["authorization"][0]["grantee"] = b.decode()
+            g["authz"]["authorization"].append(
+                dict(
+                    granter=b.decode(),
+                    grantee=gov.decode(),
+                    authorization={
+                        "@type": "/cosmos.authz.v1beta1.GenericAuthorization",
+                        "msg": "/cosmos.authz.v1beta1.MsgExec",
+                    },
+                )
+            )
+            for batch in actions:
+                for action in batch:
+                    action["grantee"] = b.decode()
+            actions[0] = [dict(execute(send(1)), grantee=a.decode())]
+        for _ in range(depth):
+            actions = [[execute(*batch)] for batch in actions]
         proposals(g, a, gov, start, actions, "exec")
 
     def scenario(a, b, keys, tx, legacy):
@@ -96,6 +116,14 @@ def run(net, staking=False):
                 + msg(2, b"/cosmos.authz.v1beta1.Query/GranteeGrants"),
             ),
         ]
+        if depth == 1:
+            probes.append(
+                msg(
+                    6,
+                    msg(1, msg(1, b))
+                    + msg(2, b"/cosmos.authz.v1beta1.Query/GranteeGrants"),
+                )
+            )
         probes.append(
             msg(
                 6,
@@ -127,3 +155,5 @@ if __name__ == "__main__":
     for name in ("empty", "v9-empty"):
         run(name)
         run(name, True)
+        run(name, depth=1)
+        run(name, True, depth=2)
