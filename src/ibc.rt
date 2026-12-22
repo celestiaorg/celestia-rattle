@@ -3570,11 +3570,11 @@ impl Keeper<'_> {
             d.as_slice(),
             amount_str.as_slice(),
         );
-        let forward = crate::json::parse(&decoded)
-            .and_then(|v| crate::json::get(v, b"forward"))
-            .ok()
-            .filter(|v| *v != b"null");
-        if let Some(md) = forward {
+        let forward = match forward_metadata(&decoded) {
+            Ok(v) => v,
+            Err(why) => return Ok(forward_error(&why)),
+        };
+        if let Some(md) = &forward {
             if let Some(reason) = metadata_error(md)? {
                 return Ok(forward_error(&reason));
             }
@@ -3757,7 +3757,7 @@ impl Keeper<'_> {
         };
         attrs.push((b"success", b"true"));
         out.emit(b"fungible_token_packet", &attrs);
-        if let Some(fwd) = forward {
+        if let Some(fwd) = &forward {
             return self.forward(p, fwd, sender, receiver, &denom, amount_str, out);
         }
         Ok(SUCCESS.to_vec())
@@ -3969,50 +3969,129 @@ fn forward_duration(v: &[u8]) -> Result<usize, String> {
         Ok(total)
     }
 }
-fn metadata_error(md: &[u8]) -> Res<Option<String>> {
-    let prefix = "error parsing forward metadata";
-    if md.first() != Some(&123) {
-        return Ok(Some(format!(
-            "{prefix}: json: cannot unmarshal {} into Go struct field PacketMetadata.forward of type types.ForwardMetadata",
-            json_type(md)
-        )));
+#[derive(Default)]
+struct ForwardMetadata {
+    receiver: Vec<u8>,
+    port: Vec<u8>,
+    channel: Vec<u8>,
+    timeout: usize,
+    retries: usize,
+    next: Option<Vec<u8>>,
+}
+
+// The first decode targets a map. A number outside float64 range anywhere
+// in that map prevents forwarding, even in an otherwise ignored field.
+fn finite_memo(v: &[u8]) -> bool {
+    match v.first() {
+        Some(b'{' | b'[') => {
+            crate::json::raw_entries(v).is_ok_and(|pairs| pairs.iter().all(|(_, x)| finite_memo(x)))
+        }
+        Some(b'-' | b'0'..=b'9') => {
+            text(v).is_ok_and(|s| s.parse::<f64>().is_ok_and(|n| n.is_finite()))
+        }
+        _ => true,
     }
-    for (key, value) in crate::json::entries(md)? {
-        let kind = json_type(value);
-        let problem = match key {
-            b"receiver" | b"port" | b"channel" if kind != "string" && kind != "null" => {
-                Some((kind.to_string(), "string"))
-            }
-            b"retries" if kind != "null" && text(value)?.parse::<u8>().is_err() => Some((
-                if kind == "number" {
-                    format!("number {}", text(value)?)
-                } else {
-                    kind.to_string()
-                },
-                "uint8",
-            )),
-            b"timeout" => {
-                if let Err(msg) = forward_duration(value) {
-                    return Ok(Some(format!("{prefix}: {msg}")));
-                }
-                None
-            }
-            _ => None,
-        };
-        if let Some((what, ty)) = problem {
-            return Ok(Some(format!(
-                "{prefix}: json: cannot unmarshal {what} into Go struct field ForwardMetadata.forward.{} of type {ty}",
-                text(key)?
-            )));
+}
+fn forward_metadata(raw: &[u8]) -> Result<Option<ForwardMetadata>, String> {
+    use crate::json::{go_unescape, raw_entries};
+    let Ok(root) = crate::json::parse(raw) else {
+        return Ok(None);
+    };
+    if root.first() != Some(&b'{') || !finite_memo(root) {
+        return Ok(None);
+    }
+    let mut selected = false;
+    let mut objects = vec![];
+    for (k, v) in raw_entries(root).map_err(str::to_string)? {
+        let name = go_unescape(k).map_err(str::to_string)?;
+        if name == b"forward" {
+            selected = v != b"null";
+        }
+        if name.eq_ignore_ascii_case(b"forward") {
+            objects.push(v);
         }
     }
-    if packet_field(md, b"receiver").unwrap_or_default().is_empty() {
+    if !selected {
+        return Ok(None);
+    }
+    // After the exact map key check, Go decodes the matching objects into
+    // one struct. Null resets a pointer, but leaves string fields unchanged.
+    let mut result = None;
+    let mut error = None;
+    let prefix = "error parsing forward metadata";
+    for obj in objects {
+        if obj == b"null" {
+            result = None;
+            continue;
+        }
+        let md = result.get_or_insert_with(ForwardMetadata::default);
+        if obj.first() != Some(&b'{') {
+            error.get_or_insert_with(||format!("{prefix}: json: cannot unmarshal {} into Go struct field PacketMetadata.forward of type types.ForwardMetadata",json_type(obj)));
+            continue;
+        }
+        for (k, v) in raw_entries(obj).map_err(str::to_string)? {
+            let name = go_unescape(k).map_err(str::to_string)?;
+            let key = String::from_utf8_lossy(&name)
+                .replace('ſ', "s")
+                .to_ascii_lowercase();
+            let ty = match key.as_str() {
+                "receiver" | "port" | "channel" => {
+                    if v == b"null" {
+                        continue;
+                    }
+                    if v.first() == Some(&b'"') {
+                        let s = go_unescape(v).map_err(str::to_string)?;
+                        match key.as_str() {
+                            "receiver" => md.receiver = s,
+                            "port" => md.port = s,
+                            _ => md.channel = s,
+                        }
+                        continue;
+                    }
+                    "string"
+                }
+                "timeout" => {
+                    md.timeout = forward_duration(v).map_err(|why| format!("{prefix}: {why}"))?;
+                    continue;
+                }
+                "retries" => {
+                    if v == b"null" {
+                        md.retries = 0;
+                        continue;
+                    }
+                    if let Ok(n) = String::from_utf8_lossy(v).parse::<u8>() {
+                        md.retries = n as usize;
+                        continue;
+                    }
+                    "uint8"
+                }
+                "next" => {
+                    md.next = (v != b"null").then(|| v.to_vec());
+                    continue;
+                }
+                _ => continue,
+            };
+            error.get_or_insert_with(||{
+                let kind=json_type(v);
+                let what=if ty=="uint8"&&kind=="number"{format!("number {}",String::from_utf8_lossy(v))}else{kind.to_string()};
+                format!("{prefix}: json: cannot unmarshal {what} into Go struct field ForwardMetadata.forward.{key} of type {ty}")
+            });
+        }
+    }
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok(result)
+}
+
+fn metadata_error(md: &ForwardMetadata) -> Res<Option<String>> {
+    if md.receiver.is_empty() {
         return Ok(Some(
             "failed to validate metadata. receiver cannot be empty".to_string(),
         ));
     }
-    for (field, min, max) in [(b"port".as_slice(), 2, 128), (b"channel", 8, 64)] {
-        let id = text(packet_field(md, field).unwrap_or_default())?;
+    for (field, min, max) in [(&md.port, 2, 128), (&md.channel, 8, 64)] {
+        let id = text(field)?;
         let (why, line) = if id.trim().is_empty() {
             ("identifier cannot be blank".to_string(), 41)
         } else if id.contains('/') {
@@ -4082,41 +4161,22 @@ impl Keeper<'_> {
     fn forward(
         &mut self,
         p: &Msg,
-        md: &[u8],
+        md: &ForwardMetadata,
         sender: &[u8],
         from: &[u8],
         d: &[u8],
         n: &[u8],
         out: &mut Results,
     ) -> Res<Vec<u8>> {
-        let port = packet_field(md, b"port")?;
-        let id = packet_field(md, b"channel")?;
-        let to = packet_field(md, b"receiver")?;
-        if port != TRANSFER
-            || crate::json::entries(md)?.iter().any(|(k, _)| {
-                !matches!(
-                    *k,
-                    b"receiver" | b"port" | b"channel" | b"next" | b"timeout" | b"retries"
-                )
-            })
-        {
-            return Err("unsupported forward options");
-        }
-        let timeout = forward_duration(crate::json::get(md, b"timeout").unwrap_or(b"0"))
-            .map_err(|_| "invalid timeout")?;
-        let timeout = if timeout == 0 {
+        let port = md.port.as_slice();
+        let id = md.channel.as_slice();
+        let to = md.receiver.as_slice();
+        let timeout = if md.timeout == 0 {
             600000000000usize
         } else {
-            timeout
+            md.timeout
         };
-        let retries = text(
-            crate::json::get(md, b"retries")
-                .ok()
-                .filter(|v| *v != b"null")
-                .unwrap_or(b"0"),
-        )?
-        .parse::<u8>()
-        .map_err(|_| "invalid retries")? as usize;
+        let retries = md.retries;
         let mut coin = message(1, d);
         bytes(&mut coin, 2, n);
         let mut raw = message(1, port);
@@ -4132,19 +4192,17 @@ impl Keeper<'_> {
                 .checked_add(timeout)
                 .ok_or("forward timeout overflow")?,
         );
-        if let Ok(next) = crate::json::get(md, b"next") {
-            if next != b"null" {
-                let v = if next.first() == Some(&34) {
-                    unescape(next)?
-                } else {
-                    next.to_vec()
-                };
-                if let Some(reason) = literal_error(&v) {
-                    return Ok(forward_error(&reason));
-                }
-                let memo = ordered(crate::json::parse(&v)?, 0)?;
-                bytes(&mut raw, 8, memo.as_bytes());
+        if let Some(next) = &md.next {
+            let v = if next.first() == Some(&34) {
+                unescape(next)?
+            } else {
+                next.to_vec()
+            };
+            if let Some(reason) = literal_error(&v) {
+                return Ok(forward_error(&reason));
             }
+            let memo = ordered(crate::json::parse(&v)?, 0)?;
+            bytes(&mut raw, 8, memo.as_bytes());
         }
         let outgoing = channel_path(port, id)?;
         if self

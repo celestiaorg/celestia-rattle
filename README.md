@@ -740,6 +740,8 @@ simulation endpoints. `tests/local_forward.py` follows a packet through a
 timeout and retry until the delayed acknowledgement reaches the sender.
 `tests/forward_time.py` checks numeric nanoseconds, fractional Go durations,
 signed bounds and invalid timeout metadata.
+`tests/forward_metadata.py` covers field names, duplicates, null values,
+unknown keys and errors in the forwarding object.
 Governance proposals can receive ICS-20 packets and acknowledge them in
 the same vote. Receiving an ICA packet through governance still requires
 nested message execution and is unsupported.
