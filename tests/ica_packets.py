@@ -1,5 +1,6 @@
 """Check JSON packet parsing, ordered receive sequence and error acknowledgements."""
 
+from base64 import b64encode
 from hashlib import sha256
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -101,6 +102,45 @@ def run(net, mode):
                     b'{"type":1,"memo":null}',
                 ]
             )
+        if mode in ("wire", "any"):
+            send = b"/cosmos.bank.v1beta1.MsgSend"
+            if mode == "wire":
+                values = [
+                    b"\0",
+                    b"\x08",
+                    b"\x08\0",
+                    b"\x0a\xff",
+                    b"\x0b\x0c",
+                    b"\x0c",
+                    b"\x0e",
+                    b"\x16",
+                    b"\xff" * 11,
+                    msg(1, b"\x08"),
+                    msg(1, b"\x10\0"),
+                    msg(1, b"\x00"),
+                    msg(1, b"\x0a\x01"),
+                    b"\x13\x14",
+                    b"\x13\x1c",
+                    b"\x13\x1c\x14",
+                    b"\x0a" + b"\xff" * 9 + b"\x01",
+                ]
+            else:
+                values = [
+                    msg(1, entry)
+                    for entry in (
+                        b"",
+                        msg(1, b"/foo"),
+                        msg(1, b"/cosmos.base.v1beta1.Coin"),
+                        msg(1, b"/cosmos.bank.v1beta1.MsgSendResponse"),
+                        msg(1, send) + msg(2, b"\x00"),
+                        msg(1, send) + msg(2, b"\x08\x01"),
+                        msg(1, send) + msg(2, b"\x0a"),
+                        msg(1, send),
+                        msg(1, send) + msg(2, msg(1, b"bad")),
+                        msg(1, b"/celestia.fibre.v1.MsgDepositToEscrow"),
+                    )
+                ]
+            payloads = [b'{"type":1,"data":"' + b64encode(v) + b'"}' for v in values]
         items = [
             tx(0, i, receive(key, a, i + 8, i + 1, p)) for i, p in enumerate(payloads)
         ]
@@ -118,5 +158,5 @@ def run(net, mode):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for mode in ("ok", "disabled", "missing", "parse", "bytes"):
+        for mode in ("ok", "disabled", "missing", "parse", "bytes", "wire", "any"):
             run(net, mode)
