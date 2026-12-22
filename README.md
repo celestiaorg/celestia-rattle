@@ -1000,3 +1000,31 @@ Run `python3 tests/votes.py` and `python3 tests/vote_set.py` for the vote
 and proposal corpus, reconstruction of 50 recorded commits, signed split
 votes, peer claims, duplicate votes and extension activation. These are
 offline framed commands, with request encoders in the two tests.
+
+## ABCI chain audit
+
+`target/celestia-signed abci-audit` takes framed InitChain followed by
+pairs of ProcessProposal and FinalizeBlock. It requires consensus headers
+and compares proposal metadata and the delivered transactions after blob
+unwrapping. It checks data roots, previous block, app hash, deterministic
+result hash, validator changes delayed by two heights, proposer membership,
+commit flags and voting power, and consensus parameter commitments. It
+runs the signed application and inserts Commit after each successful
+FinalizeBlock. Output contains the framed replies, including Commit.
+This is a consistency check on a trusted recording. ABCI does not carry
+the validator signatures needed to authenticate the chain.
+
+`python3 tests/chain.py` compares 1,866 commits to the live Rust oracle.
+The synthetic evidence trace injects misbehavior only into FinalizeBlock
+at height 20. The audit rejects that pair. The ibc-edge and ibc-upgrades
+recordings omit headers and matching proposals and are rejected on their
+first block. The ordinary standalone test still covers all 2,295 commits
+because it checks application behavior without requiring a consistent
+consensus transcript.
+
+`./celestia abci-check TYPE` inspects an individual unframed request,
+response or supported nested ABCI message, returning its kind or a
+validation error. It checks selected semantics separately from server
+dispatch, including vote extension messages. The application does not
+generate vote extensions. Run `python3 tests/abci_types.py` for the
+69 reference cases.

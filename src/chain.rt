@@ -1,0 +1,187 @@
+// Audit a trusted ABCI recording. Unlike a signed block, FinalizeBlock
+// contains last-commit flags but no individual vote signatures.
+use crate::{
+    Res,
+    abci::App,
+    proposer::Committee,
+    proto::{Msg, message},
+    sha256::hash,
+    wire::{Reader, frame},
+};
+struct Chain {
+    height: usize,
+    chain: Vec<u8>,
+    app: Vec<u8>,
+    params: Vec<u8>,
+    results: Vec<u8>,
+    time: i128,
+    previous: Vec<u8>,
+    voters: Option<Committee>,
+    current: Committee,
+    next: Committee,
+}
+impl Chain {
+    fn init(req: &Msg, resp: &Msg) -> Res<Self> {
+        let current = Committee::genesis(resp.many(2))?;
+        let mut next = current.clone();
+        next.advance(vec![])?;
+        let params = if resp.b(1).is_empty() {
+            req.b(3)
+        } else {
+            resp.b(1)
+        };
+        Ok(Self {
+            height: 1,
+            chain: req.b(2).to_vec(),
+            app: resp.b(3).to_vec(),
+            params: params.to_vec(),
+            results: hash(vec![]),
+            time: crate::promise::timestamp(&Msg::parse(req.b(1))?)?,
+            previous: vec![],
+            voters: None,
+            current,
+            next,
+        })
+    }
+    fn check(&self, req: &Msg, proposal: &Msg) -> Res<i128> {
+        if req.b(20).is_empty() {
+            return Err("missing consensus header");
+        }
+        let h = Msg::parse(req.b(20))?;
+        let now = crate::promise::timestamp(&Msg::parse(h.b(4))?)?;
+        let report = crate::consensus::header_report(&h)?;
+        if !Msg::parse(&report)?.b(2).is_empty() || req.b(4) != crate::light::header_hash(&h) {
+            return Err("wrong header hash");
+        }
+        if h.b(2) != self.chain
+            || req.n(5) != self.height
+            || h.n(3) != self.height
+            || req.b(6) != h.b(4)
+            || now < self.time
+            || self.height > 1 && now == self.time
+        {
+            return Err("invalid header height, chain or time");
+        }
+        if Msg::parse(h.b(5))?.b(1) != self.previous {
+            return Err("wrong previous block");
+        }
+        if h.b(11) != self.app {
+            return Err("wrong application commitment");
+        }
+        if h.b(12) != self.results {
+            return Err("wrong transaction result root");
+        }
+        if h.b(8) != self.current.root() || h.b(9) != self.next.root() || req.b(7) != h.b(9) {
+            return Err("wrong validator set");
+        }
+        if req.b(8) != h.b(14) || !self.current.contains(req.b(8)) {
+            return Err("invalid proposer");
+        }
+        let params = Msg::parse(&self.params)?;
+        if h.b(10) != crate::params::block_hash(&Msg::parse(params.b(1))?) {
+            return Err("wrong consensus parameters");
+        }
+        let commit = Msg::parse(req.b(2))?;
+        if let Some(last) = &self.voters {
+            last.check(&commit)?;
+        } else if !commit.many(2).is_empty() {
+            return Err("unexpected initial commit");
+        }
+        for k in [2, 3, 4, 5, 6, 7, 8, 20] {
+            if proposal.n(k) != req.n(k) || proposal.many(k) != req.many(k) {
+                return Err("proposal metadata mismatch");
+            }
+        }
+        let proposed = proposal.many(1);
+        let delivered = req.many(1);
+        if proposed.len() != delivered.len() {
+            return Err("transaction count mismatch");
+        }
+        let mut txs = vec![];
+        for (raw, tx) in proposed.iter().zip(delivered) {
+            let (inner, kind) = crate::txproof::inner(raw);
+            if tx != if kind == 2 { inner } else { *raw } {
+                return Err("transaction mismatch");
+            }
+            frame(&mut txs, raw);
+        }
+        let ods = crate::builder::build(&txs, 128, 64, "construct")?;
+        if proposal.n(9) != crate::square::dimensions(ods.len() / 512, 64)?.0
+            || proposal.b(10) != h.b(7)
+            || crate::square::header(&ods, true)? != h.b(7)
+        {
+            return Err("wrong data root");
+        }
+        Ok(now)
+    }
+    fn apply(&mut self, req: &Msg, resp: &Msg, now: i128) -> Res<()> {
+        let mut results = vec![];
+        for raw in resp.many(2) {
+            results.push(crate::txproof::result(raw)?);
+        }
+        if results.len() != req.many(1).len() {
+            return Err("wrong result count");
+        }
+        self.results = if results.is_empty() {
+            hash(vec![])
+        } else {
+            crate::square::merkle(&results)
+        };
+        self.voters = Some(self.current.clone());
+        self.current = self.next.clone();
+        self.next.advance(resp.many(3))?;
+        if !resp.b(4).is_empty() {
+            self.params = crate::params::apply(&Msg::parse(&self.params)?, &Msg::parse(resp.b(4))?);
+        }
+        self.app = resp.b(5).to_vec();
+        self.previous = req.b(4).to_vec();
+        self.height += 1;
+        self.time = now;
+        Ok(())
+    }
+}
+
+pub fn audit(data: &[u8]) -> Res<Vec<u8>> {
+    let mut app = App::sync_node();
+    let mut rd = Reader { rest: data };
+    let first = rd.bytes()?;
+    let (tag, init) = Msg::parse(first)?.variant()?;
+    if tag != 5 {
+        return Err("expected InitChain");
+    }
+    let response = app.handle(first, None)?;
+    let mut chain = Chain::init(
+        &Msg::parse(init)?,
+        &Msg::parse(Msg::parse(&response)?.b(6))?,
+    )?;
+    let mut out = vec![];
+    frame(&mut out, &response);
+    while !rd.rest.is_empty() {
+        let proposal = rd.bytes()?;
+        let (tag, proposed) = Msg::parse(proposal)?.variant()?;
+        if tag != 17 {
+            return Err("expected ProcessProposal");
+        }
+        let raw = rd.bytes()?;
+        let (tag, body) = Msg::parse(raw)?.variant()?;
+        if tag != 20 {
+            return Err("expected FinalizeBlock");
+        }
+        let req = Msg::parse(body)?;
+        let now = chain.check(&req, &Msg::parse(proposed)?).map_err(|e| {
+            eprintln!("height {}", chain.height);
+            e
+        })?;
+        let accepted = app.handle(proposal, None)?;
+        if Msg::parse(Msg::parse(&accepted)?.b(18))?.n(1) != 1 {
+            return Err("proposal rejected");
+        }
+        frame(&mut out, &accepted);
+        let response = app.handle(raw, None)?;
+        let resp = Msg::parse(Msg::parse(&response)?.b(21))?;
+        chain.apply(&req, &resp, now)?;
+        frame(&mut out, &response);
+        frame(&mut out, &app.handle(&message(11, &[]), None)?);
+    }
+    Ok(out)
+}
