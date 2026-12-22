@@ -957,3 +957,16 @@ transaction hash. A transaction list root is distinct from the DA hash
 in a block header. For a valid blob or index wrapper the proof commits
 to the inner transaction, so it cannot authenticate attached blob bytes.
 Run `python3 tests/txproof.py` for the reference corpus.
+
+## Offline light client
+
+`python3 tests/light_client.py` replays 196 scenarios using supplied
+primary and witness responses, including sequential and skipping
+verification, backwards links, failover, store restore and pruning. It
+compares success or rejection, returned heights and hashes, trusted store
+contents, provider roles, every requested height and the exact encoded
+evidence recorded by the simulated providers. Error strings are local.
+The signed binary's `consensus client` reads the framed scenario schema
+in that test. Provider replies, clock values and preloaded trusted blocks
+are supplied locally. There is no network transport, persistent client
+store, timed witness retry or external evidence broadcast.
