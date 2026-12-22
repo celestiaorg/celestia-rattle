@@ -1,0 +1,121 @@
+// Per-connection CAT state. Announcements are hints. Only a requested
+// transaction accepted by the local ABCI CheckTx enters the pool.
+use crate::{
+    Res,
+    block::tx_hash,
+    proto::{Msg, bytes, integer, message},
+    rpc::Server,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+pub const DATA: usize = 0x31;
+pub const WANTS: usize = 0x32;
+pub const CHANNELS: &[u8] = &[DATA as u8, WANTS as u8];
+type Key = Vec<u8>;
+type Send = Vec<(usize, Vec<u8>)>;
+#[derive(Default)]
+pub struct Peer {
+    announced: BTreeSet<Key>,
+    waiting: BTreeMap<Key, (Key, usize)>,
+    asked: BTreeMap<Key, Instant>,
+    clock: usize,
+}
+impl Peer {
+    pub fn poll(&mut self, server: &mut Server) -> Res<Send> {
+        let pool = server.pool.as_ref().ok_or("missing CAT pool")?;
+        let mut out = vec![];
+        if self.clock != pool.clock() {
+            self.announced.retain(|k| pool.contains(k));
+            for (key, owner, sequence) in pool.announcements(self.clock) {
+                if self.announced.insert(key.to_vec()) {
+                    let mut seen = message(1, key);
+                    integer(&mut seen, 2, sequence);
+                    bytes(&mut seen, 3, owner);
+                    out.push((DATA, message(2, &seen)));
+                }
+            }
+            self.clock = pool.clock();
+        }
+        self.asked
+            .retain(|k, at| !pool.contains(k) && at.elapsed() < Duration::from_secs(60));
+        let mut sequences = BTreeMap::new();
+        for (key, (owner, sequence)) in &self.waiting {
+            if self.asked.len() >= 30 {
+                break;
+            }
+            if pool.contains(key) {
+                continue;
+            }
+            if !sequences.contains_key(owner) {
+                let response = server.app.handle(&message(21, &message(1, owner)), None)?;
+                let env = Msg::parse(&response)?;
+                if env.many(22).is_empty() {
+                    continue;
+                }
+                sequences.insert(owner.clone(), Msg::parse(env.b(22))?.n(1));
+            }
+            if sequences.get(owner) == Some(sequence) {
+                self.asked.insert(key.clone(), Instant::now());
+                out.push((WANTS, message(3, &message(1, key))));
+            }
+        }
+        self.waiting.retain(|key, (owner, seq)| {
+            !pool.contains(key)
+                && !self.asked.contains_key(key)
+                && sequences.get(owner).is_none_or(|n| *seq > *n)
+        });
+        Ok(out)
+    }
+
+    pub fn receive(&mut self, server: &mut Server, channel: usize, raw: &[u8]) -> Res<Send> {
+        let env = Msg::parse(raw)?;
+        let (tag, body) = env.variant()?;
+        env.check_tags(&[tag * 8 + 2], &[])?;
+        let data = Msg::parse(body)?;
+        let key = data.b(1);
+        let pool = server.pool.as_mut().ok_or("missing CAT pool")?;
+        let mut out = vec![];
+        match (channel, tag) {
+            (DATA, 2) => {
+                data.check_tags(&[10, 16, 26], &[])?;
+                let owner = data.b(3);
+                if key.len() != 32 || owner.is_empty() || owner.len() > 64 {
+                    return Err("invalid CAT announcement");
+                }
+                if !pool.contains(key) && !self.asked.contains_key(key) && self.waiting.len() < 1024
+                {
+                    self.waiting
+                        .insert(key.to_vec(), (owner.to_vec(), data.n(2)));
+                }
+            }
+            (WANTS, 3) => {
+                data.check_tags(&[10], &[])?;
+                if key.len() != 32 {
+                    return Err("invalid CAT request");
+                }
+                if let Some(tx) = pool.transaction(key) {
+                    out.push((DATA, message(1, &message(1, tx))));
+                }
+            }
+            (DATA, 1) => {
+                data.check_tags(&[10], &[])?;
+                let tx = data.b(1);
+                if tx.is_empty() {
+                    return Err("empty CAT transaction");
+                }
+                let hash = tx_hash(tx);
+                if self.asked.remove(&hash).is_some() && !pool.contains(&hash) {
+                    pool.admit(&mut server.app, tx)?;
+                    if pool.contains(&hash) {
+                        self.announced.insert(hash);
+                    }
+                }
+            }
+            _ => return Err("unexpected CAT channel or message"),
+        }
+        Ok(out)
+    }
+}

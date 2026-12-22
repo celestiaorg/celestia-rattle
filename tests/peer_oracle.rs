@@ -8,6 +8,12 @@ use std::{io::Write, time::Duration};
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args = std::env::args().collect::<Vec<_>>();
+    let cat = args.get(3);
+    let channels = if cat.is_some() {
+        vec![49, 50]
+    } else {
+        vec![64]
+    };
     let key = NodeKey::generate();
     let info = NodeInfo {
         protocol_version: ProtocolVersion {
@@ -19,7 +25,7 @@ async fn main() {
         listen_addr: "127.0.0.1:26656".into(),
         network: args[1].clone(),
         moniker: "reference".into(),
-        channels: vec![64],
+        channels: channels.clone(),
         ..Default::default()
     };
     let id = key.id();
@@ -37,13 +43,85 @@ async fn main() {
     let (link, mut rx) = MConnection::start(
         conn.reader,
         conn.writer,
-        &[ChannelDescriptor::new(64, 1)],
+        &channels
+            .iter()
+            .map(|ch| ChannelDescriptor::new(*ch, 1))
+            .collect::<Vec<_>>(),
         MConnConfig::default(),
     )
     .unwrap();
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
     let mut input = data.as_slice();
+    if let Some(mode) = cat {
+        use celestia_core_proto::tendermint::mempool::{Message, Txs, WantTx, message::Sum};
+        use prost::Message as _;
+        let encode = |sum| Message { sum: Some(sum) }.encode_to_vec();
+        let a = take(&mut input);
+        let b = take(&mut input);
+        let keys = [mempool::tx_key(a), mempool::tx_key(b)];
+        if mode == "pull" {
+            let mut seen = vec![];
+            while seen.len() < 2 {
+                let (ch, msg) = rx.recv().await.unwrap();
+                assert_eq!(ch, 49);
+                let Some(Sum::SeenTx(s)) = Message::decode(&msg[..]).unwrap().sum else {
+                    panic!("expected SeenTx")
+                };
+                assert_eq!(s.tx_key, keys[seen.len()]);
+                assert_eq!(s.sequence, seen.len() as u64);
+                assert!(!s.signer.is_empty() && s.signer.len() <= 64);
+                seen.push(s);
+            }
+            for (s, expected) in seen.into_iter().zip([a, b]) {
+                assert!(
+                    link.send(
+                        50,
+                        encode(Sum::WantTx(WantTx {
+                            tx_key: s.tx_key.clone()
+                        }))
+                    )
+                    .await
+                );
+                let (ch, msg) = rx.recv().await.unwrap();
+                assert_eq!(ch, 49);
+                let Some(Sum::Txs(reply)) = Message::decode(&msg[..]).unwrap().sum else {
+                    panic!("expected Txs")
+                };
+                assert_eq!(reply.txs, vec![expected]);
+                std::io::stdout()
+                    .write_all(&encode(Sum::SeenTx(s)))
+                    .unwrap();
+                // The wrapper is length-delimited by its inner field.
+            }
+        } else {
+            let first = take(&mut input);
+            let second = take(&mut input);
+            let txs = |tx: &[u8]| {
+                encode(Sum::Txs(Txs {
+                    txs: vec![tx.to_vec()],
+                }))
+            };
+            // An unsolicited transaction cannot consume sequence zero.
+            assert!(link.send(49, txs(a)).await);
+            assert!(link.send(49, second.to_vec()).await);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), rx.recv())
+                    .await
+                    .is_err()
+            );
+            assert!(link.send(49, first.to_vec()).await);
+            for (k, tx) in keys.into_iter().zip([a, b]) {
+                let (ch, msg) = rx.recv().await.unwrap();
+                assert_eq!(ch, 50);
+                assert_eq!(msg, encode(Sum::WantTx(WantTx { tx_key: k.to_vec() })));
+                assert!(link.send(49, txs(tx)).await);
+            }
+            link.flush_stop();
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        return;
+    }
     if serve {
         let (reactor, output) = reactor(input);
         loop {

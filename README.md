@@ -10,8 +10,10 @@ The signed executable runs an ABCI++ application over stdio or loopback TCP,
 including genesis, transaction execution, versioned commits and state sync.
 It also provides offline consensus, evidence, block propagation and light
 client checks. The smaller executable includes data availability tools and
-an unsigned simulator. The port still lacks a live consensus reactor, P2P
-networking and full SDK module coverage.
+an unsigned simulator. Loopback peers support authenticated block sync and
+CAT transaction gossip. Multi-validator voting still requires an external
+coordinator. Peer discovery, autonomous multi-round consensus and some SDK
+message routes remain incomplete.
 
 ## Build
 
@@ -2077,6 +2079,25 @@ never create files. An uncommitted FinalizeBlock is excluded. Run
 `python tests/export.py` for the 32 devnet histories and four historical
 exports, `python tests/export_imports.py` for six imported states and
 `python tests/export_journal.py` for journal and snapshot recovery.
+
+## Loopback transaction gossip
+
+On `observe-http`, add `--cat-port=0` to print a temporary authenticated
+address on stderr after the other listeners. Connect a second observer
+with `--cat-peer=ID@127.0.0.1:PORT` using that address. A node can use
+both options to relay transactions. CAT uses its own connection and peer
+identity, separate from block sync and the consensus signer. Any compatible
+loopback peer on the same chain can receive pending transactions.
+
+The Rattle node sends SeenTx and Txs on channel 0x31 and WantTx on 0x32.
+It asks ABCI QuerySequence before requesting a transaction, queues future
+sequences, drops unsolicited payloads and runs CheckTx on requested ones.
+Each peer tracks up to 1,024 queued announcements and 30 outstanding requests
+with a 60-second timeout. Announcements go to every connected CAT peer.
+Sticky-peer selection and cross-peer request scheduling remain unported.
+
+Run `tests/peer_oracle.sh` and `python tests/cat_peer.py` for a three-node
+relay and a Rust MConnection peer using celestia-rs transaction keys.
 
 ## Local signed mempool
 

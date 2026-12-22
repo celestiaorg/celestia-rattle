@@ -1,0 +1,90 @@
+"""CAT gossip relays through independent live CheckTx pools."""
+
+from pathlib import Path
+from subprocess import check_output
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from contextlib import contextmanager
+from follow_peer import node
+from observer_stream import exchange, receive
+from protocol import fields, frame, frames, msg
+from solo import check
+
+
+def tx(row):
+    events = [dict(fields(v)) for k, v in fields(row) if k == 8]
+    block = b"".join(dict(fields(e[5]))[2] for e in events if 5 in e)
+    return dict(fields(dict(fields(block))[2]))[1]
+
+
+def pending(proc):
+    block = exchange(proc, msg(4), 3)[-1]
+    return [v for k, v in fields(dict(fields(block))[2]) if k == 1]
+
+
+def wait(proc, want):
+    deadline = monotonic() + 10
+    while True:
+        got = pending(proc)
+        if got == want:
+            return
+        assert monotonic() < deadline, (list(map(len, got)), list(map(len, want)))
+        sleep(0.1)
+
+
+@contextmanager
+def start(log, init, first, *args):
+    log.write_bytes(frame(init) + frame(first))
+    with node(log, init, "--cat-port=0", *args) as (server, _):
+        addr = server.stderr.readline().strip().decode()
+        assert "@127.0.0.1:" in addr, addr
+        receive(server)
+        yield server, addr
+
+
+def relay(path):
+    init, first, second, third, *_ = frames((path / "log").read_bytes())
+    a, b = map(tx, (second, third))
+    with (
+        start(path / "one", init, first) as (one, addr),
+        start(path / "two", init, first, f"--cat-peer={addr}") as (two, other),
+        start(path / "three", init, first, f"--cat-peer={other}") as (three, _),
+    ):
+        exchange(one, msg(2, a))
+        wait(one, [a])
+        wait(three, [a])
+        exchange(three, msg(2, b))
+        wait(three, [a, b])
+        wait(one, [a, b])
+        chain = dict(fields(next(fields(init))[1]))[2]
+        wire = frame(a) + frame(b)
+        seen = check_output(
+            ["target/peer_oracle", chain, addr, "pull"], input=wire, timeout=12
+        )
+        notices = [frame(msg(2, raw)) for k, raw in fields(seen) if k == 2]
+        assert len(notices) == 2
+        with start(path / "rust", init, first) as (fourth, listener):
+            check_output(
+                ["target/peer_oracle", chain, listener, "announce"],
+                input=wire + b"".join(notices),
+                timeout=12,
+            )
+            wait(fourth, [a, b])
+        print(
+            "Rust CAT peer matched both keys, requested bytes and out-of-order sequence handling"
+        )
+        for p in [one, two, three]:
+            exchange(p, second, 3)
+            wait(p, [b])
+            exchange(p, third, 3)
+            wait(p, [])
+        print(
+            "Signed transfer and blob propagated both ways through three CheckTx pools and cleared after commits"
+        )
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        check(path, 2)
+        relay(path)
