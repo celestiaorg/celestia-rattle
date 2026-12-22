@@ -76,6 +76,27 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "funding":
+
+            def community(amount):
+                return any_msg(
+                    b"/cosmos.distribution.v1beta1.MsgFundCommunityPool",
+                    msg(1, coin(amount)) + msg(2, gov),
+                )
+
+            def rewards(op, amount):
+                return any_msg(
+                    b"/cosmos.distribution.v1beta1.MsgDepositValidatorRewardsPool",
+                    msg(1, gov) + msg(2, op) + msg(3, coin(amount)),
+                )
+
+            actions = [
+                [spend(gov, coin(n)), community(n // 4), rewards(validator, n // 4)],
+                [community(n // 8), rewards(b"bad", 1)],
+                [rewards(validator, n)],
+                [community(0)],
+                [community(n // 8)],
+            ]
         else:
             actions = [
                 [spend(other, coin(n))],
@@ -113,12 +134,17 @@ def run(net, kind):
         if tag == 1 and b"active_proposal" in event
     ]
     passed = [b"proposal_passed" in e for e in events]
-    assert passed == (
-        [True, True, False] if kind == "bank" else [True] + [False] * 5
+    assert (
+        passed
+        == {
+            "bank": [True, True, False],
+            "community": [True] + [False] * 5,
+            "funding": [True, False, False, False, True],
+        }[kind]
     ), passed
 
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for kind in ("bank", "community"):
+        for kind in ("bank", "community", "funding"):
             run(net, kind)
