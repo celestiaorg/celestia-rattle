@@ -1135,3 +1135,9 @@ Genesis imports circuit permission levels and URL lists. Historical reads
 include circuit accounts and disabled URLs, upgrade authority, module
 versions, upgraded consensus state and parameter subspaces. Run
 `python tests/sdk_queries.py` for fresh and upgraded network comparisons.
+
+The signed circuit keeper supports MsgAuthorizeCircuitBreaker,
+MsgTripCircuitBreaker and MsgResetCircuitBreaker. Permissions and disabled
+URLs participate in message rollback. `python tests/signed_circuit.py`
+compares signed v9 and v10 permission grants, URL restrictions, duplicate
+operations and intra-block visibility against the live Rust app.
