@@ -23,6 +23,7 @@ def run(net, kind):
         "connection-ack",
         "connection-confirm",
         "ica-delivery",
+        "ica-escrow",
         "ica-open",
         "ica-ack",
         "ica-cancel",
@@ -66,7 +67,11 @@ def run(net, kind):
                 from ica_upgrade import host
 
                 host(g, b)
-                if kind == "ica-delivery":
+                if kind == "ica-escrow":
+                    g["interchainaccounts"]["host_genesis_state"]["params"][
+                        "allow_messages"
+                    ] = ["*"]
+                if kind in ("ica-delivery", "ica-escrow"):
                     g["interchainaccounts"]["host_genesis_state"][
                         "interchain_accounts"
                     ] = [
@@ -224,7 +229,7 @@ def run(net, kind):
                     [commission],
                     [reward, commission],
                 ]
-        elif kind == "ica-delivery":
+        elif kind in ("ica-delivery", "ica-escrow"):
             from base64 import b64encode
             from ica_packets import receive
             from signed_transfer_errors import send as transfer
@@ -250,6 +255,18 @@ def run(net, kind):
             one = deliver(1, pay)
             two = deliver(2, pay, over)
             three = deliver(3, stake, pay)
+            if kind == "ica-escrow":
+                deposit = any_msg(
+                    b"/celestia.fibre.v1.MsgDepositToEscrow",
+                    msg(1, b) + msg(2, coin(50000)),
+                )
+                withdraw = any_msg(
+                    b"/celestia.fibre.v1.MsgRequestWithdrawal",
+                    msg(1, b) + msg(2, coin(30000)),
+                )
+                one = deliver(1, deposit)
+                two = deliver(2, withdraw, over)
+                three = deliver(3, withdraw)
             actions = [[one, missing], [one], [two], [three, missing], [three]]
         elif kind.startswith("ica-"):
             from ica_upgrade import actions as upgrade_actions
@@ -663,6 +680,14 @@ def run(net, kind):
                     ),
                 ]
             )
+        if kind == "ica-escrow":
+            probes.extend(
+                msg(6, msg(1, msg(1, b)) + msg(2, path))
+                for path in (
+                    b"/celestia.fibre.v1.Query/EscrowAccount",
+                    b"/celestia.fibre.v1.Query/Withdrawals",
+                )
+            )
         if kind in ("staking", "redelegate"):
             probes.extend(
                 msg(
@@ -739,6 +764,7 @@ def run(net, kind):
             "close": [False, False, True, True],
             "transfer": [False, True, False, False, True],
             "ica-delivery": [False, True, True, False, True],
+            "ica-escrow": [False, True, True, False, True],
             "ica-open": [False, True, False, True, True],
             "ica-ack": [False, True, False, True],
             "ica-cancel": [False, True, False, True],
@@ -765,6 +791,7 @@ def run(net, kind):
 
 
 if __name__ == "__main__":
+    run("empty", "ica-escrow")
     for net in ("empty", "v9-empty"):
         for kind in (
             "bank",

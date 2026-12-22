@@ -1979,7 +1979,9 @@ message-restricted fee allowances, grant and revoke
 operations, delegated MsgExec batches, community pool contributions, transfers, governance deposits
 and simple or weighted votes. Proposal cases cover submission, cancellation,
 legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration
-also checks all multisend input signers before execution. Batch cases compare
+also checks all multisend input signers before execution. Celestia cases cover
+version signals, upgrade attempts and, on v10, provider registration and Fibre
+escrow deposits and withdrawal requests. Batch cases compare
 gas charges when a later invalid payment rolls back earlier writes.
 
 `python tests/safe_wire.py` compares 100 signed transactions through all 39

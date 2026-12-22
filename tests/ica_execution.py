@@ -144,6 +144,14 @@ def as_json(any_raw):
             start_time=str(values[6]),
             delayed=bool(values.get(5)),
         )
+    elif name in ("MsgDepositToEscrow", "MsgRequestWithdrawal"):
+        obj.update(signer=values[1].decode(), amount=amount(values[2]))
+    elif name == "MsgSignalVersion":
+        obj.update(validatorAddress=values[1].decode(), version=str(values[2]))
+    elif name == "MsgTryUpgrade":
+        obj.update(signer=values[1].decode())
+    elif name == "MsgSetFibreProviderInfo":
+        obj.update(signer=values[1].decode(), host=values[2].decode())
     elif name == "MsgExec":
         obj.update(
             grantee=values[1].decode(),
@@ -248,6 +256,7 @@ def run(net, mode, as_text=False):
             "periodic",
             "exec",
             "validator",
+            "celestia",
             "vesting",
         ):
             state["params"]["allow_messages"] = ["*"]
@@ -366,7 +375,7 @@ def run(net, mode, as_text=False):
                 packet(any_msg(fg, msg(1, b)), over),
                 packet(any_msg(fg, msg(1, b))),
             ]
-        if mode == "validator":
+        if mode in ("validator", "celestia"):
             from signed_registration import register
             from edit_gas import edit
 
@@ -403,6 +412,45 @@ def run(net, mode, as_text=False):
                 packet(commission),
                 packet(commission),
             ]
+            if mode == "celestia":
+                signal = any_msg(
+                    b"/celestia.signal.v1.MsgSignalVersion", msg(1, op) + num(2, 11)
+                )
+                attempt = any_msg(b"/celestia.signal.v1.MsgTryUpgrade", msg(1, b))
+                packets = [
+                    packet(signal),
+                    packet(create, signal, over),
+                    packet(create),
+                    packet(signal, over),
+                    packet(signal),
+                    packet(attempt),
+                ]
+                if not legacy:
+                    provider = any_msg(
+                        b"/celestia.valaddr.v1.MsgSetFibreProviderInfo",
+                        msg(1, op) + msg(2, b"node.example.org:9090"),
+                    )
+                    deposit = any_msg(
+                        b"/celestia.fibre.v1.MsgDepositToEscrow",
+                        msg(1, b) + msg(2, coin(50000)),
+                    )
+                    withdraw = any_msg(
+                        b"/celestia.fibre.v1.MsgRequestWithdrawal",
+                        msg(1, b) + msg(2, coin(30000)),
+                    )
+                    packets.extend(
+                        [
+                            packet(provider, over),
+                            packet(provider),
+                            packet(deposit, over),
+                            packet(withdraw),
+                            packet(deposit),
+                            packet(withdraw, over),
+                            packet(withdraw),
+                            packet(withdraw),
+                            packet(deposit, withdraw),
+                        ]
+                    )
         if mode == "exec":
 
             def act(*items, grantee=b):
@@ -674,7 +722,37 @@ def run(net, mode, as_text=False):
                             + msg(2, b"/cosmos.staking.v1beta1.Query/Validator"),
                         )
                     ]
-                    if mode == "validator"
+                    if mode in ("validator", "celestia")
+                    else []
+                )
+                + (
+                    [
+                        msg(
+                            6,
+                            msg(1, num(1, 11))
+                            + msg(2, b"/celestia.signal.v1.Query/VersionTally"),
+                        )
+                    ]
+                    if mode == "celestia"
+                    else []
+                )
+                + (
+                    [
+                        msg(6, msg(1, msg(1, b)) + msg(2, path))
+                        for path in (
+                            b"/celestia.fibre.v1.Query/EscrowAccount",
+                            b"/celestia.fibre.v1.Query/Withdrawals",
+                        )
+                    ]
+                    + [
+                        msg(
+                            6,
+                            msg(
+                                2, b"/celestia.valaddr.v1.Query/AllBondedFibreProviders"
+                            ),
+                        )
+                    ]
+                    if mode == "celestia" and not legacy
                     else []
                 )
                 + (
@@ -694,6 +772,7 @@ def run(net, mode, as_text=False):
 
     records = compare(net, scenario, configure)
     successes = {
+        "celestia": [2, 4, 5] + ([7, 10, 12, 14] if net == "empty" else []),
         "proposal": [2, 4, 5, 7, 9, 12],
         "vesting": [3, 6, 8, 10],
         "validator": [3, 5, 9, 13, 15],
@@ -731,6 +810,7 @@ if __name__ == "__main__":
             "authz",
             "exec",
             "validator",
+            "celestia",
             "vesting",
             "stake",
             "multi",
