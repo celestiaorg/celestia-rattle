@@ -1209,3 +1209,7 @@ and rollback across the bank, auth and distribution stores.
 The same test covers auth, distribution and slashing parameter proposals,
 including post-vote validation failures, rollback of a multi-message update,
 and rejection of direct calls by ordinary accounts.
+
+Voted minimum gas prices take effect after EndBlock. The signed spending
+suite checks the update event, both minfee query paths and fee rejection
+after a price increase.

@@ -16,7 +16,14 @@ def any_msg(url, body):
     return msg(1, url) + msg(2, body)
 
 
-def check(net, parameters=False):
+MINFEE = b"/celestia.minfee.v1.MsgUpdateMinfeeParams"
+
+
+def price(who, n):
+    return any_msg(MINFEE, msg(1, who) + msg(2, msg(1, str(n).encode())))
+
+
+def check(net, parameters="spend"):
     validators = []
 
     def configure(g, a, b):
@@ -73,7 +80,7 @@ def check(net, parameters=False):
             propose(disable, send(gov, b, 1)),
             propose(spend(1)),
         ]
-        if parameters:
+        if parameters == "keepers":
 
             def update(module, raw):
                 return any_msg(
@@ -108,19 +115,28 @@ def check(net, parameters=False):
                     )
                 ),
             ]
+        if parameters == "minfee":
+            proposals = [propose(price(gov, n)) for n in [10**15, 0, 5 * 10**16]]
         for i, proposal in enumerate(proposals, 1):
             cases.extend([[tx(0, i, proposal, vote(i))], [], []])
+        if parameters == "minfee":
+            cases.extend([[], [tx(1, 1, send(b, a, 5))]])
         queries = [
             msg(6, msg(2, url))
             for url in (
                 b"/cosmos.gov.v1.Query/Proposals",
+                b"/celestia.minfee.v1.Query/Params",
+                b"/celestia.minfee.v1.Query/NetworkMinGasPrice",
                 b"/cosmos.auth.v1beta1.Query/Params",
                 b"/cosmos.distribution.v1beta1.Query/Params",
                 b"/cosmos.slashing.v1beta1.Query/Params",
                 b"/cosmos.distribution.v1beta1.Query/CommunityPool",
             )
         ]
-        return cases, [0] * (len(proposals) + 2), lambda h: queries
+        codes = [0] * (len(proposals) + 2)
+        if parameters == "minfee":
+            codes.append(13)
+        return cases, codes, lambda h: queries
 
     replies = compare(net, scenario, configure)
     events = [
@@ -130,7 +146,10 @@ def check(net, parameters=False):
         for k, data in fields(next(fields(r))[1])
         if k == 1 and b"active_proposal" in data
     ]
-    if parameters:
+    if parameters == "minfee":
+        assert len(events) == 3 and all(b"proposal_passed" in x for x in events)
+        return
+    if parameters == "keepers":
         assert len(events) == 6
         assert all(b"proposal_passed" in x for x in events[:3])
         assert all(b"proposal_failed" in x for x in events[3:])
@@ -155,9 +174,10 @@ def unauthorized(a, b, keys, tx, legacy):
             msg(1, a) + msg(2, b) + msg(3, coin(1)),
         )
     )
+    messages.append(price(a, 1))
     return (
         [[tx(0, i, m)] for i, m in enumerate(messages)],
-        [1, 13, 13, 13],
+        [1, 13, 13, 13, 4],
         lambda h: [],
     )
 
@@ -165,5 +185,6 @@ def unauthorized(a, b, keys, tx, legacy):
 if __name__ == "__main__":
     for name in ("empty", "v9-empty"):
         compare(name, unauthorized)
-        check(name, True)
+        check(name, "minfee")
+        check(name, "keepers")
         check(name)
