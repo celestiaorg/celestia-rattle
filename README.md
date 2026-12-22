@@ -2685,6 +2685,11 @@ require contiguous signed blocks. Run `python tests/abci_heights.py`
 to compare negative, skipped and repeated heights, a failed block followed by a
 later header, CheckTx timeouts and journal recovery against celestia-rs.
 
+Run `python tests/block_time.py` for signed timestamps from year 1 through
+9999, including staking, governance and Fibre deadlines across the Unix
+epoch. These tests compare commits against celestia-rs, reopen the journal
+and restore snapshots with outstanding requests.
+
 The signed server can also commit directly after InitChain. This saves
 the initial validator updates, module balances and minter before any
 block hooks run. The journal stores an explicit Commit request for this
