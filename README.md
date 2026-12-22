@@ -2163,3 +2163,10 @@ Rust app. It exercises 841 transactions in the devnet corpus.
 `python tests/simulation_routes.py` repeats identical requests before
 committing a transfer and vesting creation. It covers both successful
 and failing circuit changes, blob payments and mixed transactions.
+
+`python tests/check_shapes.py` compares initial and repeated CheckTx
+rejections for oversized SDK batches, unwrapped blob payments and
+malformed Fibre promises. `python tests/fibre_basic.py` checks escrow
+coins, payment promises, timeouts and validator signature lengths through
+CheckTx, both simulation endpoints and FinalizeBlock, followed by a
+signed payment using the original sequence.
