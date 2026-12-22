@@ -2253,3 +2253,11 @@ pool, commission, historical distribution queries and repeated claims.
 from a 256-bit non-staking balance, including an overdrawn transaction
 and a signed withdrawal. Distribution uses 18-place scaled amounts.
 Staking tokens and shares still have separate 128-bit limits.
+
+The signed staking tests in `tests/application_cases.sh` retry each
+operation at the gas used by the previous failed attempt. They compare
+the complete ABCI response and commitment with celestia-rs, including
+failed multi-message transactions. They exercise both versions across
+delegation, partial and full undelegation, cancellation, redelegation,
+validator registration, edits, unjailing, and validator removal with and
+without a commission payout.
