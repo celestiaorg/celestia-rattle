@@ -138,7 +138,26 @@ def run(net, case="normal"):
         ]
 
         def queries(h):
+            prefix = b"" if case == "single" else msg(1, b"upgrade")
+            path = prefix + msg(1, b"upgradedIBCState/2/upgradedClient")
+            proof = one if case == "single" else pc
+
+            def membership(p, k, value):
+                payload = (
+                    msg(1, ID)
+                    + msg(2, p)
+                    + msg(3, num(1, 1) + num(2, 2))
+                    + msg(4, k)
+                    + msg(5, value)
+                )
+                return msg(6, msg(1, payload) + msg(2, CLIENT + b"VerifyMembership"))
+
             return [
+                membership(proof, path, cs),
+                membership(proof, path, cons),
+                membership(other_pc, path, cs),
+                membership(proof, path + msg(1, b"extra"), cs),
+            ] + [
                 msg(6, msg(1, msg(1, ID)) + msg(2, CLIENT + method))
                 for method in [
                     b"ClientStatus",
@@ -167,7 +186,7 @@ def run(net, case="normal"):
             )
         if case == "single":
             return (
-                [[tx(0, 0, upgrade(cp=one, sp=msg(1, next(fields(ps))[1])))]],
+                [[], [tx(0, 0, upgrade(cp=one, sp=msg(1, next(fields(ps))[1])))]],
                 [0],
                 queries,
             )
@@ -190,7 +209,17 @@ def run(net, case="normal"):
             queries,
         )
 
-    compare(net, scenario, configure)
+    records = compare(net, scenario, configure)
+    if case in ("normal", "single"):
+        replies = [
+            dict(fields(next(fields(reply))[1])).get(7, b"")
+            for q, reply, _ in records
+            if b"VerifyMembership" in q
+        ]
+        positive = [num(1, 1), b"", b"", b""]
+        # The upgraded client uses two specs, so a historical proof with only
+        # one level is no longer accepted under its current rules.
+        assert replies == (positive + [b""] * 4 if case == "single" else positive * 15)
 
 
 if __name__ == "__main__":

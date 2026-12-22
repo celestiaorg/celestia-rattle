@@ -1361,3 +1361,8 @@ Rattle verifies both proof paths, retains the previous client's trust
 settings and records the sentinel consensus root. Tests include one-level
 and two-level paths, disabled upgrades, invalid chain parameters, malformed
 proofs and valid proofs for a different root.
+
+Read-only VerifyMembership follows the proof specifications of the selected
+client at query time. The upgrade suite queries both sides of an upgrade
+from one proof level to two and checks that the historical proof stops
+verifying under the new specifications.
