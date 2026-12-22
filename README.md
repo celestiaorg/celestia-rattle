@@ -1091,6 +1091,30 @@ and proposal corpus, reconstruction of 50 recorded commits, signed split
 votes, peer claims, duplicate votes and extension activation. These are
 offline framed commands, with request encoders in the two tests.
 
+### Votes across rounds
+
+`target/celestia-signed consensus height-votes` tracks both types of votes
+across rounds at one height. A peer can introduce two untracked catch-up
+rounds. The latest round with a two-thirds prevote majority becomes
+available as the proof of lock when the local round reaches it.
+The tracker allocates vote slots only for rounds with activity.
+
+Each framed input supplies chain ID (1), height (2), validator set (5),
+trusted validator root (6), extension activation height (7) and repeated
+operations (8). Each operation has action (1), round (2), vote type (3),
+peer (4), signed vote (5) or block ID (6). Actions 1–4 advance the
+tracked round, add a vote, record a peer majority claim or read a set.
+Each result contains repeated steps (1). A step reports the current
+round, status, proof-of-lock round plus one and block ID (1–4), then
+tracking status, power, quorum, full participation, majority ID and the
+two bit arrays for all votes and the selected block (5–11).
+Status bit 0 means a vote was added and bit 1 indicates an error.
+Both can be set for a conflicting vote retained after a peer claim.
+
+Run `tests/nodestore_oracle.sh` and `python tests/height_votes.py` to
+compare 3,192 operations with the Rust consensus tracker, including
+63-, 64-, 65- and 130-validator sets.
+
 ## ABCI chain audit
 
 `target/celestia-signed abci-audit` takes framed InitChain followed by

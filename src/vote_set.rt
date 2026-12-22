@@ -18,7 +18,7 @@ struct Round<'a> {
     round: usize,
     kind: usize,
     extensions: bool,
-    members: Vec<Msg<'a>>,
+    members: std::rc::Rc<Vec<Msg<'a>>>,
     total: usize,
     seen: usize,
     votes: Vec<Vec<u8>>,
@@ -45,12 +45,15 @@ fn absent() -> Vec<u8> {
 }
 impl<'a> Round<'a> {
     fn new(req: &Msg<'a>) -> Res<Self> {
+        Self::at(req, req.n(3), req.n(4))
+    }
+    fn at(req: &Msg<'a>, round: usize, kind: usize) -> Res<Self> {
         let set = Msg::parse(req.b(5))?;
         if req.b(1).is_empty()
             || req.n(2) == 0
             || req.n(2) > i64::MAX as usize
-            || req.n(3) > i32::MAX as usize
-            || !matches!(req.n(4), 1 | 2)
+            || round > i32::MAX as usize
+            || !matches!(kind, 1 | 2)
             || crate::consensus::set_root(&set)? != req.b(6)
         {
             return Err("invalid vote set");
@@ -69,18 +72,35 @@ impl<'a> Round<'a> {
         Ok(Self {
             chain: req.b(1),
             height: req.n(2),
-            round: req.n(3),
-            kind: req.n(4),
-            extensions: crate::params::activation(enable, req.n(2) as i64)
-                .map_err(|_| "invalid height")?,
+            round,
+            kind,
+            extensions: kind == 2
+                && crate::params::activation(enable, req.n(2) as i64)
+                    .map_err(|_| "invalid height")?,
             votes: vec![vec![]; members.len()],
-            members,
+            members: std::rc::Rc::new(members),
             total,
             seen: 0,
             blocks: vec![],
             peers: vec![],
             majority: None,
         })
+    }
+    fn empty(&self, round: usize, kind: usize) -> Self {
+        Self {
+            chain: self.chain,
+            height: self.height,
+            round,
+            kind,
+            extensions: kind == 2 && self.extensions,
+            members: self.members.clone(),
+            total: self.total,
+            seen: 0,
+            votes: vec![vec![]; self.members.len()],
+            blocks: vec![],
+            majority: None,
+            peers: vec![],
+        }
     }
     fn candidate(&mut self, id: Vec<u8>) -> usize {
         if let Some(i) = self.blocks.iter().position(|v| v.id == id) {
@@ -233,6 +253,129 @@ pub fn run(req: &Msg) -> Res<Vec<u8>> {
             bytes(&mut out, 3, &round.commit(index, false)?);
             bytes(&mut out, 4, &round.commit(index, true)?);
         }
+    }
+    Ok(out)
+}
+
+// A contiguous range established by SetRound plus sparse catch-up rounds.
+// Empty rounds are implicit. A large round number never allocates a row of
+// slots for every intermediate height/round combination.
+pub fn height(req: &Msg) -> Res<Vec<u8>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut sets = BTreeMap::new();
+    let template = Round::at(req, 0, 2)?;
+    let mut current = 0usize;
+    let mut high = 0usize;
+    let mut catchup = BTreeSet::new();
+    let mut peers: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut majorities: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut out = vec![];
+    for raw in req.many(8) {
+        let op = Msg::parse(raw)?;
+        let vote = Msg::parse(op.b(5))?;
+        let (r, kind) = if op.n(1) == 2 {
+            (vote.n(3), vote.n(1))
+        } else {
+            (op.n(2), op.n(3))
+        };
+        if r > i32::MAX as usize {
+            return Err("invalid round");
+        }
+        let mut tracked = r <= high || catchup.contains(&r);
+        let mut status = 0;
+        match op.n(1) {
+            1 => {
+                if r >= current.saturating_sub(1) {
+                    current = r;
+                    high = high.max(r);
+                }
+                tracked = r <= high || catchup.contains(&r);
+            }
+            2 | 3 => {
+                let add = op.n(1) == 2;
+                if !matches!(kind, 1 | 2) {
+                    if !add {
+                        status = 2;
+                    }
+                } else {
+                    if add && !tracked {
+                        let count = peers.entry(op.b(4).to_vec()).or_insert(0);
+                        if *count >= 2 {
+                            status = 2;
+                        } else {
+                            *count += 1;
+                            catchup.insert(r);
+                            tracked = true;
+                        }
+                    }
+                    if tracked {
+                        if !sets.contains_key(&(r, kind)) {
+                            sets.insert((r, kind), template.empty(r, kind));
+                        }
+                        let set = sets.get_mut(&(r, kind)).ok_or("untracked vote round")?;
+                        if add {
+                            let mut result = vec![];
+                            status = match set.add(op.b(5), &mut result) {
+                                Err(_) => 2,
+                                Ok(added) => {
+                                    added as usize
+                                        + 2 * (!Msg::parse(&result)?.b(2).is_empty()) as usize
+                                }
+                            };
+                            if kind == 1 {
+                                if let Some(i) = set.majority {
+                                    majorities.insert(r, set.blocks[i].id.clone());
+                                }
+                            }
+                        } else if set.claim(op.b(4), op.b(6)).is_err() {
+                            status = 2;
+                        }
+                    }
+                }
+            }
+            4 => {}
+            _ => return Err("unknown height vote operation"),
+        }
+        let mut step = vec![];
+        integer(&mut step, 1, current);
+        integer(&mut step, 2, status);
+        if let Some((round, id)) = majorities.range(..=current).next_back() {
+            integer(&mut step, 3, *round + 1);
+            bytes(&mut step, 4, id);
+        }
+        if tracked && matches!(kind, 1 | 2) {
+            integer(&mut step, 5, 1);
+            let mut votes = crate::bits::Bits::new(template.members.len());
+            let mut block_votes = None;
+            if let Some(set) = sets.get(&(r, kind)) {
+                integer(&mut step, 6, set.seen);
+                integer(&mut step, 7, (set.seen > set.total * 2 / 3) as usize);
+                integer(&mut step, 8, (set.seen == set.total) as usize);
+                if let Some(i) = set.majority {
+                    bytes(&mut step, 9, &set.blocks[i].id);
+                }
+                for (i, v) in set.votes.iter().enumerate() {
+                    if !v.is_empty() {
+                        votes.set(i);
+                    }
+                }
+                if !op.many(6).is_empty() {
+                    let id = key(op.b(6))?;
+                    if let Some(block) = set.blocks.iter().find(|b| b.id == id) {
+                        let mut bits = crate::bits::Bits::new(template.members.len());
+                        for (i, _) in &block.votes {
+                            bits.set(*i);
+                        }
+                        block_votes = Some(bits);
+                    }
+                }
+            }
+            bytes(&mut step, 10, &votes.encode());
+            if let Some(bits) = block_votes {
+                bytes(&mut step, 11, &bits.encode());
+            }
+        }
+        bytes(&mut out, 1, &step);
     }
     Ok(out)
 }

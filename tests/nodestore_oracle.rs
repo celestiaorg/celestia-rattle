@@ -1,3 +1,4 @@
+mod height_votes;
 use ctypes::{
     Block, ValidatorSet,
     proto::{
@@ -31,6 +32,10 @@ fn main() {
     let mut input = vec![];
     std::io::stdin().read_to_end(&mut input).unwrap();
     let mut data = &input[..];
+    if std::env::args().nth(1).as_deref() == Some("--height-votes") {
+        height_votes::run(data);
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--sync-check") {
         use blocksync::msgs::{MAX_MSG_SIZE, validate_block_sync_bytes, validate_msg};
         let mut out = std::io::stdout().lock();
