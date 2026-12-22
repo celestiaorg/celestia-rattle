@@ -2313,3 +2313,6 @@ checks the corresponding parameter limits and missing fields at InitChain.
 Staking proposal tests distinguish ante restrictions on the bond
 denomination and unbonding period from EndBlock checks on validator
 limits, entry limits and minimum commission.
+`tests/gov_circuit.py` checks grants, multi-message trip and reset
+actions, and rollback of a failed proposal in the same EndBlock tally.
+The grantee exercises the new permission in subsequent signed blocks.

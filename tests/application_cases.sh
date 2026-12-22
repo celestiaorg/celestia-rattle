@@ -8,7 +8,7 @@ for suite in \
     ibc_admin ibc_software ibc_signers \
     delegate_gas undelegate_gas cancel_gas redelegate_gas validator_exit edit_gas register_gas unjail_gas \
     withdraw_address claim_errors claim_gas validator_deposit community_deposit deposit_gas \
-    gov_errors gov_params gov_payouts gov_gas gov_cancel grant_errors wide_bank wide_fees wide_staking wide_gov wide_votes wide_mint wide_rewards wide_deposits wide_grants grant_encoding grant_routes exec_actions exec_errors compact_text grant_gas \
+    gov_circuit gov_errors gov_params gov_payouts gov_gas gov_cancel grant_errors wide_bank wide_fees wide_staking wide_gov wide_votes wide_mint wide_rewards wide_deposits wide_grants grant_encoding grant_routes exec_actions exec_errors compact_text grant_gas \
     allowance_errors allowance_reset allowance_expiry prune_grants
 do
     printf '\nRunning %s\n' "$suite"
