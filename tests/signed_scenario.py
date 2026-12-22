@@ -50,7 +50,7 @@ def compare(net, scenario, configure=None, consensus=None):
         )
     ]
 
-    def tx(who, seq, *items, granter=b""):
+    def tx(who, seq, *items, granter=b"", gas=300000):
         return sign(
             keys[who],
             (a, b)[who],
@@ -58,7 +58,7 @@ def compare(net, scenario, configure=None, consensus=None):
             account=2 + who,
             chain=init[2],
             messages=items,
-            gas=300000,
+            gas=gas,
             fee_amount=10000,
             granter=granter,
         )
