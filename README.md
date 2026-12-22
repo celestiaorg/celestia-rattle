@@ -1904,3 +1904,18 @@ and leaves the pool intact. Committing removes included transactions
 and rechecks pending ones. Uncommitted transactions are held in memory
 and must be resubmitted after restart. Build both the nodestore and
 mempool test oracles before running the signed or weighted chain tests.
+
+### Signed block archives
+
+`target/celestia-signed apply-blocks` reads a framed ABCI InitChain
+followed by alternating framed Block and seen Commit messages, as in
+the decompressed Go RPC fixtures. It derives validator sets at each
+height from application updates. Standard commits authenticate the
+block and these archives omit separate vote extension signatures.
+Output follows `apply-chain`. `import-blocks` takes the same input and
+returns the three store and journal frames described for `observe-store`.
+
+Run `python tests/rpc_chain.py` to check the 163 signed blocks in the
+staking, IBC and blob recordings against Rust ABCI and nodestore. The
+test compares all 492 ABCI replies and both databases, and rejects
+missing commits, damaged signatures and skipped heights.
