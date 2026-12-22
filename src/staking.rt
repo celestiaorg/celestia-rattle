@@ -847,6 +847,7 @@ pub const UNDELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgUndelegate";
 pub const DELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgDelegate";
 
 pub struct DelegationChange {
+    pub prior_rate: Option<(u128, u128)>,
     pub removed: Option<Vec<u8>>,
     pub bonded: bool,
     pub addr: Vec<u8>,
@@ -864,17 +865,36 @@ impl Set {
         withdraw: bool,
         redelegating: bool,
     ) -> Res<DelegationChange> {
+        self.change_shares(cache, tree, raw, withdraw, redelegating, None)
+    }
+    pub fn change_shares(
+        &mut self,
+        cache: &mut Cache,
+        tree: &crate::state::Tree,
+        raw: &[u8],
+        withdraw: bool,
+        redelegating: bool,
+        exact: Option<u128>,
+    ) -> Res<DelegationChange> {
         let msg = Msg::parse(raw)?;
         let addr = crate::bank::account(msg.b(1))?;
         if !msg.b(2).starts_with(b"celestiavaloper1") {
             return Err("invalid validator");
         }
         let op = address::decode(msg.b(2))?;
-        let coin = Msg::parse(msg.b(3))?;
-        let n = amount(coin.b(2))?;
-        if n == 0 || coin.b(1) != b"utia" {
-            return Err("invalid delegation coin");
-        }
+        let n = if exact.is_some() {
+            if !withdraw || !redelegating {
+                return Err("invalid share deduction");
+            }
+            0
+        } else {
+            let coin = Msg::parse(msg.b(3))?;
+            let n = amount(coin.b(2))?;
+            if n == 0 || coin.b(1) != b"utia" {
+                return Err("invalid delegation coin");
+            }
+            n
+        };
         let mut key = vec![0x21, op.len() as u8];
         key.extend_from_slice(&op);
         let prev = cache.read(tree, &key).ok_or("unknown validator")?;
@@ -895,6 +915,7 @@ impl Set {
             .and_then(|x| x.checked_add(part))
             .ok_or("share overflow")?;
 
+        let issued = exact.unwrap_or(issued);
         let mut index = vec![0x31, addr.len() as u8];
         index.extend_from_slice(&addr);
         index.extend_from_slice(&key[1..]);
@@ -971,6 +992,11 @@ impl Set {
             None
         };
         Ok(DelegationChange {
+            prior_rate: if withdraw {
+                Some((tokens, shares))
+            } else {
+                None
+            },
             removed,
             bonded,
             addr,
@@ -979,6 +1005,15 @@ impl Set {
             completion,
         })
     }
+}
+
+pub struct Slash {
+    pub operator: Vec<u8>,
+    pub burned: u128,
+    pub bonded: bool,
+    pub newly_jailed: bool,
+    pub bonded_burn: u128,
+    pub unbonded_burn: u128,
 }
 
 impl Set {
@@ -990,7 +1025,11 @@ impl Set {
         penalty: u128,
         factor: u128,
         infraction: usize,
-    ) -> Res<(Vec<u8>, u128, u128)> {
+        height: usize,
+        rewards: &mut Cache,
+        dist: Option<&crate::state::Tree>,
+        out: &mut Vec<u8>,
+    ) -> Res<Slash> {
         let mut index = vec![0x22, 20];
         index.extend_from_slice(cons);
         let op = cache.read(tree, &index).ok_or("unknown validator")?;
@@ -998,18 +1037,43 @@ impl Set {
         k.extend_from_slice(op);
         let raw = cache.read(tree, &k).ok_or("missing validator")?.to_vec();
         let val = Msg::parse(&raw)?;
-        if val.n(3) != 0 || val.n(4) != 3 {
-            return Err("expected bonded validator");
+        if !matches!(val.n(4), 2 | 3) {
+            return Err("expected bonded or unbonding validator");
         }
+        let bonded = val.n(4) == 3;
+        let newly_jailed = val.n(3) == 0;
         let n = amount(val.b(5))?;
         let op = k[2..].to_vec();
         let (assessed, waiting) = self.queue.slash(cache, tree, &op, factor, infraction)?;
-        let burned = n.min(penalty.saturating_sub(assessed));
+        crate::events::block_burn(
+            out,
+            crate::events::BEGIN,
+            b"not_bonded_tokens_pool",
+            waiting,
+        );
+        let (moved, active, pending) = crate::redelegate::slash(
+            self, cache, tree, rewards, dist, &op, infraction, height, factor, out,
+        )?;
+        let burned = n.min(penalty.saturating_sub(assessed).saturating_sub(moved));
         let record = after_slash(&val, (n - burned).to_string().as_bytes())?;
         indexes(cache, tree, &k, Some(&record))?;
         self.observe(&k, Some(&record))?;
-        cache.set(k.clone(), Some(record));
-        Ok((k, burned, waiting))
+        cache.set(k, Some(record));
+        let bonded_burn = active
+            .checked_add(if bonded { burned } else { 0 })
+            .ok_or("burn overflow")?;
+        let unbonded_burn = waiting
+            .checked_add(pending)
+            .and_then(|n| n.checked_add(if bonded { 0 } else { burned }))
+            .ok_or("burn overflow")?;
+        Ok(Slash {
+            operator: op,
+            burned,
+            bonded,
+            newly_jailed,
+            bonded_burn,
+            unbonded_burn,
+        })
     }
     pub fn departures(&self) -> Vec<Vec<u8>> {
         let selected = self.select();
@@ -1477,7 +1541,7 @@ impl Set {
         crate::distribution::delegation(rewards, stake, &op, &op, shares.as_bytes())?;
         let mut raw = message(1, &address::encode(&op));
         bytes(&mut raw, 2, m.b(5));
-        crate::distribution::after(rewards, dist, stake, tree, &raw, height)?;
+        crate::distribution::after(rewards, dist, stake, tree, &raw, height, None)?;
         gas += delegate_cost(&old, stake, tree, &op, &op)? - read(k.len(), initial.len());
         gas += crate::distribution::claim_cost(
             &prev,

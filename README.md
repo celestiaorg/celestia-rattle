@@ -578,16 +578,21 @@ pools when the validator is bonded.
 
 MsgBeginRedelegate moves stake between validators, closes both reward
 periods and queues pending entries under both validator indexes. It checks
-for transitive redelegations. Slashing stake that has moved to a different
-validator during the evidence window is still unsupported.
+for transitive redelegations. When evidence covers a redelegation, the
+keeper debits eligible destination unbondings before removing live shares.
+It closes the destination reward period using the exchange rate before
+the validator token count changes.
 
 ### Equivocation
 
 The signed application processes CometBFT duplicate votes and light client
-attacks for bonded validators. It checks age, slashes stake, tombstones the
+attacks for bonded and unbonding validators. It checks age, slashes stake, tombstones the
 signing record and stores the equivocation by hash. It skips repeat reports
-and ignores missing validators on v10. Handling evidence against unbonding
-validators or slashable redelegations is incomplete. Run
+and ignores missing validators on v10. The differential test
+`python3 tests/signed_redelegation.py` injects reports into eight staking
+histories and compares all 400 commits, including burns and later failed
+transactions. Imported queues and entries on external hold remain outside
+the tested scope. Run
 `python3 tests/signed_evidence.py` to compare 13 historical queries,
 including uppercase and lowercase hashes and reverse pagination.
 

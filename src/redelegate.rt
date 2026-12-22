@@ -197,7 +197,7 @@ pub fn begin(
         n = change.amount;
         issued = change.shares;
         bonded[i] = change.bonded;
-        crate::distribution::after(rewards, dist, stake, tree, &body, height)?;
+        crate::distribution::after(rewards, dist, stake, tree, &body, height, change.prior_rate)?;
         *gas += crate::distribution::claim_cost(
             &prev,
             rewards,
@@ -250,4 +250,159 @@ pub fn begin(
         time,
         stamp,
     }))
+}
+
+// Evidence follows stake through the source-validator index. The source
+// penalty is reduced by the assessment even if fewer tokens remain at dst.
+pub fn slash(
+    set: &mut staking::Set,
+    stake: &mut Cache,
+    tree: &Tree,
+    rewards: &mut Cache,
+    dist: Option<&Tree>,
+    src: &[u8],
+    infraction: usize,
+    height: usize,
+    factor: u128,
+    out: &mut Vec<u8>,
+) -> Res<(u128, u128, u128)> {
+    use crate::{
+        events::{BEGIN, block, block_burn},
+        mint::amount,
+    };
+    const SCALE: u128 = 1_000_000_000_000_000_000;
+    if factor == 0 || infraction >= height {
+        return Ok((0, 0, 0));
+    }
+    let mut prefix = vec![0x35, src.len() as u8];
+    prefix.extend_from_slice(src);
+    let mut assessed = 0u128;
+    let mut active = 0u128;
+    let mut pending = 0u128;
+    for index in stake.prefix_keys(tree, &prefix) {
+        let tail = &index[prefix.len()..];
+        let n = *tail.first().ok_or("missing redelegator")? as usize;
+        let del = tail.get(1..1 + n).ok_or("bad redelegator")?;
+        let dst = tail.get(2 + n..).ok_or("bad destination")?;
+        if tail[1 + n] as usize != dst.len() {
+            return Err("invalid redelegation index");
+        }
+        let k = triple(0x34, del, src, dst);
+        let record = stake.read(tree, &k).ok_or("missing redelegation")?.to_vec();
+        let red = Msg::parse(&record)?;
+        let mut bonded = 0u128;
+        let mut waiting = 0u128;
+        for raw in red.many(4) {
+            let e = Msg::parse(raw)?;
+            let t = Msg::parse(e.b(2))?;
+            if e.n(1) < infraction || ((t.n(1), t.n(2)) <= set.queue.now() && e.n(6) == 0) {
+                continue;
+            }
+            let charge = staking::mul_div(amount(e.b(3))?, factor, SCALE)?.0;
+            assessed = assessed.checked_add(charge).ok_or("penalty overflow")?;
+            let released =
+                slash_pending(stake, tree, del, dst, infraction, set.queue.now(), charge)?;
+            waiting = waiting.checked_add(released).ok_or("burn overflow")?;
+            if released == charge {
+                continue;
+            }
+            let Some(old) = stake.read(tree, &pair_key(0x31, del, dst)) else {
+                continue;
+            };
+            let balance = amount(Msg::parse(old)?.b(3))?;
+            let (q, r) = staking::mul_div(amount(e.b(4))?, factor, SCALE)?;
+            let shares = balance
+                .min(q + usize::from(r > SCALE / 2 || (r == SCALE / 2 && q % 2 == 1)) as u128);
+            if shares == 0 {
+                continue;
+            }
+            let mut body = message(1, red.b(1));
+            bytes(&mut body, 2, red.b(3));
+            if let Some(store) = dist {
+                if crate::distribution::before(rewards, store, stake, tree, &body, height)? {
+                    block(
+                        out,
+                        BEGIN,
+                        b"withdraw_rewards",
+                        &[
+                            (b"amount", b"0utia"),
+                            (b"validator", red.b(3)),
+                            (b"delegator", red.b(1)),
+                        ],
+                    );
+                }
+            }
+            let change = set.change_shares(stake, tree, &body, true, true, Some(shares))?;
+            if let Some(store) = dist {
+                crate::distribution::after(
+                    rewards,
+                    store,
+                    stake,
+                    tree,
+                    &body,
+                    height,
+                    change.prior_rate,
+                )?
+            }
+            let bucket = if change.bonded {
+                &mut bonded
+            } else {
+                &mut waiting
+            };
+            *bucket = bucket.checked_add(change.amount).ok_or("burn overflow")?;
+        }
+        block_burn(out, BEGIN, b"bonded_tokens_pool", bonded);
+        block_burn(out, BEGIN, b"not_bonded_tokens_pool", waiting);
+        active = active.checked_add(bonded).ok_or("burn overflow")?;
+        pending = pending.checked_add(waiting).ok_or("burn overflow")?;
+    }
+    Ok((assessed, active, pending))
+}
+
+// Destination unbondings are charged before live delegation shares.
+fn slash_pending(
+    stake: &mut Cache,
+    tree: &Tree,
+    del: &[u8],
+    dst: &[u8],
+    infraction: usize,
+    now: (usize, usize),
+    mut remaining: u128,
+) -> Res<u128> {
+    let k = pair_key(0x32, del, dst);
+    let Some(raw) = stake.read(tree, &k) else {
+        return Ok(0);
+    };
+    let d = Msg::parse(raw)?;
+    let charge = remaining;
+    let mut next = message(1, d.b(1));
+    bytes(&mut next, 2, d.b(2));
+    for item in d.many(3) {
+        let e = Msg::parse(item)?;
+        let end = Msg::parse(e.b(2))?;
+        let balance = crate::mint::amount(e.b(4))?;
+        if remaining == 0
+            || balance == 0
+            || e.n(1) < infraction
+            || ((end.n(1), end.n(2)) <= now && e.n(6) == 0)
+        {
+            bytes(&mut next, 3, item);
+            continue;
+        }
+        let taken = remaining.min(balance);
+        remaining -= taken;
+        let mut entry = vec![];
+        integer(&mut entry, 1, e.n(1));
+        bytes(&mut entry, 2, e.b(2));
+        bytes(&mut entry, 3, e.b(3));
+        bytes(&mut entry, 4, (balance - taken).to_string().as_bytes());
+        integer(&mut entry, 5, e.n(5));
+        integer(&mut entry, 6, e.n(6));
+        bytes(&mut next, 3, &entry);
+    }
+    if charge != remaining {
+        stake.set(k, Some(next));
+        stake.set(pair_key(0x33, dst, del), Some(vec![]))
+    }
+    Ok(charge - remaining)
 }
