@@ -15,6 +15,8 @@ struct Input {
     enable: i64,
     #[prost(message, repeated, tag = "8")]
     operations: Vec<Op>,
+    #[prost(message, optional, tag = "9")]
+    proposal: Option<types::Proposal>,
 }
 #[derive(Message)]
 struct Op {
@@ -128,6 +130,26 @@ pub fn run(mut data: &[u8]) {
                 step.majority = set.two_thirds_majority().map(|b| b.to_proto());
             }
             steps.push(step);
+        }
+        if let Some(raw) = &q.proposal {
+            let proposal = ctypes::Proposal::from_proto(raw).unwrap();
+            let mut set = ValidatorSet::from_proto(&q.set).unwrap();
+            if proposal.round > 0 {
+                set.increment_proposer_priority(proposal.round).unwrap();
+            }
+            assert_eq!(proposal.height, q.height);
+            assert_eq!(proposal.round, height.round());
+            assert_eq!(
+                height.pol_info(),
+                (proposal.pol_round, proposal.block_id.clone())
+            );
+            let doc = proposal.sign_bytes(&q.chain).unwrap();
+            assert!(
+                set.proposer()
+                    .unwrap()
+                    .pub_key
+                    .verify_signature(&doc, &proposal.signature)
+            );
         }
         if std::env::args().nth(1).as_deref() == Some("--vote-strings") {
             for r in 0..=height.round() {

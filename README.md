@@ -12,8 +12,9 @@ It also provides offline consensus, evidence, block propagation and light
 client checks. The smaller executable includes data availability tools and
 an unsigned simulator. Loopback peers support authenticated block sync and
 CAT transaction gossip. A fixed group can rotate past an absent proposer
-using signed nil rounds on loopback. Peer discovery, locked-block
-reproposal and some SDK message routes remain incomplete.
+using signed nil rounds on loopback. An elected validator can repropose
+its locked block with a verified prevote certificate. Peer discovery,
+general lock changes and some SDK message routes remain incomplete.
 
 ## Build
 
@@ -1267,10 +1268,15 @@ precommits on channels 0x20 through 0x22. Each validator checks the parts,
 committee, signed votes, parent and ProcessProposal before advancing.
 If no participant offers the elected proposal, the group signs nil prevotes
 and nil precommits. Each node verifies both majorities and checkpoints the
-next round before rotating to the next proposer. A block checkpoint prevents
-a nil transition. The relay waits for all configured participants and stops
-on exchange errors. This does not handle arbitrary disconnects, locked
-blocks, peer discovery or the asynchronous schedule of a CometBFT node.
+next round before rotating to the next proposer. A validator that precommitted
+a block retains its lock across a nil precommit majority. If elected, it
+reproposes that block and sends the prior prevotes after the block parts.
+Every recipient verifies the earlier round, signatures, voting power and
+block ID. A locked validator refuses a different block or a nil prevote.
+The group can stall when the next proposer lacks the locked block.
+The relay waits for all configured participants and stops on exchange
+errors. This does not handle arbitrary disconnects, peer discovery or the
+asynchronous schedule of a CometBFT node.
 
 Use `--block-ms=1000` for the default delay and `--stop-height=HEIGHT`
 for an inclusive stop after commit. Start every validator again with its
@@ -1280,6 +1286,9 @@ nodestore and application oracles to check full and partial groups, missing
 proposers, minority refusal, restart and a returning validator. Run
 `python tests/round_recovery.py` to interrupt a nil round after only one
 participant has persisted the next proposal and then reconnect the group.
+The test includes split prevotes, a locked proposer acting as relay or
+spoke, Rust verification of the reproposal and its prevote certificate,
+and ABCI comparisons after restart.
 
 ### Coordinated stdin
 
@@ -1288,14 +1297,15 @@ stdin.
 
 After InitChain, send a framed message with nested field 9. Its fields are
 height (1), stage (2), vote Timestamp (3), proposed Block (4), signed
-Proposal (5), repeated signed Votes (6) and round (7, default zero).
+Proposal (5), repeated signed Votes (6), round (7, default zero) and
+repeated prevotes for the proposal’s proof-of-lock round (8).
 Each call returns one frame.
 An error in a step returns text in field 15.
 
 | Stage | Input and result |
 | --- | --- |
 | 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4) and saved nil precommits (5). |
-| 32 | Elected proposer prepares a block at this height. Returns signed proposal (1) and block (2). |
+| 32 | Elected proposer prepares a block at this height. Returns signed proposal (1), block (2) and prior prevotes (3) for reproposals. |
 | 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
 | 3 | Supply the block and precommits. Return the decision with block (1), commit (2) and extended commit (3) when active. |
@@ -1303,10 +1313,11 @@ An error in a step returns text in field 15.
 | 5 | After the prevote timeout, supply more than two thirds prevote power split without a majority or voting for nil. Requires a local prevote. Return a nil precommit. |
 | 6 | Require nil precommits exceeding two thirds of voting power. Persist the next round and return its rotated ValidatorSet (2). |
 
-A block prevote can be followed by a nil precommit after a split. A block precommit prevents a nil round transition. Locked-block
-reproposal is not implemented. For signing, supply a timestamp later than
-the block time. A restart
-reuses the checkpointed timestamp and block. Stage 3 only assembles a
+A block prevote can be followed by a nil precommit after a split. If a
+proposal has a nonnegative proof-of-lock round, pass each stage 32
+response field 3 as field 8 in both stages 1 and 2. For signing, supply
+a timestamp later than the block time. A restart reuses the checkpointed
+timestamp and block. Stage 3 only assembles a
 decision. Send that decision in outer field 7 to each process to verify,
 execute and commit it. Deliver the same commit to all participants.
 Run `python tests/participants.py` for a four-process example, including

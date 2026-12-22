@@ -1,5 +1,6 @@
 """Restart a validator group with one signer ahead after a nil quorum."""
 
+import json
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
@@ -8,37 +9,89 @@ from tempfile import TemporaryDirectory
 
 from apply_chain import encode
 from commit_vectors import exe
+from broadcast_commit import rpc
 from follow_peer import node
 from observer_stream import receive, exchange
 from participants import setup
 from protocol import fields, frame, frames, msg, num, oracle
 
 
-def run(path, leader):
-    keys, init, time, _ = setup(path, 4, 1)
+def run(path, leader, locked=False, enable=1):
+    keys, init, time, _ = setup(path, 4, enable)
     order = sorted(keys, key=lambda key: sha256(key).digest()[:20])
     time[1] += 1
     with ExitStack() as stack:
         group = []
+        urls = []
         for k in order:
             home, log = keys[k]
-            proc, _ = stack.enter_context(node(log, init, f"--validator={home}"))
+            proc, url = stack.enter_context(node(log, init, f"--validator={home}"))
+            urls.append(url)
             receive(proc)
             group.append(proc)
 
-        def step(i, stage, votes=(), r=0):
+        def step(i, stage, votes=(), r=0, proposal=None, proof=(), error=False):
             q = num(1, 1) + num(2, stage) + msg(3, encode(time)) + num(7, r)
             q += b"".join(msg(6, v) for v in votes)
-            response = dict(fields(exchange(group[i], msg(9, q))[0]))
-            assert 15 not in response, response.get(15)
+            if proposal:
+                q += msg(4, proposal[2]) + msg(5, proposal[1])
+            q += b"".join(msg(8, v) for v in proof)
+            raw = exchange(group[i], msg(9, q))[0]
+            response = dict(fields(raw))
+            if stage == 32:
+                response[3] = [v for k, v in fields(raw) if k == 3]
+            assert (15 in response) == error, response.get(15)
             return response
 
         committee = step(0, 0)[2]
-        prevotes = [step(i, 4)[1] for i in range(4)]
-        commits = [step(i, 5, prevotes)[1] for i in range(4)]
+        if locked:
+            # Three validators prevote the same proposal. Only the next
+            # proposer receives all three votes before its timeout.
+            first = step(0, 32)
+            prevotes = [step(i, 1, proposal=first)[1] for i in range(3)]
+            absent = step(3, 4)[1]
+            split = prevotes[:2] + [absent]
+            step(1, 5, prevotes, error=True)
+            signed = step(1, 2, prevotes, proposal=first)[1]
+            assert dict(fields(signed))[4] == dict(fields(first[1]))[5]
+            step(1, 5, split, error=True)
+            commits = [step(i, 5, split)[1] for i in (0, 2, 3)]
+            step(0, 2, prevotes, proposal=first, error=True)
+            step(1, 6, commits[:2], error=True)
+        else:
+            prevotes = [step(i, 4)[1] for i in range(4)]
+            commits = [step(i, 5, prevotes)[1] for i in range(4)]
         # Only the next proposer persists the transition and draft.
         step(1, 6, commits)
+        if locked:
+            state = json.loads(rpc(urls[1], None, "/dump_consensus_state"))["result"][
+                "round_state"
+            ]
+            assert (
+                state["round"] == 1
+                and state["locked_round"] == 0
+                and state["proposal"] is None
+            )
+            step(1, 4, r=1, error=True)
         offer = step(1, 32, r=1)
+        if locked:
+            assert offer[2] == first[2] and offer[3] == prevotes
+            assert dict(fields(offer[1])).get(4, 0) == 0
+            chain = dict(fields(dict(fields(init))[5]))[2]
+            request = msg(1, chain) + num(2, 1) + msg(5, committee) + num(7, enable)
+            request += b"".join(msg(8, num(1, 2) + msg(5, v)) for v in offer[3])
+            request += msg(8, num(1, 1) + num(2, 1)) + msg(9, offer[1])
+            check_output(
+                ["target/nodestore_oracle", "--height-votes"], input=frame(request)
+            )
+            for proof in (
+                [],
+                prevotes[:2],
+                prevotes[:2] + prevotes[:1],
+                split,
+                commits,
+            ):
+                step(1, 1, r=1, proposal=offer, proof=proof, error=True)
         assert step(1, 0)[4] == 1 and 4 not in step(0, 0)
 
     if leader:
@@ -83,6 +136,10 @@ def run(path, leader):
     print(
         "Recovered round one from",
         "relay" if leader else "spoke",
+        "with lock",
+        locked,
+        "extensions",
+        enable,
         "and matched Rust through height two",
     )
 
@@ -91,3 +148,6 @@ if __name__ == "__main__":
     for leader in (False, True):
         with TemporaryDirectory() as tmp:
             run(Path(tmp), leader)
+        for enable in (0, 1):
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), leader, True, enable)
