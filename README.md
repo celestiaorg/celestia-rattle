@@ -1608,6 +1608,23 @@ repair a database in place. The signed chain tests compare journal bytes
 with normal ABCI execution, reopen the journal and check rejection of
 corrupted data and incompatible heights.
 
+### Loopback block-sync peer
+
+`target/celestia-signed sync-listen BLOCKS PORT` opens a loopback
+CometBFT peer serving a trusted block export on channel 0x40. It prints
+`ID@127.0.0.1:PORT` and accepts up to 16 simultaneous connections. Use
+port 0 to allocate a free port. The node creates a new Ed25519 identity
+for each run, independent of the validator. It authenticates peers,
+validates their node info against the archive chain, answers status
+and block requests, and responds to pings. Any compatible local peer
+can request the archived blocks.
+
+Rattle handles the SecretConnection exchange and stream, NodeInfo,
+MConnection packets and block lookup. The signed adapter uses
+x25519-dalek, Merlin, HKDF-SHA256, ed25519-dalek and ChaCha20-Poly1305.
+Run `tests/peer_oracle.sh` and `python3 tests/peer_link.py` to exercise
+the connection with the Rust Transport and MConnection implementations.
+
 ### Offline block sync
 
 `target/celestia-signed block-sync` reads a framed trusted InitChain

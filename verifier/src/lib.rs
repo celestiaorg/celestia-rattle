@@ -496,3 +496,4 @@ pub unsafe extern "C" fn consensus_sign(
     unsafe { out.cast::<[u8; 64]>().write(sig.to_bytes()) };
     true
 }
+mod peer;

@@ -1,0 +1,276 @@
+// CometBFT SecretConnection and MConnection on loopback. Node identity is
+// fresh at startup and separate from the consensus key and signing state.
+use crate::{
+    Res,
+    block_store::Store,
+    packets,
+    proto::{Msg, bytes, integer, message},
+    wire::{Reader, frame},
+};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+unsafe extern "C" {
+    safe fn peer_ephemeral(seed: &[u8], out: &mut [u8]) -> bool;
+    safe fn peer_session(seed: &[u8], remote: &[u8], out: &mut [u8]) -> bool;
+    safe fn peer_frame(key: &[u8], seq: usize, frame: &mut [u8], open: usize) -> bool;
+}
+
+fn random() -> Res<[u8; 32]> {
+    let mut seed = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut seed))
+        .map_err(|_| "peer entropy unavailable")?;
+    Ok(seed)
+}
+fn id(pk: &[u8]) -> String {
+    crate::block::hex(&crate::sha256::hash(pk.to_vec())[..20]).to_lowercase()
+}
+fn delimited(limit: usize, mut read: impl FnMut(&mut [u8]) -> Res<()>) -> Res<Vec<u8>> {
+    let mut size = 0usize;
+    for i in 0..5 {
+        let mut c = [0u8; 1];
+        read(&mut c)?;
+        size |= ((c[0] & 127) as usize) << (7 * i);
+        if size > limit {
+            return Err("oversized peer message");
+        }
+        if c[0] < 128 {
+            let mut body = vec![0u8; size];
+            read(&mut body)?;
+            return Ok(body);
+        }
+    }
+    Err("invalid peer length")
+}
+struct Link {
+    socket: TcpStream,
+    session: [u8; 96],
+    input: usize,
+    output: usize,
+    pending: Vec<u8>,
+    pos: usize,
+}
+impl Link {
+    fn send(&mut self, data: &[u8]) -> Res<()> {
+        for chunk in data.chunks(1024) {
+            let mut buf = [0u8; 1044];
+            buf[..4].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+            buf[4..4 + chunk.len()].copy_from_slice(chunk);
+            if !peer_frame(&self.session[32..64], self.output, &mut buf, 0) {
+                return Err("peer seal failed");
+            }
+            self.output += 1;
+            self.socket.write_all(&buf).map_err(|_| "peer write")?;
+        }
+        Ok(())
+    }
+    fn exact(&mut self, mut dst: &mut [u8]) -> Res<()> {
+        while !dst.is_empty() {
+            if self.pos == self.pending.len() {
+                let mut buf = [0u8; 1044];
+                self.socket.read_exact(&mut buf).map_err(|_| "peer read")?;
+                if !peer_frame(&self.session[..32], self.input, &mut buf, 1) {
+                    return Err("invalid peer frame");
+                }
+                self.input += 1;
+                let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+                if len == 0 || len > 1024 {
+                    return Err("invalid peer frame size");
+                }
+                self.pending = buf[4..4 + len].to_vec();
+                self.pos = 0;
+            }
+            let n = (self.pending.len() - self.pos).min(dst.len());
+            dst[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+            self.pos += n;
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+    fn exchange(&mut self, raw: &[u8], limit: usize) -> Res<Vec<u8>> {
+        let mut send = vec![];
+        frame(&mut send, raw);
+        self.send(&send)?;
+        delimited(limit, |part| self.exact(part))
+    }
+    fn connect(
+        mut socket: TcpStream,
+        identity: &[u8],
+        local: &[u8],
+        expected: Option<&str>,
+    ) -> Res<Self> {
+        let timeout = Some(Duration::from_secs(10));
+        socket
+            .set_read_timeout(timeout)
+            .map_err(|_| "peer read timeout")?;
+        socket
+            .set_write_timeout(timeout)
+            .map_err(|_| "peer write timeout")?;
+        socket.set_nodelay(true).map_err(|_| "peer socket setup")?;
+        let secret = random()?;
+        let mut ephemeral = [0u8; 32];
+        if !peer_ephemeral(&secret, &mut ephemeral) {
+            return Err("peer key generation");
+        }
+        let mut send = vec![];
+        frame(&mut send, &message(1, &ephemeral));
+        socket.write_all(&send).map_err(|_| "peer key write")?;
+        let peer = delimited(1024, |dst| {
+            socket.read_exact(dst).map_err(|_| "peer key read")
+        })?;
+        let mut session = [0u8; 96];
+        if !peer_session(&secret, Msg::parse(&peer)?.b(1), &mut session) {
+            return Err("peer key agreement");
+        }
+        let mut sig = [0u8; 64];
+        if !crate::privval::consensus_sign(identity, &session[64..], &mut sig) {
+            return Err("peer signature");
+        }
+        let mut link = Self {
+            socket,
+            session,
+            input: 0,
+            output: 0,
+            pending: vec![],
+            pos: 0,
+        };
+        let mut auth = message(1, &message(1, &identity[32..]));
+        bytes(&mut auth, 2, &sig);
+        let peer = link.exchange(&auth, 1024)?;
+        let proof = Msg::parse(&peer)?;
+        let key = Msg::parse(proof.b(1))?;
+        key.check_tags(&[10], &[])?;
+        let pk = key.b(1);
+        if pk == &identity[32..] || !crate::validator_signature(pk, &link.session[64..], proof.b(2))
+        {
+            return Err("peer authentication failed");
+        }
+        let remote = id(pk);
+        if expected.is_some_and(|wanted| remote != wanted) {
+            return Err("wrong peer ID");
+        }
+        let info = link.exchange(local, 10240)?;
+        let node = Msg::parse(&info)?;
+        if node.b(2) != remote.as_bytes()
+            || !crate::peer::validate(&node)?.is_empty()
+            || !crate::peer::compatible(&Msg::parse(local)?, &node)?.is_empty()
+        {
+            return Err("incompatible peer");
+        }
+        link.socket
+            .set_read_timeout(Some(Duration::from_secs(90)))
+            .map_err(|_| "peer idle timeout")?;
+        Ok(link)
+    }
+    fn transmit(&mut self, raw: &[u8]) -> Res<()> {
+        let mut input = vec![];
+        frame(&mut input, &packets::packet(64, true, raw));
+        self.send(&packets::run("encode", 1024, &input)?)
+    }
+    fn receive(&mut self, limit: usize) -> Res<Vec<u8>> {
+        let mut stream = packets::Stream::default();
+        let mut size = 0;
+        loop {
+            let raw = delimited(1040, |dst| self.exact(dst))?;
+            let mut input = vec![];
+            frame(&mut input, &raw);
+            let data = stream.decode(1024, &input)?;
+            size += raw.len();
+            if size > limit {
+                return Err("peer receive capacity");
+            }
+            if data.is_empty() {
+                continue;
+            }
+            let packet = Reader { rest: &data }.bytes()?;
+            let (kind, body) = Msg::parse(packet)?.variant()?;
+            match kind {
+                1 => {
+                    let mut pong = vec![];
+                    frame(&mut pong, &message(2, &[]));
+                    self.send(&pong)?;
+                }
+                2 => {}
+                3 => {
+                    let m = Msg::parse(body)?;
+                    if m.n(1) != 64 {
+                        return Err("unexpected channel");
+                    }
+                    return Ok(m.b(3).to_vec());
+                }
+                _ => return Err("invalid packet"),
+            }
+        }
+    }
+}
+fn identity() -> Res<[u8; 64]> {
+    let mut pair = [0u8; 64];
+    let (seed, key) = pair.split_at_mut(32);
+    seed.copy_from_slice(&random()?);
+    if !crate::privval::consensus_public(seed, key) {
+        return Err("node identity generation");
+    }
+    Ok(pair)
+}
+fn info(pair: &[u8], addr: &str, chain: &[u8]) -> Vec<u8> {
+    let mut version = vec![];
+    integer(&mut version, 1, 8);
+    integer(&mut version, 2, 11);
+    let mut local = message(1, &version);
+    bytes(&mut local, 2, id(&pair[32..]).as_bytes());
+    bytes(&mut local, 3, addr.as_bytes());
+    bytes(&mut local, 4, chain);
+    bytes(&mut local, 5, b"0.38.17");
+    bytes(&mut local, 6, &[64]);
+    bytes(&mut local, 7, b"celestia-rattle");
+    bytes(&mut local, 8, &message(1, b"off"));
+    local
+}
+fn respond(socket: TcpStream, pair: &[u8], local: &[u8], store: &Store) -> Res<()> {
+    let mut link = Link::connect(socket, pair, local, None)?;
+    loop {
+        let raw = link.receive(4096)?;
+        let reply = crate::block_store::response(store, &raw)?;
+        link.transmit(Reader { rest: &reply }.bytes()?)?;
+    }
+}
+pub fn serve(path: &str, port: &str) -> Res<()> {
+    let store = Arc::new(Store::rpc(path)?);
+    let chain = store.header(store.tip())?.b(2);
+    let listener = TcpListener::bind((
+        "127.0.0.1",
+        port.parse::<u16>().map_err(|_| "invalid port")?,
+    ))
+    .map_err(|_| "peer bind failed")?;
+    let addr = listener
+        .local_addr()
+        .map_err(|_| "peer address")?
+        .to_string();
+    let pair = identity()?;
+    let local = info(&pair, &addr, chain);
+    println!("{}@{addr}", id(&pair[32..]));
+    let active = Arc::new(AtomicUsize::new(0));
+    for incoming in listener.incoming() {
+        let socket = incoming.map_err(|_| "peer accept")?;
+        if active.load(Ordering::Relaxed) >= 16 {
+            continue;
+        }
+        active.fetch_add(1, Ordering::Relaxed);
+        let count = active.clone();
+        let node = local.clone();
+        let archive = store.clone();
+        std::thread::spawn(move || {
+            let _ = respond(socket, &pair, &node, &archive);
+            count.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+    Ok(())
+}
