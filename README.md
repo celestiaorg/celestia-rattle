@@ -1150,3 +1150,8 @@ message-restricted grants, failed deductions and subsequent successful use.
 `tests/signal_queries.py` covers historical mint rates, provisions,
 genesis time, scheduled upgrades, version tallies and missing validator
 monikers, including the v9 to v10 transition.
+
+The signed ValidatePaymentPromise query reads block time from the historical
+mint record. It checks chain, timing, height, payment status, escrow and
+signature without committing a payment. `python tests/promise_queries.py`
+covers four recorded promises, changed signatures and empty requests.
