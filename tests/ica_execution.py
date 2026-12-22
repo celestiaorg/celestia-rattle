@@ -121,7 +121,7 @@ def run(net, mode, as_text=False):
         ]
         if mode == "vote":
             g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
-        if mode in ("wildcard", "multi"):
+        if mode in ("wildcard", "multi", "utf8"):
             state["params"]["allow_messages"] = ["*"]
 
     def scenario(a, b, keys, tx, legacy):
@@ -154,6 +154,27 @@ def run(net, mode, as_text=False):
             packet(send(b, a, -3)),
             packet(pay),
         ]
+        if mode == "utf8":
+            from safe_queries import request
+
+            bad = b"\xff"
+            route = b"/cosmos.bank.v1beta1.Query/Params"
+            cases = [
+                transfer(b, **{field: bad})
+                for field in ("port", "chan", "recipient", "memo", "denom")
+            ]
+            cases.extend(
+                [
+                    transfer(bad),
+                    request(bad, (route, b"")),
+                    request(b, (bad, b"")),
+                    request(b, (route, b""), (bad, b"")),
+                ]
+            )
+            packets = [packet(case) for case in cases] + [
+                packet(pay, cases[-1]),
+                packet(pay),
+            ]
         if mode == "batch":
             zero = send(b, a, 0)
             packets = [
@@ -298,6 +319,7 @@ def run(net, mode, as_text=False):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
+        run(net, "utf8")
         for mode in (
             "normal",
             "batch",
