@@ -735,6 +735,11 @@ a lookup of the current IBC store. A receipt prevents timeout refunds.
 Run `python tests/localhost_packets.py` for a signed voucher round trip,
 missing and mismatched commitments, timeouts, rollback, duplicate relays
 and a single transaction that both opens the channels and settles a packet.
+Run `python tests/localhost_check.py` for relay admission, rechecks and both
+simulation endpoints. `tests/local_forward.py` follows a packet through a
+timeout and retry until the delayed acknowledgement reaches the sender.
+`tests/forward_time.py` checks numeric nanoseconds, fractional Go durations,
+signed bounds and invalid timeout metadata.
 Governance proposals can receive ICS-20 packets and acknowledge them in
 the same vote. Receiving an ICA packet through governance still requires
 nested message execution and is unsupported.

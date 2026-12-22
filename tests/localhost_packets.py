@@ -60,7 +60,17 @@ def handshake(a, proof=SENTINEL):
     ]
 
 
-def payments(a, b, timeout=1900000000000000000, proof=SENTINEL, returning=False):
+def payments(
+    a,
+    b,
+    timeout=1900000000000000000,
+    proof=SENTINEL,
+    returning=False,
+    memo=b"",
+    relayer=None,
+    seq=1,
+):
+    relayer = relayer or a
     src, dst = (B, A) if returning else (A, B)
     denom = "transfer/channel-1/utia" if returning else "utia"
     token = (
@@ -69,9 +79,11 @@ def payments(a, b, timeout=1900000000000000000, proof=SENTINEL, returning=False)
         else b"utia"
     )
     payload = dict(amount="17000", denom=denom, receiver=b.decode(), sender=a.decode())
+    if memo:
+        payload["memo"] = memo.decode()
     packet = msg(
         1,
-        num(1, 1)
+        num(1, seq)
         + msg(2, PORT)
         + msg(3, src)
         + msg(4, PORT)
@@ -85,17 +97,27 @@ def payments(a, b, timeout=1900000000000000000, proof=SENTINEL, returning=False)
     )
     h = num(2, 1)
     return [
-        send(a, denom=token, chan=src, amount=b"17000", recipient=b, timeout=timeout),
-        relay(b"RecvPacket", packet + msg(2, proof) + msg(3, h) + msg(4, a)),
+        send(
+            a,
+            denom=token,
+            chan=src,
+            amount=b"17000",
+            recipient=b,
+            timeout=timeout,
+            memo=memo,
+        ),
+        relay(b"RecvPacket", packet + msg(2, proof) + msg(3, h) + msg(4, relayer)),
         relay(
             b"Acknowledgement",
             packet
             + msg(2, b'{"result":"AQ=="}')
             + msg(3, proof)
             + msg(4, h)
-            + msg(5, a),
+            + msg(5, relayer),
         ),
-        relay(b"Timeout", packet + msg(2, proof) + msg(3, h) + num(4, 1) + msg(5, a)),
+        relay(
+            b"Timeout", packet + msg(2, proof) + msg(3, h) + num(4, 1) + msg(5, relayer)
+        ),
     ]
 
 

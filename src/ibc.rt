@@ -3196,8 +3196,6 @@ impl Keeper<'_> {
             if text(d)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
                 let v = voucher(d);
                 self.supply(&v, count, true, out)?;
-                self.gas
-                    .module_account(self.auth, self.accounts, TRANSFER)?;
                 self.move_token(&hash(TRANSFER.to_vec())[..20], &to, &v, count, out)?;
             } else {
                 let local = if d.starts_with(b"transfer/channel-") {
@@ -3842,38 +3840,134 @@ fn json_type(v: &[u8]) -> &'static str {
         _ => "number",
     }
 }
-fn forward_duration(v: &[u8]) -> Option<usize> {
-    let s = text(v).ok()?;
-    if !s.starts_with('"') {
-        return s.parse::<usize>().ok();
+// Packet forwarding accepts a JSON number of nanoseconds or a Go duration.
+// Convert fractions per component, before adding the next duration unit.
+fn duration_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(b as char);
+            }
+            32..=127 => out.push(b as char),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
     }
-    let mut units = s.strip_prefix('"')?.strip_suffix('"')?;
-    if units == "0" {
-        return Some(0);
+    out.push('"');
+    out
+}
+fn forward_duration(v: &[u8]) -> Result<usize, String> {
+    if v.first() != Some(&b'"') {
+        let raw = text(v).map_err(str::to_string)?;
+        let n = raw
+            .parse::<f64>()
+            .map_err(|_| "invalid duration".to_string())?;
+        if !n.is_finite() {
+            return Err(format!(
+                "json: cannot unmarshal number {raw} into Go value of type float64"
+            ));
+        }
+        return Ok(if n > 0.0 && n < (1u64 << 63) as f64 {
+            n as usize
+        } else {
+            0
+        });
     }
-    if units.is_empty() {
-        return None;
+    let raw = crate::json::go_unescape(v).map_err(str::to_string)?;
+    let original = text(&raw).map_err(str::to_string)?;
+    let invalid = || format!("time: invalid duration {}", duration_quote(original));
+    let negative = original.starts_with('-');
+    let mut s = original
+        .strip_prefix('-')
+        .or_else(|| original.strip_prefix('+'))
+        .unwrap_or(original);
+    if s == "0" {
+        return Ok(0);
     }
+    if s.is_empty() {
+        return Err(invalid());
+    }
+    let limit = 1usize << 63;
     let mut total = 0usize;
-    while !units.is_empty() {
-        let digits = units.bytes().take_while(|c| c.is_ascii_digit()).count();
-        let value = units[..digits].parse::<usize>().ok()?;
-        units = &units[digits..];
-        let (suffix, scale) = [
-            ("ns", 1usize),
-            ("us", 1000),
-            ("µs", 1000),
-            ("ms", 1000000),
-            ("s", 1000000000),
-            ("m", 60000000000),
-            ("h", 3600000000000),
-        ]
-        .into_iter()
-        .find(|(k, _)| units.starts_with(k))?;
-        units = &units[suffix.len()..];
-        total = total.checked_add(value.checked_mul(scale)?)?;
+    while !s.is_empty() {
+        let i = s.bytes().take_while(u8::is_ascii_digit).count();
+        let whole = if i == 0 {
+            0
+        } else {
+            s[..i].parse::<usize>().map_err(|_| invalid())?
+        };
+        if whole > limit {
+            return Err(invalid());
+        }
+        s = &s[i..];
+        let mut frac = 0usize;
+        let mut scale = 1.0f64;
+        if let Some(rest) = s.strip_prefix('.') {
+            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if i == 0 && n == 0 {
+                return Err(invalid());
+            }
+            for b in rest[..n].bytes() {
+                if frac > (limit - 1) / 10 {
+                    break;
+                }
+                let next = frac * 10 + (b - b'0') as usize;
+                if next > limit {
+                    break;
+                }
+                frac = next;
+                scale *= 10.0;
+            }
+            s = &rest[n..];
+        } else if i == 0 {
+            return Err(invalid());
+        }
+        let end = s
+            .bytes()
+            .position(|b| b.is_ascii_digit() || b == b'.')
+            .unwrap_or(s.len());
+        let unit = match &s[..end] {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1000,
+            "ms" => 1000000,
+            "s" => 1000000000,
+            "m" => 60000000000,
+            "h" => 3600000000000,
+            "" => {
+                return Err(format!(
+                    "time: missing unit in duration {}",
+                    duration_quote(original)
+                ));
+            }
+            bad => {
+                return Err(format!(
+                    "time: unknown unit {} in duration {}",
+                    duration_quote(bad),
+                    duration_quote(original)
+                ));
+            }
+        };
+        s = &s[end..];
+        if whole > limit / unit {
+            return Err(invalid());
+        }
+        let component = whole * unit + (frac as f64 * (unit as f64 / scale)) as usize;
+        if component > limit {
+            return Err(invalid());
+        }
+        total = total.wrapping_add(component);
+        if total > limit {
+            return Err(invalid());
+        }
     }
-    Some(total)
+    if negative {
+        Ok(0)
+    } else if total == limit {
+        Err(invalid())
+    } else {
+        Ok(total)
+    }
 }
 fn metadata_error(md: &[u8]) -> Res<Option<String>> {
     let prefix = "error parsing forward metadata";
@@ -3897,13 +3991,11 @@ fn metadata_error(md: &[u8]) -> Res<Option<String>> {
                 },
                 "uint8",
             )),
-            b"timeout" if forward_duration(value).is_none() => {
-                let msg = if kind == "string" {
-                    format!("time: invalid duration {}", text(value)?)
-                } else {
-                    "invalid duration".to_string()
-                };
-                return Ok(Some(format!("{prefix}: {msg}")));
+            b"timeout" => {
+                if let Err(msg) = forward_duration(value) {
+                    return Ok(Some(format!("{prefix}: {msg}")));
+                }
+                None
             }
             _ => None,
         };
@@ -4011,7 +4103,7 @@ impl Keeper<'_> {
             return Err("unsupported forward options");
         }
         let timeout = forward_duration(crate::json::get(md, b"timeout").unwrap_or(b"0"))
-            .ok_or("invalid timeout")?;
+            .map_err(|_| "invalid timeout")?;
         let timeout = if timeout == 0 {
             600000000000usize
         } else {
