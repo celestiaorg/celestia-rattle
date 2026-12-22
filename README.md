@@ -1962,6 +1962,9 @@ cannot settle the same promise. The proposal state is discarded before
 delivery. The square budget reserves space for share indexes before
 changing account sequences.
 
+Run `python tests/finalize_ante.py` for 6,298 transaction results across
+two mixed-failure blocks, including signer lists and subsequent commits.
+
 Run `python tests/simulation_ante.py` for 12,596 JSON and protobuf
 simulations, including recursive multisig decoding and incomplete keys.
 
