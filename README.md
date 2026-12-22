@@ -1633,6 +1633,12 @@ the next block. The peer must have the first missing block through
 HEIGHT + 1. Run `python3 tests/peer_resume.py` to check restart and
 vote extension handling.
 
+Add `--sync-port=0` to `observe-http` to serve the running observer’s
+committed blocks. Its temporary peer address appears on stderr after the
+HTTP, gRPC and REST addresses. The peer shares the observer’s block
+store and releases the application lock before writing to the socket.
+Run `python3 tests/live_peer.py` with the Rust peer oracle installed.
+
 Rattle handles the SecretConnection exchange and stream, NodeInfo,
 MConnection packets and block lookup. The signed adapter uses
 x25519-dalek, Merlin, HKDF-SHA256, ed25519-dalek and ChaCha20-Poly1305.
