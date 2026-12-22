@@ -5,6 +5,7 @@ from base64 import b64encode
 from hashlib import sha256
 from subprocess import check_output, run
 
+import store_blocks
 from commit_vectors import corpus, exe
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from import_grants import when
@@ -32,7 +33,17 @@ def real(net):
     actual = check_output([exe, "block-requests", h[2].decode(), h[8].hex()], input=raw)
     for i, (a, b) in enumerate(zip(frames(actual), frames(expected), strict=True)):
         assert a == b, (i, len(a), len(b))
-    print(net, len(cases), "signed blocks matched nodestore")
+    expected = check_output(["target/nodestore_oracle", "--store"], input=raw)
+    actual = check_output([exe, "block-store", h[2].decode(), h[8].hex()], input=raw)
+    assert actual == expected
+    store_blocks.check(actual, raw)
+    print(
+        net,
+        len(cases),
+        "signed blocks and",
+        len(list(frames(actual))) // 2,
+        "database entries matched nodestore",
+    )
 
 
 def genesis(pk, a):
@@ -161,6 +172,7 @@ def synthetic(activate=0):
         + msg(2, dict(fields(sample(1)))[2])
         + msg(3, b"BLOB")
     )
+    stored = b""
     stream = frame(init)
     params = dict(fields(dict(fields(next(fields(init))[1]))[3]))
     maximum = dict(fields(params[1]))[1]
@@ -320,8 +332,17 @@ def synthetic(activate=0):
         rows = oracle(stream)
         assert dict(fields(next(fields(rows[-3][1]))[1]))[1] == 1, height
         final = next(fields(rows[-2][1]))[1]
+        stored += frame(rec + msg(8, final))
+        if height == 6:
+            archive = check_output([exe, "store-chain"], input=frame(init) + raw)
+            assert archive == check_output(
+                ["target/nodestore_oracle", "--store"], input=stored
+            )
+            assert sum(k.startswith(b"TH:") for k in list(frames(archive))[::2]) == 3
         states += frame(bid) + frame(encode(h)) + frame(final)
         rust_states = check_output(["target/nodestore_oracle", "--state"], input=states)
+        if height == 6:
+            store_blocks.prune(archive, stored, list(frames(rust_states))[-1])
         assert (
             check_output([exe, "state-chain"], input=frame(init) + raw) == rust_states
         )

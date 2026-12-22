@@ -14,7 +14,7 @@ for line in open('target/nodestore.jsonl'):
             if f.endswith('.rlib'):
                 libs[artifact['target']['name']] = f
 args = ['rustc','--edition=2024','tests/nodestore_oracle.rs','-o','target/nodestore_oracle']
-for name in ['ctypes','nodestore','prost']:
+for name in ['ctypes','nodestore','prost','kvdb']:
     args.extend(['--extern', name+'='+libs[name], '-L', 'dependency='+libs[name].rsplit('/',1)[0]])
 subprocess.run(args,check=True)
 PY

@@ -1196,6 +1196,35 @@ hash of each recording uses a placeholder because no child header is
 available. Two IBC recordings lack headers entirely. The signed tests
 in `tests/apply_chain.py` also compare the actual final block IDs.
 
+### Offline block store
+
+`target/celestia-signed block-store CHAIN_ID GENESIS_VALIDATORS_HEX`
+verifies the same records as `verify-chain` and exports sorted, alternating
+key and value frames with the CometBFT block-store layout. For full
+execution and transaction indexes use `store-chain` with the same input
+as `apply-chain`. Both commands save seen commits and parent commits
+separately. The export is an in-memory snapshot with no database engine.
+
+`target/celestia-signed store-read` reads the trusted export inside one
+frame followed by framed operations. Each operation is a single protobuf
+bytes field. Responses are framed messages containing bytes field 1 for
+a hit, or an empty message for a miss or successful mutation.
+
+| Field | Payload | Effect |
+|---|---|---|
+| 1 | Raw database key | Read the stored value |
+| 2 | Message with height in integer field 1 | Reassemble a block and verify part proofs |
+| 3 | Block hash | Resolve the height and reassemble the block |
+| 4 | Height in integer field 1 and trusted tip State in field 2 | Prune below height, retaining evidence history |
+| 5 | Empty | Remove the latest block |
+| 6 | Empty | Return a new export |
+
+Changes affect the in-memory copy only. Rollback follows Rust and leaves
+transaction indexes intact. It does not roll back the application.
+`tests/apply_chain.py` compares all database entries, reads by height
+and hash, checks corrupted parts and compares rollback and evidence
+retention against the Rust BlockStore.
+
 ## Historical state reads
 
 `./celestia state-query` takes one frame containing the existing `state`

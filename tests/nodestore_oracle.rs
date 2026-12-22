@@ -14,6 +14,10 @@ struct Record {
     block: types::Block,
     #[prost(message, required, tag = "2")]
     vals: types::ValidatorSet,
+    #[prost(message, optional, tag = "3")]
+    commit: Option<types::Commit>,
+    #[prost(message, optional, tag = "8")]
+    result: Option<ctypes::proto::abci::ResponseFinalizeBlock>,
     #[prost(bytes = "vec", repeated, tag = "4")]
     candidates: Vec<Vec<u8>>,
     #[prost(int64, tag = "5")]
@@ -29,6 +33,10 @@ fn main() {
     let mut data = &input[..];
     if std::env::args().nth(1).as_deref() == Some("--state") {
         states(data);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--store") {
+        store(data);
         return;
     }
     let mut previous = None;
@@ -144,5 +152,46 @@ fn states(mut data: &[u8]) {
         let updates = validator_updates_from_abci(&response.validator_updates).unwrap();
         state = update_state(&state, id, &h, &response, &updates).unwrap();
         state.app_hash = response.app_hash;
+    }
+}
+
+fn store(mut data: &[u8]) {
+    use kvdb::{KvBackend, MemBackend};
+    use std::sync::Arc;
+    let db = Arc::new(MemBackend::new());
+    let store = nodestore::BlockStore::new(db.clone()).unwrap();
+    let op = std::env::args().nth(2);
+    let prune = op
+        .as_ref()
+        .and_then(|x| x.parse::<i64>().ok())
+        .map(|height| {
+            let state = ctypes::proto::state::State::decode_length_delimited(&mut data).unwrap();
+            (height, nodestore::State::from_proto(&state).unwrap())
+        });
+    while !data.is_empty() {
+        let record = Record::decode_length_delimited(&mut data).unwrap();
+        let mut block = Block::from_proto(&record.block).unwrap();
+        let parts = block.make_part_set(ctypes::BLOCK_PART_SIZE_BYTES).unwrap();
+        let commit = ctypes::Commit::from_proto(&record.commit.unwrap()).unwrap();
+        store.save_block(&mut block, &parts, &commit).unwrap();
+        if let Some(res) = record.result {
+            store.save_tx_info(&block, &res.tx_results).unwrap();
+        }
+    }
+    let mut output = std::io::stdout().lock();
+    if let Some((height, state)) = prune {
+        store.prune_blocks(height, &state).unwrap();
+    }
+    if op.as_deref() == Some("rollback") {
+        store.delete_latest_block().unwrap();
+    }
+    for pair in db.range(None, None, false).unwrap() {
+        let (k, v) = pair.unwrap();
+        for b in [k, v] {
+            let mut prefix = vec![];
+            prost::encode_length_delimiter(b.len(), &mut prefix).unwrap();
+            output.write_all(&prefix).unwrap();
+            output.write_all(&b).unwrap();
+        }
     }
 }

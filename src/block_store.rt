@@ -1,0 +1,310 @@
+// Offline CometBFT BlockStore. The chain verifier authenticates records
+// before insertion. Transaction indexes come only from local execution.
+use crate::{
+    Res, block,
+    proto::{Msg, bytes, integer, message},
+    wire::{self, Reader, frame},
+};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub struct Store {
+    height: usize,
+    entries: BTreeMap<String, Vec<u8>>,
+}
+
+fn key(prefix: &str, value: &[u8]) -> String {
+    format!("{}:{}", prefix, block::hex(value).to_ascii_lowercase())
+}
+
+impl Store {
+    pub fn save(&mut self, r: &Msg, result: Option<&Msg>) -> Res<()> {
+        let raw = r.b(1);
+        let block = Msg::parse(raw)?;
+        let h = Msg::parse(block.b(1))?.n(3);
+        let seen = Msg::parse(r.b(3))?;
+        if h != self.height + 1 || seen.n(1) != h {
+            return Err("non-contiguous block store");
+        }
+        let id = Msg::parse(seen.b(3))?;
+        let parts = Msg::parse(id.b(2))?;
+        let txs = Msg::parse(block.b(2))?.many(1);
+        let mut req = vec![];
+        integer(&mut req, 1, 65536);
+        bytes(&mut req, 2, raw);
+        let encoded = crate::propagation::parts(&Msg::parse(&req)?)?;
+        let set = Msg::parse(&encoded)?;
+        if set.b(1) != parts.b(2) || set.many(2).len() != parts.n(1) {
+            return Err("block store part mismatch");
+        }
+        let mut meta = message(1, seen.b(3));
+        integer(&mut meta, 2, raw.len());
+        bytes(&mut meta, 3, block.b(1));
+        integer(&mut meta, 4, txs.len());
+        let mut batch = vec![];
+        if let Some(response) = result {
+            let results = response.many(2);
+            if results.len() != txs.len() {
+                return Err("block index result count mismatch");
+            }
+            for (i, (tx, res)) in txs.iter().zip(results).enumerate() {
+                let m = Msg::parse(res)?;
+                let mut info = vec![];
+                integer(&mut info, 1, h);
+                integer(&mut info, 2, i);
+                integer(&mut info, 3, m.n(1));
+                if m.n(1) != 0 {
+                    wire::field(&mut info, 34, m.b(3));
+                }
+                wire::field(&mut info, 42, m.b(8));
+                integer(&mut info, 6, m.n(5));
+                integer(&mut info, 7, m.n(6));
+                for signer in m.many(9) {
+                    bytes(&mut info, 8, signer);
+                }
+                batch.push((key("TH", &block::tx_hash(tx)), info));
+            }
+        }
+        for (i, part) in set.many(2).iter().enumerate() {
+            batch.push((format!("P:{h}:{i}"), part.to_vec()));
+        }
+        batch.push((format!("H:{h}"), meta));
+        batch.push((key("BH", id.b(1)), h.to_string().into_bytes()));
+        batch.push((format!("C:{}", h - 1), block.b(4).to_vec()));
+        batch.push((format!("SC:{h}"), r.b(3).to_vec()));
+        let mut status = vec![];
+        integer(&mut status, 1, 1);
+        integer(&mut status, 2, h);
+        batch.push(("blockStore".to_string(), status));
+        self.entries.extend(batch);
+        self.height = h;
+        Ok(())
+    }
+    pub fn export(&self) -> Vec<u8> {
+        let mut out = vec![];
+        for (key, value) in &self.entries {
+            frame(&mut out, key.as_bytes());
+            frame(&mut out, value);
+        }
+        out
+    }
+}
+
+pub fn verified(input: &[u8], chain: &[u8], root: &[u8]) -> Res<Vec<u8>> {
+    crate::chain::verify(input, chain, root)?;
+    let mut store = Store::default();
+    let mut rd = Reader { rest: input };
+    while !rd.rest.is_empty() {
+        store.save(&Msg::parse(rd.bytes()?)?, None)?;
+    }
+    Ok(store.export())
+}
+
+impl Store {
+    fn open(data: &[u8]) -> Res<Self> {
+        let mut rd = Reader { rest: data };
+        let mut entries = BTreeMap::new();
+        while !rd.rest.is_empty() {
+            let k = std::str::from_utf8(rd.bytes()?).map_err(|_| "invalid block store key")?;
+            if entries
+                .insert(k.to_string(), rd.bytes()?.to_vec())
+                .is_some()
+            {
+                return Err("duplicate block store key");
+            }
+        }
+        let status = Msg::parse(
+            entries
+                .get("blockStore")
+                .ok_or("missing block store status")?,
+        )?;
+        let height = status.n(2);
+        if status.n(1) > height || (status.n(1) == 0) != (height == 0) || height > i64::MAX as usize
+        {
+            return Err("invalid block store bounds");
+        }
+        Ok(Self { height, entries })
+    }
+    fn base(&self) -> Res<usize> {
+        Ok(Msg::parse(
+            self.entries
+                .get("blockStore")
+                .ok_or("missing block store status")?,
+        )?
+        .n(1))
+    }
+    fn status(&mut self, base: usize, height: usize) {
+        self.height = height;
+        let mut status = vec![];
+        integer(&mut status, 1, base);
+        integer(&mut status, 2, height);
+        self.entries.insert("blockStore".to_string(), status);
+    }
+    fn load(&self, h: usize) -> Res<Option<Vec<u8>>> {
+        if h < self.base()? || h > self.height || h == 0 {
+            return Ok(None);
+        }
+        let meta = Msg::parse(
+            self.entries
+                .get(&format!("H:{h}"))
+                .ok_or("missing block metadata")?,
+        )?;
+        let id = Msg::parse(meta.b(1))?;
+        let parts = Msg::parse(id.b(2))?;
+        if !(1..=2049).contains(&parts.n(1)) {
+            return Err("invalid part count");
+        }
+        let mut q = vec![];
+        integer(&mut q, 1, 65536);
+        integer(&mut q, 3, parts.n(1));
+        bytes(&mut q, 4, parts.b(2));
+        for i in 0..parts.n(1) {
+            let part = self
+                .entries
+                .get(&format!("P:{h}:{i}"))
+                .ok_or("missing stored part")?;
+            if Msg::parse(part)?.n(1) != i {
+                return Err("incorrect part index");
+            }
+            bytes(&mut q, 5, part);
+        }
+        let result = crate::propagation::parts(&Msg::parse(&q)?)?;
+        let raw = Msg::parse(&result)?.b(7);
+        if raw.is_empty() || raw.len() != meta.n(2) {
+            return Err("invalid stored block parts");
+        }
+        let block = Msg::parse(raw)?;
+        let header = Msg::parse(block.b(1))?;
+        if header.n(3) != h
+            || meta.b(3) != block.b(1)
+            || crate::light::header_hash(&header) != id.b(1)
+            || Msg::parse(block.b(2))?.many(1).len() != meta.n(4)
+        {
+            return Err("block metadata mismatch");
+        }
+        Ok(Some(raw.to_vec()))
+    }
+    fn remove(&mut self, h: usize, rollback: bool, expire: bool) -> Res<()> {
+        let raw = self.load(h)?.ok_or("missing block")?;
+        let block = Msg::parse(&raw)?;
+        let hash = crate::light::header_hash(&Msg::parse(block.b(1))?);
+        self.entries.remove(&key("BH", &hash));
+        self.entries.remove(&format!("SC:{h}"));
+        for i in 0..raw.len().div_ceil(65536) {
+            self.entries.remove(&format!("P:{h}:{i}"));
+        }
+        if expire || rollback {
+            self.entries.remove(&format!("H:{h}"));
+            self.entries.remove(&format!("EC:{h}"));
+            self.entries
+                .remove(&format!("C:{}", if rollback { h - 1 } else { h }));
+        }
+        // Match DeleteLatestBlock, which leaves the transaction index alone.
+        if !rollback {
+            for tx in Msg::parse(block.b(2))?.many(1) {
+                self.entries.remove(&key("TH", &block::tx_hash(tx)));
+            }
+        }
+        Ok(())
+    }
+    fn prune(&mut self, target: usize, state: &Msg) -> Res<()> {
+        let base = self.base()?;
+        if target == 0 || target < base || target > self.height || state.n(3) != self.height {
+            return Err("invalid pruning height");
+        }
+        let tip = Msg::parse(
+            self.entries
+                .get(&format!("H:{}", self.height))
+                .ok_or("missing tip")?,
+        )?;
+        if tip.b(1) != state.b(4) || Msg::parse(tip.b(3))?.b(4) != state.b(5) {
+            return Err("wrong pruning state");
+        }
+        let params = Msg::parse(Msg::parse(state.b(10))?.b(2))?;
+        let now = crate::promise::timestamp(&Msg::parse(state.b(5))?)?;
+        let duration = crate::promise::timestamp(&Msg::parse(params.b(2))?)?;
+        let mut expired = true;
+        for h in base..target {
+            if expired {
+                let meta = Msg::parse(
+                    self.entries
+                        .get(&format!("H:{h}"))
+                        .ok_or("missing block metadata")?,
+                )?;
+                let time = crate::promise::timestamp(&Msg::parse(Msg::parse(meta.b(3))?.b(4))?)?;
+                expired = self.height - h > params.n(1) && now - time > duration;
+            }
+            self.remove(h, false, expired)?;
+        }
+        self.status(target, self.height);
+        Ok(())
+    }
+}
+
+pub fn read(input: &[u8]) -> Res<Vec<u8>> {
+    let mut rd = Reader { rest: input };
+    let mut store = Store::open(rd.bytes()?)?;
+    let mut out = vec![];
+    while !rd.rest.is_empty() {
+        let mut command = Reader { rest: rd.bytes()? };
+        let tag = command.number()?;
+        let op = tag >> 3;
+        let body = command.bytes()?;
+        if tag & 7 != 2 || !command.rest.is_empty() {
+            return Err("invalid store operation");
+        }
+        let mut response = vec![];
+        match op {
+            1 => {
+                let k = std::str::from_utf8(body).map_err(|_| "invalid index key")?;
+                if let Some(raw) = store.entries.get(k) {
+                    bytes(&mut response, 1, raw);
+                }
+            }
+            2 | 3 => {
+                let height = if op == 2 {
+                    Some(Msg::parse(body)?.n(1))
+                } else {
+                    store
+                        .entries
+                        .get(&key("BH", body))
+                        .map(|s| {
+                            String::from_utf8_lossy(s)
+                                .parse::<usize>()
+                                .map_err(|_| "bad height index")
+                        })
+                        .transpose()?
+                };
+                if let Some(h) = height {
+                    if let Some(raw) = store.load(h)? {
+                        if op == 3
+                            && crate::light::header_hash(&Msg::parse(Msg::parse(&raw)?.b(1))?)
+                                != body
+                        {
+                            return Err("wrong block hash index");
+                        }
+                        bytes(&mut response, 1, &raw);
+                    }
+                }
+            }
+            4 => {
+                let q = Msg::parse(body)?;
+                store.prune(q.n(1), &Msg::parse(q.b(2))?)?;
+            }
+            5 => {
+                let h = store.height;
+                let base = store.base()?;
+                store.remove(h, true, true)?;
+                if h == base {
+                    store.status(0, 0);
+                } else {
+                    store.status(base, h - 1);
+                }
+            }
+            6 => bytes(&mut response, 1, &store.export()),
+            _ => return Err("unknown block store operation"),
+        }
+        frame(&mut out, &response);
+    }
+    Ok(out)
+}
