@@ -742,6 +742,8 @@ timeout and retry until the delayed acknowledgement reaches the sender.
 signed bounds and invalid timeout metadata.
 `tests/forward_metadata.py` covers field names, duplicates, null values,
 unknown keys and errors in the forwarding object.
+`tests/forward_next.py` checks how forwarded memos preserve object key
+order, compact raw JSON and report malformed next-hop payloads.
 Governance proposals can receive ICS-20 packets and acknowledge them in
 the same vote. Receiving an ICA packet through governance still requires
 nested message execution and is unsupported.
