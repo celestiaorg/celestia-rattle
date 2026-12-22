@@ -425,7 +425,9 @@ with the SDK's unlimited genesis meter. Run
 self-delegations, duplicate operators and sequence errors.
 `python tests/genesis_delegations.py` and `python tests/genesis_election.py`
 check validator edits, height-zero unbonding, redelegation, ties and
-power changes before the first block. The signed application imports
+power changes before the first block. They include delegated validator
+creation through `MsgExec`, grant failures and nested commission formats.
+The signed application imports
 validators first and runs the election after all genesis messages.
 `python tests/genesis_transfers.py` checks signed sends, multisends and
 vesting account creation before and after registration, including

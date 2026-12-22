@@ -62,7 +62,44 @@ def run(net):
         tx["signatures"] = [base64.b64encode(dict(fields(data))[3]).decode()]
         return tx
 
+    def grant():
+        url = "/cosmos.authz.v1beta1.MsgGrant"
+        kind = "/cosmos.authz.v1beta1.GenericAuthorization"
+        target = "/cosmos.staking.v1beta1.MsgCreateValidator"
+        obj = {
+            "@type": url,
+            "granter": senders[0].decode(),
+            "grantee": senders[1].decode(),
+            "grant": {"authorization": {"@type": kind, "msg": target}},
+        }
+        authorization = any_msg(kind.encode(), msg(1, target.encode()))
+        wire = msg(1, senders[0]) + msg(2, senders[1]) + msg(3, msg(1, authorization))
+        return obj, any_msg(url.encode(), wire)
+
+    def delegated(i, actions, scaled=True):
+        for item, _ in actions if scaled else []:
+            item["commission"].update(
+                rate="100000000000000000",
+                max_rate="200000000000000000",
+                max_change_rate="10000000000000000",
+            )
+        url = "/cosmos.authz.v1beta1.MsgExec"
+        obj = {
+            "@type": url,
+            "grantee": senders[i].decode(),
+            "msgs": [item for item, _ in actions],
+        }
+        wire = msg(1, senders[i]) + b"".join(msg(2, action) for _, action in actions)
+        return obj, any_msg(url.encode(), wire)
+
     for name, cap, power, move_amount in [
+        ("decimal", 2, 4, 0),
+        ("self", 2, 4, 0),
+        ("granted", 2, 4, 0),
+        ("mixed", 2, 4, 0),
+        ("duplicate", 2, 4, 0),
+        ("unfunded", 2, 4, 0),
+        ("missing", 2, 4, 0),
         ("both", 2, 4, 0),
         ("tie", 2, 5, 0),
         ("cutoff", 1, 5, 0),
@@ -80,11 +117,28 @@ def run(net):
             signed(0, 1, create(0, 5000000)),
             signed(1, 2, create(1, power * 1000000)),
         ]
+        if name in ("self", "decimal"):
+            txs = [signed(0, 1, delegated(0, [create(0, 5000000)], name != "decimal"))]
+        elif name in ("granted", "mixed", "missing", "duplicate", "unfunded"):
+            actions = [create(0, 10**17 if name == "unfunded" else 5000000)]
+            if name == "mixed":
+                actions.append(create(1, 4000000))
+            if name == "duplicate":
+                actions *= 2
+            txs = [] if name == "missing" else [signed(0, 1, grant())]
+            txs.append(signed(1, 2, delegated(1, actions)))
         if move_amount:
             txs.append(signed(0, 2, move(move_amount)))
         app["genutil"]["gen_txs"] = txs
         req = msg(5, body.replace(msg(5, raw), msg(5, json.dumps(app).encode())))
-        valid = name not in ("exit", "overdraw")
+        valid = name not in (
+            "exit",
+            "overdraw",
+            "missing",
+            "duplicate",
+            "unfunded",
+            "decimal",
+        )
         requests = [req, first, commit, msg(3)] if valid else [req]
         expected = [
             next(fields(r)) for _, r, _ in oracle(b"".join(map(frame, requests)))
@@ -93,7 +147,7 @@ def run(net):
         for i, (x, y) in enumerate(zip(expected, actual, strict=True)):
             assert x == y, (net, name, i, x[1][:180], y[1][:180])
         assert expected[0][0] == (6 if valid else 1), (net, name, expected[0][1][:200])
-    print(net, "10 two-validator elections matched")
+    print(net, "17 direct and delegated validator elections matched")
 
 
 if __name__ == "__main__":
