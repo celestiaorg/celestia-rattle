@@ -749,7 +749,10 @@ parameters. Their ABCI queries read the selected committed height.
 A voted proposal can create solo-machine and Tendermint clients, complete
 connection handshakes, open transfer channels and send ICS-20 transfers. Proposals
 can rotate solo-machine keys and freeze clients on verified misbehaviour
-through either client message route. They can settle packets by
+through either client message route. They can upgrade a Tendermint client
+using proofs of both the new client and consensus records. The voted
+upgrade tests check each proof separately, a failing second action,
+successful retry and replay. Proposals can settle packets by
 acknowledgement, timeout or timeout on close. The tests retry settlement
 after an invalid proof and after a later message fails, then replay the
 settled packet to check duplicate handling.

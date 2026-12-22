@@ -24,6 +24,10 @@ def run(net, kind):
         "connection-confirm",
         "open-confirm",
     )
+    if kind == "client-upgrade":
+        from signed_client_upgrade import fixture
+
+        bootstrap, messages, proofs = fixture(net)
     if solo_client:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from signed_forwarding import settlement, escrow
@@ -40,6 +44,8 @@ def run(net, kind):
             from signed_transfer_errors import configure as configure_ibc
 
             configure_ibc(g, a, b)
+        if kind == "client-upgrade":
+            bootstrap(g, a, b)
         if kind == "localhost":
             from localhost_packets import configure as configure_local
 
@@ -107,6 +113,15 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "client-upgrade":
+            upgrade, _, _ = messages(gov)
+            actions = [
+                [upgrade(cp=proofs[2])],
+                [upgrade(sp=proofs[3])],
+                [upgrade(), upgrade()],
+                [upgrade()],
+                [upgrade()],
+            ]
         elif kind == "clients":
             from signed_client_errors import execution
 
@@ -173,7 +188,12 @@ def run(net, kind):
                 [prune(gov, 20)],
                 [prune(gov, 2)],
             ]
-        elif kind in ("open-ack", "open-confirm", "connection-ack", "connection-confirm"):
+        elif kind in (
+            "open-ack",
+            "open-confirm",
+            "connection-ack",
+            "connection-confirm",
+        ):
             if kind.startswith("connection-"):
                 from connection_handshake import handshake
             else:
@@ -417,7 +437,7 @@ def run(net, kind):
                 [spend(b, coin(0))],
                 [spend(b"bad", coin(1))],
             ]
-        gas = 600000 if kind == "localhost" else 300000
+        gas = 600000 if kind in ("localhost", "client-upgrade") else 300000
         for i, items in enumerate(actions, 1):
             proposal = tx(0, i + 1, propose(n, *items), vote(i), gas=gas)
             cases.extend([[proposal], [], []])
@@ -436,7 +456,12 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
-        if solo_client or kind in ("clients", "channels", "localhost"):
+        if solo_client or kind in (
+            "clients",
+            "channels",
+            "localhost",
+            "client-upgrade",
+        ):
             probes.extend(
                 msg(6, msg(2, b"/ibc.core." + path))
                 for path in (
@@ -519,6 +544,7 @@ def run(net, kind):
             "timeout": [False, False, True, True],
             "close": [False, False, True, True],
             "transfer": [False, True, False, False, True],
+            "client-upgrade": [False, False, False, True, False],
             "clients": [False, True, True, False],
             "channels": [False, True, False, True],
             "bank": [True, True, False],
@@ -552,6 +578,7 @@ if __name__ == "__main__":
             "timeout",
             "close",
             "clients",
+            "client-upgrade",
             "channels",
             "community",
             "funding",

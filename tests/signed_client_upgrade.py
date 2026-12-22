@@ -16,7 +16,7 @@ def spec(size, low, high):
     return msg(1, leaf) + msg(2, inner)
 
 
-def run(net, case="normal"):
+def fixture(net, case="normal"):
     start = 1791955755 if net == "empty" else 1792048738
     height = num(1, 2) + num(2, 1)
     specs = msg(8, spec(33, 4, 12)) + msg(8, spec(32, 1, 1))
@@ -106,7 +106,7 @@ def run(net, case="normal"):
             client["proof_specs"].pop()
             latest["root"]["hash"] = encoded(dict(fields(rows[0]))[2])
 
-    def scenario(a, b, keys, tx, legacy):
+    def messages(a):
         def upgrade(client=cs, consensus=cons, cp=pc, sp=ps, ident=ID):
             return any_msg(
                 b"/ibc.core.client.v1.MsgUpgradeClient",
@@ -118,6 +118,18 @@ def run(net, case="normal"):
                 + msg(6, a),
             )
 
+        return upgrade, state, consensus
+
+    return configure, messages, (pc, ps, other_pc, other_ps, absent, one, cs, cons)
+
+
+def run(net, case="normal"):
+    configure, messages, (pc, ps, other_pc, other_ps, absent, one, cs, cons) = fixture(
+        net, case
+    )
+
+    def scenario(a, b, keys, tx, legacy):
+        upgrade, state, consensus = messages(a)
         invalid = [upgrade(cp=b""), upgrade(sp=b"")]
         cases = [
             upgrade(ident=b"07-tendermint-99"),
