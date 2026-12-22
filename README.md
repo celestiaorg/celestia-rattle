@@ -625,7 +625,7 @@ no-op security modules and hooks, incremental Merkle hooks, gas paymasters
 and fee claims. The collateral path handles enrolled routers, required
 Merkle hooks, default gas payments, inbound message IDs and replay checks.
 The verifier library provides Keccak-256. No-op security modules are for
-test networks only. This subset excludes synthetic tokens, multisig security
+test networks only. This subset excludes governance-created native synthetic tokens, multisig security
 modules and custom hook metadata.
 
 Forwarding derives the address from the destination, recipient, token and
@@ -1162,4 +1162,10 @@ and routers, and zkISM records. Hyperlane reverse cursors are exclusive.
 It also compares recipient security modules, remote transfer and gas quotes,
 forwarding fees and address derivation with optional hooks and metadata.
 The signed executable uses the Keccak backend to derive Merkle hook roots.
-Synthetic token supply is outside the supported collateral path.
+Synthetic token supply is read from the bank store at the requested height.
+
+`python tests/signed_warp.py` creates a mailbox and hooks together at
+height one and checks synthetic token creation, custom recipient ISM,
+issuance, partial and full burns, ownership transfer and renunciation,
+and router removal against v9 and v10. It checks rollback on a duplicate
+removal and compares every ABCI response, including bridged supply.

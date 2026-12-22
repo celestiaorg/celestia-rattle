@@ -14,7 +14,10 @@ const IGP: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgCreateIgp";
 const CONFIG: &[u8] = b"/hyperlane.core.post_dispatch.v1.MsgSetDestinationGasConfig";
 const CREATE: &[u8] = b"/hyperlane.core.v1.MsgCreateMailbox";
 const SET: &[u8] = b"/hyperlane.core.v1.MsgSetMailbox";
+const SYNTH: &[u8] = b"/hyperlane.warp.v1.MsgCreateSyntheticToken";
 const TOKEN: &[u8] = b"/hyperlane.warp.v1.MsgCreateCollateralToken";
+const UNROLL: &[u8] = b"/hyperlane.warp.v1.MsgUnrollRemoteRouter";
+const SET_TOKEN: &[u8] = b"/hyperlane.warp.v1.MsgSetToken";
 const ENROLL: &[u8] = b"/hyperlane.warp.v1.MsgEnrollRemoteRouter";
 pub const PROCESS: &[u8] = b"/hyperlane.core.v1.MsgProcessMessage";
 const REMOTE: &[u8] = b"/hyperlane.warp.v1.MsgRemoteTransfer";
@@ -25,7 +28,8 @@ pub fn supports(url: &[u8]) -> bool {
         return true;
     }
     [
-        ISM, NOOP, MERKLE, IGP, CONFIG, CREATE, SET, TOKEN, ENROLL, PROCESS, REMOTE, CLAIM, FORWARD,
+        ISM, NOOP, MERKLE, IGP, CONFIG, CREATE, SET, TOKEN, SYNTH, ENROLL, UNROLL, SET_TOKEN,
+        PROCESS, REMOTE, CLAIM, FORWARD,
     ]
     .contains(&url)
 }
@@ -57,7 +61,21 @@ impl Block {
                 self.zk.flush(&mut s.tree, height)?;
             }
             if s.name == b"hyperlane" {
-                self.core.flush(&mut s.tree, height)?;
+                if height == 1 && self.core.mark() != 0 {
+                    // InitChain and height one share a single sorted cachekv write.
+                    let mut merged = Cache::new();
+                    for k in self.core.prefix_keys(&s.tree, b"") {
+                        let v = self
+                            .core
+                            .read(&s.tree, &k)
+                            .ok_or("missing Hyperlane genesis key")?;
+                        merged.set(k, Some(v.to_vec()));
+                    }
+                    s.tree.root = 0;
+                    merged.flush(&mut s.tree, height)?;
+                } else {
+                    self.core.flush(&mut s.tree, height)?;
+                }
             }
             if s.name == b"warp" {
                 self.warp.flush(&mut s.tree, height)?;
@@ -218,13 +236,7 @@ fn mailbox(
         let kind =
             usize::from_str_radix(text(&v[42..50])?, 16).map_err(|_| "invalid router kind")?;
         let exists = if n == 3 {
-            if kind == 42 {
-                core.gas += HAS;
-                core.zkism
-                    .is_some_and(|t| t.at(t.root, &key(&[0], number)).is_some())
-            } else {
-                core.has(&key(&[1, 0], number))
-            }
+            ism_exists(core, v)?
         } else {
             let sub = match kind {
                 0 => 5,
@@ -304,6 +316,127 @@ fn mailbox(
     Ok(if create { message(1, &address) } else { vec![] })
 }
 
+fn token_bytes(t: &Msg, owner: &[u8], balance: &[u8], ism: &[u8]) -> Vec<u8> {
+    let mut v = message(1, t.b(1));
+    if !owner.is_empty() {
+        bytes(&mut v, 2, owner);
+    }
+    integer(&mut v, 3, t.n(3));
+    bytes(&mut v, 4, t.b(4));
+    bytes(&mut v, 5, t.b(5));
+    bytes(&mut v, 6, balance);
+    if !ism.is_empty() {
+        bytes(&mut v, 7, ism);
+    }
+    v
+}
+
+fn manage(
+    core: &mut Kv,
+    warp: &mut Kv,
+    url: &[u8],
+    m: &Msg,
+    out: &mut Results,
+    why: &mut Option<String>,
+) -> Res<Vec<u8>> {
+    let owner = m.b(1);
+    let token = m.b(2);
+    let i = id(token)?;
+    let k = key(&[1], i);
+    let renounce = m.n(7) != 0;
+    if url == SET_TOKEN && m.b(3).is_empty() && m.b(4).is_empty() && !renounce {
+        *why = Some("new owner, renounce ownership or ism id required".into());
+        return Err("empty token update");
+    }
+    let raw = match warp.get(&k) {
+        Ok(v) => v,
+        Err(e) => {
+            *why = Some(if url == SET_TOKEN {
+                format!("failed to find token with id: {}", text(token)?)
+            } else {
+                format!("token with id {} not found", text(token)?)
+            });
+            return Err(e);
+        }
+    };
+    let t = Msg::parse(&raw)?;
+    if t.b(2) != owner {
+        *why = Some(format!(
+            "{} does not own token with id {}",
+            text(owner)?,
+            text(token)?
+        ));
+        return Err("wrong Warp owner");
+    }
+    if url == UNROLL {
+        let router = domain(key(&[2], i), m.n(3))?;
+        if !warp.has(&router) {
+            *why = Some(format!(
+                "failed to find remote router for domain {}",
+                m.n(3)
+            ));
+            return Err("unknown Warp router");
+        }
+        warp.cache.set(router, None);
+        warp.gas += gas::DELETE;
+        event(
+            out,
+            url,
+            &[
+                (b"owner", quote(owner)),
+                (b"receiver_domain", num(m.n(3))),
+                (b"token_id", quote(token)),
+            ],
+        );
+        return Ok(vec![]);
+    }
+    let mut next = if renounce { &[][..] } else { owner };
+    if !m.b(3).is_empty() {
+        if renounce {
+            *why = Some("cannot set new owner and renounce ownership at the same time".into());
+            return Err("conflicting token owner");
+        }
+        if bank::account(m.b(3)).is_err() {
+            *why = Some("invalid new owner".into());
+            return Err("invalid token owner");
+        }
+        next = m.b(3);
+    }
+    let mut ism = t.b(7);
+    if !m.b(4).is_empty() {
+        ism = m.b(4);
+        if !ism_exists(core, ism)? {
+            *why = Some(format!("ism with id {} does not exist", text(ism)?));
+            return Err("missing token ism");
+        }
+    }
+    warp.set(k, token_bytes(&t, next, t.b(6), ism));
+    event(
+        out,
+        url,
+        &[
+            (b"ism_id", optional(m.b(4))),
+            (b"new_owner", quote(m.b(3))),
+            (b"owner", quote(owner)),
+            (b"renounce_ownership", renounce.to_string().into_bytes()),
+            (b"token_id", quote(token)),
+        ],
+    );
+    Ok(vec![])
+}
+
+fn ism_exists(core: &mut Kv, v: &[u8]) -> Res<bool> {
+    let number = id(v)?;
+    if &v[42..50] == b"0000002a" {
+        core.gas += HAS;
+        Ok(core
+            .zkism
+            .is_some_and(|t| t.at(t.root, &key(&[0], number)).is_some()))
+    } else {
+        Ok(core.has(&key(&[1, 0], number)))
+    }
+}
+
 fn configure(
     core: &mut Kv,
     warp: &mut Kv,
@@ -315,6 +448,9 @@ fn configure(
     let owner = m.b(1);
     if url == CREATE || url == SET {
         return mailbox(core, m, url == CREATE, out, why);
+    }
+    if url == SET_TOKEN || url == UNROLL {
+        return manage(core, warp, url, m, out, why);
     }
     if url == CONFIG || url == ENROLL {
         let i = id(m.b(2))?;
@@ -362,7 +498,7 @@ fn configure(
         }
         return Ok(vec![]);
     }
-    if (url == TOKEN || url == MERKLE) && !core.has(&key(&[0, 1], id(m.b(2))?)) {
+    if (url == TOKEN || url == SYNTH || url == MERKLE) && !core.has(&key(&[0, 1], id(m.b(2))?)) {
         return Err("missing mailbox");
     }
     let (seq, kind, prefix): (u8, u32, &[u8]) = match url {
@@ -371,6 +507,7 @@ fn configure(
         MERKLE => (5, 3, &[2, 4]),
         IGP => (5, 4, &[2, 1]),
         TOKEN => (6, 1, &[1]),
+        SYNTH => (6, 2, &[1]),
         _ => return Err("unknown Hyperlane message"),
     };
     let (i, address) = core.next(seq, kind)?;
@@ -418,15 +555,20 @@ fn configure(
                 ],
             );
         } else {
-            integer(&mut v, 3, 1);
+            let denom = if url == SYNTH {
+                [b"hyperlane/".as_slice(), &address].concat()
+            } else {
+                bank::denom(m.b(3))?.to_vec()
+            };
+            integer(&mut v, 3, if url == SYNTH { 2 } else { 1 });
             bytes(&mut v, 4, m.b(2));
-            bytes(&mut v, 5, crate::bank::denom(m.b(3))?);
+            bytes(&mut v, 5, &denom);
             bytes(&mut v, 6, b"0");
             event(
                 out,
                 url,
                 &[
-                    (b"origin_denom", quote(m.b(3))),
+                    (b"origin_denom", quote(&denom)),
                     (b"origin_mailbox", quote(m.b(2))),
                     (b"owner", quote(owner)),
                     (b"token_id", quote(&address)),
@@ -434,7 +576,7 @@ fn configure(
             );
         }
     }
-    if url == TOKEN {
+    if url == TOKEN || url == SYNTH {
         warp.set(key(prefix, i), v);
     } else {
         core.set(key(prefix, i), v);
@@ -636,7 +778,7 @@ fn claim(core: &mut Kv, funds: &mut Funds, m: &Msg, out: &mut Results) -> Res<Ve
 }
 
 fn collateral(warp: &mut Kv, t: &Msg, n: u128, deposit: bool) -> Res<()> {
-    if t.n(3) != 1 || !t.b(7).is_empty() {
+    if t.n(3) != 1 {
         return Err("unsupported Warp token");
     }
     let old = amount(t.b(6))?;
@@ -646,12 +788,7 @@ fn collateral(warp: &mut Kv, t: &Msg, n: u128, deposit: bool) -> Res<()> {
         old.checked_sub(n)
     }
     .ok_or("invalid collateral balance")?;
-    let mut v = message(1, t.b(1));
-    bytes(&mut v, 2, t.b(2));
-    integer(&mut v, 3, 1);
-    bytes(&mut v, 4, t.b(4));
-    bytes(&mut v, 5, t.b(5));
-    bytes(&mut v, 6, next.to_string().as_bytes());
+    let v = token_bytes(t, t.b(2), next.to_string().as_bytes(), t.b(7));
     warp.set(key(&[1], id(t.b(1))?), v);
     Ok(())
 }
@@ -776,7 +913,22 @@ fn remote(
     let n = amount(m.b(5))?;
     let sender = bank::account(m.b(1))?;
     let label = funds.send(out, &mut warp.gas, b"warp", &sender, token.b(5), n, true)?;
-    collateral(warp, &token, n, true)?;
+    match token.n(3) {
+        1 => collateral(warp, &token, n, true)?,
+        2 => bank::voucher(
+            funds.bank,
+            funds.balances,
+            funds.auth,
+            funds.accounts,
+            &mut warp.gas,
+            b"warp",
+            token.b(5),
+            n,
+            false,
+            out,
+        )?,
+        _ => return Err("unsupported warp token"),
+    }
     let dest = m.n(3);
     let raw = warp.get(&domain(key(&[2], i), dest)?)?;
     let router = Msg::parse(&raw)?;
@@ -894,11 +1046,16 @@ fn process(
     let tk = key(&[1], id(&recipient)?);
     let raw = warp.get(&tk)?;
     let token = Msg::parse(&raw)?;
-    if token.b(1) != recipient || token.b(4) != mb.b(1) || !token.b(7).is_empty() {
+    if token.b(1) != recipient || token.b(4) != mb.b(1) {
         return Err("invalid Warp receiver");
     }
-    let raw = core.get(&key(&[0, 1], id(token.b(4))?))?;
-    let ism = Msg::parse(&raw)?.b(5);
+    let default;
+    let ism = if token.b(7).is_empty() {
+        default = core.get(&key(&[0, 1], id(token.b(4))?))?;
+        Msg::parse(&default)?.b(5)
+    } else {
+        token.b(7)
+    };
     let i = id(ism)?;
     core.gas += 10000;
     if &ism[42..50] == b"0000002a" {
@@ -941,7 +1098,22 @@ fn process(
         return Err("amount overflow");
     }
     let n = u128::from_be_bytes(b[125..141].try_into().unwrap());
-    collateral(warp, &token, n, false)?;
+    match token.n(3) {
+        1 => collateral(warp, &token, n, false)?,
+        2 => bank::voucher(
+            funds.bank,
+            funds.balances,
+            funds.auth,
+            funds.accounts,
+            &mut warp.gas,
+            b"warp",
+            token.b(5),
+            n,
+            true,
+            out,
+        )?,
+        _ => return Err("unsupported warp token"),
+    }
     let label = funds.send(out, &mut warp.gas, b"warp", user, token.b(5), n, false)?;
     event(
         out,
