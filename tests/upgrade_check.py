@@ -7,7 +7,7 @@ from signed_redelegation import history
 from signed_check import address, sign, send, execute
 
 
-def run(net):
+def funded(net, configure=None):
     init, *requests = history(net)
     header = dict(fields(next(fields(init))[1]))
     genesis = json.loads(header[5])
@@ -28,6 +28,8 @@ def run(net):
     )
     supply = genesis["bank"]["supply"][0]
     supply["amount"] = str(int(supply["amount"]) + 1500000)
+    if configure:
+        configure(genesis, a, b)
     init = msg(
         5,
         next(fields(init))[1].replace(
@@ -35,13 +37,19 @@ def run(net):
         ),
     )
 
+    return init, requests, key, a, b, header[2]
+
+
+def run(net):
+    init, requests, key, a, b, chain = funded(net)
+
     def tx(timeout, seq=0, gas=200000, account=2):
         raw = sign(
             key,
             a,
             seq=seq,
             account=account,
-            chain=header[2],
+            chain=chain,
             timeout=timeout,
             messages=[send(a, b, 1)],
             fee_amount=10000,
