@@ -432,6 +432,9 @@ Run `python tests/genesis_exec.py` for delegated bank sends and fee sponsorship
 across signed genesis transactions. `python tests/exec_coins.py` checks how
 the authorization and bank keepers handle zero, negative, repeated and
 unsorted coins during block delivery.
+`python tests/genesis_rewards.py` covers community funding, reward deposits
+after registration, commission and delegation withdrawals, and changes
+to the withdrawal address.
 
 The simulator checks both staking pool balances and rejects initial unbonding and redelegation queues. It tracks
 the header and validator set for the configured historical window.

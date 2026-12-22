@@ -55,7 +55,7 @@ def grants(sender, recipient, create):
     ]
 
 
-def run(net):
+def run(net, scenarios=None):
     body, raw, original, key, sender, first, commit = fixture(net)
     template = original["genutil"]["gen_txs"][0]
     item = template["body"]["messages"][0]
@@ -120,29 +120,34 @@ def run(net):
             any_msg(url, data),
         )
 
-    for name, groups, valid in [
-        *grants(sender, recipient, create),
-        ("before", [[move(), create]], True),
-        ("after", [[create, move()]], True),
-        ("alone", [[move()]], True),
-        ("multiple", [[move(), move(), create, move()]], True),
-        ("separate", [[create], [move()]], True),
-        ("self", [[move(sender), create]], True),
-        (
-            "existing",
-            [[create, move(original["auth"]["accounts"][1]["address"].encode())]],
-            True,
-        ),
-        ("split", [[create, split(100)]], True),
-        ("vesting", [[vest(False), create]], True),
-        ("delayed", [[create, vest(True)]], True),
-        ("zero start", [[vest(False, 0), create]], False),
-        ("duplicate vesting", [[move(), vest(True), create]], False),
-        ("overdraw", [[create, move(n=10**17)]], False),
-        ("disabled", [[move(), create]], False),
-        ("zero", [[move(n=0), create]], False),
-        ("unbalanced", [[split(101), create]], False),
-    ]:
+    cases = (
+        scenarios(sender, recipient, create)
+        if scenarios
+        else [
+            *grants(sender, recipient, create),
+            ("before", [[move(), create]], True),
+            ("after", [[create, move()]], True),
+            ("alone", [[move()]], True),
+            ("multiple", [[move(), move(), create, move()]], True),
+            ("separate", [[create], [move()]], True),
+            ("self", [[move(sender), create]], True),
+            (
+                "existing",
+                [[create, move(original["auth"]["accounts"][1]["address"].encode())]],
+                True,
+            ),
+            ("split", [[create, split(100)]], True),
+            ("vesting", [[vest(False), create]], True),
+            ("delayed", [[create, vest(True)]], True),
+            ("zero start", [[vest(False, 0), create]], False),
+            ("duplicate vesting", [[move(), vest(True), create]], False),
+            ("overdraw", [[create, move(n=10**17)]], False),
+            ("disabled", [[move(), create]], False),
+            ("zero", [[move(n=0), create]], False),
+            ("unbalanced", [[split(101), create]], False),
+        ]
+    )
+    for name, groups, valid in cases:
         app = deepcopy(original)
         if name == "disabled":
             app["bank"]["params"]["default_send_enabled"] = False
@@ -174,7 +179,7 @@ def run(net):
         for i, (x, y) in enumerate(zip(expected, actual, strict=True)):
             assert x == y, (net, name, i, x[1][:230], y[1][:230])
         assert expected[0][0] == (6 if valid else 1), (net, name, expected[0][1][:200])
-    print(net, "27 signed genesis transfers and grant cases matched")
+    print(net, len(cases), "signed genesis cases matched")
 
 
 if __name__ == "__main__":
