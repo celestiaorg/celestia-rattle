@@ -1257,8 +1257,10 @@ power. Start the relay from the most advanced decision log. A returning
 validator fetches missing blocks on channel 0x40 before signing. It verifies
 the extended commit when active and otherwise reconstructs the commit from
 signed precommits. Each accepted decision goes through the usual ABCI and
-log append path. Participants must agree on the current round after sync
-and stay connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
+log append path. A signer one round behind can recover from the saved
+nil precommits of a participant in the next round. The process checks
+the signatures and full committee quorum before advancing. Larger round
+gaps are unsupported. Participants must stay connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
 precommits on channels 0x20 through 0x22. Each validator checks the parts,
 committee, signed votes, parent and ProcessProposal before advancing.
 If no participant offers the elected proposal, the group signs nil prevotes
@@ -1273,7 +1275,9 @@ for an inclusive stop after commit. Start every validator again with its
 original log and key and the new relay address. Use the separate CAT
 options for transaction relay. Run `python tests/round_net.py` with the
 nodestore and application oracles to check full and partial groups, missing
-proposers, minority refusal, restart and a returning validator.
+proposers, minority refusal, restart and a returning validator. Run
+`python tests/round_recovery.py` to interrupt a nil round after only one
+participant has persisted the next proposal and then reconnect the group.
 
 ### Coordinated stdin
 
@@ -1288,7 +1292,7 @@ An error in a step returns text in field 15.
 
 | Stage | Input and result |
 | --- | --- |
-| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3) and round (4). |
+| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4) and saved nil precommits (5). |
 | 32 | Elected proposer prepares a block at this height. Returns signed proposal (1) and block (2). |
 | 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
