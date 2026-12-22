@@ -1310,3 +1310,8 @@ client to sign acknowledgement and timeout proofs on v9 and v10.
 Sixteen histories compare escrow refunds, local recovery, fallback to the
 original sender, signed retry counts, successful resends and rollback when
 the client timestamp already exceeds the retry deadline.
+
+Run `python tests/signed_transfer_auth.py` to compare delegated ICS20 transfers
+with celestia-rs on v9 and v10. The cases cover imported and signed grants,
+channel allocations, receiver and memo restrictions, partial spending,
+exhaustion and rollback across messages in the same transaction.

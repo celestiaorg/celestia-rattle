@@ -23,54 +23,56 @@ def data(sender, receiver):
     ).encode()
 
 
+def setup(g, a, b, pub, now):
+    channels(g, a, b)
+    ibc = g["ibc"]
+    client = "06-solomachine-0"
+    cs = {
+        "@type": "/ibc.lightclients.solomachine.v3.ClientState",
+        "sequence": "1",
+        "consensus_state": dict(
+            public_key={
+                "@type": "/cosmos.crypto.ed25519.PubKey",
+                "key": encoded(pub),
+            },
+            diversifier="tester",
+            timestamp=str(now),
+        ),
+    }
+    ibc["client_genesis"].update(
+        clients=[dict(client_id=client, client_state=cs)], next_client_sequence="1"
+    )
+    conn = ibc["connection_genesis"]
+    conn["connections"][0].update(client_id=client, delay_period="0")
+    conn["client_connection_paths"][0]["client_id"] = client
+    ch = ibc["channel_genesis"]
+    ch["channels"][1]["ordering"] = "ORDER_UNORDERED"
+    ch["commitments"][0]["data"] = encoded(
+        sha256(
+            (1700000000000000000).to_bytes(8) + bytes(16) + sha256(data(a, b)).digest()
+        ).digest()
+    )
+    owners = []
+    for i in range(2):
+        path = f"capabilities/ports/transfer/channels/channel-{i}"
+        owners.append(
+            dict(
+                index=str(i + 1),
+                index_owners=dict(
+                    owners=[dict(module=m, name=path) for m in ["ibc", "transfer"]]
+                ),
+            )
+        )
+    g["capability"].update(owners=owners, index="3")
+
+
 def run(net, timeout, nonrefundable, fallback=False, retries=-1, expired=False):
     now = 1800000000000000000 if expired else 1750000000000000000
     key = Ed25519PrivateKey.generate()
     pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
     def configure(g, a, b):
-        channels(g, a, b)
-        ibc = g["ibc"]
-        client = "06-solomachine-0"
-        cs = {
-            "@type": "/ibc.lightclients.solomachine.v3.ClientState",
-            "sequence": "1",
-            "consensus_state": dict(
-                public_key={
-                    "@type": "/cosmos.crypto.ed25519.PubKey",
-                    "key": encoded(pub),
-                },
-                diversifier="tester",
-                timestamp=str(now),
-            ),
-        }
-        ibc["client_genesis"].update(
-            clients=[dict(client_id=client, client_state=cs)], next_client_sequence="1"
-        )
-        conn = ibc["connection_genesis"]
-        conn["connections"][0].update(client_id=client, delay_period="0")
-        conn["client_connection_paths"][0]["client_id"] = client
-        ch = ibc["channel_genesis"]
-        ch["channels"][1]["ordering"] = "ORDER_UNORDERED"
-        ch["commitments"][0]["data"] = encoded(
-            sha256(
-                (1700000000000000000).to_bytes(8)
-                + bytes(16)
-                + sha256(data(a, b)).digest()
-            ).digest()
-        )
-        owners = []
-        for i in range(2):
-            path = f"capabilities/ports/transfer/channels/channel-{i}"
-            owners.append(
-                dict(
-                    index=str(i + 1),
-                    index_owners=dict(
-                        owners=[dict(module=m, name=path) for m in ["ibc", "transfer"]]
-                    ),
-                )
-            )
-        g["capability"].update(owners=owners, index="3")
+        setup(g, a, b, pub, now)
         bank = g["bank"]
         escrow = bech32(sha256(b"ics20-1\0transfer/channel-0").digest()[:20])
         bank["balances"].append(

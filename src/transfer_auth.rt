@@ -1,0 +1,214 @@
+// ibc-go TransferAuthorization. Each allocation is consumed independently.
+use crate::{
+    Res,
+    gov::Failure,
+    proto::{Msg, bytes, message},
+};
+pub const URL: &[u8] = b"/ibc.applications.transfer.v1.TransferAuthorization";
+const UNLIMITED: &[u8] =
+    b"115792089237316195423570985008687907853269984665640564039457584007913129639935";
+
+fn invalid(why: &str) -> Failure {
+    (
+        10,
+        b"transfer",
+        format!("{why}: invalid transfer authorization").into_bytes(),
+    )
+}
+fn text(raw: &[u8]) -> Res<&str> {
+    std::str::from_utf8(raw).map_err(|_| "invalid transfer authorization text")
+}
+pub fn validate(auth: &Msg) -> Res<Option<Failure>> {
+    if auth.b(1) != URL {
+        return Ok(None);
+    }
+    let body = Msg::parse(auth.b(2))?;
+    if body.many(1).is_empty() {
+        return Ok(Some(invalid("allocations cannot be empty")));
+    }
+    let mut channels = std::collections::BTreeSet::new();
+    for item in body.many(1) {
+        let a = Msg::parse(item)?;
+        let channel = text(a.b(2))?;
+        if !channels.insert(channel) {
+            return Ok(Some((
+                4,
+                b"channel",
+                format!("duplicate source channel ID: {channel}: invalid channel").into_bytes(),
+            )));
+        }
+        if a.many(3).is_empty() {
+            return Ok(Some((
+                6,
+                b"ibc",
+                b"spend limit cannot be nil: invalid coins".to_vec(),
+            )));
+        }
+        let mut previous = b"".as_slice();
+        for raw in a.many(3) {
+            let coin = Msg::parse(raw)?;
+            let denom = text(coin.b(1))?;
+            let amount = text(coin.b(2))?;
+            let why = if crate::bank::denom(coin.b(1)).is_err() {
+                format!("invalid denom: {denom}")
+            } else if coin.b(1) < previous {
+                format!("denomination {denom} is not sorted")
+            } else if coin.b(1) == previous {
+                format!("duplicate denomination {denom}")
+            } else if amount == "0" || amount.starts_with('-') {
+                format!("coin {amount}{denom} amount is not positive")
+            } else {
+                previous = coin.b(1);
+                continue;
+            };
+            return Ok(Some((
+                6,
+                b"ibc",
+                format!("{why}: invalid coins").into_bytes(),
+            )));
+        }
+        for (id, min, name) in [(text(a.b(1))?, 2, "port"), (channel, 8, "channel")] {
+            if let Some(why) = crate::ibc::bad_id(id, min, 128) {
+                return Ok(Some((
+                    2,
+                    b"host",
+                    format!("invalid source {name} ID: {why}").into_bytes(),
+                )));
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for addr in a.many(4) {
+            if !seen.insert(addr) {
+                return Ok(Some(invalid(&format!(
+                    "duplicate entry in allow list {}",
+                    text(addr)?
+                ))));
+            }
+        }
+    }
+    Ok(None)
+}
+// Spend limits may be wider than the bank's native amount type.
+fn subtract(limit: &[u8], spend: &[u8]) -> Res<Option<Vec<u8>>> {
+    for n in [limit, spend] {
+        if n.is_empty()
+            || !n.iter().all(u8::is_ascii_digit)
+            || n.len() > UNLIMITED.len()
+            || (n.len() == UNLIMITED.len() && n > UNLIMITED)
+        {
+            return Err("invalid transfer limit");
+        }
+    }
+    let mut left = limit.to_vec();
+    let mut digits = spend.iter().rev();
+    let mut borrow = 0;
+    for d in left.iter_mut().rev() {
+        let n = (*d - 48) as i16 - (*digits.next().unwrap_or(&48) - 48) as i16 - borrow;
+        borrow = (n < 0) as i16;
+        *d = 48 + n.rem_euclid(10) as u8;
+    }
+    if borrow != 0 || digits.any(|d| *d != 48) {
+        return Ok(None);
+    }
+    let first = left.iter().position(|d| *d != 48).unwrap_or(left.len());
+    Ok(Some(left[first..].to_vec()))
+}
+pub fn accept(
+    auth: &Msg,
+    m: &Msg,
+    gas: &mut usize,
+    next: &mut Vec<u8>,
+    unchanged: &mut bool,
+) -> Res<Option<Failure>> {
+    let mut found = false;
+    for raw in auth.many(1) {
+        let a = Msg::parse(raw)?;
+        if found || a.b(1) != m.b(1) || a.b(2) != m.b(2) {
+            bytes(next, 1, raw);
+            continue;
+        }
+        found = true;
+        if !a.many(4).is_empty()
+            && !a.many(4).into_iter().any(|addr| {
+                *gas += 30;
+                addr == m.b(5)
+            })
+        {
+            return Ok(Some((
+                5,
+                b"ibc",
+                b"not allowed receiver address for transfer: invalid address".to_vec(),
+            )));
+        }
+        let memo = text(m.b(8))?;
+        let list = a.many(5);
+        if list.is_empty() {
+            if !memo.trim().is_empty() {
+                return Ok(Some(invalid(
+                    "memo must be empty because allowed packet data in allocation is empty",
+                )));
+            }
+        } else if list.as_slice() != [b"*".as_slice()] {
+            let mut allowed = false;
+            for v in list {
+                *gas += 30;
+                if text(v)?.trim() == memo.trim() {
+                    allowed = true;
+                    break;
+                }
+            }
+            if !allowed {
+                return Ok(Some(invalid(&format!("not allowed memo: {memo}"))));
+            }
+        }
+        let token = Msg::parse(m.b(3))?;
+        let mut updated = message(1, a.b(1));
+        bytes(&mut updated, 2, a.b(2));
+        let mut met = false;
+        let mut coins = 0;
+        for c in a.many(3) {
+            let limit = Msg::parse(c)?;
+            if limit.b(1) != token.b(1) {
+                bytes(&mut updated, 3, c);
+                coins += 1;
+                continue;
+            }
+            if limit.b(2) == UNLIMITED {
+                *unchanged = true;
+                return Ok(None);
+            }
+            if let Some(left) = subtract(limit.b(2), token.b(2))? {
+                met = true;
+                if !left.is_empty() {
+                    let mut value = message(1, limit.b(1));
+                    bytes(&mut value, 2, &left);
+                    bytes(&mut updated, 3, &value);
+                    coins += 1;
+                }
+            }
+        }
+        if !met {
+            return Ok(Some((
+                3,
+                b"ibc",
+                b"requested amount is more than spend limit: insufficient funds".to_vec(),
+            )));
+        }
+        if coins > 0 {
+            for tag in [4, 5] {
+                for item in a.many(tag) {
+                    bytes(&mut updated, tag, item);
+                }
+            }
+            bytes(next, 1, &updated);
+        }
+    }
+    if !found {
+        return Ok(Some((
+            16,
+            b"ibc",
+            b"requested port and channel allocation does not exist: not found".to_vec(),
+        )));
+    }
+    Ok(None)
+}
