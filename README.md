@@ -428,6 +428,10 @@ vesting account creation before and after registration, including
 separate transactions that spend from the same account. It also checks
 authorization and fee allowance grants, replacement, revocation and
 missing grants before the module genesis records are imported.
+Run `python tests/genesis_exec.py` for delegated bank sends and fee sponsorship
+across signed genesis transactions. `python tests/exec_coins.py` checks how
+the authorization and bank keepers handle zero, negative, repeated and
+unsorted coins during block delivery.
 
 The simulator checks both staking pool balances and rejects initial unbonding and redelegation queues. It tracks
 the header and validator set for the configured historical window.

@@ -10,7 +10,7 @@ from signed_multiple import transaction
 from protocol import msg, fields, frame, oracle
 
 
-def run(net):
+def two_accounts(net):
     body, raw, original, key, sender, first, commit = fixture(net)
     keys = [key, ec.generate_private_key(ec.SECP256K1())]
     accounts = [sender, address(keys[1])]
@@ -19,6 +19,11 @@ def run(net):
         if row["address"] == other["address"]:
             row["address"] = accounts[1].decode()
     other.update(address=accounts[1].decode(), sequence="2")
+    return body, raw, original, keys, accounts, first, commit
+
+
+def run(net):
+    body, raw, original, keys, accounts, first, commit = two_accounts(net)
     for case, senders, payer, aux in [
         ("both", [0, 1], None, ()),
         ("reverse", [1, 0], None, ()),
