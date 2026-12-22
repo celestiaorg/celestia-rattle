@@ -2373,3 +2373,17 @@ The default behavior is unchanged when flags are omitted.
 
 Run `python tests/node_options.py` after rebuilding the oracle to compare
 the local settings, restart behavior and upgrade plan with celestia-rs.
+
+The two snapshot server commands also accept `--snapshot-interval=N`
+and `--snapshot-keep-recent=K`. With an interval, they advertise format-3
+snapshots at multiples of N and keep the most recent K successful snapshots
+(default 2, zero keeps all). An explicit interval of zero disables creation.
+Omitting both flags keeps the original latest-height behavior.
+
+The server builds snapshot bytes on demand from committed historical
+roots, including after journal replay. It caches metadata and one
+compressed image. Changing the schedule on restart changes the snapshots
+available from that history. The v9 to v10 transition skips the version
+where the newly mounted stores have no committed roots. Run
+`python tests/snapshot_schedule.py` to check the list, chunk contents,
+retention heights and journal recovery against celestia-rs.

@@ -64,13 +64,28 @@ struct Image {
     data: Vec<u8>,
 }
 impl Image {
-    fn new(height: usize, stores: &[Store]) -> Res<Self> {
+    fn new(height: usize, app: &App) -> Res<Self> {
+        let (stores, roots) = app.snapshot_at(height)?;
+        // On the v9 to v10 switch the SDK mounts the two added stores
+        // before exporting. Neither has an IAVL version until the next commit.
+        if !stores.iter().any(|s| s.name == b"fibre") {
+            if let Some((s, root)) = stores
+                .iter()
+                .zip(roots)
+                .find(|(s, _)| s.name == b"consensus")
+            {
+                let cp = Msg::parse(s.tree.at(*root, b"Consensus").unwrap_or_default())?;
+                if Msg::parse(cp.b(4))?.n(1) >= 10 {
+                    return Err("upgrade stores not yet committed");
+                }
+            }
+        }
         let mut stream = vec![];
-        let mut sorted = stores.iter().collect::<Vec<_>>();
-        sorted.sort_by(|a, b| a.name.cmp(&b.name));
-        for s in sorted {
+        let mut sorted = stores.iter().zip(roots).collect::<Vec<_>>();
+        sorted.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        for (s, root) in sorted {
             frame(&mut stream, &message(1, &message(1, &s.name)));
-            export(&s.tree, s.tree.root, &mut stream)?;
+            export(&s.tree, *root, &mut stream)?;
         }
         let data = compress(&stream, false)?;
         let mut hashes = vec![];
@@ -177,33 +192,77 @@ fn result(code: usize) -> Vec<u8> {
 pub struct Sync {
     pub chain: Vec<u8>,
     pub completed: Option<(usize, Vec<u8>)>,
+    interval: Option<usize>,
+    keep: usize,
+    listed_tip: usize,
+    metadata: std::collections::BTreeMap<usize, Vec<u8>>,
     image: Option<Image>,
     restore: Option<Restore>,
 }
 impl Sync {
-    pub fn new(chain: &str) -> Self {
+    pub fn new(chain: &str, interval: Option<usize>, keep: usize) -> Self {
         Self {
+            interval,
+            keep,
             chain: chain.as_bytes().to_vec(),
             ..Default::default()
         }
     }
+    // Committed IAVL roots are immutable. Produce the stream lazily
+    // and retain only one compressed image plus the listed metadata.
+    fn image(&mut self, app: &App, height: usize) -> Res<&Image> {
+        if self.image.as_ref().map(|i| i.height) != Some(height) {
+            self.image = Some(Image::new(height, app)?);
+        }
+        self.image.as_ref().ok_or("missing snapshot")
+    }
+    fn refresh(&mut self, app: &App) {
+        let (first, tip) = app.snapshot_range();
+        let step = self.interval.unwrap_or(1);
+        if step == 0 || self.listed_tip == tip {
+            return;
+        }
+        let keep = if self.interval.is_some() {
+            self.keep
+        } else {
+            1
+        };
+        let mut height = tip - tip % step;
+        let mut added = 0;
+        while height >= first && height > self.listed_tip {
+            if let Ok(image) = self.image(app, height) {
+                let meta = image.meta.clone();
+                self.metadata.insert(height, meta);
+                added += 1;
+                if keep > 0 && added == keep {
+                    break;
+                }
+            }
+            height -= step;
+        }
+        if keep > 0 {
+            while self.metadata.len() > keep {
+                self.metadata.pop_first();
+            }
+        }
+        self.listed_tip = tip;
+    }
     pub fn request(&mut self, app: &mut App, id: usize, m: &Msg) -> Res<Vec<u8>> {
         match id {
             12 => {
-                let Ok((height, stores)) = app.snapshot_state() else {
-                    return Ok(vec![]);
-                };
-                if self.image.as_ref().map(|i| i.height) != Some(height) {
-                    self.image = Some(Image::new(height, stores)?)
+                self.refresh(app);
+                let mut out = vec![];
+                for meta in self.metadata.values().rev() {
+                    bytes(&mut out, 1, meta);
                 }
-                Ok(message(1, &self.image.as_ref().unwrap().meta))
+                Ok(out)
             }
             14 => {
-                if let Some(image) = &self.image {
-                    if m.n(1) == image.height && m.n(2) == 3 {
-                        if let Some(chunk) = image.data.chunks(CHUNK).nth(m.n(3)) {
-                            return Ok(message(1, chunk));
-                        }
+                self.refresh(app);
+                if m.n(2) == 3 && self.metadata.contains_key(&m.n(1)) {
+                    let image = self.image(app, m.n(1))?;
+                    if let Some(chunk) = image.data.chunks(CHUNK).nth(m.n(3)) {
+                        return Ok(message(1, chunk));
                     }
                 }
                 Ok(vec![])

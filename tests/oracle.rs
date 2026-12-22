@@ -22,19 +22,23 @@ fn main() {
     if std::env::args().any(|a| a == "--ibc-fixture") {
         app::ibc::set_max_block_parts_count(10_000);
     }
+    let opt = |name: &str| std::env::args().find_map(|s| s.strip_prefix(name).map(str::to_owned));
+    let number = |name: &str| opt(name).map_or(0, |s| s.parse::<u64>().unwrap());
     let mut backend = if let Some(chain) =
         std::env::args().find_map(|s| s.strip_prefix("--sync-chain=").map(str::to_owned))
     {
-        let options = app::AppOptions {
+        let mut options = app::AppOptions {
             chain_id: Some(chain),
             ..Default::default()
         };
+        options.snapshots.interval = number("--snapshot-interval=");
+        if let Some(keep) = opt("--snapshot-keep-recent=") {
+            options.snapshots.keep_recent = keep.parse().unwrap();
+        }
         app::App::open_with(std::env::var_os("ORACLE_SNAPSHOT_HOME").unwrap(), options).unwrap()
     } else {
         app::App::new()
     };
-    let opt = |name: &str| std::env::args().find_map(|s| s.strip_prefix(name).map(str::to_owned));
-    let number = |name: &str| opt(name).map_or(0, |s| s.parse::<u64>().unwrap());
     backend.set_node_options(app::NodeOptions {
         halt_height: number("--halt-height="),
         halt_time: number("--halt-time="),
@@ -105,7 +109,8 @@ fn main() {
         let mut delta = Vec::new();
         if matches!(response, response::Value::Commit(_)) {
             let shared = app.shared();
-            let guard = shared.lock().unwrap();
+            let mut guard = shared.lock().unwrap();
+            guard.wait_for_snapshot();
             let height = guard.info().last_block_height;
             let root = guard.multistore().root();
             for name in root.store_names() {
