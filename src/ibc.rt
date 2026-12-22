@@ -5912,7 +5912,7 @@ impl Keeper<'_> {
             return Err("connection closed");
         }
         let (seq, state, proof, height) = match url {
-            UTRY if ch.n(1) == 3 && m.n(5) > ch.n(6) => (m.n(5), 3, m.b(6), m.b(8)),
+            UTRY => (m.n(5), 3, m.b(6), m.b(8)),
             UACK => (ch.n(6), 5, m.b(4), m.b(6)),
             UCONFIRM if ch.n(1) == 5 && matches!(m.n(3), 5 | 6) => {
                 (ch.n(6), m.n(3), m.b(5), m.b(7))
@@ -5965,7 +5965,28 @@ impl Keeper<'_> {
         let channel = |state, seq| channel_record(state, ch.n(2), ch.b(3), ch.b(4), ch.b(5), seq);
         let mut response = vec![];
         if url == UTRY {
-            if self.read(local.as_bytes()).is_some() {
+            let crossing = self.read(local.as_bytes()).is_some();
+            let next = if crossing {
+                ch.n(6)
+            } else {
+                ch.n(6).wrapping_add(1)
+            };
+            // A verified stale Try consumes the channel proof only. It writes
+            // a receipt without clearing the local upgrade or closing the channel.
+            if seq < next {
+                let why = format!(
+                    "counterparty upgrade sequence < current upgrade sequence ({seq} < {}): invalid upgrade sequence",
+                    ch.n(6)
+                );
+                self.upgrade_receipt(m, out, next.wrapping_sub(1), 29, &why)?;
+                let mut empty = message(1, b"");
+                bytes(&mut empty, 2, &message(1, b""));
+                let mut failed = message(1, &empty);
+                integer(&mut failed, 3, 3);
+                out.response(url, &failed);
+                return Ok(());
+            }
+            if crossing {
                 return Err("crossing upgrade");
             }
             let f = Msg::parse(m.b(4))?;
@@ -6010,10 +6031,10 @@ impl Keeper<'_> {
             self.gas.charge(gas::HAS, "Has")?;
             let mut up = message(1, &own);
             bytes(&mut up, 2, &message(1, b""));
-            self.set(key.as_bytes(), &channel(3, ch.n(6) + 1));
+            self.set(key.as_bytes(), &channel(3, next));
             self.set(local.as_bytes(), &up);
             self.get(connection.as_bytes())?;
-            if seq > ch.n(6) + 1 {
+            if seq > next {
                 self.set(key.as_bytes(), &channel(3, seq));
             }
             let up = self.start_flushing(&path, &connection, &channel(5, seq), &own)?;
@@ -6244,7 +6265,7 @@ impl Keeper<'_> {
 const UCANCEL: &[u8] = b"/ibc.core.channel.v1.MsgChannelUpgradeCancel";
 const UTIMEOUT: &[u8] = b"/ibc.core.channel.v1.MsgChannelUpgradeTimeout";
 impl Keeper<'_> {
-    fn restore_upgrade(
+    fn upgrade_receipt(
         &mut self,
         m: &Msg,
         out: &mut Results,
@@ -6253,33 +6274,45 @@ impl Keeper<'_> {
         reason: &str,
     ) -> Res<()> {
         let path = channel_path(m.b(1), m.b(2))?;
-        let key = format!("channelEnds/{path}");
-        let raw = self.get(key.as_bytes())?;
-        let ch = Msg::parse(&raw)?;
-        let cp = Msg::parse(ch.b(3))?;
-        let local = format!("channelUpgrades/upgrades/{path}");
-        let other = format!("channelUpgrades/counterpartyUpgrade/{path}");
+        let raw = self.get(format!("channelEnds/{path}").as_bytes())?;
+        let channel = Msg::parse(&raw)?;
+        let cp = Msg::parse(channel.b(3))?;
         let err = format!("channelUpgrades/upgradeError/{path}");
-        let up = if code == 34 {
-            self.get(local.as_bytes())?
-        } else {
-            vec![]
-        };
-        self.set(
-            key.as_bytes(),
-            &channel_record(3, ch.n(2), ch.b(3), ch.b(4), ch.b(5), seq),
-        );
-        self.cache.set(local.into_bytes(), None);
-        self.cache.set(other.into_bytes(), None);
-        self.gas.deletes(2)?;
-        self.get(key.as_bytes())?;
         if let Some(previous) = self.read(err.as_bytes()) {
-            if Msg::parse(&previous)?.n(1) >= seq {
+            let old = Msg::parse(&previous)?.n(1);
+            if old >= seq {
+                self.failure = Some((
+                    111222,
+                    b"undefined",
+                    format!(
+                        "error receipt sequence ({seq}) must be greater than existing error receipt sequence ({old}): invalid upgrade sequence"
+                    ),
+                ));
                 return Err("stale error receipt");
             }
         }
-        self.gas.charge(gas::HAS, "Has")?;
-        self.gas.charge(gas::HAS, "Has")?;
+        if channel.n(6) <= seq {
+            for kind in ["upgrades", "counterpartyUpgrade"] {
+                self.gas.charge(gas::HAS, "Has")?;
+                if self
+                    .cache
+                    .read(
+                        self.tree,
+                        format!("channelUpgrades/{kind}/{path}").as_bytes(),
+                    )
+                    .is_some()
+                {
+                    self.failure = Some((
+                        111222,
+                        b"undefined",
+                        format!(
+                            "attempting to write error receipt at sequence ({seq}) while upgrade information exists at the same sequence: invalid upgrade sequence"
+                        ),
+                    ));
+                    return Err("active upgrade");
+                }
+            }
+        }
         let mut receipt = vec![];
         integer(&mut receipt, 1, seq);
         bytes(
@@ -6295,11 +6328,41 @@ impl Keeper<'_> {
                 (b"channel_id", m.b(2)),
                 (b"counterparty_port_id", cp.b(1)),
                 (b"counterparty_channel_id", cp.b(2)),
-                (b"upgrade_sequence", seq.to_string().as_bytes()),
+                (b"upgrade_sequence", channel.n(6).to_string().as_bytes()),
                 (b"error_receipt", reason.as_bytes()),
             ],
         );
         out.emit(b"message", &[(b"module", b"ibc_channel")]);
+        Ok(())
+    }
+    fn restore_upgrade(
+        &mut self,
+        m: &Msg,
+        out: &mut Results,
+        seq: usize,
+        code: usize,
+        reason: &str,
+    ) -> Res<()> {
+        let path = channel_path(m.b(1), m.b(2))?;
+        let key = format!("channelEnds/{path}");
+        let raw = self.get(key.as_bytes())?;
+        let ch = Msg::parse(&raw)?;
+        let cp = Msg::parse(ch.b(3))?;
+        let local = format!("channelUpgrades/upgrades/{path}");
+        let other = format!("channelUpgrades/counterpartyUpgrade/{path}");
+        let up = if code == 34 {
+            self.get(local.as_bytes())?
+        } else {
+            vec![]
+        };
+        self.set(
+            key.as_bytes(),
+            &channel_record(3, ch.n(2), ch.b(3), ch.b(4), ch.b(5), seq),
+        );
+        self.cache.set(local.into_bytes(), None);
+        self.cache.set(other.into_bytes(), None);
+        self.gas.deletes(2)?;
+        self.upgrade_receipt(m, out, seq, code, reason)?;
         if code == 34 {
             let up = Msg::parse(&up)?;
             let fields = Msg::parse(up.b(1))?;

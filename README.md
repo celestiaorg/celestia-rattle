@@ -1715,6 +1715,8 @@ It also checks the controller-only acknowledgement callback and its error
 receipt. Voted upgrade actions use the same keeper, with rollback if a
 later proposal action fails. `python tests/ica_upgrade_errors.py` checks
 rejected channel and upgrade proofs, state errors and successful retries.
+`python tests/ica_receipts.py` runs consecutive upgrades to check stale
+sequence receipts, duplicate receipts and retry with the next proof.
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
