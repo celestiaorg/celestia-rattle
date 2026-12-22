@@ -1063,3 +1063,15 @@ construction, corruption and reconstruction cases.
 The framed `consensus metadata` command covers block IDs, durations, block
 capacity, weighted median time and UTC timestamps. See `tests/metadata.py`
 for request encodings and comparison with the five ctypes fixture sets.
+
+## Linked block verification
+
+`target/celestia-signed verify-chain CHAIN_ID GENESIS_VALIDATORS_HEX` takes
+a framed sequence of `verify-block` requests from height one. Pin the
+initial validator **root** from trusted genesis. The command advances trust
+through each signed next-validator root and independently verifies the
+commit carried by the child, including median time and the previous part
+set. It returns framed block IDs only after the whole input succeeds.
+This checks consensus links and DA commitments. It does not execute SDK
+transactions or establish that the application roots are correct.
+`python tests/linked_blocks.py` runs both recorded chains and negative cases.
