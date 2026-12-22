@@ -2170,3 +2170,5 @@ malformed Fibre promises. `python tests/fibre_basic.py` checks escrow
 coins, payment promises, timeouts and validator signature lengths through
 CheckTx, both simulation endpoints and FinalizeBlock, followed by a
 signed payment using the original sequence.
+
+Run `python tests/blob_basic.py` to compare stripped blob payment validation, mixed message execution and rollback against celestia-rs on v9 and v10. Proposal processing still requires attachments.
