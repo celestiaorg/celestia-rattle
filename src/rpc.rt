@@ -4,6 +4,7 @@ use crate::{
     Res,
     abci::{App, receive},
     amino::quote,
+    block_store::Store,
     json,
     proto::{Msg, bytes, integer, message},
     wire,
@@ -125,6 +126,7 @@ struct Call {
     id: String,
     args: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     uri: bool,
+    unquoted: std::collections::BTreeSet<Vec<u8>>,
 }
 impl Call {
     fn parse(raw: &[u8]) -> Res<Self> {
@@ -161,13 +163,23 @@ impl Call {
             }
             if let Ok(params) = json::get(obj, b"params") {
                 if params.starts_with(b"[") {
-                    let names = ["path", "data", "height", "prove"];
+                    let names: &[&str] = match c.method.as_slice() {
+                        b"data_commitment" => &["start", "end"],
+                        b"data_root_inclusion_proof" => &["height", "start", "end"],
+                        _ => &["path", "data", "height", "prove"],
+                    };
                     for (i, v) in json::array(params)?.iter().enumerate() {
                         let name = names.get(i).ok_or("too many parameters")?;
+                        if !v.starts_with(b"\"") && v != b"null" {
+                            c.unquoted.insert(name.as_bytes().to_vec());
+                        }
                         c.args.insert(name.as_bytes().to_vec(), scalar(v)?);
                     }
                 } else if params != b"null" {
                     for (k, v) in json::entries(params)? {
+                        if !v.starts_with(b"\"") && v != b"null" {
+                            c.unquoted.insert(k.to_vec());
+                        }
                         c.args.insert(k.to_vec(), scalar(v)?);
                     }
                 }
@@ -232,7 +244,7 @@ fn error(id: &str, code: i32, description: &str, data: &str) -> String {
         "{{\"jsonrpc\":\"2.0\"{id},\"error\":{{\"code\":{code},\"message\":\"{description}\"{extra}}}}}"
     )
 }
-fn single(app: &mut App, raw: &[u8]) -> String {
+fn single(app: &mut App, blocks: Option<&Store>, raw: &[u8]) -> String {
     let c = match Call::parse(raw) {
         Ok(c) => c,
         Err(e @ ("true" | "false")) => {
@@ -249,7 +261,49 @@ fn single(app: &mut App, raw: &[u8]) -> String {
         return String::new();
     }
     let id = format!(",\"id\":{}", c.id);
-    match c.execute(app) {
+    let result = match (blocks, c.method.as_slice()) {
+        (Some(store), b"data_commitment" | b"data_root_inclusion_proof") => {
+            let parse = |name: &str| -> Result<usize, String> {
+                let text = c.text(name)?;
+                if c.unquoted.contains(name.as_bytes()) {
+                    return Err(format!(
+                        "invalid 64-bit integer encoding {}, expected string",
+                        quote(text.as_bytes())
+                    ));
+                }
+                if text.is_empty() {
+                    return Ok(0);
+                }
+                if name == "height" {
+                    return text.parse::<i64>().map(|v| v as usize).map_err(|_| {
+                        format!("json: cannot unmarshal number {text} into Go value of type int64")
+                    });
+                }
+                text.parse::<usize>().map_err(|_| {
+                    format!("json: cannot unmarshal number {text} into Go value of type uint64")
+                })
+            };
+            let args = (|| -> Result<(usize, usize, Option<usize>), String> {
+                let target = if c.method == b"data_commitment" {
+                    None
+                } else {
+                    Some(parse("height")?)
+                };
+                Ok((parse("start")?, parse("end")?, target))
+            })();
+            match args {
+                Ok((start, end, target)) => {
+                    match crate::data_roots::query(store, start, end, target) {
+                        Ok(body) => Ok(body),
+                        Err(e) => return error(&id, -32603, "Internal error", &e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        _ => c.execute(app),
+    };
+    match result {
         Ok(result) => format!("{{\"jsonrpc\":\"2.0\"{id},\"result\":{result}}}"),
         Err(s) if s == "method" => error(&id, -32601, "Method not found", ""),
         Err(s) => {
@@ -263,12 +317,12 @@ fn single(app: &mut App, raw: &[u8]) -> String {
         }
     }
 }
-pub fn reply(app: &mut App, raw: &[u8]) -> Vec<u8> {
+pub fn reply(app: &mut App, blocks: Option<&Store>, raw: &[u8]) -> Vec<u8> {
     if raw.starts_with(b"[") {
         if let Ok(calls) = json::array(raw) {
             let output = calls
                 .iter()
-                .map(|c| single(app, c))
+                .map(|c| single(app, blocks, c))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>();
             if output.len() > 1 {
@@ -277,16 +331,39 @@ pub fn reply(app: &mut App, raw: &[u8]) -> Vec<u8> {
             return output.join("").into_bytes();
         }
     }
-    single(app, raw).into_bytes()
+    single(app, blocks, raw).into_bytes()
 }
-pub fn run(path: &str) -> Res<()> {
-    let mut app = App::sync_node();
-    crate::journal::Journal::read_only(path, &mut app, None)?;
+pub struct Server {
+    app: App,
+    blocks: Option<Store>,
+}
+impl Server {
+    pub fn open(path: &str, block_path: Option<&str>) -> Res<Self> {
+        let mut app = App::sync_node();
+        crate::journal::Journal::read_only(path, &mut app, None)?;
+        let blocks = if let Some(file) = block_path {
+            let store = Store::rpc(file)?;
+            let tip = store.tip();
+            if tip != app.snapshot_state()?.0 || store.header(tip)?.b(2) != app.chain_id() {
+                return Err("RPC journal and block store disagree");
+            }
+            Some(store)
+        } else {
+            None
+        };
+        Ok(Self { app, blocks })
+    }
+    pub fn response(&mut self, raw: &[u8]) -> Vec<u8> {
+        reply(&mut self.app, self.blocks.as_ref(), raw)
+    }
+}
+pub fn run(path: &str, block_path: Option<&str>) -> Res<()> {
+    let mut server = Server::open(path, block_path)?;
     let mut input = std::io::stdin();
     let mut output = std::io::stdout();
     while let Some(raw) = receive(&mut input)? {
         let mut framed = vec![];
-        wire::frame(&mut framed, &reply(&mut app, &raw));
+        wire::frame(&mut framed, &server.response(&raw));
         output.write_all(&framed).map_err(|_| "rpc write")?;
         output.flush().map_err(|_| "rpc flush")?;
     }

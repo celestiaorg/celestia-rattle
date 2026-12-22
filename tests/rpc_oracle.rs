@@ -13,6 +13,37 @@ fn main() {
     let mut rd = &data[..];
     let mut out = std::io::stdout().lock();
     let mut id = 0;
+    if std::env::args().nth(1).as_deref() == Some("--roots") {
+        while !rd.is_empty() {
+            let n = prost::decode_length_delimiter(&mut rd).unwrap();
+            let raw = &rd[..n];
+            rd = &rd[n..];
+            let mut tuples = vec![];
+            for entry in raw.chunks_exact(40) {
+                let mut tuple = vec![0; 24];
+                tuple.extend_from_slice(entry);
+                tuples.push(tuple);
+            }
+            let (root, proofs) = ctypes::merkle_proof::proofs_from_byte_slices(&tuples);
+            let items = std::iter::once(J::obj([("data_commitment", J::hex(&root))])).chain(
+                proofs.into_iter().map(|p| {
+                    J::obj([(
+                        "proof",
+                        encode::merkle_proof(p.total, p.index, &p.leaf_hash, &p.aunts),
+                    )])
+                }),
+            );
+            for value in items {
+                let result = RpcResponse::ok(Some(Id::Int(id)), &value).encode();
+                let mut bytes = vec![];
+                prost::encode_length_delimiter(result.len(), &mut bytes).unwrap();
+                out.write_all(&bytes).unwrap();
+                out.write_all(result.as_bytes()).unwrap();
+                id += 1;
+            }
+        }
+        return;
+    }
     while !rd.is_empty() {
         let n = prost::decode_length_delimiter(&mut rd).unwrap();
         let path = std::str::from_utf8(&rd[..n]).unwrap();

@@ -1955,3 +1955,19 @@ v10 protobuf descriptor response are generated from the celestia-rs
 gRPC query tables with `python tests/generate_reflection.py`. The
 generated file embeds base64 because Rattle lacks Rust's include_bytes
 macro. See `verifier/LICENSE-celestia-rs` for the upstream license.
+
+### Data commitments and proofs
+
+Supply the block store as an additional argument to either
+`rpc JOURNAL BLOCKS` or `rpc-http JOURNAL PORT BLOCKS`. Use the contents
+of the first and third frames from the same `import-blocks` output for
+BLOCKS and JOURNAL respectively. These are trusted local exports. The
+server checks chain ID and tip height at startup. It does not establish
+that two separately supplied files share the same full history.
+
+`/data_commitment?start=1&end=4` commits to heights 1 through 3.
+`/data_root_inclusion_proof?height=2&start=1&end=4` returns the Merkle
+branch for height 2. Ranges use an exclusive end and span at most
+10,000 blocks. JSON-RPC integer arguments use decimal strings. Rebuild
+`tests/rpc_oracle.sh` and run `python tests/data_roots.py` for live
+Rust proof comparisons and recorded Go responses.

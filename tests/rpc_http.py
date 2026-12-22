@@ -10,9 +10,9 @@ from pathlib import Path
 from rpc import http_cases, exe, fixture, frames
 
 
-def check(name, path):
+def check(name, path, store):
     before = path.read_bytes()
-    with Popen([exe, "rpc-http", path, "0"], stdout=PIPE) as proc:
+    with Popen([exe, "rpc-http", path, "0", store], stdout=PIPE) as proc:
         try:
             host, port = proc.stdout.readline().decode().strip().split(":")
             assert host == "127.0.0.1"
@@ -46,7 +46,9 @@ def check(name, path):
                 finally:
                     conn.close()
 
-            cases = list(http_cases(name))
+            cases = list(http_cases(name)) + list(
+                http_cases(name, {"data_commitment", "data_root_inclusion_proof"})
+            )
             with ThreadPoolExecutor(max_workers=6) as pool:
                 list(pool.map(fetch, cases))
             for header, status in [
@@ -69,13 +71,10 @@ if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
         for name in ("staking", "ibc", "blob"):
             path = Path(tmp) / name
-            path.write_bytes(
-                list(
-                    frames(
-                        check_output(
-                            [exe, "import-blocks"], input=b"".join(fixture(name))
-                        )
-                    )
-                )[2]
+            store = path.with_suffix(".blocks")
+            blocks, _, journal = frames(
+                check_output([exe, "import-blocks"], input=b"".join(fixture(name)))
             )
-            check(name, path)
+            store.write_bytes(blocks)
+            path.write_bytes(journal)
+            check(name, path, store)

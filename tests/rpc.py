@@ -11,13 +11,13 @@ from protocol import frame, frames
 from rpc_chain import fixture
 
 
-def http_cases(name):
+def http_cases(name, methods=None):
     doc = json.loads(
         gzip.decompress(
             (root.parent / "rpccorpus" / name / "corpus.json.gz").read_bytes()
         )
     )
-    methods = {"health", "abci_info", "abci_query"}
+    methods = methods or {"health", "abci_info", "abci_query"}
     for item in doc["entries"]:
         if item["kind"] != "http":
             continue
