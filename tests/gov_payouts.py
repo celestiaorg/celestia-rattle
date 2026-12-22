@@ -22,6 +22,7 @@ def run(net, kind):
         "open-ack",
         "connection-ack",
         "connection-confirm",
+        "ica-delivery",
         "ica-open",
         "ica-ack",
         "ica-cancel",
@@ -61,6 +62,16 @@ def run(net, kind):
                 from ica_upgrade import host
 
                 host(g, b)
+                if kind == "ica-delivery":
+                    g["interchainaccounts"]["host_genesis_state"][
+                        "interchain_accounts"
+                    ] = [
+                        dict(
+                            connection_id="connection-0",
+                            port_id="icacontroller-owner",
+                            account_address=b.decode(),
+                        )
+                    ]
         p = g["gov"]["params"]
         p["min_deposit"][0]["amount"] = str(n)
         p["voting_period"] = "2s"
@@ -122,6 +133,33 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "ica-delivery":
+            from base64 import b64encode
+            from ica_packets import receive
+            from signed_transfer_errors import send as transfer
+            from test_bank import send as payment
+
+            def deliver(seq, *items):
+                raw = b"".join(msg(1, item) for item in items)
+                return receive(
+                    key,
+                    gov,
+                    seq + 7,
+                    seq,
+                    b'{"type":1,"data":"' + b64encode(raw) + b'"}',
+                )
+
+            pay = payment(b, a, 27)
+            over = payment(b, a, 2000000)
+            stake = any_msg(
+                b"/cosmos.staking.v1beta1.MsgDelegate",
+                msg(1, b) + msg(2, validator) + msg(3, coin(320000)),
+            )
+            missing = transfer(gov, chan=b"channel-22")
+            one = deliver(1, pay)
+            two = deliver(2, pay, over)
+            three = deliver(3, stake, pay)
+            actions = [[one, missing], [one], [two], [three, missing], [three]]
         elif kind.startswith("ica-"):
             from ica_upgrade import actions as upgrade_actions
             from signed_transfer_errors import send as transfer
@@ -590,6 +628,7 @@ def run(net, kind):
             "timeout": [False, False, True, True],
             "close": [False, False, True, True],
             "transfer": [False, True, False, False, True],
+            "ica-delivery": [False, True, True, False, True],
             "ica-open": [False, True, False, True, True],
             "ica-ack": [False, True, False, True],
             "ica-cancel": [False, True, False, True],
@@ -630,6 +669,7 @@ if __name__ == "__main__":
             "close",
             "clients",
             "client-upgrade",
+            "ica-delivery",
             "ica-open",
             "ica-ack",
             "ica-cancel",

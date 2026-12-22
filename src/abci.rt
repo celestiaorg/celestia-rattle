@@ -211,20 +211,16 @@ impl App {
     }
 
     fn consensus(&self, committed: bool) -> &[u8] {
+        if !committed {
+            return current_consensus(&self.stores, &self.params);
+        }
+        if self.height == 0 {
+            return &self.params;
+        }
         for (i, s) in self.stores.iter().enumerate() {
-            if s.name.as_slice() == b"consensus" {
-                let root = if committed {
-                    if self.height == 0
-                        || i >= self.history[self.height - 1 - self.history_base].len()
-                    {
-                        return &self.params;
-                    }
-                    self.history[self.height - 1 - self.history_base][i]
-                } else {
-                    s.tree.root
-                };
-                if let Some(cp) = s.tree.at(root, b"Consensus") {
-                    return cp;
+            if s.name == b"consensus" {
+                if let Some(root) = self.history[self.height - 1 - self.history_base].get(i) {
+                    return s.tree.at(*root, b"Consensus").unwrap_or(&self.params);
                 }
             }
         }
@@ -2185,6 +2181,151 @@ impl App {
         detail: &mut Option<(usize, &'static [u8], Vec<u8>)>,
         limit: usize,
     ) -> Res<Vec<u8>> {
+        Execution {
+            stores: &self.stores,
+            chain: &self.chain,
+            committed: &self.committed,
+            consensus: current_consensus(&self.stores, &self.params),
+            auth: &mut self.auth,
+            bank: &mut self.bank,
+            validators: &mut self.validators,
+            allowances: &mut self.allowances,
+            circuit: &mut self.circuit,
+        }
+        .messages(
+            tx, now, height, stake, rewards, modules, has_auth, ica, used, detail, limit,
+        )
+    }
+}
+pub fn current_consensus<'a>(stores: &'a [Store], fallback: &'a [u8]) -> &'a [u8] {
+    stores
+        .iter()
+        .find(|s| s.name == b"consensus")
+        .and_then(|s| s.tree.at(s.tree.root, b"Consensus"))
+        .unwrap_or(fallback)
+}
+// The SDK message router only borrows proposal-visible state. This lets
+// the ICA host execute the same handlers in DeliverTx and EndBlock.
+pub struct Execution<'a> {
+    pub stores: &'a [Store],
+    pub chain: &'a [u8],
+    pub committed: &'a [u8],
+    pub consensus: &'a [u8],
+    pub auth: &'a mut crate::cache::Cache,
+    pub bank: &'a mut crate::cache::Cache,
+    pub validators: &'a mut Option<crate::staking::Set>,
+    pub allowances: &'a mut crate::cache::Cache,
+    pub circuit: &'a mut crate::cache::Cache,
+}
+impl Execution<'_> {
+    pub fn proposal_host(
+        &mut self,
+        body: &[u8],
+        encoding: crate::ibc::IcaEncoding,
+        time: &[u8],
+        height: usize,
+        stake: &mut crate::cache::Cache,
+        rewards: &mut crate::cache::Cache,
+        ibc: &mut IbcBlock,
+        gov: &mut crate::cache::Cache,
+    ) -> Res<Result<Vec<u8>, (usize, String)>> {
+        let now = Msg::parse(time)?.n(1);
+        // The host allow list only reaches these two BlockModules caches.
+        // Restore ownership even when the nested message returns an error.
+        let mut modules = BlockModules::new(time);
+        std::mem::swap(ibc, &mut modules.ibc);
+        std::mem::swap(gov, &mut modules.gov);
+        let result = self.execute_host(
+            body,
+            encoding,
+            now,
+            height,
+            stake,
+            rewards,
+            &mut modules,
+            &mut 0,
+            usize::MAX,
+        );
+        std::mem::swap(ibc, &mut modules.ibc);
+        std::mem::swap(gov, &mut modules.gov);
+        result
+    }
+
+    fn execute_host(
+        &mut self,
+        body: &[u8],
+        encoding: crate::ibc::IcaEncoding,
+        now: usize,
+        height: usize,
+        stake: &mut crate::cache::Cache,
+        rewards: &mut crate::cache::Cache,
+        modules: &mut BlockModules,
+        used: &mut usize,
+        limit: usize,
+    ) -> Res<Result<Vec<u8>, (usize, String)>> {
+        let marks = (
+            self.bank.mark(),
+            self.auth.mark(),
+            stake.mark(),
+            rewards.mark(),
+            modules.ibc.mark(),
+            self.allowances.mark(),
+            modules.gov.mark(),
+            self.circuit.mark(),
+        );
+        let validators = self.validators.clone();
+        let mut error = None;
+        let inner = self.messages(
+            &message(1, body),
+            now,
+            height,
+            stake,
+            rewards,
+            modules,
+            true,
+            Some(encoding),
+            used,
+            &mut error,
+            limit,
+        );
+        Ok(match inner {
+            Ok(raw) => Ok(raw),
+            Err(e) => {
+                self.bank.revert(marks.0);
+                self.auth.revert(marks.1);
+                stake.revert(marks.2);
+                rewards.revert(marks.3);
+                modules.ibc.revert(marks.4);
+                self.allowances.revert(marks.5);
+                modules.gov.revert(marks.6);
+                self.circuit.revert(marks.7);
+                *self.validators = validators;
+                let Some((code, _, reason)) = error else {
+                    return Err(e);
+                };
+                let log = std::str::from_utf8(&reason).map_err(|_| "ICA error encoding")?;
+                let cause = log.splitn(3, ": ").nth(2).unwrap_or(log);
+                Err((
+                    code,
+                    format!("failed to execute interchain account transaction: {cause}"),
+                ))
+            }
+        })
+    }
+    fn messages(
+        &mut self,
+        tx: &[u8],
+        now: usize,
+        height: usize,
+        stake: &mut crate::cache::Cache,
+        rewards: &mut crate::cache::Cache,
+        modules: &mut BlockModules,
+        has_auth: bool,
+        ica: Option<crate::ibc::IcaEncoding>,
+        used: &mut usize,
+        detail: &mut Option<(usize, &'static [u8], Vec<u8>)>,
+        limit: usize,
+    ) -> Res<Vec<u8>> {
         let body = Msg::parse(Msg::parse(tx)?.b(1))?;
         let items = body.many(1);
         if items.is_empty() {
@@ -2241,13 +2382,8 @@ impl App {
                         limit,
                         failure: &mut None,
                     };
-                    let failure = crate::circuit::execute(
-                        &mut self.circuit,
-                        tree,
-                        &any,
-                        &mut result,
-                        &mut meter,
-                    );
+                    let failure =
+                        crate::circuit::execute(self.circuit, tree, &any, &mut result, &mut meter);
                     meter.finish(used, index, detail);
                     if let Some((code, space, reason)) = failure? {
                         *detail = Some((
@@ -2381,7 +2517,7 @@ impl App {
                     stake,
                     tree,
                     &m,
-                    &Msg::parse(self.consensus(false))?,
+                    &Msg::parse(self.consensus)?,
                     &mut meter,
                 );
                 if !matches!(checked, Ok(None)) {
@@ -2432,7 +2568,7 @@ impl App {
                 meter.finish(used, index, detail);
                 let (op, n) = registered?;
                 self.bank.bond(&self.stores[0].tree, &op, n, false)?;
-                crate::auth::track(&mut self.auth, &self.stores[2].tree, &op, now, n, false)?;
+                crate::auth::track(self.auth, &self.stores[2].tree, &op, now, n, false)?;
                 result.create_validator(&op, m.b(5), n);
             } else if has_auth && any.b(1) == crate::staking::EDIT {
                 let tree = &self
@@ -2482,9 +2618,9 @@ impl App {
                 };
                 let outcome = crate::authz::mutate(
                     &mut modules.grants,
-                    &mut self.allowances,
-                    &mut self.auth,
-                    &self.stores,
+                    self.allowances,
+                    self.auth,
+                    self.stores,
                     &any,
                     &modules.fibre.time,
                     &mut meter,
@@ -2516,7 +2652,7 @@ impl App {
                 for (i, raw) in m.many(2).into_iter().enumerate() {
                     let action = Msg::parse(raw)?;
                     if let Some((code, space, why)) =
-                        crate::ante::message_error(&action, self.consensus(false))?
+                        crate::ante::message_error(&action, self.consensus)?
                     {
                         *detail = Some((
                             code,
@@ -2608,7 +2744,7 @@ impl App {
                     if any.b(1) == crate::gov::EXEC_LEGACY {
                         if crate::verifier().is_some() {
                             *used += crate::gas::module_account(
-                                &mut self.auth,
+                                self.auth,
                                 &self.stores[2].tree,
                                 b"gov",
                             )?;
@@ -2650,14 +2786,14 @@ impl App {
                         tree,
                         &m,
                         &modules.fibre.time,
-                        &mut self.auth,
+                        self.auth,
                         rewards,
                         self.stores
                             .iter()
                             .find(|s| s.name == b"distribution")
                             .map(|s| &s.tree),
                         &self.stores[2].tree,
-                        &mut self.bank,
+                        self.bank,
                         &self.stores[0].tree,
                         &mut meter,
                     );
@@ -2698,11 +2834,11 @@ impl App {
                         failure: &mut None,
                     };
                     let prepared = if submit {
-                        let cp = self.consensus(false).to_vec();
+                        let cp = self.consensus.to_vec();
                         crate::gov::submit(
                             &mut modules.gov,
                             tree,
-                            &mut self.auth,
+                            self.auth,
                             &self.stores[2].tree,
                             &m,
                             &cp,
@@ -2735,9 +2871,9 @@ impl App {
                         tree,
                         id,
                         &tx,
-                        &mut self.auth,
+                        self.auth,
                         &self.stores[2].tree,
-                        &mut self.bank,
+                        self.bank,
                         &self.stores[0].tree,
                         now,
                         &modules.fibre.time,
@@ -2795,13 +2931,13 @@ impl App {
                     failure: &mut failure,
                 };
                 let raw = crate::safe_query::execute(
-                    &self.stores,
+                    self.stores,
                     &self.bank,
-                    &mut self.auth,
+                    self.auth,
                     stake,
                     &self.circuit,
                     &modules.ibc.core,
-                    &self.chain,
+                    self.chain,
                     &modules.fibre.time,
                     height,
                     now,
@@ -2827,12 +2963,12 @@ impl App {
                 let at = crate::promise::timestamp(&Msg::parse(&modules.fibre.time)?)?;
                 let mut ibc_failure = None;
                 let mut keeper = ibc_keeper(
-                    &self.committed,
-                    &self.stores,
+                    self.committed,
+                    self.stores,
                     &mut modules.ibc,
-                    &mut self.auth,
-                    &mut self.bank,
-                    &self.chain,
+                    self.auth,
+                    self.bank,
+                    self.chain,
                     height,
                     at,
                     crate::gas::Meter {
@@ -2861,65 +2997,17 @@ impl App {
 
                 applied?;
                 if let Some((body, encoding)) = keeper.execution {
-                    let marks = (
-                        self.bank.mark(),
-                        self.auth.mark(),
-                        stake.mark(),
-                        rewards.mark(),
-                        modules.ibc.mark(),
-                        self.allowances.mark(),
-                        modules.gov.mark(),
-                        self.circuit.mark(),
-                    );
-                    let validators = self.validators.clone();
-                    let mut error = None;
-                    let inner = self.messages(
-                        &message(1, &body),
-                        now,
-                        height,
-                        stake,
-                        rewards,
-                        modules,
-                        true,
-                        Some(encoding),
-                        used,
-                        &mut error,
-                        limit,
-                    );
-                    let outcome = match &inner {
-                        Ok(raw) => Ok(raw.as_slice()),
-                        Err(e) => {
-                            self.bank.revert(marks.0);
-                            self.auth.revert(marks.1);
-                            stake.revert(marks.2);
-                            rewards.revert(marks.3);
-                            modules.ibc.revert(marks.4);
-                            self.allowances.revert(marks.5);
-                            modules.gov.revert(marks.6);
-                            self.circuit.revert(marks.7);
-                            self.validators = validators;
-                            let Some((code, _, reason)) = error else {
-                                return Err(*e);
-                            };
-                            let log =
-                                std::str::from_utf8(&reason).map_err(|_| "ICA error encoding")?;
-                            let cause = log.splitn(3, ": ").nth(2).unwrap_or(log);
-                            Err((
-                                code,
-                                format!(
-                                    "failed to execute interchain account transaction: {cause}"
-                                ),
-                            ))
-                        }
-                    };
+                    let outcome = self.execute_host(
+                        &body, encoding, now, height, stake, rewards, modules, used, limit,
+                    )?;
                     let mut ibc_failure = None;
                     let mut keeper = ibc_keeper(
-                        &self.committed,
-                        &self.stores,
+                        self.committed,
+                        self.stores,
                         &mut modules.ibc,
-                        &mut self.auth,
-                        &mut self.bank,
-                        &self.chain,
+                        self.auth,
+                        self.bank,
+                        self.chain,
                         height,
                         at,
                         crate::gas::Meter {
@@ -2929,7 +3017,11 @@ impl App {
                         },
                     )?;
                     let packet = Msg::parse(Msg::parse(any.b(2))?.b(1))?;
-                    let finished = keeper.ica_finish(&packet, &mut result, outcome);
+                    let finished = keeper.ica_finish(
+                        &packet,
+                        &mut result,
+                        outcome.as_deref().map_err(Clone::clone),
+                    );
                     keeper.gas.finish(used, index, detail);
                     finished?;
                     if *used > limit {
@@ -2946,9 +3038,9 @@ impl App {
                     failure: &mut failure,
                 });
                 let applied = modules.hyper.execute(
-                    &self.stores,
-                    &mut self.auth,
-                    &mut self.bank,
+                    self.stores,
+                    self.auth,
+                    self.bank,
                     now,
                     &any,
                     &mut result,
@@ -3011,7 +3103,7 @@ impl App {
                     .find(|s| s.name == b"staking")
                     .ok_or("missing staking")?
                     .tree;
-                let version = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
+                let version = Msg::parse(Msg::parse(self.consensus)?.b(4))?.n(1);
                 let mut gas = crate::gas::Meter {
                     used: *used,
                     limit,
@@ -3025,7 +3117,7 @@ impl App {
                     &op,
                     any.b(1),
                     &m,
-                    &self.chain,
+                    self.chain,
                     height,
                     version,
                     &mut gas,
@@ -3100,7 +3192,7 @@ impl App {
                     .ok_or("missing Fibre store")?
                     .tree;
                 let m = Msg::parse(any.b(2))?;
-                let cert = crate::promise::decode(&m, &self.chain)?;
+                let cert = crate::promise::decode(&m, self.chain)?;
                 let mut gas = crate::gas::Meter {
                     used: *used,
                     limit,
@@ -3112,9 +3204,9 @@ impl App {
                     height,
                     any.b(1) == crate::promise::TIMEOUT,
                     &mut gas,
-                    &mut self.auth,
+                    self.auth,
                     &self.stores[2].tree,
-                    &mut self.bank,
+                    self.bank,
                     &self.stores[0].tree,
                     now,
                 );
@@ -3137,9 +3229,9 @@ impl App {
                 let change = modules.fibre.execute(
                     tree,
                     &any,
-                    &mut self.auth,
+                    self.auth,
                     &self.stores[2].tree,
-                    &mut self.bank,
+                    self.bank,
                     &self.stores[0].tree,
                     now,
                     &mut gas,
@@ -3199,9 +3291,9 @@ impl App {
                     set,
                     stake,
                     rewards,
-                    &self.stores,
-                    &mut self.bank,
-                    &mut self.auth,
+                    self.stores,
+                    self.bank,
+                    self.auth,
                     &any,
                     height,
                     now,
@@ -3232,9 +3324,9 @@ impl App {
                 let deposited = crate::distribution::deposit(
                     any.b(1),
                     &Msg::parse(any.b(2))?,
-                    &mut self.bank,
+                    self.bank,
                     &self.stores[0].tree,
-                    &mut self.auth,
+                    self.auth,
                     &self.stores[2].tree,
                     stake,
                     tree(b"staking")?,
@@ -3270,9 +3362,9 @@ impl App {
                     &any,
                     height,
                     now,
-                    &mut self.auth,
+                    self.auth,
                     &self.stores[2].tree,
-                    &mut self.bank,
+                    self.bank,
                     &self.stores[0].tree,
                     &mut meter,
                     &mut result,
@@ -3296,12 +3388,12 @@ impl App {
                     failure: &mut failure,
                 };
                 let auth = if has_auth {
-                    Some((&mut self.auth, &self.stores[2].tree))
+                    Some((&mut *self.auth, &self.stores[2].tree))
                 } else {
                     None
                 };
                 let transfer = crate::bank::execute(
-                    &mut self.bank,
+                    self.bank,
                     &self.stores[0].tree,
                     &any,
                     now,
@@ -3317,7 +3409,8 @@ impl App {
         }
         Ok(result.finish(*used))
     }
-
+}
+impl App {
     fn transactions(
         &mut self,
         req: &Msg,

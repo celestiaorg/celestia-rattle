@@ -2553,7 +2553,9 @@ invalid request, so later replies can differ.
 
 `python tests/gov_payouts.py` exercises voting, execution and rollback
 for distribution withdrawals, delegations, unbonding, cancellation,
-redelegation, vesting creation, Hyperlane configuration and ICA upgrades.
+redelegation, vesting creation, Hyperlane configuration, ICA upgrades and
+ICA packet delivery. Voted packets use the same nested message dispatcher
+as signed relayer transactions, including payment and staking rollback.
 It checks authority cancellation before flushing completes, proof requirements
 afterward, and rollback when a later proposal message fails. The test
 checks proposal events and queries as well as the resulting app hashes.
