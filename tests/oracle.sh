@@ -22,6 +22,9 @@ args[4] = "target/bank_oracle"
 for name in ["sdk","kvstore","x_fibre","x_blob","x_minfee","x_ante","x_staking","x_distribution","x_slashing","x_bank","x_mint","multistore","serde_json"]:
     args.extend(["--extern",name+"="+libs[name]])
 subprocess.run(args,check=True)
+args[2]="tests/text_oracle.rs"
+args[4]="target/text_oracle"
+subprocess.run(args,check=True)
 args[2]="tests/pfb_oracle.rs"
 args[4]="target/pfb_oracle"
 for name in ["txdecode"]:

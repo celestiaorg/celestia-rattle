@@ -2198,3 +2198,21 @@ The tests cover the following behavior.
   for authz and after it for feegrant.
 
 Run `python tests/standalone.py` separately for the 32 recorded devnets.
+
+### Authorization gas and error logs
+
+`python tests/grant_gas.py` retries signed transactions at the gas used
+by the previous failure. It checks account creation, allowance grants and
+revocations, expiration queue replacement and two delegated bank sends.
+The second send consumes the remaining grant. Failures must match the
+SDK's first exhausted operation and leave the same committed state.
+
+`python tests/exec_errors.py` compares failed delegated actions and
+simulations. `python tests/compact_text.py` separately checks message
+formatting against the Rust router's gogoproto printer. Rebuild the
+reference binaries with `tests/oracle.sh` first. The signed executable's
+`tx-text 9` and `tx-text 10` commands read alternating varint-framed
+type URLs and protobuf payloads and emit one framed message string per
+pair. The renderer falls back to the type URL for unsupported oneofs.
+Regenerate the field metadata with `python tests/generate_text.py`
+after building the reference.

@@ -7,7 +7,7 @@ for suite in \
     provider_basic fibre_basic fibre_params bridge_basic admin_routes \
     ibc_admin ibc_software ibc_signers \
     validator_deposit community_deposit deposit_gas \
-    grant_errors grant_routes exec_actions grant_gas \
+    grant_errors grant_routes exec_actions exec_errors compact_text grant_gas \
     allowance_errors allowance_reset allowance_expiry prune_grants
 do
     printf '\nRunning %s\n' "$suite"
