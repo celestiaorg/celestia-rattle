@@ -69,7 +69,16 @@ def setup(g, a, b, pub, now, amount=17000):
 
 
 def run(
-    net, timeout, nonrefundable, fallback=False, retries=-1, expired=False, amount=17000
+    net,
+    timeout,
+    nonrefundable,
+    fallback=False,
+    retries=-1,
+    expired=False,
+    amount=17000,
+    direct_ack=None,
+    expected=0,
+    sweep=False,
 ):
     now = 1800000000000000000 if expired else 1750000000000000000
     key = Ed25519PrivateKey.generate()
@@ -87,6 +96,8 @@ def run(
         )
         bank["supply"][1]["amount"] = str(int(bank["supply"][1]["amount"]) + deposit)
         g["transfer"]["total_escrowed"] = [dict(denom="utia", amount=str(deposit))]
+        if direct_ack is not None:
+            return
         original = data(a, b"not-local" if fallback else b, amount)
         record = dict(
             original_sender_address=a.decode(),
@@ -106,7 +117,10 @@ def run(
             in_flight_packets={"channel-0/transfer/7": record}
         )
 
+    make = None
+
     def scenario(a, b, keys, tx, legacy):
+        nonlocal make
         packet = (
             num(1, 7)
             + msg(2, b"transfer")
@@ -121,7 +135,7 @@ def run(
         path = (
             b"receipts" if timeout else b"acks"
         ) + b"/ports/transfer/channels/channel-8/sequences/7"
-        ack = b'{"error":"test failure"}'
+        ack = b'{"error":"test failure"}' if direct_ack is None else direct_ack
         doc = num(1, 1) + num(2, time) + msg(3, b"tester") + msg(4, path)
         if not timeout:
             doc += msg(5, sha256(ack).digest())
@@ -136,8 +150,27 @@ def run(
             body + msg(5, a),
         )
 
+        if sweep:
+
+            def make(limit):
+                return tx(0, 0, item, gas=limit)
+
+            return [[], []], [], lambda h: []
+
         def queries(h):
-            return [
+            # Success reserves the sequence and removes the staged commitment.
+            # Failure must allow the same transaction to be retried unchanged.
+            checks = []
+            if h == 1:
+                checks.append(msg(8, msg(1, tx(0, 0, item))))
+                checks.append(
+                    msg(
+                        8,
+                        msg(1, tx(0, 0 if expected or expired else 1, item))
+                        + num(2, 1),
+                    )
+                )
+            return checks + [
                 msg(
                     6,
                     msg(1, msg(1, addr) + msg(2, b"utia"))
@@ -146,9 +179,21 @@ def run(
                 for addr in (a, b)
             ]
 
-        return [[], [tx(0, 0, item)], []], [5 if expired else 0], queries
+        return [[], [tx(0, 0, item)], []], [5 if expired else expected], queries
 
     records = compare(net, scenario, configure)
+    if sweep:
+        from gas_steps import second_block
+
+        return second_block(
+            net,
+            direct_ack or ("timeout" if timeout else "refund"),
+            records,
+            make,
+            limit=64000,
+        )
+    if direct_ack is not None:
+        return records
     values = [
         dict(fields(next(fields(r))[1]))[7]
         for q, r, _ in records

@@ -2328,73 +2328,138 @@ const CLOSE_CONFIRM: &[u8] = b"/ibc.core.channel.v1.MsgChannelCloseConfirm";
 const TIMEOUT_CLOSE: &[u8] = b"/ibc.core.channel.v1.MsgTimeoutOnClose";
 const TIMEOUT: &[u8] = b"/ibc.core.channel.v1.MsgTimeout";
 const SUCCESS: &[u8] = br#"{"result":"AQ=="}"#;
-// JSON acknowledgements must be byte-for-byte canonical when the SDK
-// can decode them. Other encodings pass through to the application.
-fn acknowledgement_mismatch(ack: &[u8]) -> Res<bool> {
+// The channel checks canonical encoding only if decoding succeeded. A
+// decode error is reported later by ICS20, after commitment verification.
+enum Ack {
+    Empty,
+    Result(Vec<u8>),
+    Error(Vec<u8>),
+    Nil,
+    Noncanonical,
+}
+fn decode_ack(ack: &[u8]) -> Result<Ack, String> {
     use crate::json::{array, first_value, go_unescape as unescape, raw_entries};
-    let object = first_value(ack)?;
+    let object =
+        first_value(ack).map_err(|_| match ack.iter().find(|b| !b.is_ascii_whitespace()) {
+            Some(c)
+                if !matches!(
+                    *c,
+                    b'{' | b'[' | b'"' | b'n' | b't' | b'f' | b'-' | b'0'..=b'9'
+                ) =>
+            {
+                format!(
+                    "invalid character '{}' looking for beginning of value",
+                    *c as char
+                )
+            }
+            _ => "unexpected end of JSON input".into(),
+        })?;
     if object == b"null" {
-        return Ok(true);
+        return Ok(Ack::Noncanonical);
     }
     if object.first() != Some(&123) {
-        return Ok(false);
+        return Err("cannot unmarshal into Acknowledgement".into());
     }
     let (mut error, mut result, mut response) = (None, None, None);
+    let mut unknown = None;
     for (key, value) in raw_entries(object)? {
-        match unescape(key)?.as_slice() {
+        let key = unescape(key)?;
+        match key.as_slice() {
             b"error" => error = Some(value),
             b"result" => result = Some(value),
             b"response" => response = Some(value),
-            _ => return Ok(false),
+            _ => {
+                if unknown.as_ref().is_none_or(|old| &key < old) {
+                    unknown = Some(key)
+                }
+            }
         }
     }
     if response.is_some_and(|v| v != b"null") {
-        return Ok(false);
+        return Err("cannot unmarshal into types.isAcknowledgement_Response".into());
     }
+    let mut decoded = Ack::Empty;
     let mut canonical = "{}".to_string();
     if let Some(raw) = error {
         let value = if raw == b"null" {
             vec![]
         } else {
-            unescape(raw)?
+            unescape(raw).map_err(|_| "invalid value for field error")?
         };
-        canonical = format!("{{\"error\":{}}}", crate::amino::quote(&value));
+        canonical = format!("{{\"error\":{}}}", quote(&value));
+        decoded = Ack::Error(value);
     }
     if let Some(raw) = result {
+        let kind = |value: &[u8]| match value.first() {
+            Some(34) => "string",
+            Some(123) => "object",
+            Some(91) => "array",
+            Some(116 | 102) => "bool",
+            _ => "number",
+        };
         if raw == b"null" {
-            return Ok(ack != b"{\"result\":null}");
-        }
-        if raw.first() == Some(&91) {
-            // Go accepts byte arrays but always serializes them as strings.
+            canonical = "{\"result\":null}".into();
+            decoded = Ack::Nil;
+        } else if raw.first() == Some(&91) {
             for value in array(raw)? {
-                if value != b"null" && text(value)?.parse::<u8>().is_err() {
-                    return Ok(false);
+                if value == b"null" {
+                    continue;
+                }
+                if kind(value) != "number" {
+                    return Err(format!(
+                        "json: cannot unmarshal {} into Go value of type uint8",
+                        kind(value)
+                    ));
+                }
+                if text(value)?.parse::<u8>().is_err() {
+                    return Err(format!(
+                        "json: cannot unmarshal number {} into Go value of type uint8",
+                        text(value)?
+                    ));
                 }
             }
-            return Ok(true);
-        }
-        let mut encoded = unescape(raw)?;
-        encoded.retain(|c| !matches!(*c, 10 | 13));
-        // Go accepts nonzero padding bits. Re-encoding such a value must differ.
-        let n = encoded
-            .iter()
-            .position(|c| *c == 61)
-            .unwrap_or(encoded.len());
-        if encoded.len() % 4 != 0
-            || encoded.len() - n > 2
-            || !encoded[n..].iter().all(|c| *c == 61)
-            || !encoded[..n]
+            decoded = Ack::Noncanonical;
+        } else {
+            if kind(raw) != "string" {
+                return Err(format!(
+                    "json: cannot unmarshal {} into Go value of type []uint8",
+                    kind(raw)
+                ));
+            }
+            let mut encoded = unescape(raw)?;
+            encoded.retain(|c| !matches!(*c, 10 | 13));
+            // Go accepts nonzero padding bits but canonical base64 never has them.
+            let n = encoded
                 .iter()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(*c, 43 | 47))
-        {
-            return Ok(false);
+                .position(|c| *c == 61)
+                .unwrap_or(encoded.len());
+            if encoded.len() % 4 != 0
+                || encoded.len() - n > 2
+                || !encoded[n..].iter().all(|c| *c == 61)
+                || !encoded[..n]
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(*c, 43 | 47))
+            {
+                return Err("illegal base64 data".into());
+            }
+            decoded = match auth::unbase64(&encoded) {
+                Ok(v) => Ack::Result(v),
+                Err(_) => Ack::Noncanonical,
+            };
+            canonical = format!("{{\"result\":\"{}\"}}", text(&encoded)?);
         }
-        if auth::unbase64(&encoded).is_err() {
-            return Ok(true);
-        }
-        canonical = format!("{{\"result\":\"{}\"}}", text(&encoded)?);
     }
-    Ok(ack != canonical.as_bytes())
+    if let Some(key) = unknown {
+        return Err(format!(
+            "unknown field {:?} in types.Acknowledgement",
+            text(&key)?
+        ));
+    }
+    Ok(if ack == canonical.as_bytes() {
+        decoded
+    } else {
+        Ack::Noncanonical
+    })
 }
 fn packet_field<'a>(data: &'a [u8], key: &[u8]) -> Res<&'a [u8]> {
     crate::json::text(crate::json::get(data, key)?)
@@ -2615,7 +2680,12 @@ impl Keeper<'_> {
             b"message",
             &[(b"action", url), (b"sender", m.b(signer(url)))],
         );
-        if url == PACKET_ACK && acknowledgement_mismatch(m.b(2)).unwrap_or(false) {
+        let decoded = if timeout {
+            Ok(Ack::Empty)
+        } else {
+            decode_ack(m.b(2))
+        };
+        if matches!(decoded, Ok(Ack::Noncanonical)) {
             self.failure=Some((16,b"channel","acknowledge packet verification failed: acknowledgement marshalling error: invalid acknowledgement".into()));
             return Err("noncanonical acknowledgement");
         }
@@ -2632,11 +2702,7 @@ impl Keeper<'_> {
             ));
             return Err("packet commitment mismatch");
         }
-        if url == TIMEOUT {
-            self.gas.read(24, format!("capabilities/{path}").len())?;
-        }
         if url == TIMEOUT_CLOSE {
-            self.gas.read(24, format!("capabilities/{path}").len())?;
             let mut closed = channel(4, p.b(2), p.b(3), Msg::parse(end.b(4))?.b(2));
             integer(&mut closed, 6, m.n(7));
             self.verify(
@@ -2655,7 +2721,6 @@ impl Keeper<'_> {
                 b"",
                 true,
             )?;
-            self.get(key.as_bytes())?;
         } else if timeout {
             self.verify(
                 &end,
@@ -2665,7 +2730,6 @@ impl Keeper<'_> {
                 b"",
                 true,
             )?;
-            self.get(key.as_bytes())?;
         } else {
             if m.b(2).is_empty() {
                 return Err("missing acknowledgement");
@@ -2678,6 +2742,12 @@ impl Keeper<'_> {
                 &hash(m.b(2).to_vec()),
                 true,
             )?;
+        }
+        if timeout {
+            // TimeoutExecuted reloads the channel and authenticates the
+            // capability only once the counterparty proof has succeeded.
+            self.get(key.as_bytes())?;
+            self.gas.read(24, format!("capabilities/{path}").len())?;
         }
         self.gas.deletes(1)?;
         self.cache.set(k, None);
@@ -2693,15 +2763,19 @@ impl Keeper<'_> {
             ch.b(4),
             b"",
         )?;
+        let acknowledgement=decoded.map_err(|reason| {
+            self.failure=Some((6,b"sdk",format!("acknowledge packet callback failed: cannot unmarshal ICS-20 transfer packet acknowledgement: {reason}: unknown request")));
+            "invalid ICS20 acknowledgement"
+        })?;
         self.gas.charge(gas::HAS, "Has")?;
         let fkey = format!("{}/{}/{}", text(p.b(3))?, text(p.b(2))?, seq).into_bytes();
         let mut retry = None;
         if let Some(v) = self.forwarding.read(self.forwarding_tree, &fkey) {
             self.gas.read(fkey.len(), v.len())?;
-            self.gas.deletes(1)?;
             if timeout {
                 self.gas.charge(gas::HAS, "Has")?;
             }
+            self.gas.deletes(1)?;
             let stored = v.to_vec();
             let record = Msg::parse(&stored)?;
             let remaining = record.n(10) as i32;
@@ -2714,7 +2788,10 @@ impl Keeper<'_> {
                 let path = channel_path(incoming.b(4), incoming.b(5))?;
                 self.owns(format!("capabilities/{path}").as_bytes(), false, false)?;
                 let mut ack = m.b(2).to_vec();
-                if timeout || m.b(2) != SUCCESS {
+                if matches!(acknowledgement, Ack::Nil) {
+                    ack = br#"{"result":""}"#.to_vec();
+                }
+                if timeout || !matches!(acknowledgement, Ack::Result(_) | Ack::Nil) {
                     let error = if timeout {
                         let reason = format!(
                             "packet-forward-middleware error: giving up on packet on channel ({}) port ({}) after max retries",
@@ -2724,7 +2801,10 @@ impl Keeper<'_> {
                         ack = format!("{{\"error\":{}}}", quote(reason.as_bytes())).into_bytes();
                         reason.into_bytes()
                     } else {
-                        unescape(crate::json::get(m.b(2), b"error")?)?
+                        match &acknowledgement {
+                            Ack::Error(e) => e.clone(),
+                            _ => vec![],
+                        }
                     };
                     if record.n(12) != 0 {
                         self.recover_forward(&p, &incoming, record.b(1), out)?;
@@ -2754,12 +2834,21 @@ impl Keeper<'_> {
         let n = packet_field(data, b"amount")?;
         let decoded = decode_memo(data)?;
         let memo = decoded.as_slice();
-        let failure = if timeout || m.b(2) == SUCCESS {
-            None
-        } else {
-            Some(packet_field(m.b(2), b"error")?)
-        };
-        if timeout || failure.is_some() {
+        if matches!(acknowledgement, Ack::Nil) {
+            let upper =
+                |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02X}")).collect() };
+            self.failure = Some((
+                12,
+                b"ibc",
+                format!(
+                    "acknowledge packet callback failed: acknowledgement did not marshal to expected bytes: {} ≠ {}: invalid type",
+                    upper(br#"{"result":""}"#),
+                    upper(m.b(2))
+                ),
+            ));
+            return Err("nil ICS20 result");
+        }
+        if timeout || matches!(acknowledgement, Ack::Error(_)) {
             let to = bank::account(sender)?;
             let parsed = packet_amount(n)?;
             let count = parsed.as_str();
@@ -2791,10 +2880,21 @@ impl Keeper<'_> {
                 ],
             );
         } else {
-            let label = match failure {
-                Some(reason) => format!("error:{} ", quote(reason)),
-                None => "result:\"\\001\" ".to_string(),
+            let mut label = Vec::new();
+            let attribute = match &acknowledgement {
+                Ack::Error(e) => {
+                    label.extend_from_slice(b"error:");
+                    Some((b"error".as_slice(), e.as_slice()))
+                }
+                Ack::Result(r) => {
+                    label.extend_from_slice(b"result:");
+                    Some((b"success".as_slice(), r.as_slice()))
+                }
+                _ => None,
             };
+            if let Some((_, value)) = attribute {
+                crate::compact::quoted(&mut label, value);
+            }
             out.emit(
                 b"fungible_token_packet",
                 &[
@@ -2804,13 +2904,11 @@ impl Keeper<'_> {
                     (b"denom", d),
                     (b"amount", n),
                     (b"memo", memo),
-                    (b"acknowledgement", label.as_bytes()),
+                    (b"acknowledgement", &label),
                 ],
             );
-            if let Some(reason) = failure {
-                out.emit(b"fungible_token_packet", &[(b"error", reason)])
-            } else {
-                out.emit(b"fungible_token_packet", &[(b"success", &[1])])
+            if let Some(pair) = attribute {
+                out.emit(b"fungible_token_packet", &[pair]);
             }
         }
         if let Some(raw) = retry {
