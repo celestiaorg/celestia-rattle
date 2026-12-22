@@ -1735,7 +1735,9 @@ malformed JSON, duplicate fields, base64 and byte arrays, disabled hosts
 and missing account mappings. Protobuf cases cover unknown groups, wrong
 wire types, invalid lengths and the version-specific SDK message registry.
 `python tests/ica_execution.py` checks signer validation, allow lists and
-rollback of multi-message payments and community pool contributions.
+rollback of multi-message payments, staking operations, reward withdrawals,
+fee allowances and community pool contributions. The wildcard configuration
+also checks all multisend input signers before execution.
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
