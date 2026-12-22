@@ -2172,3 +2172,29 @@ CheckTx, both simulation endpoints and FinalizeBlock, followed by a
 signed payment using the original sequence.
 
 Run `python tests/blob_basic.py` to compare stripped blob payment validation, mixed message execution and rollback against celestia-rs on v9 and v10. Proposal processing still requires attachments.
+
+### Signed application regression tests
+
+After building both binaries and running `tests/oracle.sh` against the sibling
+`celestia-rs` checkout, run `tests/application_cases.sh`. It signs new
+transactions with temporary keys and compares ABCI responses against Rust.
+The tests cover the following behavior.
+
+- CheckTx validates blob attachments on admission. Recheck expects an
+  already admitted envelope and repeats structural decoding and SDK checks.
+  Keep Recheck on the trusted consensus interface.
+- Both simulation endpoints begin with CheckTx reservations. They roll
+  back their own writes. Commit clears reservations before rechecking
+  the remaining mempool.
+- Validator reward deposits transfer coins to distribution, split the
+  commission and shared rewards, and increase outstanding rewards. The
+  signed tests check rollback, store writes, events and gas exhaustion.
+- Generic authorization tests try all 391 descriptor types as grant targets.
+  Matching a registered target does not establish full execution coverage
+  for that message. Delegated execution tests separately exercise the
+  single-signer rule and validation of the complete action list.
+- Explicit grant pruning stops at 75 queue entries. Automatic processing
+  handles up to 200 entries in each module, before transaction execution
+  for authz and after it for feegrant.
+
+Run `python tests/standalone.py` separately for the 32 recorded devnets.

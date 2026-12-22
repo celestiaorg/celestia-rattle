@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Requires both Rattle binaries and the sibling celestia-rs oracle.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for suite in \
+    blob_basic blob_check check_shapes check_simulation \
+    provider_basic fibre_basic fibre_params bridge_basic admin_routes \
+    ibc_admin ibc_software ibc_signers \
+    validator_deposit community_deposit deposit_gas \
+    grant_errors grant_routes exec_actions \
+    allowance_errors allowance_reset allowance_expiry prune_grants
+do
+    printf '\nRunning %s\n' "$suite"
+    python -u "tests/$suite.py"
+done
