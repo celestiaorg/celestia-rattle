@@ -1985,7 +1985,7 @@ rollback of multi-message payments, staking operations, validator creation
 and edits, unjailing, validator commission withdrawals, reward pool deposits,
 continuous and delayed vesting, grant pruning, basic, periodic and
 message-restricted fee allowances, grant and revoke
-operations, delegated MsgExec batches, community pool contributions, transfers, governance deposits
+operations, delegated MsgExec batches (up to eight nested levels), community pool contributions, transfers, governance deposits
 and simple or weighted votes. Grant cases compare timezone offsets,
 fractional timestamps, null coins and invalid dates. Proposal cases cover submission, cancellation,
 legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration

@@ -296,7 +296,7 @@ def run(net, mode, as_text=False):
         ]
         if mode in ("vote", "weighted", "proposal"):
             g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
-        if mode == "exec":
+        if mode in ("exec", "nested"):
             g["authz"]["authorization"] = [
                 dict(
                     granter=a.decode(),
@@ -317,6 +317,7 @@ def run(net, mode, as_text=False):
             "expiration",
             "periodic",
             "exec",
+            "nested",
             "validator",
             "celestia",
             "warp",
@@ -546,7 +547,7 @@ def run(net, mode, as_text=False):
                 packet(burn),
                 packet(burn),
             ]
-        if mode == "exec":
+        if mode in ("exec", "nested"):
 
             def act(*items, grantee=b):
                 return any_msg(
@@ -566,6 +567,17 @@ def run(net, mode, as_text=False):
                 packet(act()),
                 packet(act(pay)),
             ]
+            if mode == "nested":
+                packets = [
+                    packet(act(act(other, pay))),
+                    packet(act(act(pay, grantee=a))),
+                    packet(act(act(other), act(send(a, b, 955)))),
+                    packet(act(act(send(a, b, 977))), over),
+                    packet(act(act(act(send(a, b, 977))))),
+                    packet(act(act(other))),
+                    packet(act(act())),
+                    packet(act(pay, act(pay), act(act(pay)))),
+                ]
         if mode in ("authz", "expiration"):
             pair = msg(1, b) + msg(2, a)
             prefix = b"/cosmos.authz.v1beta1."
@@ -815,11 +827,11 @@ def run(net, mode, as_text=False):
                     [
                         msg(
                             6,
-                            msg(1, msg(1, b if mode == "exec" else a))
+                            msg(1, msg(1, b if mode in ("exec", "nested") else a))
                             + msg(2, b"/cosmos.authz.v1beta1.Query/GranteeGrants"),
                         )
                     ]
-                    if mode in ("authz", "exec", "expiration")
+                    if mode in ("authz", "exec", "nested", "expiration")
                     else []
                 )
                 + (
@@ -909,6 +921,7 @@ def run(net, mode, as_text=False):
         "vesting": [3, 6, 8, 10],
         "validator": [3, 5, 9, 13, 15],
         "exec": [0, 5, 9],
+        "nested": [0, 4, 7],
         "weighted": [0, 5, 8],
         "expiration": [0, 1, 2, 3, 7, 8],
         "authz": [3, 5, 6],
@@ -943,6 +956,7 @@ if __name__ == "__main__":
             "periodic",
             "authz",
             "exec",
+            "nested",
             "validator",
             "celestia",
             "warp",
