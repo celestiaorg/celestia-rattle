@@ -710,16 +710,20 @@ state transitions without independently checking the underlying library.
 
 Governance can update client, connection, channel, transfer and ICA host
 parameters. Their ABCI queries read the selected committed height.
-Voted messages can also create solo-machine and Tendermint clients,
-initiate connections and transfer channels, and send ICS-20 transfers.
-Proposals can also rotate solo-machine keys and freeze clients on verified
-misbehaviour through either client message route.
-They can settle packets by acknowledgement, timeout or timeout on close.
-Transfer channel close confirmation checks the remote closed state.
+A voted proposal can create solo-machine and Tendermint clients, initiate
+connections, open transfer channels and send ICS-20 transfers. Proposals
+can rotate solo-machine keys and freeze clients on verified misbehaviour
+through either client message route. They can settle packets by
+acknowledgement, timeout or timeout on close. The tests retry settlement
+after an invalid proof and after a later message fails, then replay the
+settled packet to check duplicate handling.
+
+Run `python tests/channel_handshake.py` for signed OpenInit, OpenTry,
+OpenAck and OpenConfirm transactions. The test compares both sides of
+the handshake, including proof failures, retries and gas charges.
 Run `python tests/signed_close.py` to compare gas charges, failed proofs,
 missing capabilities and attempts to close the same channel twice.
-The tests retry each path after an invalid proof and after a later
-message fails, then replay the settled packet to check duplicate handling.
+
 A failed message rolls back the proposal's packet commitments, sequence
 numbers, capabilities, client records and token movements. The vote tally
 and deposit settlement survive. Run `python3 tests/gov_payouts.py` to

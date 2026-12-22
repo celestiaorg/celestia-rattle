@@ -19,6 +19,8 @@ def run(net, kind):
         "update",
         "rotate",
         "channel-close",
+        "open-ack",
+        "open-confirm",
     )
     if solo_client:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -150,6 +152,21 @@ def run(net, kind):
                 [prune(gov, 4)],
                 [prune(gov, 20)],
                 [prune(gov, 2)],
+            ]
+        elif kind in ("open-ack", "open-confirm"):
+            from channel_handshake import handshake
+            from signed_transfer_errors import send as transfer
+
+            responder = kind == "open-confirm"
+            first, second = handshake(key, gov, responder)
+            _, invalid = handshake(key, gov, responder, 3 if responder else 2)
+            missing = transfer(gov, chan=b"channel-22")
+            actions = [
+                [first, second, missing],
+                [first, invalid],
+                [first],
+                [second],
+                [second],
             ]
         elif kind == "channel-close":
             from signed_transfer_errors import send as transfer
@@ -464,6 +481,8 @@ def run(net, kind):
         passed
         == {
             "prune": [False] * 4,
+            "open-ack": [False, False, True, True, False],
+            "open-confirm": [False, False, True, True, False],
             "channel-close": [False] * 4 + [True, False],
             "rotate": [False, True, False, True],
             "freeze": [False, False, True, False],
@@ -492,6 +511,8 @@ if __name__ == "__main__":
         for kind in (
             "bank",
             "transfer",
+            "open-ack",
+            "open-confirm",
             "channel-close",
             "rotate",
             "freeze",
