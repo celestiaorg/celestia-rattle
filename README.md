@@ -2406,6 +2406,13 @@ rollback of mixed-denomination requests against the Rust app.
 
 ### ABCI execution and recovery checks
 
+Run `python tests/init_chain.py` to compare signed initial heights,
+omitted consensus parameters, module versions and journal restarts.
+The application treats initial heights below one as one. An absent
+consensus record leaves its store mounted and its query returns the SDK
+error. When a current-version genesis omits Fibre, the keeper uses
+default parameters without inserting a parameter record.
+
 The signed ABCI server uses the request header height for transaction
 timeouts, validator updates, IBC and upgrade processing. Store versions
 advance once per successful Commit. The verified chain commands still
