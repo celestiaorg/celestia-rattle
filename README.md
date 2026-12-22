@@ -1331,3 +1331,7 @@ limit.
 address conversion, uppercase accounts, invalid denominations, missing
 metadata, conflicting page options and the order of validation for balance
 and spendable balance queries.
+
+`python tests/reward_errors.py` checks 218 ABCI replies for slashing,
+rewards and pagination errors. The address checks include missing validators
+and the distinction between validator operator and consensus addresses.
