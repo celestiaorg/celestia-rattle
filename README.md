@@ -276,8 +276,9 @@ within each power level and prunes expired entries. The replay uses the
 final token amount for a newly jailed validator with unchanged shares to model the earlier
 slashing step. A simultaneous token change later in the same block
 could make that reconstruction inaccurate. The delegation
-calculation uses integer arithmetic for scaled shares and token amounts
-up to 128 bits. It rounds to 18 decimal places before truncating to utia.
+calculation uses LegacyDec for shares, with whole token amounts up to
+128 bits subject to the validator power limit. It rounds to 18 decimal
+places before truncating to utia.
 
 The replay also builds the auth params, account indexes and counter, base
 accounts, four vesting types and six module accounts from devnet genesis.
@@ -2254,7 +2255,9 @@ pool, commission, historical distribution queries and repeated claims.
 `python tests/wide_deposits.py` funds the community pool and a validator
 from a 256-bit non-staking balance, including an overdrawn transaction
 and a signed withdrawal. Distribution uses 18-place scaled amounts.
-Staking tokens and shares still have separate 128-bit limits.
+Staking tokens still have a 128-bit limit. `tests/wide_staking.py` uses
+shares above 128 bits for validator registration, delegation, unbonding,
+cancellation, redelegation, reward claims and queries on both versions.
 
 The signed staking tests in `tests/application_cases.sh` retry each
 operation at the gas used by the previous failed attempt. They compare

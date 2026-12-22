@@ -1,3 +1,4 @@
+use crate::sdk_math::Value;
 // Derive validator set transitions from the validator records at EndBlock.
 // Delegation, slashing and unbonding still supply those records in replay.
 use crate::{
@@ -333,17 +334,15 @@ fn encode_params(params: &[u8]) -> Res<Vec<u8>> {
     Ok(out)
 }
 
-// Compute tokens*shares/total, rounding to 18 decimal places before
-// truncation. Keep only a quotient and a remainder to avoid a wide product.
-pub fn tokens_from_shares(tokens: u128, shares: u128, total: u128) -> Res<u128> {
-    if total == 0 || shares > total {
-        return Err("invalid delegation shares");
-    }
-    let (mut q, r) = mul_div(tokens, shares, total)?;
-    if total - r <= total / 2_000_000_000_000_000_000 {
-        q += 1;
-    }
-    Ok(q)
+// Keep the rounded LegacyDec until the handler asks for whole utia.
+pub fn tokens_from_shares(tokens: u128, shares: &Value, total: &Value) -> Res<u128> {
+    amount(
+        &shares
+            .times(tokens)?
+            .quotient(total, false)?
+            .whole()
+            .encode(),
+    )
 }
 
 // Returns quotient and remainder when shares <= total and total > 0.
@@ -572,8 +571,8 @@ pub fn delegation_response(val: &[u8], record: &[u8]) -> Res<Vec<u8>> {
     let validator = Msg::parse(val)?;
     let n = tokens_from_shares(
         amount(validator.b(5))?,
-        amount(Msg::parse(record)?.b(3))?,
-        amount(validator.b(6))?,
+        &Value::stored(Msg::parse(record)?.b(3))?,
+        &Value::stored(validator.b(6))?,
     )?;
     let mut coin = message(1, b"utia");
     bytes(&mut coin, 2, n.to_string().as_bytes());
@@ -995,12 +994,12 @@ pub const UNDELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgUndelegate";
 pub const DELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgDelegate";
 
 pub struct DelegationChange {
-    pub prior_rate: Option<(u128, u128)>,
+    pub prior_rate: Option<(u128, Value)>,
     pub removed: Option<Vec<u8>>,
     pub bonded: bool,
     pub addr: Vec<u8>,
     pub amount: u128,
-    pub shares: u128,
+    pub shares: Value,
     pub completion: Option<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -1022,7 +1021,7 @@ impl Set {
         raw: &[u8],
         withdraw: bool,
         redelegating: bool,
-        exact: Option<u128>,
+        exact: Option<Value>,
     ) -> Res<DelegationChange> {
         let msg = Msg::parse(raw)?;
         let addr = crate::bank::account(msg.b(1))?;
@@ -1056,51 +1055,47 @@ impl Set {
             return Err("invalid validator status");
         }
         let tokens = amount(val.b(5))?;
-        let shares = amount(val.b(6))?;
-        if tokens == 0 || shares == 0 {
+        let shares = Value::stored(val.b(6))?;
+        if tokens == 0 || shares.zero() {
             return Err("invalid validator exchange rate");
         }
-
-        let (part, _) = mul_div(shares, n % tokens, tokens)?;
-        let issued = shares
-            .checked_mul(n / tokens)
-            .and_then(|x| x.checked_add(part))
-            .ok_or("share overflow")?;
-
-        let issued = exact.unwrap_or(issued);
+        let issued = match exact {
+            Some(value) => value,
+            None => shares.times(n)?.per_token(tokens)?,
+        };
         let mut index = vec![0x31, addr.len() as u8];
         index.extend_from_slice(&addr);
         index.extend_from_slice(&key[1..]);
         let balance = match cache.read(tree, &index) {
-            Some(raw) => amount(Msg::parse(raw)?.b(3))?,
-            None => 0,
+            Some(raw) => Value::stored(Msg::parse(raw)?.b(3))?,
+            None => Value::default(),
         };
         let (increased, total, new_balance, moved) = if withdraw {
-            if balance == 0 || issued > balance {
+            if balance.zero() || issued.cmp(&balance).is_gt() {
                 return Err("insufficient delegation");
             }
-            let left = balance - issued;
-            let moved = tokens_from_shares(tokens, issued, shares)?;
-            (tokens - moved, shares - issued, left, moved)
+            let left = balance.minus(&issued)?;
+            let moved = tokens_from_shares(tokens, &issued, &shares)?;
+            (tokens - moved, shares.minus(&issued)?, left, moved)
         } else {
             (
                 tokens.checked_add(n).ok_or("token overflow")?,
-                shares.checked_add(issued).ok_or("share overflow")?,
-                balance.checked_add(issued).ok_or("delegation overflow")?,
+                shares.plus(&issued)?,
+                balance.plus(&issued)?,
                 n,
             )
         };
         let jailed = val.n(3) != 0
             || (withdraw
                 && addr == op
-                && tokens_from_shares(tokens, new_balance, shares)? < amount(val.b(11))?);
+                && tokens_from_shares(tokens, &new_balance, &shares)? < amount(val.b(11))?);
         let status = val.n(4);
         let mut next = message(1, val.b(1));
         bytes(&mut next, 2, val.b(2));
         integer(&mut next, 3, jailed as usize);
         integer(&mut next, 4, status);
         bytes(&mut next, 5, increased.to_string().as_bytes());
-        bytes(&mut next, 6, total.to_string().as_bytes());
+        bytes(&mut next, 6, &total.encode());
         for id in 7..=13 {
             if id == 8 || id == 12 {
                 integer(&mut next, id, val.n(id));
@@ -1120,7 +1115,7 @@ impl Set {
         if !was_jailed {
             cache.set(old_rank, None);
         }
-        if status == 1 && total == 0 {
+        if status == 1 && total.zero() {
             removed = Some(next);
             self.signing.set(pubkey, None);
             self.observe(&key, None)?;
@@ -1133,16 +1128,11 @@ impl Set {
             }
             cache.set(key, Some(next));
         }
-        if new_balance == 0 {
+        if new_balance.zero() {
             indexes(cache, tree, &index, None)?;
             cache.set(index, None);
         } else {
-            delegation(
-                cache,
-                &addr,
-                &validator_address,
-                new_balance.to_string().as_bytes(),
-            )?;
+            delegation(cache, &addr, &validator_address, &new_balance.encode())?;
         }
         let completion = if withdraw && !redelegating {
             Some(self.queue.add(cache, tree, &self.params, &msg, moved)?)
@@ -1279,7 +1269,11 @@ impl Set {
             )));
         };
         let del = Msg::parse(delegation)?;
-        let n = tokens_from_shares(amount(v.b(5))?, amount(del.b(3))?, amount(v.b(6))?)?;
+        let n = tokens_from_shares(
+            amount(v.b(5))?,
+            &Value::stored(del.b(3))?,
+            &Value::stored(v.b(6))?,
+        )?;
         if n < amount(v.b(11))? {
             return Ok(Some((
                 7,
@@ -1435,7 +1429,12 @@ pub fn check_delegate(
         let v = Msg::parse(&validator)?;
         let n = amount(coin.b(2)).unwrap_or(u128::MAX);
         let tokens = amount(v.b(5))?;
-        if n > tokens || mul_div(amount(v.b(6))?, n, tokens)?.0 > amount(Msg::parse(record)?.b(3))?
+        if n > tokens
+            || Value::stored(v.b(6))?
+                .times(n)?
+                .per_token(tokens)?
+                .cmp(&Value::stored(Msg::parse(record)?.b(3))?)
+                .is_gt()
         {
             return Err(meter.reject(18, invalid.into()));
         }
@@ -1967,10 +1966,9 @@ impl Set {
         }
         let coin = Msg::parse(m.b(7))?;
         let n = amount(coin.b(2))?;
-        let shares = n
-            .checked_mul(1_000_000_000_000_000_000)
-            .ok_or("share overflow")?
-            .to_string();
+        let shares = Value::stored(coin.b(2))?
+            .times(1_000_000_000_000_000_000)?
+            .encode();
         let params = stake
             .read(tree, &[0x51])
             .ok_or("missing staking params")?
@@ -2006,12 +2004,12 @@ impl Set {
         let mut old = stake.clone();
         old.set(k.clone(), Some(initial.clone()));
         let prev = rewards.clone();
-        let record = new_validator(m, &pk, time, coin.b(2), shares.as_bytes());
+        let record = new_validator(m, &pk, time, coin.b(2), &shares);
         indexes(stake, tree, &k, Some(&record))?;
         self.observe(&k, Some(&record))?;
         stake.set(k.clone(), Some(record));
-        delegation(stake, &op, m.b(5), shares.as_bytes())?;
-        crate::distribution::delegation(rewards, stake, &op, &op, shares.as_bytes())?;
+        delegation(stake, &op, m.b(5), &shares)?;
+        crate::distribution::delegation(rewards, stake, &op, &op, &shares)?;
         let mut raw = message(1, &address::encode(&op));
         bytes(&mut raw, 2, m.b(5));
         crate::distribution::after(rewards, dist, stake, tree, &raw, height, None)?;
