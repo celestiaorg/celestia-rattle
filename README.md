@@ -2316,3 +2316,9 @@ limits, entry limits and minimum commission.
 `tests/gov_circuit.py` checks grants, multi-message trip and reset
 actions, and rollback of a failed proposal in the same EndBlock tally.
 The grantee exercises the new permission in subsequent signed blocks.
+
+`tests/circuit_gas.py`, `tests/signal_gas.py` and `tests/escrow_gas.py`
+walk individual SDK gas charges for circuit permissions, validator
+version signals, upgrade voting power, provider registration and Fibre
+escrow. Tests include partial rollback, pending withdrawals, missing
+accounts and exhausted balances.
