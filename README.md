@@ -1270,3 +1270,8 @@ signed voting on an imported proposal, deposit expiry, tally deadlines,
 module backing and total supply errors. Imported proposal messages use
 the supported ICA JSON message subset, including bank sends. Other
 message types can still prevent a governance history from loading.
+
+`python tests/import_transfer.py` compares eight genesis histories with
+existing ICS20 denomination traces, bank metadata, escrow totals, ICA
+host registrations and all four combinations of existing port bindings.
+The controller is ignored as in the Rust app.
