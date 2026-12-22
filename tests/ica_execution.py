@@ -1,11 +1,12 @@
 """Authenticate and execute ordered multi-message ICA packets in one cache."""
 
+import json
 from base64 import b64encode
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ica_packets import receive
-from ica_upgrade import HOST, NOW, host
-from protocol import msg, num
+from ica_upgrade import HOST, NOW, host, version
+from protocol import fields, msg, num
 from signed_allowances import pack
 from signed_forwarding import setup
 from signed_scenario import compare
@@ -13,7 +14,63 @@ from signed_spend import any_msg, coin
 from test_bank import send
 
 
-def run(net, mode):
+def as_json(any_raw):
+    if not any_raw:
+        return None
+    any_fields = dict(fields(any_raw))
+    url = any_fields[1].decode()
+    data = any_fields[2]
+    values = dict(fields(data))
+    obj = {"@type": url}
+    name = url.split(".")[-1]
+
+    def amount(raw):
+        c = dict(fields(raw))
+        return {"denom": c[1].decode(), "amount": c[2].decode()}
+
+    def row(raw):
+        r = dict(fields(raw))
+        return {"address": r[1].decode(), "coins": [amount(r[2])]}
+
+    if name == "MsgSend":
+        obj.update(
+            from_address=values[1].decode(),
+            toAddress=values[2].decode(),
+            amount=[amount(values[3])],
+        )
+    elif name == "MsgMultiSend":
+        obj.update(
+            inputs=[row(v) for k, v in fields(data) if k == 1],
+            outputs=[row(v) for k, v in fields(data) if k == 2],
+        )
+    elif name == "MsgFundCommunityPool":
+        obj.update(amount=[amount(values[1])], depositor=values[2].decode())
+    elif name in ("MsgGrantAllowance", "MsgRevokeAllowance"):
+        obj.update(granter=values[1].decode(), grantee=values[2].decode())
+        if 3 in values:
+            obj["allowance"] = as_json(values[3])
+    elif name == "BasicAllowance":
+        obj.update(spendLimit=[amount(values[1])])
+    else:
+        obj["delegatorAddress"] = values[1].decode()
+        if name == "MsgSetWithdrawAddress":
+            obj.update(withdraw_address=values[2].decode())
+        elif name == "MsgBeginRedelegate":
+            obj.update(
+                validatorSrcAddress=values[2].decode(),
+                validator_dst_address=values[3].decode(),
+                amount=amount(values[4]),
+            )
+        else:
+            obj.update(validator_address=values[2].decode())
+            if 3 in values:
+                obj["amount"] = amount(values[3])
+            if 4 in values:
+                obj["creationHeight"] = str(values[4])
+    return obj
+
+
+def run(net, mode, as_text=False):
     key = Ed25519PrivateKey.generate()
 
     validators = []
@@ -25,6 +82,10 @@ def run(net, mode):
         )
         setup(g, a, b, key.public_key().public_bytes_raw(), NOW)
         host(g, b)
+        if as_text:
+            g["ibc"]["channel_genesis"]["channels"][-1]["version"] = version(
+                b, "proto3json"
+            ).decode()
         state = g["interchainaccounts"]["host_genesis_state"]
         state["interchain_accounts"] = [
             {
@@ -39,6 +100,10 @@ def run(net, mode):
     def scenario(a, b, keys, tx, legacy):
         def packet(*items):
             raw = b"".join(msg(1, item) for item in items)
+            if as_text:
+                raw = json.dumps(
+                    {"messages": [as_json(item) for item in items]}
+                ).encode()
             return b'{"type":1,"data":"' + b64encode(raw) + b'"}'
 
         pay = send(b, a, 55)
@@ -151,4 +216,5 @@ def run(net, mode):
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         for mode in ("normal", "wildcard", "allowance", "stake", "multi"):
-            run(net, mode)
+            for as_text in (False, True):
+                run(net, mode, as_text)
