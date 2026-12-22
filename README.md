@@ -432,6 +432,10 @@ validators first and runs the election after all genesis messages.
 `python tests/genesis_governance.py` checks signed proposal submission,
 deposits, cancellation, legacy votes, weighted votes and errors before
 block one. Later genesis transactions see earlier proposal changes.
+`python tests/genesis_circuit.py` checks that circuit permissions and
+disabled message URLs take effect after genutil. `python tests/genesis_queries.py`
+checks staged account, staking and bank state, plus membership proofs against
+IBC clients imported before the first genesis transaction.
 `python tests/genesis_transfers.py` checks signed sends, multisends and
 vesting account creation before and after registration, including
 separate transactions that spend from the same account. It also checks
