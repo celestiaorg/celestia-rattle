@@ -100,6 +100,44 @@ def run(net):
     )
 
 
+def second_block(net, kind, records, make):
+    """Sweep the gas budget of a signed transaction following a committed setup block."""
+    start = b"".join(frame(q) for q, _, _ in records[:3])
+    block = next(fields(records[3][0]))[1]
+    limit = 60000
+    for i in range(250):
+        data = start + frame(msg(20, msg(1, make(limit)) + block)) + frame(msg(11))
+        expected = [r for _, r, _ in oracle(data)]
+        got = list(frames(check_output([exe, "abci-signed"], input=data)))
+
+        def result(replies):
+            return dict(fields(dict(fields(next(fields(replies[3]))[1]))[2]))
+
+        r = result(expected)
+        if expected != got:
+            actual = result(got)
+            raise AssertionError(
+                (
+                    net,
+                    kind,
+                    i,
+                    limit,
+                    [
+                        (k, str(r.get(k))[:104], str(actual.get(k))[:104])
+                        for k in r.keys() | actual.keys()
+                        if r.get(k) != actual.get(k)
+                    ],
+                )
+            )
+        if r.get(1) != 11:
+            assert r.get(1, 0) == 0, r.get(3)
+            print(net, kind, i + 1, "boundaries", r[6])
+            return
+        assert limit < r[6] < 300000
+        limit = r[6]
+    raise AssertionError("no successful transaction")
+
+
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         run(net)

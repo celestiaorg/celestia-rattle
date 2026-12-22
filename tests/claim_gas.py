@@ -1,9 +1,9 @@
 """Retry a signed reward claim after exhausting each individual SDK gas charge."""
 
-from subprocess import check_output
-from protocol import fields, frame, frames, msg, oracle
+from gas_steps import second_block
+from protocol import msg
 from signed_spend import any_msg, coin
-from signed_scenario import compare, exe
+from signed_scenario import compare
 from claim_errors import claim, commission
 from signed_registration import register
 from signed_rewards import operator
@@ -47,40 +47,7 @@ def run(net, kind):
         return [items, []], [0] * len(items), lambda h: []
 
     records = compare(net, scenario, configure)
-    start = b"".join(frame(q) for q, _, _ in records[:3])
-    block = next(fields(records[3][0]))[1]
-    limit = 60000
-    for i in range(180):
-        data = start + frame(msg(20, msg(1, make(limit)) + block)) + frame(msg(11))
-        expected = [r for _, r, _ in oracle(data)]
-        got = list(frames(check_output([exe, "abci-signed"], input=data)))
-
-        def result(replies):
-            return dict(fields(dict(fields(next(fields(replies[3]))[1]))[2]))
-
-        r = result(expected)
-        if expected != got:
-            actual = result(got)
-            raise AssertionError(
-                (
-                    net,
-                    kind,
-                    i,
-                    limit,
-                    [
-                        (k, str(r.get(k))[:104], str(actual.get(k))[:104])
-                        for k in r.keys() | actual.keys()
-                        if r.get(k) != actual.get(k)
-                    ],
-                )
-            )
-        if r.get(1) != 11:
-            assert r.get(1, 0) == 0, r.get(3)
-            print(net, kind, i + 1, "boundaries", r[6])
-            return
-        assert limit < r[6] < 300000
-        limit = r[6]
-    raise AssertionError("no successful claim")
+    second_block(net, kind, records, make)
 
 
 if __name__ == "__main__":
