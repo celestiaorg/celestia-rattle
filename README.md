@@ -436,6 +436,8 @@ block one. Later genesis transactions see earlier proposal changes.
 disabled message URLs take effect after genutil. `python tests/genesis_queries.py`
 checks staged account, staking and bank state, plus membership proofs against
 IBC clients imported before the first genesis transaction.
+`python tests/genesis_clients.py` compares signed Tendermint and solo-machine
+client creation, key rotations and connection initiation at height zero.
 `python tests/genesis_transfers.py` checks signed sends, multisends and
 vesting account creation before and after registration, including
 separate transactions that spend from the same account. It also checks
