@@ -1,0 +1,31 @@
+"""Exercise both ABCI simulation paths with distinct Rust ante transactions."""
+
+from proposal_ante import transactions
+from protocol import fields, frame, oracle
+from signed_check import execute
+from signed_redelegation import history
+from simulate_devnets import queries
+
+
+def run(net, items):
+    start = history(net)
+    requests = start[:3]
+    for raw in items:
+        requests.extend(queries(raw))
+    requests.extend(start[3:5])
+    expected = oracle(b"".join(map(frame, requests)))
+    actual = execute(requests)
+    names = list(items.values())
+    errors = []
+    for i, ((_, r, _), got) in enumerate(zip(expected, actual, strict=True)):
+        if next(fields(r)) != got:
+            name = names[(i - 3) // 2] if 3 <= i < len(requests) - 2 else i
+            errors.append((name, r[:130], got[1][:130]))
+    print(net, 2 * len(items), len(errors))
+    assert not errors, errors[:4]
+
+
+if __name__ == "__main__":
+    items = transactions()
+    for net in ("empty", "v9-empty"):
+        run(net, items)
