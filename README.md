@@ -2137,3 +2137,13 @@ does not roll back earlier calls if a later handler fails.
 Rust server. The local JSON reader still limits nesting to 64 levels
 and some syntax diagnostics differ. The HTTP adapter accepts form
 arguments on POST paths as well as GET query strings.
+
+### Bank delivery errors and vesting creation
+
+`python tests/signed_bank_errors.py` exercises v9 and v10 transfers with
+malformed recipients, module accounts, missing and unsorted coins,
+invalid multisends, vesting dates, disabled transfers, account creation
+and rollback. It compares complete ABCI replies with Rust at successive
+gas boundaries through a vesting payment. The bank keeper still stores
+balances as unsigned 128-bit amounts. It does not cover the SDK's full
+integer range.

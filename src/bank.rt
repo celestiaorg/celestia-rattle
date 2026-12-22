@@ -224,7 +224,7 @@ impl Bank {
         self.check_metered(tree, coins, &mut meter)?;
         Ok(meter.used)
     }
-    pub fn check_metered(
+    fn check_metered(
         &self,
         tree: &Tree,
         coins: &[(&[u8], u128)],
@@ -276,7 +276,7 @@ impl Bank {
         Ok(meter.used)
     }
     // Each output's account lookup precedes the next recipient's balance reads.
-    pub fn move_metered(
+    fn move_metered(
         &mut self,
         tree: &Tree,
         tx: &Transfer,
@@ -924,36 +924,182 @@ pub fn module_payment<'a>(from: &[u8], coins: Vec<&'a [u8]>, name: &[u8]) -> Res
         outputs: vec![output],
     })
 }
-pub fn transfer<'a>(any: &Msg<'a>) -> Res<Transfer<'a>> {
-    let raw = Msg::parse(any.b(2))?;
-    if any.b(1) == SEND || any.b(1) == crate::vesting::CREATE {
+type SendError = (usize, &'static [u8], String);
+fn malformed(reason: &str) -> SendError {
+    (2, b"sdk", reason.to_string())
+}
+fn recipient(raw: &[u8], what: &str, multi: bool) -> Result<Vec<u8>, SendError> {
+    let result = if multi {
+        address::multi_account(raw)
+    } else {
+        address::sdk(raw, "celestia").map_err(|(_, s)| s)
+    };
+    result.map_err(|e| {
+        (
+            7usize,
+            b"sdk".as_slice(),
+            format!("invalid {what} address: {e}: invalid address"),
+        )
+    })
+}
+// Preserve the SDK coin display in invalid-coins errors, including later
+// coins which were never reached by the positivity check.
+fn checked_payment<'a>(addr: Vec<u8>, coins: Vec<&'a [u8]>) -> Result<Payment<'a>, SendError> {
+    let mut entries = vec![];
+    let mut display = vec![];
+    let mut previous = &b""[..];
+    let mut valid = !coins.is_empty();
+    for raw in coins {
+        let c = Msg::parse(raw).map_err(malformed)?;
+        let d = c.b(1);
+        valid &= denom(d).is_ok() && d > previous;
+        let value = if c.b(2).is_empty() {
+            if valid {
+                return Err((
+                    111222,
+                    b"undefined",
+                    "runtime error: invalid memory address or nil pointer dereference".into(),
+                ));
+            }
+            b"<nil>".to_vec()
+        } else {
+            crate::txdecode::canonical_int(c.b(2)).map_err(malformed)?
+        };
+        if !display.is_empty() {
+            display.push(b',')
+        }
+        display.extend_from_slice(&value);
+        display.extend_from_slice(d);
+        if valid {
+            if value == b"0" || value.starts_with(b"-") {
+                valid = false
+            } else {
+                entries.push((d, amount(&value).map_err(malformed)?))
+            }
+        }
+        previous = d;
+    }
+    if !valid {
+        return Err((
+            10,
+            b"sdk",
+            format!("{}: invalid coins", String::from_utf8_lossy(&display)),
+        ));
+    }
+    Ok(Payment {
+        addr,
+        coins: entries,
+        display,
+    })
+}
+fn transfer<'a>(any: &Msg<'a>) -> Result<Transfer<'a>, SendError> {
+    let raw = Msg::parse(any.b(2)).map_err(malformed)?;
+    if crate::vesting::supports(any.b(1)) && any.b(1) != crate::vesting::CREATE {
+        let reason = crate::vesting::invalid(any)
+            .map_err(malformed)?
+            .unwrap_or("invalid vesting account");
+        return Err((18, b"sdk", format!("{reason}: invalid request")));
+    }
+    if any.b(1) != MULTI {
+        let vesting = any.b(1) == crate::vesting::CREATE;
+        let from = recipient(raw.b(1), if vesting { "'from'" } else { "from" }, false)?;
+        let to = recipient(raw.b(2), if vesting { "'to'" } else { "to" }, false)?;
+        let input = checked_payment(from, raw.many(3))?;
+        if vesting {
+            if let Some(reason) = crate::vesting::invalid(any).map_err(malformed)? {
+                return Err((18, b"sdk", format!("{reason}: invalid request")));
+            }
+        }
+        let output = Payment {
+            addr: to,
+            coins: input.coins.clone(),
+            display: input.display.clone(),
+        };
         return Ok(Transfer {
-            input: payment(raw.b(1), raw.many(3))?,
-            outputs: vec![payment(raw.b(2), raw.many(3))?],
+            input,
+            outputs: vec![output],
         });
     }
-    if raw.many(1).len() != 1 || raw.many(2).is_empty() {
-        return Err("expected one input and at least one output");
+    match raw.many(1).len() {
+        0 => return Err((2, b"bank", "no inputs to send transaction".into())),
+        1 => {}
+        _ => return Err((9, b"bank", "multiple senders not allowed".into())),
     }
-    let source = Msg::parse(raw.b(1))?;
-    let input = payment(source.b(1), source.many(2))?;
+    if raw.many(2).is_empty() {
+        return Err((3, b"bank", "no outputs to send transaction".into()));
+    }
+    let row = |value: &'a [u8], role: &str| -> Result<Payment<'a>, SendError> {
+        let m = Msg::parse(value).map_err(malformed)?;
+        checked_payment(recipient(m.b(1), role, true)?, m.many(2))
+    };
+    let input = row(raw.b(1), "input")?;
     let mut remaining = input.coins.clone();
     let mut outputs = Vec::new();
+    let mut balanced = true;
     for item in raw.many(2) {
-        let output = Msg::parse(item)?;
-        let out = payment(output.b(1), output.many(2))?;
-        for (d, n) in &out.coins {
-            let i = remaining
-                .binary_search_by(|c| c.0.cmp(d))
-                .map_err(|_| "output denomination mismatch")?;
-            remaining[i].1 = remaining[i].1.checked_sub(*n).ok_or("unbalanced outputs")?;
+        let output = row(item, "output")?;
+        for (d, n) in &output.coins {
+            if let Ok(i) = remaining.binary_search_by(|c| c.0.cmp(d)) {
+                if remaining[i].1 >= *n {
+                    remaining[i].1 -= *n;
+                    continue;
+                }
+            }
+            balanced = false;
         }
-        outputs.push(out);
+        outputs.push(output)
     }
-    if remaining.iter().any(|c| c.1 != 0) {
-        return Err("unbalanced outputs");
+    if !balanced || remaining.iter().any(|c| c.1 != 0) {
+        return Err((4, b"bank", "sum inputs != sum outputs".into()));
     }
     Ok(Transfer { input, outputs })
+}
+pub fn execute<'a>(
+    bank: &mut Bank,
+    tree: &Tree,
+    any: &Msg<'a>,
+    now: usize,
+    mut auth: Option<(&mut crate::cache::Cache, &Tree)>,
+    meter: &mut crate::gas::Meter,
+) -> Res<Transfer<'a>> {
+    let tx = transfer(any).map_err(|(code, space, reason)| {
+        *meter.failure = Some(TxFailure {
+            code,
+            space,
+            reason,
+            gas: meter.used,
+            gas_wanted: true,
+        });
+        "invalid transfer"
+    })?;
+    bank.check_metered(tree, &tx.input.coins, meter)?;
+    let raw = Msg::parse(any.b(2))?;
+    for (index, output) in tx.outputs.iter().enumerate() {
+        if blocked(&output.addr) {
+            let addr = if any.b(1) == MULTI {
+                Msg::parse(raw.many(2)[index])?.b(1)
+            } else {
+                raw.b(2)
+            };
+            return Err(meter.reject(
+                4,
+                format!(
+                    "{} is not allowed to receive funds: unauthorized",
+                    String::from_utf8_lossy(addr)
+                ),
+            ));
+        }
+    }
+    let record = if let Some((cache, accounts)) = auth.as_mut() {
+        if any.b(1) == crate::vesting::CREATE {
+            crate::auth::create_vesting(cache, accounts, &tx.outputs[0].addr, &raw, meter)?;
+        }
+        Some(crate::auth::signer_record(cache, accounts, &tx.input.addr)?.to_vec())
+    } else {
+        None
+    };
+    bank.move_metered(tree, &tx, record.as_deref(), now, meter, auth)?;
+    Ok(tx)
 }
 
 // Report the balance and consumed reads from the failing coin, before a

@@ -10,17 +10,57 @@ from test_multisend import multi
 from test_bank import B
 
 
-def run(net):
+def isolated(net, configure=None):
     def funded(a, b, keys, tx, legacy):
         nonlocal signer, other, key
         signer, other, key = a, b, keys[0]
         return [[]], [], lambda h: []
 
     signer = other = key = None
-    records = compare(net, funded)
+    records = compare(net, funded, configure)
     init = records[0][0]
     chain = dict(fields(next(fields(init))[1]))[2]
     block = next(fields(records[1][0]))[1]
+
+    def check(title, items, limit=300000):
+        tx = sign(
+            key,
+            signer,
+            seq=0,
+            chain=chain,
+            account=2,
+            messages=items,
+            gas=limit,
+            fee_amount=10000,
+        )
+        raw = frame(init) + frame(msg(20, msg(1, tx) + block)) + frame(msg(11))
+        expected = [r for _, r, _ in oracle(raw)]
+        got = list(frames(check_output([exe, "abci-signed"], input=raw)))
+
+        def result(replies):
+            value = dict(fields(next(fields(replies[1]))[1]))[2]
+            return dict(fields(value))
+
+        exp = result(expected)
+        if got != expected:
+            actual = result(got)
+            print(
+                title,
+                limit,
+                [
+                    (k, str(exp.get(k))[:130], str(actual.get(k))[:130])
+                    for k in exp.keys() | actual.keys()
+                    if exp.get(k) != actual.get(k)
+                ],
+            )
+            raise AssertionError("ABCI reply mismatch")
+        return exp
+
+    return signer, other, check
+
+
+def run(net):
+    signer, other, check = isolated(net)
     dest = bech32(bytes([37]) * 20)
     count = 0
     seen = set()
@@ -34,37 +74,7 @@ def run(net):
     ]:
         limit = 60000
         while True:
-            tx = sign(
-                key,
-                signer,
-                seq=0,
-                chain=chain,
-                account=2,
-                messages=items,
-                gas=limit,
-                fee_amount=10000,
-            )
-            raw = frame(init) + frame(msg(20, msg(1, tx) + block)) + frame(msg(11))
-            expected = [r for _, r, _ in oracle(raw)]
-            got = list(frames(check_output([exe, "abci-signed"], input=raw)))
-
-            def result(replies):
-                value = dict(fields(next(fields(replies[1]))[1]))[2]
-                return dict(fields(value))
-
-            exp = result(expected)
-            if got != expected:
-                actual = result(got)
-                print(
-                    title,
-                    limit,
-                    [
-                        (k, str(exp.get(k))[:130], str(actual.get(k))[:130])
-                        for k in exp.keys() | actual.keys()
-                        if exp.get(k) != actual.get(k)
-                    ],
-                )
-                raise AssertionError("ABCI reply mismatch")
+            exp = check(title, items, limit)
             count += 1
             if exp.get(1) != 11:
                 assert exp.get(1, 0) == (5 if title == "insufficient" else 0), (
