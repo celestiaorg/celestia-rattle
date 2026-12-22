@@ -1,5 +1,6 @@
 """Supply proto spelling, enum values and presence rules for SDK compact text."""
 
+import re
 import sys
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ schema = json.loads((root / "conformance/fixtures/txdecode/registry.json").read_
 types = {m["name"]: m for m in schema["messages"]}
 enums = {}
 table = {}
+signers = {}
 
 
 def scan(raw, prefix, file=False):
@@ -27,6 +29,21 @@ def scan(raw, prefix, file=False):
             ]
     if name not in types:
         return
+    # cosmos.msg.v1.signer and cosmos_proto.scalar extensions.
+    keys = [v for k, v in fields(dict(fields(raw)).get(7, b"")) if k == 11110000]
+    if keys:
+        (key,) = keys
+        (field,) = [
+            dict(fields(v))
+            for k, v in fields(raw)
+            if k == 2 and dict(fields(v))[1] == key
+        ]
+        assert field[5] == 9 or name == "cosmos.bank.v1beta1.MsgMultiSend"
+        validator = (
+            dict(fields(field.get(8, b""))).get(93002)
+            == b"cosmos.ValidatorAddressString"
+        )
+        signers[name] = (field[3], validator)
     table[name] = {
         dict(fields(v))[3]: dict(fields(v))[1].decode()
         for k, v in fields(raw)
@@ -60,3 +77,17 @@ with Path("src/text_fields.rt").open("w") as out:
         if any(f["oneof"] != -1 for f in m["fields"])
     ]
     print(f"pub static ONEOFS: &[usize] = &{oneofs};", file=out)
+    print("pub static SIGNERS: &[(usize,usize,bool)] = &[", file=out)
+    for i, name in enumerate(sorted(types)):
+        if name in signers:
+            tag, validator = signers[name]
+            print(f"({i},{tag},{str(validator).lower()}), // {name}", file=out)
+    print("];", file=out)
+    check = (
+        root / "crates/tier-1-protocol-types/celestia-proto/src/getsigners_schema.rs"
+    ).read_text()
+    roots = check.split("pub const DYNAMIC_ROOTS:", 1)[1].split("];", 1)[0]
+    dynamic = set(re.findall(r'"/([\w.]+)"', roots))
+    assert dynamic
+    ids = [i for i, name in enumerate(sorted(types)) if name in dynamic]
+    print(f"pub static DYNAMIC: &[usize] = &{ids};", file=out)

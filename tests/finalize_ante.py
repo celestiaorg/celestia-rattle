@@ -6,7 +6,8 @@ from signed_check import execute
 from signed_redelegation import history, values
 
 
-def run(net, items):
+def run(net, rows):
+    items, names = zip(*rows)
     start = history(net)
     body = next(fields(start[3]))[1]
     block = msg(20, b"".join(msg(1, x) for x in items) + body)
@@ -15,7 +16,7 @@ def run(net, items):
     actual = execute(requests)
     errors = []
     for name, x, y in zip(
-        items.values(), values(expected[3][1], 2), values(actual[3][1], 2), strict=True
+        names, values(expected[3][1], 2), values(actual[3][1], 2), strict=True
     ):
         if x != y:
             errors.append((name, values(x, 9), values(y, 9)))
@@ -27,4 +28,4 @@ def run(net, items):
 if __name__ == "__main__":
     items = transactions()
     for net in ("empty", "v9-empty"):
-        run(net, items)
+        run(net, items.items())

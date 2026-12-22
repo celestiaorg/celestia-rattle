@@ -1962,6 +1962,14 @@ cannot settle the same promise. The proposal state is discarded before
 delivery. The square budget reserves space for share indexes before
 changing account sequences.
 
+Run `python tests/finalize_decoder.py` to compare all 4,968 decoder fixtures
+inside FinalizeBlock on v9 and v10. The test checks complete transaction
+results, block events, app hashes and the following block.
+
+Run `python tests/controller_validation.py` for registered ICA controller
+messages. As in celestia-rs, a valid message reaches the missing-handler
+error after basic validation. The application only runs the host keeper.
+
 Run `python tests/finalize_wrappers.py` for signed blob and index wrappers
 across five payload sizes and a subsequent bank transfer on v9 and v10.
 
