@@ -705,6 +705,11 @@ and the rollback cases. Voted messages for the governance account can
 register and edit a validator, request unjailing, signal a version,
 attempt an upgrade or register a Fibre provider. They can also deposit,
 vote, vote with weights and request cancellation on another proposal.
+Imported MsgExec proposals can use grant-authorized bank sends, staking
+delegations, vesting, selected distribution and escrow operations, and
+grant mutations. Run `python tests/gov_exec.py` to check v9 and v10 grant
+consumption, nested event indexes and rollback after a later action fails.
+Recursive MsgExec and arbitrary delegated routes remain unsupported.
 Run `python tests/gov_payouts.py` and `python tests/gov_actions.py` for
 v9 and v10 comparisons. Unsupported passed messages can halt
 the application. Block-level events and arbitrary SDK routing remain incomplete.
