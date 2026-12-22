@@ -12,7 +12,7 @@ from signed_spend import any_msg
 from protocol import msg, num, fields
 
 
-def run(net):
+def run(net, shortfall=False):
     amount = 10**21 + 1
 
     def configure(g, a, b):
@@ -29,6 +29,11 @@ def run(net):
         pub = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
 
         def proposal(a, n):
+            if shortfall:
+                # Spend one unit of the second proposal's deposit before its veto burns it.
+                from signed_gov import proposal as spend
+
+                return spend(a, n)
             gov = bech32(hashlib.sha256(b"gov").digest()[:20])
             return any_msg(
                 b"/cosmos.gov.v1.MsgSubmitProposal",
@@ -68,9 +73,23 @@ def run(net):
                 for name in (b"TallyResult", b"Proposal")
             ]
 
+        if shortfall:
+            return cases, [0] * 4, probe
         return cases + [[]] * 14, [0] * 8, probe
 
     records = compare(net, scenario, configure)
+    if shortfall:
+        errors = [
+            dict(fields(body))[1]
+            for _, reply, _ in records
+            for tag, body in fields(reply)
+            if tag == 1
+        ]
+        assert errors == [
+            b"spendable balance 9999utia is smaller than 10000utia: insufficient funds",
+            b"commit without finalized block: internal logic error",
+        ]
+        return
     for index, expected in [(-3, 3), (-1, 4)]:
         reply = dict(fields(next(fields(records[index][1]))[1]))
         prop = dict(fields(dict(fields(reply[7]))[1]))
@@ -81,3 +100,4 @@ def run(net):
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         run(net)
+        run(net, shortfall=True)
