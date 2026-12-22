@@ -1,0 +1,174 @@
+// Unary and streaming protobuf payloads for tendermint.rpc.grpc.
+// The local request envelope also supplies public node details for Status.
+use crate::{
+    Res,
+    block_store::Store,
+    proto::{Msg, bytes, integer, message},
+    state_store, wire,
+};
+use std::io::Write;
+pub fn status(blocks: &Store, state: &state_store::Store, config: &Msg) -> Res<Vec<u8>> {
+    let tip = blocks.tip();
+    let mut sync = vec![];
+    for (i, h) in [(0, tip), (4, blocks.base()?)] {
+        let m = blocks.meta(h)?;
+        let header = Msg::parse(m.b(3))?;
+        bytes(&mut sync, i + 1, Msg::parse(m.b(1))?.b(1));
+        wire::field(&mut sync, ((i + 2) * 8 + 2) as u8, header.b(11));
+        integer(&mut sync, i + 3, h);
+        bytes(&mut sync, i + 4, header.b(4));
+    }
+    integer(&mut sync, 9, (config.n(3) != 0) as usize);
+    let mut response = vec![];
+    if !config.b(1).is_empty() {
+        let node = Msg::parse(config.b(1))?;
+        if node.b(4) != blocks.header(tip)?.b(2) {
+            return Err("node network does not match archive");
+        }
+        bytes(&mut response, 1, config.b(1))
+    }
+    bytes(&mut response, 2, &sync);
+    if !config.b(2).is_empty() {
+        let (_, addr) = crate::consensus::key_address(&Msg::parse(config.b(2))?)?;
+        let mut validator = message(1, &addr);
+        bytes(&mut validator, 2, config.b(2));
+        let vals = state.validators(tip)?;
+        for v in Msg::parse(&vals)?.many(1) {
+            let m = Msg::parse(v)?;
+            if m.b(1) == addr {
+                integer(&mut validator, 3, m.n(3));
+                break;
+            }
+        }
+        bytes(&mut response, 3, &validator);
+    }
+    Ok(response)
+}
+fn parts(
+    blocks: &Store,
+    state: &state_store::Store,
+    h: usize,
+    hash: Option<&[u8]>,
+    prove: bool,
+) -> Result<Vec<u8>, String> {
+    let label = if let Some(key) = hash {
+        let numbers = key
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("block hash [{numbers}]")
+    } else {
+        format!("height {}", h as i64)
+    };
+    let height = if let Some(key) = hash {
+        blocks
+            .find(key)?
+            .ok_or_else(|| format!("nil block meta for {label}"))?
+    } else {
+        h
+    };
+    let meta = blocks
+        .meta(height)
+        .map_err(|_| format!("nil block meta for {label}"))?;
+    let commit = if hash.is_some() {
+        blocks
+            .canonical(height)
+            .ok_or_else(|| format!("nil commit for {label}"))?
+    } else {
+        blocks
+            .seen(height)
+            .map_err(|_| format!("nil block commit for {label}"))?
+    };
+    let vals = state.validators(height)?;
+    let total = Msg::parse(Msg::parse(meta.b(1))?.b(2))?.n(1);
+    if blocks.load(height)?.is_none() {
+        return Err("missing block".into());
+    }
+    let mut stream = vec![];
+    for i in 0..total {
+        let part = blocks.part(height, i)?;
+        let mut item = if prove {
+            message(1, part)
+        } else {
+            let mut pp = vec![];
+            integer(&mut pp, 1, i);
+            bytes(&mut pp, 2, Msg::parse(part)?.b(2));
+            bytes(&mut pp, 3, &[]);
+            message(1, &pp)
+        };
+        if i == 0 {
+            bytes(&mut item, 2, commit);
+            bytes(&mut item, 3, &vals)
+        }
+        integer(&mut item, 4, (i + 1 == total) as usize);
+        bytes(&mut stream, 1, &item)
+    }
+    Ok(stream)
+}
+fn call(blocks: &Store, state: &state_store::Store, req: &Msg) -> Result<Vec<u8>, String> {
+    let q = Msg::parse(req.b(2))?;
+    let h = if q.n(1) == 0 { blocks.tip() } else { q.n(1) };
+    let body = match req.b(1) {
+        b"/tendermint.rpc.grpc.BlockAPI/BlockByHeight" => {
+            return parts(blocks, state, h, None, q.n(2) != 0);
+        }
+        b"/tendermint.rpc.grpc.BlockAPI/BlockByHash" => {
+            return parts(blocks, state, 0, Some(q.b(1)), q.n(2) != 0);
+        }
+        b"/tendermint.rpc.grpc.BlockAPI/Commit" => message(
+            1,
+            blocks
+                .seen(h)
+                .map_err(|_| format!("nil block commit for height {}", h as i64))?,
+        ),
+        b"/tendermint.rpc.grpc.BlockAPI/ValidatorSet" => {
+            let set = state
+                .validators(h)
+                .map_err(|_| format!("could not find validator set for height #{}", h as i64))?;
+            let mut r = message(1, &set);
+            integer(&mut r, 2, h);
+            r
+        }
+        b"/tendermint.rpc.grpc.BlockAPI/Status" => status(blocks, state, &Msg::parse(req.b(3))?)?,
+        b"/tendermint.rpc.grpc.BlobstreamAPI/DataRootInclusionProof" => message(
+            1,
+            &crate::data_roots::calculate(blocks, q.n(2), q.n(3), Some(q.n(1)))?,
+        ),
+        b"/tendermint.rpc.grpc.BroadcastAPI/Ping" => vec![],
+        _ => {
+            let mut err = vec![];
+            integer(&mut err, 2, 12);
+            bytes(&mut err, 3, b"unimplemented method");
+            return Ok(err);
+        }
+    };
+    Ok(message(1, &body))
+}
+pub fn run(block_path: &str, state_path: &str) -> Res<()> {
+    let blocks = Store::rpc(block_path)?;
+    let state = state_store::Store::open(
+        &std::fs::read(state_path).map_err(|_| "cannot read state store")?,
+    )?;
+    if state.height() != blocks.tip() || state.latest()?.b(4) != blocks.meta(blocks.tip())?.b(1) {
+        return Err("block store and consensus state disagree");
+    }
+    let mut input = std::io::stdin();
+    let mut output = std::io::stdout();
+    while let Some(raw) = crate::abci::receive(&mut input)? {
+        let response = match call(&blocks, &state, &Msg::parse(&raw)?) {
+            Ok(value) => value,
+            Err(reason) => {
+                let mut error = vec![];
+                integer(&mut error, 2, 2);
+                bytes(&mut error, 3, reason.as_bytes());
+                error
+            }
+        };
+        let mut framed = vec![];
+        wire::frame(&mut framed, &response);
+        output.write_all(&framed).map_err(|_| "block API write")?;
+        output.flush().map_err(|_| "block API flush")?
+    }
+    Ok(())
+}

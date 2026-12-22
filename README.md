@@ -2046,3 +2046,21 @@ unusual timestamp syntax have incomplete coverage.
 After rebuilding the RPC oracle, run `python tests/search_rpc.py` for
 recorded Go replies and live Rust index comparisons. The live checks
 compare ordered transaction positions and block heights with counts.
+
+### CometBFT gRPC payloads
+
+`target/celestia-signed block-api BLOCKS STATE` accepts length-delimited
+local requests. Each request has the full gRPC method path in field 1,
+the protobuf request bytes in field 2 and optional public Status settings
+in field 3. A response contains one field 1 per protobuf reply in stream
+order, or gRPC status code and message in fields 2 and 3. This command
+uses stdio.
+
+Supported methods are BlockAPI BlockByHeight, BlockByHash, Commit,
+ValidatorSet and Status, BlobstreamAPI DataRootInclusionProof and
+BroadcastAPI Ping. The height stream uses the seen commit. Hash lookup
+requires the canonical commit from the next height. The optional Status
+settings are DefaultNodeInfo in field 1, the public validator key in
+field 2 and a catching-up flag in field 3. Without settings, Status only
+reports the archive's sync information. `python tests/block_api.py`
+checks recorded calls, including errors and proof options.
