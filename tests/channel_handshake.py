@@ -9,14 +9,25 @@ from signed_spend import any_msg
 NOW = 1750000000000000000
 
 
-def handshake(key, signer, responder, bad_state=None, version=b"ics20-1", order=1):
+def handshake(
+    key,
+    signer,
+    responder,
+    bad_state=None,
+    version=b"ics20-1",
+    order=1,
+    peer_port=b"transfer",
+    hop=b"connection-0",
+):
     local = b"channel-2"
     peer = b"channel-12"
     port = msg(1, b"transfer")
     prefix = b"/ibc.core.channel.v1.MsgChannelOpen"
 
     def channel(state, connection, counterparty=b""):
-        cp = port + (msg(2, counterparty) if counterparty else b"")
+        cp = msg(1, peer_port if connection == hop else b"transfer") + (
+            msg(2, counterparty) if counterparty else b""
+        )
         return (
             num(1, state)
             + num(2, order)
@@ -26,7 +37,7 @@ def handshake(key, signer, responder, bad_state=None, version=b"ics20-1", order=
         )
 
     def proof(seq, state):
-        path = b"channelEnds/ports/transfer/channels/" + peer
+        path = b"channelEnds/ports/" + peer_port + b"/channels/" + peer
         value = channel(state, b"connection-4", local if state != 1 else b"")
         doc = (
             num(1, seq)
@@ -49,7 +60,7 @@ def handshake(key, signer, responder, bad_state=None, version=b"ics20-1", order=
         first = any_msg(
             prefix + b"Try",
             port
-            + msg(3, channel(2, b"connection-0", peer))
+            + msg(3, channel(2, hop, peer))
             + msg(4, version)
             + msg(5, proof(1, 1))
             + msg(6, height)
@@ -66,7 +77,7 @@ def handshake(key, signer, responder, bad_state=None, version=b"ics20-1", order=
     else:
         first = any_msg(
             prefix + b"Init",
-            port + msg(2, channel(1, b"connection-0")) + msg(3, signer),
+            port + msg(2, channel(1, hop)) + msg(3, signer),
         )
         second = any_msg(
             prefix + b"Ack",

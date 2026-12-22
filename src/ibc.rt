@@ -1548,6 +1548,12 @@ const CHAN_INIT: &[u8] = b"/ibc.core.channel.v1.MsgChannelOpenInit";
 const CHAN_TRY: &[u8] = b"/ibc.core.channel.v1.MsgChannelOpenTry";
 const CHAN_CONFIRM: &[u8] = b"/ibc.core.channel.v1.MsgChannelOpenConfirm";
 const CHAN_ACK: &[u8] = b"/ibc.core.channel.v1.MsgChannelOpenAck";
+struct TransferOpen<'a> {
+    seq: usize,
+    trying: bool,
+    order: usize,
+    version: &'a [u8],
+}
 const TRANSFER: &[u8] = b"transfer";
 const VERSION: &[u8] = b"ics20-1";
 fn channel(state: usize, port: &[u8], id: &[u8], hop: &[u8]) -> Vec<u8> {
@@ -1626,7 +1632,7 @@ impl Keeper<'_> {
         }
         Err("unowned capability")
     }
-    fn claim(&mut self, name: &[u8], transfer: Option<(&str, bool, usize, &[u8])>) -> Res<()> {
+    fn claim(&mut self, name: &[u8], transfer: Option<TransferOpen>) -> Res<()> {
         let id = usize::from_be_bytes(
             self.caps
                 .read(self.cap_tree, b"index")
@@ -1646,9 +1652,26 @@ impl Keeper<'_> {
             if module == TRANSFER {
                 // The transfer callback runs between the core and application
                 // capability claims. Both writes are reverted on rejection.
-                let (id, trying, order, version) = transfer.ok_or("missing transfer context")?;
+                let &TransferOpen {
+                    seq,
+                    trying,
+                    order,
+                    version,
+                } = transfer.as_ref().ok_or("missing transfer context")?;
+                let id = format!("channel-{seq}");
+                let action = if trying { "try" } else { "init" };
+                if seq > u32::MAX as usize {
+                    self.failure = Some((
+                        9,
+                        b"transfer",
+                        format!(
+                            "channel open {action} callback failed for port ID: transfer, channel ID: {id}: channel sequence {seq} is greater than max allowed transfer channels {}: max transfer channels",
+                            u32::MAX
+                        ),
+                    ));
+                    return Err("invalid channel sequence");
+                }
                 if order == 2 {
-                    let action = if trying { "try" } else { "init" };
                     self.failure = Some((
                         6,
                         b"channel",
@@ -1697,6 +1720,76 @@ impl Keeper<'_> {
         self.caps.set(key, Some(owners));
         Ok(())
     }
+    fn channel_connection(&mut self, hop: &[u8], action: &str, order: usize) -> Res<Vec<u8>> {
+        let id = text(hop)?;
+        let reason = |code, why: String| {
+            (
+                code,
+                b"connection".as_slice(),
+                format!("channel handshake open {action} failed: {why}"),
+            )
+        };
+        let Some(raw) = self.read(format!("connections/{id}").as_bytes()) else {
+            self.failure = Some(reason(3, format!("{id}: connection not found")));
+            return Err("missing connection");
+        };
+        let end = Msg::parse(&raw)?;
+        if action != "init" && end.n(3) != 3 {
+            self.failure = Some(reason(
+                6,
+                format!(
+                    "connection state is not OPEN (got {}): invalid connection state",
+                    channel_state(end.n(3))
+                ),
+            ));
+            return Err("connection is not open");
+        }
+        if order != 0 {
+            if end.many(2).len() != 1 {
+                self.failure=Some(reason(9,"single version must be negotiated on connection before opening channel: invalid connection version".into()));
+                return Err("invalid connection versions");
+            }
+            let feature = if order == 1 {
+                "ORDER_UNORDERED"
+            } else {
+                "ORDER_ORDERED"
+            };
+            if !Msg::parse(end.b(2))?.many(2).contains(&feature.as_bytes()) {
+                self.failure = Some(reason(
+                    9,
+                    format!(
+                        "connection version does not support channel ordering: {feature}: invalid connection version"
+                    ),
+                ));
+                return Err("unsupported channel ordering");
+            }
+        }
+        Ok(raw)
+    }
+    fn channel_client(&mut self, id: &str) -> Res<()> {
+        let Some(raw) = self.read(&client_path(id)) else {
+            self.failure = Some((
+                4,
+                b"client",
+                format!(
+                    "channel handshake open init failed: clientID ({id}): light client not found"
+                ),
+            ));
+            return Err("missing client");
+        };
+        let status = text(client_status(id, &raw, self.now, |key| self.read(key))?)?;
+        if status == "Active" {
+            return Ok(());
+        }
+        self.failure = Some((
+            29,
+            b"client",
+            format!(
+                "channel handshake open init failed: client ({id}) status is {status}: client state is not active"
+            ),
+        ));
+        Err("inactive client")
+    }
     fn chan_init(&mut self, m: &Msg, out: &mut Results, trying: bool) -> Res<()> {
         if trying && m.b(1) == HOST {
             return self.ica_open(m, out, false);
@@ -1709,7 +1802,6 @@ impl Keeper<'_> {
             || ch.many(4).len() != 1
             || cp.b(2).is_empty() == trying
             || (trying && !m.b(2).is_empty())
-            || cp.b(1) != TRANSFER
             || ch.n(6) != 0
         {
             return Err("unsupported transfer channel");
@@ -1722,12 +1814,10 @@ impl Keeper<'_> {
         } else {
             None
         };
-        let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let conn =
+            self.channel_connection(ch.b(4), if trying { "try" } else { "init" }, ch.n(2))?;
         let end = Msg::parse(&conn)?;
         if trying {
-            if end.n(3) != 3 {
-                return Err("connection is not open");
-            }
             let peer = channel_path(cp.b(1), cp.b(2))?;
             let expected = channel_end(
                 1,
@@ -1747,17 +1837,7 @@ impl Keeper<'_> {
                 false,
             )?;
         } else {
-            let client = text(end.b(1))?;
-            let raw = self.get(&client_path(client))?;
-            let a = Msg::parse(&raw)?;
-            let c = Msg::parse(a.b(2))?;
-            if a.b(1) == SOLO_STATE && c.n(2) == 0 {
-                self.allowed(SOLO)?
-            } else if a.b(1) == TM_STATE && c.b(6).is_empty() {
-                self.active(client, &c)?
-            } else {
-                return Err("inactive client");
-            }
+            self.channel_client(text(end.b(1))?)?;
         }
         let seq = if let Some(seq) = pending {
             seq
@@ -1765,14 +1845,16 @@ impl Keeper<'_> {
             self.gas.read(24, b"ports/transfer".len())?;
             self.next(b"nextChannelSequence")?
         };
-        if seq > u32::MAX as usize {
-            return Err("invalid channel sequence");
-        }
         let id = format!("channel-{seq}");
         let path = channel_path(TRANSFER, id.as_bytes())?;
         self.claim(
             format!("capabilities/{path}").as_bytes(),
-            Some((&id, trying, ch.n(2), ch.b(5))),
+            Some(TransferOpen {
+                seq,
+                trying,
+                order: ch.n(2),
+                version: ch.b(5),
+            }),
         )?;
         // OpenTry initializes sequence counters before the channel. OpenInit
         // does the reverse. The order is visible at intermediate gas limits.
@@ -1852,7 +1934,7 @@ impl Keeper<'_> {
         let cp = Msg::parse(ch.b(3))?;
         let remote = if confirm { cp.b(2) } else { m.b(3) };
         let peer = channel_path(cp.b(1), remote)?;
-        let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
+        let conn = self.channel_connection(ch.b(4), if confirm { "confirm" } else { "ack" }, 0)?;
         let end = Msg::parse(&conn)?;
         if ch.n(2) != 1 || end.n(3) != 3 {
             return Err("invalid channel state");
@@ -3960,13 +4042,24 @@ fn missing(why: String) -> Reply {
 }
 
 fn status(tree: &Tree, root: usize, id: &str, raw: &[u8], now: i128) -> Res<&'static [u8]> {
+    client_status(id, raw, now, |key| tree.at(root, key).map(|v| v.to_vec()))
+}
+// Use the same status rules for immutable historical queries and metered
+// reads that include client changes from earlier messages in this block.
+fn client_status(
+    id: &str,
+    raw: &[u8],
+    now: i128,
+    mut read: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+) -> Res<&'static [u8]> {
     let any = Msg::parse(raw)?;
     let kind = match any.b(1) {
         TM_STATE => TM,
         SOLO_STATE => SOLO,
         _ => "09-localhost",
     };
-    let allowed = Msg::parse(tree.at(root, b"clientParams").unwrap_or_default())?.many(1);
+    let params = read(b"clientParams").unwrap_or_default();
+    let allowed = Msg::parse(&params)?.many(1);
     if allowed != [b"*"] && !allowed.contains(&kind.as_bytes()) {
         return Ok(b"Unauthorized");
     }
@@ -3977,10 +4070,10 @@ fn status(tree: &Tree, root: usize, id: &str, raw: &[u8], now: i128) -> Res<&'st
             return Ok(b"Frozen");
         }
         let key = format!("clients/{id}/consensusStates/{}", latest(&c)?);
-        let Some(v) = tree.at(root, key.as_bytes()) else {
+        let Some(v) = read(key.as_bytes()) else {
             return Ok(b"Expired");
         };
-        let state = Msg::parse(Msg::parse(v)?.b(2))?;
+        let state = Msg::parse(Msg::parse(&v)?.b(2))?;
         if duration(state.b(1))? + duration(c.b(3))? <= now {
             return Ok(b"Expired");
         }
