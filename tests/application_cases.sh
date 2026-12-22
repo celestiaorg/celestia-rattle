@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 for suite in \
     mint_time genesis_duration blob_genesis blob_basic blob_check check_shapes check_simulation pending_check \
     provider_basic signal_gas escrow_gas wide_escrow promise_gas promise_window fibre_basic fibre_params bridge_basic wide_igp wide_warp admin_routes \
-    ibc_admin wide_ibc ibc_software ibc_signers \
+    ibc_admin ibc_gas wide_ibc ibc_software ibc_signers \
     delegate_gas undelegate_gas cancel_gas redelegate_gas validator_exit edit_gas register_gas unjail_gas \
     withdraw_address claim_errors claim_gas validator_deposit community_deposit deposit_gas \
     circuit_gas gov_circuit gov_grants gov_errors gov_denoms gov_params gov_payouts gov_gas gov_cancel grant_errors wide_bank wide_vesting wide_fees wide_staking wide_gov wide_votes wide_mint wide_rewards wide_deposits wide_grants grant_encoding grant_routes exec_actions exec_errors compact_text grant_gas \

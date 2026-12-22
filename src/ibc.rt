@@ -441,7 +441,7 @@ pub struct Keeper<'a> {
     pub transfer: &'a mut Cache,
     pub transfer_tree: &'a Tree,
     pub tree: &'a Tree,
-    pub gas: usize,
+    pub gas: gas::Meter<'a>,
     pub failure: Option<(usize, &'static [u8], String)>,
     pub now: usize,
     pub height: usize,
@@ -450,14 +450,16 @@ pub struct Keeper<'a> {
 impl Keeper<'_> {
     fn read(&mut self, k: &[u8]) -> Option<Vec<u8>> {
         let raw = self.cache.read(self.tree, k);
-        self.gas += gas::read(k.len(), raw.unwrap_or_default().len());
+        self.gas.read(k.len(), raw.unwrap_or_default().len()).ok()?;
         raw.map(|v| v.to_vec())
     }
     fn get(&mut self, k: &[u8]) -> Res<Vec<u8>> {
         self.read(k).ok_or("missing IBC record")
     }
     fn set(&mut self, k: &[u8], v: &[u8]) {
-        self.gas += gas::write(k.len(), v.len());
+        if self.gas.write(k.len(), v.len()).is_err() {
+            return;
+        }
         self.cache.set(k.to_vec(), Some(v.to_vec()));
     }
     fn next(&mut self, k: &[u8]) -> Res<usize> {
@@ -647,15 +649,15 @@ fn encode_client(c: &Msg, height: &[u8], freeze: bool) -> Vec<u8> {
 
 impl Keeper<'_> {
     fn adjacent_time(&mut self, id: &str, index: Option<&Vec<u8>>) -> Res<Option<i128>> {
-        self.gas += 30;
         let Some(k) = index else {
+            self.gas.charge(30, "IterNextFlat")?;
             return Ok(None);
         };
         let name = self
             .cache
             .read(self.tree, k)
             .ok_or("invalid consensus index")?;
-        self.gas += 3 * (k.len() + name.len());
+        self.gas.iterator(k.len(), name.len())?;
         let path = format!("clients/{id}/{}", text(name)?);
         let v = self.get(path.as_bytes())?;
         Ok(Some(duration(Msg::parse(Msg::parse(&v)?.b(2))?.b(1))?))
@@ -1014,7 +1016,7 @@ impl Keeper<'_> {
                             self.cache.set(format!("{base}{suffix}").into_bytes(), None);
                         }
                         self.cache.set(oldest.clone(), None);
-                        self.gas += 4 * gas::DELETE;
+                        self.gas.deletes(4)?;
                     }
                 }
             }
@@ -1565,14 +1567,16 @@ impl Keeper<'_> {
                 }
             }
             if ibc && transfer {
-                if authenticate {
-                    self.gas += gas::read(24, name.len());
-                }
-                self.gas += if direct {
-                    gas::read(Self::owner(name).len() + 5 + name.len(), 8)
+                if direct {
+                    self.gas.read(Self::owner(name).len() + 5 + name.len(), 8)?;
                 } else {
-                    2 * gas::read(8 + name.len(), 8) + gas::read(key.len(), v.len())
-                };
+                    self.gas.read(8 + name.len(), 8)?;
+                    self.gas.read(8 + name.len(), 8)?;
+                    self.gas.read(key.len(), v.len())?;
+                }
+                if authenticate {
+                    self.gas.read(24, name.len())?;
+                }
                 return Ok(());
             }
         }
@@ -1591,26 +1595,35 @@ impl Keeper<'_> {
         if self.caps.read(self.cap_tree, &key).is_some() {
             return Err("capability already exists");
         }
-        self.gas += gas::read(8 + name.len(), 0);
-        self.gas += gas::read(5, 8) + gas::write(5, 8);
-        self.caps.set(
-            b"index".to_vec(),
-            Some(
-                id.checked_add(1)
-                    .ok_or("index overflow")?
-                    .to_be_bytes()
-                    .to_vec(),
-            ),
-        );
+        self.gas.read(8 + name.len(), 0)?;
+        self.gas.read(5, 8)?;
         let mut owners = vec![];
         for module in [&b"ibc"[..], Self::owner(name)] {
-            self.gas += gas::write(module.len() + 21, name.len())
-                + gas::write(module.len() + 5 + name.len(), 8);
-            self.gas += gas::read(key.len(), owners.len());
+            if module == TRANSFER {
+                self.gas.read(1, TRANSFER.len())?;
+                if self.transfer.read(self.transfer_tree, &[1]) != Some(TRANSFER) {
+                    return Err("unbound port");
+                }
+            }
+            self.gas.read(key.len(), owners.len())?;
             let mut record = message(1, module);
             bytes(&mut record, 2, name);
             bytes(&mut owners, 1, &record);
-            self.gas += gas::write(key.len(), owners.len());
+            self.gas.write(key.len(), owners.len())?;
+            if module == b"ibc" {
+                self.gas.write(5, 8)?;
+                self.caps.set(
+                    b"index".to_vec(),
+                    Some(
+                        id.checked_add(1)
+                            .ok_or("index overflow")?
+                            .to_be_bytes()
+                            .to_vec(),
+                    ),
+                );
+            }
+            self.gas.write(module.len() + 21, name.len())?;
+            self.gas.write(module.len() + 5 + name.len(), 8)?;
         }
         self.caps.set(key, Some(owners));
         Ok(())
@@ -1633,6 +1646,14 @@ impl Keeper<'_> {
         {
             return Err("unsupported transfer channel");
         }
+        self.owns(b"ports/transfer", false, false)?;
+        let pending = if trying {
+            let seq = self.next(b"nextChannelSequence")?;
+            self.gas.read(24, b"ports/transfer".len())?;
+            Some(seq)
+        } else {
+            None
+        };
         let conn = self.get(format!("connections/{}", text(ch.b(4))?).as_bytes())?;
         let end = Msg::parse(&conn)?;
         if trying {
@@ -1662,17 +1683,17 @@ impl Keeper<'_> {
                 return Err("inactive client");
             }
         }
-        self.owns(b"ports/transfer", false, true)?;
-        let seq = self.next(b"nextChannelSequence")?;
+        let seq = if let Some(seq) = pending {
+            seq
+        } else {
+            self.gas.read(24, b"ports/transfer".len())?;
+            self.next(b"nextChannelSequence")?
+        };
         if seq > u32::MAX as usize {
             return Err("invalid channel sequence");
         }
         let id = format!("channel-{seq}");
         let path = channel_path(TRANSFER, id.as_bytes())?;
-        if self.transfer.read(self.transfer_tree, &[1]) != Some(TRANSFER) {
-            return Err("unbound port");
-        }
-        self.gas += gas::read(1, TRANSFER.len());
         self.claim(format!("capabilities/{path}").as_bytes())?;
         self.set(
             format!("channelEnds/{path}").as_bytes(),
@@ -1936,11 +1957,13 @@ fn escrow(id: &[u8]) -> Vec<u8> {
 impl Keeper<'_> {
     fn transfer_read(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         let v = self.transfer.read(self.transfer_tree, key);
-        self.gas += gas::read(key.len(), v.unwrap_or_default().len());
+        self.gas.read(key.len(), v.unwrap_or_default().len()).ok()?;
         v.map(|v| v.to_vec())
     }
     fn transfer_set(&mut self, key: Vec<u8>, v: Vec<u8>) {
-        self.gas += gas::write(key.len(), v.len());
+        if self.gas.write(key.len(), v.len()).is_err() {
+            return;
+        }
         self.transfer.set(key, Some(v))
     }
     fn total_escrow(&mut self, denom: &[u8], n: &str, add: bool) -> Res<()> {
@@ -1983,21 +2006,15 @@ impl Keeper<'_> {
             outputs: vec![payment(to)],
         };
         let record = auth::signer_record(self.auth, self.accounts, from).ok();
-        let mut failure = None;
-        let cost = self.bank.move_coins(
+        self.bank.move_metered(
             self.balances,
             &tx,
-            &mut failure,
             record,
             self.now / 1000000000,
-            0,
-        );
-        if let Some(err) = failure {
-            self.gas += err.gas;
-            self.failure = Some((err.code, err.space, err.reason));
-        }
-        self.gas += cost?;
-        self.gas += gas::receive(self.auth, self.accounts, to)?;
+            &mut self.gas,
+            None,
+        )?;
+        self.gas.receive(self.auth, self.accounts, to)?;
         out.move_coins(
             &address::encode(from),
             &address::encode(to),
@@ -2007,7 +2024,7 @@ impl Keeper<'_> {
         Ok(())
     }
     fn supply(&mut self, d: &[u8], n: &str, mint: bool, out: &mut Results) -> Res<()> {
-        bank::voucher(
+        bank::voucher_metered(
             self.bank,
             self.balances,
             self.auth,
@@ -2049,19 +2066,20 @@ impl Keeper<'_> {
         let d = bank::denom(coin.b(1))?;
         let value = crate::txdecode::canonical_int(coin.b(2))?;
         let h = Msg::parse(m.b(6))?;
-        let mut failure = None;
-        let cost = self
+        if let Err(err) = self
             .bank
-            .check_sends(self.balances, &[(d, 0)], &mut failure);
-        if let Some(err) = failure {
-            self.gas += err.gas;
-            self.failure = Some((
-                7,
-                b"transfer",
-                format!("{} transfers are currently disabled: {disabled}", text(d)?),
-            ));
+            .check_metered(self.balances, &[(d, 0)], &mut self.gas)
+        {
+            if self.gas.used <= self.gas.limit {
+                self.gas.failure.take();
+                self.failure = Some((
+                    7,
+                    b"transfer",
+                    format!("{} transfers are currently disabled: {disabled}", text(d)?),
+                ));
+            }
+            return Err(err);
         }
-        self.gas += cost?;
         if bank::blocked(&from) {
             self.failure = Some((
                 2,
@@ -2096,7 +2114,7 @@ impl Keeper<'_> {
         }
         let name = format!("capabilities/{path}");
         if self.owns(name.as_bytes(), true, false).is_err() {
-            self.gas += gas::read(TRANSFER.len() + 5 + name.len(), 0);
+            self.gas.read(TRANSFER.len() + 5 + name.len(), 0)?;
             self.failure = Some((
                 9,
                 b"channel",
@@ -2125,14 +2143,16 @@ impl Keeper<'_> {
         let amount = if value == crate::transfer_auth::UNLIMITED {
             let key = bank::key(&from, d);
             let balance = self.bank.read(self.balances, &key);
-            self.gas += gas::read(key.len(), balance.unwrap_or_default().len());
+            self.gas
+                .read(key.len(), balance.unwrap_or_default().len())?;
             balance.unwrap_or(b"0").to_vec()
         } else {
             value.clone()
         };
         let n = text(&amount)?;
         if returning {
-            self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+            self.gas
+                .module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(&from, &hash(TRANSFER.to_vec())[..20], d, n, out)?;
             self.supply(d, n, false, out)?;
         } else {
@@ -2159,7 +2179,7 @@ impl Keeper<'_> {
             ));
             return Err("channel closed");
         }
-        self.gas += gas::read(24, name.len());
+        self.gas.read(24, name.len())?;
         let seq_key = format!("nextSequenceSend/{path}");
         let seq = usize::from_be_bytes(
             self.get(seq_key.as_bytes())?
@@ -2377,7 +2397,8 @@ impl Keeper<'_> {
         };
         if text(full)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
             self.supply(&local, n, true, out)?;
-            self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+            self.gas
+                .module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(&hash(TRANSFER.to_vec())[..20], &receiver, &local, n, out)?;
         } else {
             self.move_token(&escrow(p.b(3)), &receiver, &local, n, out)?;
@@ -2399,11 +2420,13 @@ impl Keeper<'_> {
         let dst = escrow(incoming.b(5));
         if text(full)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
             self.supply(&local, n, true, out)?;
-            self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+            self.gas
+                .module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(module, &dst, &local, n, out)?;
             self.total_escrow(&local, n, true)?;
         } else if text(full)?.starts_with(&format!("transfer/{}/", text(incoming.b(5))?)) {
-            self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+            self.gas
+                .module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(&src, module, &local, n, out)?;
             self.supply(&local, n, false, out)?;
             self.total_escrow(&local, n, false)?;
@@ -2443,7 +2466,7 @@ impl Keeper<'_> {
             return Err("packet commitment mismatch");
         }
         if url == TIMEOUT_CLOSE {
-            self.gas += gas::read(24, format!("capabilities/{path}").len());
+            self.gas.read(24, format!("capabilities/{path}").len())?;
             let mut closed = channel(4, p.b(2), p.b(3), Msg::parse(end.b(4))?.b(2));
             integer(&mut closed, 6, m.n(7));
             self.verify(
@@ -2492,7 +2515,7 @@ impl Keeper<'_> {
                 true,
             )?;
         }
-        self.gas += gas::DELETE;
+        self.gas.deletes(1)?;
         self.cache.set(k, None);
         packet_event(
             ch.n(2),
@@ -2506,13 +2529,14 @@ impl Keeper<'_> {
             ch.b(4),
             b"",
         )?;
-        self.gas += gas::HAS;
+        self.gas.charge(gas::HAS, "Has")?;
         let fkey = format!("{}/{}/{}", text(p.b(3))?, text(p.b(2))?, seq).into_bytes();
         let mut retry = None;
         if let Some(v) = self.forwarding.read(self.forwarding_tree, &fkey) {
-            self.gas += gas::read(fkey.len(), v.len()) + gas::DELETE;
+            self.gas.read(fkey.len(), v.len())?;
+            self.gas.deletes(1)?;
             if timeout {
-                self.gas += gas::HAS;
+                self.gas.charge(gas::HAS, "Has")?;
             }
             let stored = v.to_vec();
             let record = Msg::parse(&stored)?;
@@ -2578,7 +2602,8 @@ impl Keeper<'_> {
             if text(d)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
                 let v = voucher(d);
                 self.supply(&v, count, true, out)?;
-                self.gas += gas::module_account(self.auth, self.accounts, TRANSFER)?;
+                self.gas
+                    .module_account(self.auth, self.accounts, TRANSFER)?;
                 self.move_token(&hash(TRANSFER.to_vec())[..20], &to, &v, count, out)?;
             } else {
                 let local = if d.starts_with(b"transfer/channel-") {
@@ -2671,7 +2696,7 @@ impl Keeper<'_> {
                 }
             }
             let k = format!("{}/{}/{seq}", text(p.b(3))?, text(p.b(2))?).into_bytes();
-            self.gas += gas::write(k.len(), next.len());
+            self.gas.write(k.len(), next.len())?;
             self.forwarding.set(k, Some(next));
             out.callback(events, false)?;
         }
@@ -2691,7 +2716,8 @@ impl Keeper<'_> {
         if !matches!(ch.n(1), 3 | 5 | 6) || ack.is_empty() {
             return Err("invalid acknowledgement");
         }
-        self.gas += gas::read(24, format!("capabilities/{path}").len()) + gas::HAS;
+        self.gas.read(24, format!("capabilities/{path}").len())?;
+        self.gas.charge(gas::HAS, "Has")?;
         let key = format!("acks/{path}/sequences/{}", p.n(1));
         if self.cache.read(self.tree, key.as_bytes()).is_some() {
             return Err("duplicate acknowledgement");
@@ -2940,7 +2966,7 @@ impl Keeper<'_> {
             let denom = voucher(full.as_bytes());
             let mut key = vec![2];
             key.extend_from_slice(&hash(full.as_bytes().to_vec()));
-            self.gas += gas::HAS;
+            self.gas.charge(gas::HAS, "Has")?;
             if self.transfer.read(self.transfer_tree, &key).is_none() {
                 let mut trace = message(1, path.as_bytes());
                 bytes(&mut trace, 2, d);
@@ -2948,10 +2974,10 @@ impl Keeper<'_> {
             }
             let mut metadata = vec![1];
             metadata.extend_from_slice(&denom);
-            self.gas += gas::HAS;
+            self.gas.charge(gas::HAS, "Has")?;
             if self.bank.read(self.balances, &metadata).is_none() {
                 let raw = trace_metadata(&full, d, &denom)?;
-                self.gas += gas::write(metadata.len(), raw.len());
+                self.gas.write(metadata.len(), raw.len())?;
                 self.bank.set(metadata, Some(raw));
             }
             out.emit(
@@ -3274,7 +3300,8 @@ impl Keeper<'_> {
             .is_none()
         {
             self.transfer_read(b"params");
-            self.gas += self.bank.send_enabled(self.balances, &[(d, 0)])?;
+            self.bank
+                .check_metered(self.balances, &[(d, 0)], &mut self.gas)?;
             self.read(format!("channelEnds/{outgoing}").as_bytes());
             let reason = format!(
                 "packet-forward-middleware error: port ID ({}) channel ID ({}): channel not found: insufficient funds",
@@ -3297,7 +3324,7 @@ impl Keeper<'_> {
         integer(&mut f, 10, retries);
         integer(&mut f, 11, timeout);
         let key = format!("{}/{}/{seq}", text(id)?, text(port)?).into_bytes();
-        self.gas += gas::write(key.len(), f.len());
+        self.gas.write(key.len(), f.len())?;
         self.forwarding.set(key, Some(f));
         Ok(vec![])
     }
@@ -4052,16 +4079,18 @@ fn ica_channel(state: usize, port: &[u8], id: &[u8], hop: &[u8], version: &[u8])
 impl Keeper<'_> {
     fn ica_read(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         let v = self.ica.read(self.ica_tree, key);
-        self.gas += gas::read(key.len(), v.unwrap_or_default().len());
+        self.gas.read(key.len(), v.unwrap_or_default().len()).ok()?;
         v.map(|s| s.to_vec())
     }
     fn ica_lookup(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        self.gas += gas::HAS;
+        self.gas.charge(gas::HAS, "Has").ok()?;
         self.ica.read(self.ica_tree, key)?;
         self.ica_read(key)
     }
     fn ica_set(&mut self, key: &[u8], v: &[u8]) {
-        self.gas += gas::write(key.len(), v.len());
+        if self.gas.write(key.len(), v.len()).is_err() {
+            return;
+        }
         self.ica.set(key.to_vec(), Some(v.to_vec()));
     }
     fn host_enabled(&mut self) -> Res<Vec<u8>> {
@@ -4078,8 +4107,10 @@ impl Keeper<'_> {
             if !m.b(2).is_empty() {
                 return Err("unsupported previous channel");
             }
-            self.owns(b"ports/icahost", false, true)?;
-            format!("channel-{}", self.next(b"nextChannelSequence")?)
+            self.owns(b"ports/icahost", false, false)?;
+            let seq = self.next(b"nextChannelSequence")?;
+            self.gas.read(24, b"ports/icahost".len())?;
+            format!("channel-{seq}")
         };
         let path = channel_path(HOST, id.as_bytes())?;
         let key = format!("channelEnds/{path}");
@@ -4161,7 +4192,7 @@ impl Keeper<'_> {
             let addr = if let Some(a) = self.ica_lookup(address_key.as_bytes()) {
                 let raw = bank::account(&a)?;
                 let record = auth::signer_record(self.auth, self.accounts, &raw)?;
-                self.gas += gas::read(raw.len() + 1, record.len());
+                self.gas.read(raw.len() + 1, record.len())?;
                 if Msg::parse(record)?.b(1) != auth::ICA {
                     return Err("invalid interchain account");
                 }
@@ -4174,7 +4205,7 @@ impl Keeper<'_> {
                 seed.extend_from_slice(cp.b(1));
                 seed.extend_from_slice(self.app_hash);
                 let raw = hash(seed);
-                self.gas += auth::interchain(self.auth, self.accounts, &raw, cp.b(1))?;
+                auth::interchain(self.auth, self.accounts, &raw, cp.b(1), &mut self.gas)?;
                 let a = address::encode(&raw);
                 self.ica_set(address_key.as_bytes(), &a);
                 a
@@ -4313,7 +4344,7 @@ impl Keeper<'_> {
         if json {
             for item in tx.many(1) {
                 if let Some((code, reason)) = crate::ica_json::invalid(&Msg::parse(item)?)? {
-                    self.gas += gas::ROUTER;
+                    self.gas.charge(gas::ROUTER, "Has")?;
                     return self.ica_finish(
                         p,
                         out,
@@ -4685,7 +4716,7 @@ impl Keeper<'_> {
             bytes(&mut own, 2, m.b(3));
             bytes(&mut own, 3, f.b(3));
             self.get(key.as_bytes())?;
-            self.gas += gas::HAS;
+            self.gas.charge(gas::HAS, "Has")?;
             let mut up = message(1, &own);
             bytes(&mut up, 2, &message(1, b""));
             self.set(key.as_bytes(), &channel(3, ch.n(6) + 1));
@@ -4852,7 +4883,6 @@ impl Keeper<'_> {
                 return Ok(());
             }
             self.get(key.as_bytes())?;
-            self.gas += 30;
             let prefix = format!("commitments/{path}/sequences");
             let pending = self.cache.prefix_keys(self.tree, prefix.as_bytes());
             let status: &[u8] = if let Some(k) = pending.first() {
@@ -4860,9 +4890,10 @@ impl Keeper<'_> {
                     .cache
                     .read(self.tree, k)
                     .ok_or("missing packet commitment")?;
-                self.gas += 3 * (k.len() + value.len());
+                self.gas.iterator(k.len(), value.len())?;
                 b"STATE_FLUSHING"
             } else {
+                self.gas.charge(30, "IterNextFlat")?;
                 self.set(key.as_bytes(), &channel(6, seq));
                 b"STATE_FLUSHCOMPLETE"
             };
@@ -4900,7 +4931,7 @@ impl Keeper<'_> {
                 &start.to_be_bytes(),
             );
             let prune = format!("pruningSequenceStart/{path}");
-            self.gas += gas::HAS;
+            self.gas.charge(gas::HAS, "Has")?;
             if self.cache.read(self.tree, prune.as_bytes()).is_none() {
                 self.set(prune.as_bytes(), &1usize.to_be_bytes());
             }
@@ -4908,7 +4939,7 @@ impl Keeper<'_> {
                 key.as_bytes(),
                 &channel_record(3, own.n(1), ch.b(3), own.b(2), own.b(3), seq),
             );
-            self.gas += 2 * gas::DELETE;
+            self.gas.deletes(2)?;
             self.cache.set(local.into_bytes(), None);
             self.cache.set(other.into_bytes(), None);
             upgrade_event(
@@ -4955,14 +4986,15 @@ impl Keeper<'_> {
         );
         self.cache.set(local.into_bytes(), None);
         self.cache.set(other.into_bytes(), None);
-        self.gas += 2 * gas::DELETE;
+        self.gas.deletes(2)?;
         self.get(key.as_bytes())?;
         if let Some(previous) = self.read(err.as_bytes()) {
             if Msg::parse(&previous)?.n(1) >= seq {
                 return Err("stale error receipt");
             }
         }
-        self.gas += 2 * gas::HAS;
+        self.gas.charge(gas::HAS, "Has")?;
+        self.gas.charge(gas::HAS, "Has")?;
         let mut receipt = vec![];
         integer(&mut receipt, 1, seq);
         bytes(
@@ -5902,14 +5934,8 @@ impl Keeper<'_> {
         let stop = start.wrapping_add(m.n(3)).min(end).max(start);
         let count = stop - start;
         // Gaskv charges both deletes even when a sequence has no record.
-        self.gas = self
-            .gas
-            .checked_add(
-                count
-                    .checked_mul(2 * gas::DELETE)
-                    .ok_or("prune gas overflow")?,
-            )
-            .ok_or("prune gas overflow")?;
+        self.gas
+            .deletes(count.checked_mul(2).ok_or("prune gas overflow")?)?;
         if count > 0 {
             for kind in ["acks", "receipts"] {
                 let prefix = format!("{kind}/{path}/sequences/");
