@@ -14,6 +14,9 @@ struct Chain {
     app: Vec<u8>,
     params: Vec<u8>,
     results: Vec<u8>,
+    changed_validators: usize,
+    changed_params: usize,
+    timeouts: Vec<u8>,
     time: i128,
     previous: Vec<u8>,
     voters: Option<Committee>,
@@ -22,19 +25,23 @@ struct Chain {
 }
 impl Chain {
     fn init(req: &Msg, resp: &Msg) -> Res<Self> {
-        let current = Committee::genesis(resp.many(2))?;
+        let updates = resp.many(2);
+        let current = Committee::genesis(if updates.is_empty() {
+            req.many(4)
+        } else {
+            updates
+        })?;
         let mut next = current.clone();
         next.advance(vec![])?;
-        let params = if resp.b(1).is_empty() {
-            req.b(3)
-        } else {
-            resp.b(1)
-        };
+        let params = crate::params::apply(&Msg::parse(req.b(3))?, &Msg::parse(resp.b(1))?);
         Ok(Self {
             height: 1,
             chain: req.b(2).to_vec(),
             app: resp.b(3).to_vec(),
-            params: params.to_vec(),
+            params,
+            changed_validators: 1,
+            changed_params: 1,
+            timeouts: resp.b(4).to_vec(),
             results: hash(vec![]),
             time: crate::promise::timestamp(&Msg::parse(req.b(1))?)?,
             previous: vec![],
@@ -115,12 +122,15 @@ impl Chain {
         Ok(now)
     }
     fn apply(&mut self, req: &Msg, resp: &Msg, now: i128) -> Res<()> {
+        if req.many(1).len() != resp.many(2).len() {
+            return Err("wrong result count");
+        }
+        self.update(req.b(4), resp, now)
+    }
+    fn update(&mut self, hash_bytes: &[u8], resp: &Msg, now: i128) -> Res<()> {
         let mut results = vec![];
         for raw in resp.many(2) {
             results.push(crate::txproof::result(raw)?);
-        }
-        if results.len() != req.many(1).len() {
-            return Err("wrong result count");
         }
         self.results = if results.is_empty() {
             hash(vec![])
@@ -129,12 +139,28 @@ impl Chain {
         };
         self.voters = Some(self.current.clone());
         self.current = self.next.clone();
-        self.next.advance(resp.many(3))?;
-        if !resp.b(4).is_empty() {
-            self.params = crate::params::apply(&Msg::parse(&self.params)?, &Msg::parse(resp.b(4))?);
+        let updates = resp.many(3);
+        if !updates.is_empty() {
+            let allowed = Msg::parse(Msg::parse(&self.params)?.b(3))?;
+            for raw in &updates {
+                if Msg::parse(raw)?.n(2) != 0 && !allowed.many(1).contains(&b"ed25519".as_slice()) {
+                    return Err("validator key type disabled");
+                }
+            }
+            self.changed_validators = self.height + 2;
+        }
+        self.next.advance(updates)?;
+        self.timeouts = resp.b(6).to_vec();
+        if !resp.many(4).is_empty() {
+            self.changed_params = self.height + 1;
+            self.params = crate::params::checked_apply(
+                &Msg::parse(&self.params)?,
+                &Msg::parse(resp.b(4))?,
+                self.height,
+            )?;
         }
         self.app = resp.b(5).to_vec();
-        self.previous = req.b(4).to_vec();
+        self.previous = hash_bytes.to_vec();
         self.height += 1;
         self.time = now;
         Ok(())
@@ -162,7 +188,12 @@ pub fn audit(data: &[u8], command: &str) -> Res<Vec<u8>> {
         &Msg::parse(Msg::parse(&response)?.b(6))?,
     )?;
     let mut out = vec![];
-    frame(&mut out, &response);
+    let states = command == "state-chain";
+    if states {
+        frame(&mut out, &chain.state(&message(2, &[]))?);
+    } else {
+        frame(&mut out, &response);
+    }
     let candidate = if command == "propose-chain" {
         Some(Msg::parse(rd.bytes()?)?)
     } else {
@@ -172,7 +203,7 @@ pub fn audit(data: &[u8], command: &str) -> Res<Vec<u8>> {
     let mut history = vec![];
     let mut seen = std::collections::BTreeSet::new();
     let mut blocks = Reader { rest: records };
-    let converted = if signed && !(candidate.is_some() && records.is_empty()) {
+    let converted = if signed && !(records.is_empty() && (candidate.is_some() || states)) {
         requests(records, &chain.chain, &chain.current.root())?
     } else {
         vec![]
@@ -205,15 +236,23 @@ pub fn audit(data: &[u8], command: &str) -> Res<Vec<u8>> {
         if Msg::parse(Msg::parse(&accepted)?.b(18))?.n(1) != 1 {
             return Err("proposal rejected");
         }
-        frame(&mut out, &accepted);
+        if !states {
+            frame(&mut out, &accepted);
+        }
         let response = app.handle(raw, None)?;
         if Msg::parse(&response)?.variant()?.0 != 21 {
             return Err("block execution failed");
         }
         let resp = Msg::parse(Msg::parse(&response)?.b(21))?;
         chain.apply(&req, &resp, now)?;
-        frame(&mut out, &response);
-        frame(&mut out, &app.handle(&message(11, &[]), None)?);
+        let committed = app.handle(&message(11, &[]), None)?;
+        if states {
+            let commit = Msg::parse(history.last().ok_or("missing record")?.b(3))?;
+            frame(&mut out, &chain.state(commit.b(3))?);
+        } else {
+            frame(&mut out, &response);
+            frame(&mut out, &committed);
+        }
     }
     if let Some(q) = candidate {
         return chain.propose(&mut app, &q, &history, &mut seen);
@@ -626,4 +665,73 @@ impl Chain {
         }
         Ok(out)
     }
+}
+
+impl Chain {
+    fn state(&self, id: &[u8]) -> Res<Vec<u8>> {
+        let mut protocol = vec![];
+        integer(&mut protocol, 1, 11);
+        integer(
+            &mut protocol,
+            2,
+            Msg::parse(Msg::parse(&self.params)?.b(4))?.n(1),
+        );
+        let mut version = message(1, &protocol);
+        bytes(&mut version, 2, b"0.38.17");
+        let mut out = message(1, &version);
+        bytes(&mut out, 2, &self.chain);
+        integer(&mut out, 3, self.height - 1);
+        bytes(&mut out, 4, id);
+        let mut time = vec![];
+        integer(&mut time, 1, self.time.div_euclid(1000000000) as usize);
+        integer(&mut time, 2, self.time.rem_euclid(1000000000) as usize);
+        bytes(&mut out, 5, &time);
+        bytes(&mut out, 6, &self.next.encode());
+        bytes(&mut out, 7, &self.current.encode());
+        if let Some(last) = &self.voters {
+            bytes(&mut out, 8, &last.encode());
+        }
+        integer(&mut out, 9, self.changed_validators);
+        bytes(&mut out, 10, &self.params);
+        integer(&mut out, 11, self.changed_params);
+        bytes(&mut out, 12, &self.results);
+        crate::wire::field(&mut out, 106, &self.app);
+        integer(&mut out, 14, 1);
+        // TimeoutCommit is field seven on ABCI but field two on disk.
+        let source = Msg::parse(&self.timeouts)?;
+        let mut timeouts = vec![];
+        for (i, tag) in [1, 7, 2, 3, 4, 5, 6, 8].iter().enumerate() {
+            bytes(&mut timeouts, i + 1, source.b(*tag));
+        }
+        bytes(&mut out, 15, &timeouts);
+        Ok(out)
+    }
+}
+
+// Trusted ABCI results, for comparing state-store transitions independently
+// of network consensus, block assembly and application execution.
+pub fn transitions(data: &[u8]) -> Res<Vec<u8>> {
+    let mut rd = Reader { rest: data };
+    let init = Msg::parse(rd.bytes()?)?;
+    if init.n(6) > 1 {
+        return Err("expected initial height one");
+    }
+    let mut state = Chain::init(&init, &Msg::parse(rd.bytes()?)?)?;
+    let mut out = vec![];
+    frame(&mut out, &state.state(&message(2, &[]))?);
+    while !rd.rest.is_empty() {
+        let id = rd.bytes()?;
+        crate::consensus::id(id, true)?;
+        let header = Msg::parse(rd.bytes()?)?;
+        let resp = Msg::parse(rd.bytes()?)?;
+        let hash = crate::light::header_hash(&header);
+        if header.n(3) != state.height || header.b(2) != state.chain || Msg::parse(id)?.b(1) != hash
+        {
+            return Err("wrong state transition target");
+        }
+        let time = crate::promise::timestamp(&Msg::parse(header.b(4))?)?;
+        state.update(&hash, &resp, time)?;
+        frame(&mut out, &state.state(id)?);
+    }
+    Ok(out)
 }

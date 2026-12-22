@@ -27,6 +27,10 @@ fn main() {
     let mut input = vec![];
     std::io::stdin().read_to_end(&mut input).unwrap();
     let mut data = &input[..];
+    if std::env::args().nth(1).as_deref() == Some("--state") {
+        states(data);
+        return;
+    }
     let mut previous = None;
     let mut output = std::io::stdout().lock();
     while !data.is_empty() {
@@ -92,5 +96,53 @@ fn main() {
                 .unwrap();
         }
         previous = Some(set);
+    }
+}
+
+// Feed the node store the committed application results. UpdateState itself
+// clears app_hash until the ABCI commit step installs the result.
+fn states(mut data: &[u8]) {
+    use ctypes::{BlockId, ConsensusParams, Header, Time, proto::abci};
+    use nodestore::state::*;
+    let mut out = std::io::stdout().lock();
+    let req = abci::RequestInitChain::decode_length_delimited(&mut data).unwrap();
+    let res = abci::ResponseInitChain::decode_length_delimited(&mut data).unwrap();
+    let mut params = ConsensusParams::from_proto(req.consensus_params.as_ref().unwrap()).unwrap();
+    if res.consensus_params.is_some() {
+        params = params.update(res.consensus_params.as_ref()).unwrap();
+    }
+    let set = ValidatorSet::new(&validator_updates_from_abci(&res.validators).unwrap()).unwrap();
+    let mut state = State {
+        version: init_state_version(params.version.app),
+        software: TM_CORE_SEM_VER.into(),
+        chain_id: req.chain_id,
+        initial_height: 1,
+        last_block_height: 0,
+        last_block_id: BlockId::default(),
+        last_block_time: Time::from_proto(req.time.as_ref()).unwrap(),
+        next_validators: set.copy_increment_proposer_priority(1).unwrap(),
+        validators: set,
+        last_validators: ValidatorSet::default(),
+        last_height_validators_changed: 1,
+        consensus_params: params,
+        last_height_consensus_params_changed: 1,
+        last_results_hash: tx_results_hash(&[]),
+        app_hash: res.app_hash,
+        timeouts: Timeouts::from_abci(res.timeout_info.as_ref()).unwrap(),
+    };
+    loop {
+        out.write_all(&state.to_proto().unwrap().encode_length_delimited_to_vec())
+            .unwrap();
+        if data.is_empty() {
+            break;
+        }
+        let id = BlockId::from_proto(&types::BlockId::decode_length_delimited(&mut data).unwrap())
+            .unwrap();
+        let h = Header::from_proto(&types::Header::decode_length_delimited(&mut data).unwrap())
+            .unwrap();
+        let response = abci::ResponseFinalizeBlock::decode_length_delimited(&mut data).unwrap();
+        let updates = validator_updates_from_abci(&response.validator_updates).unwrap();
+        state = update_state(&state, id, &h, &response, &updates).unwrap();
+        state.app_hash = response.app_hash;
     }
 }

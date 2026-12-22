@@ -123,6 +123,7 @@ def synthetic(activate=0):
         body[3] = encode(cp)
         init = msg(5, encode(body))
     reply = oracle(frame(init))[0][1]
+    states = frame(next(fields(init))[1]) + frame(next(fields(reply))[1])
     assert next(fields(reply))[0] == 6, reply[:200]
     resp = dict(fields(next(fields(reply))[1]))
     val = msg(1, addr) + msg(2, msg(1, pk)) + num(3, 2)
@@ -319,6 +320,11 @@ def synthetic(activate=0):
         rows = oracle(stream)
         assert dict(fields(next(fields(rows[-3][1]))[1]))[1] == 1, height
         final = next(fields(rows[-2][1]))[1]
+        states += frame(bid) + frame(encode(h)) + frame(final)
+        rust_states = check_output(["target/nodestore_oracle", "--state"], input=states)
+        assert (
+            check_output([exe, "state-chain"], input=frame(init) + raw) == rust_states
+        )
         results = values(final, 2)
         assert len(results) == len(txs), (height, final[:110], len(results), len(txs))
         result = empty

@@ -1176,6 +1176,26 @@ keys or live consensus round are involved. `tests/apply_chain.py` checks
 both extension modes, authenticated double-vote evidence, corrupted
 extension signatures, duplicate candidates and the resulting block bytes.
 
+### Consensus state records
+
+`target/celestia-signed state-chain` accepts the same input as
+`apply-chain` and emits framed CometBFT State protobufs after InitChain
+and each commit. The records include three generations of validator sets,
+proposer priorities, parameter and validator change heights, timeouts,
+block IDs and application and result hashes. Genesis uses height one.
+Consensus validator updates currently support Ed25519 keys.
+
+For trusted transition tests, `target/celestia-signed consensus state`
+instead reads framed RequestInitChain and ResponseInitChain bodies,
+then one framed BlockID, Header and ResponseFinalizeBlock per height.
+This mode trusts application results and skips commit verification.
+
+`python tests/node_state.py` compares 1,917 state records with
+`nodestore::state::update_state` across 30 devnets. The last part-set
+hash of each recording uses a placeholder because no child header is
+available. Two IBC recordings lack headers entirely. The signed tests
+in `tests/apply_chain.py` also compare the actual final block IDs.
+
 ## Historical state reads
 
 `./celestia state-query` takes one frame containing the existing `state`
