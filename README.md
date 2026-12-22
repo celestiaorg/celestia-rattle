@@ -1304,3 +1304,9 @@ The Rust oracle opens a temporary database for the state-sync tests.
 `python tests/import_forwarding.py` imports packet-forward middleware
 records with signed retry counts and checks inclusion and absence proofs
 before and after a format-3 restore on both implementations.
+
+`python tests/signed_forwarding.py` uses an ephemeral Ed25519 solo-machine
+client to sign acknowledgement and timeout proofs on v9 and v10.
+Sixteen histories compare escrow refunds, local recovery, fallback to the
+original sender, signed retry counts, successful resends and rollback when
+the client timestamp already exceeds the retry deadline.

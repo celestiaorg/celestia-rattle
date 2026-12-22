@@ -1,0 +1,163 @@
+"""Sign solo-machine proofs for acknowledgements and timeouts of forwarded packets."""
+
+from hashlib import sha256
+import json
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from import_channels import configure as channels, encoded
+from signed_check import bech32
+from signed_scenario import compare
+from signed_spend import any_msg
+from protocol import msg, num, fields
+
+
+def data(sender, receiver):
+    return json.dumps(
+        dict(
+            denom="utia",
+            amount="17000",
+            sender=sender.decode(),
+            receiver=receiver.decode(),
+        ),
+        separators=(",", ":"),
+    ).encode()
+
+
+def run(net, timeout, nonrefundable, fallback=False, retries=-1, expired=False):
+    now = 1800000000000000000 if expired else 1750000000000000000
+    key = Ed25519PrivateKey.generate()
+    pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+    def configure(g, a, b):
+        channels(g, a, b)
+        ibc = g["ibc"]
+        client = "06-solomachine-0"
+        cs = {
+            "@type": "/ibc.lightclients.solomachine.v3.ClientState",
+            "sequence": "1",
+            "consensus_state": dict(
+                public_key={
+                    "@type": "/cosmos.crypto.ed25519.PubKey",
+                    "key": encoded(pub),
+                },
+                diversifier="tester",
+                timestamp=str(now),
+            ),
+        }
+        ibc["client_genesis"].update(
+            clients=[dict(client_id=client, client_state=cs)], next_client_sequence="1"
+        )
+        conn = ibc["connection_genesis"]
+        conn["connections"][0].update(client_id=client, delay_period="0")
+        conn["client_connection_paths"][0]["client_id"] = client
+        ch = ibc["channel_genesis"]
+        ch["channels"][1]["ordering"] = "ORDER_UNORDERED"
+        ch["commitments"][0]["data"] = encoded(
+            sha256(
+                (1700000000000000000).to_bytes(8)
+                + bytes(16)
+                + sha256(data(a, b)).digest()
+            ).digest()
+        )
+        owners = []
+        for i in range(2):
+            path = f"capabilities/ports/transfer/channels/channel-{i}"
+            owners.append(
+                dict(
+                    index=str(i + 1),
+                    index_owners=dict(
+                        owners=[dict(module=m, name=path) for m in ["ibc", "transfer"]]
+                    ),
+                )
+            )
+        g["capability"].update(owners=owners, index="3")
+        bank = g["bank"]
+        escrow = bech32(sha256(b"ics20-1\0transfer/channel-0").digest()[:20])
+        bank["balances"].append(
+            dict(address=escrow.decode(), coins=[dict(denom="utia", amount="50000")])
+        )
+        bank["supply"][1]["amount"] = str(int(bank["supply"][1]["amount"]) + 50000)
+        g["transfer"]["total_escrowed"] = [dict(denom="utia", amount="50000")]
+        original = data(a, b"not-local" if fallback else b)
+        record = dict(
+            original_sender_address=a.decode(),
+            refund_channel_id="channel-1",
+            refund_port_id="transfer",
+            packet_src_channel_id="channel-9",
+            packet_src_port_id="transfer",
+            packet_timeout_timestamp="1700000000000000000",
+            packet_timeout_height="0-0",
+            packet_data=encoded(original),
+            refund_sequence="4",
+            retries_remaining=retries,
+            timeout="5000000000",
+            nonrefundable=nonrefundable,
+        )
+        g["packetfowardmiddleware"] = dict(
+            in_flight_packets={"channel-0/transfer/7": record}
+        )
+
+    def scenario(a, b, keys, tx, legacy):
+        packet = (
+            num(1, 7)
+            + msg(2, b"transfer")
+            + msg(3, b"channel-0")
+            + msg(4, b"transfer")
+            + msg(5, b"channel-8")
+            + msg(6, data(a, b))
+            + msg(7)
+            + num(8, 1700000000000000000)
+        )
+        time = now + 1
+        path = (
+            b"receipts" if timeout else b"acks"
+        ) + b"/ports/transfer/channels/channel-8/sequences/7"
+        ack = b'{"error":"test failure"}'
+        doc = num(1, 1) + num(2, time) + msg(3, b"tester") + msg(4, path)
+        if not timeout:
+            doc += msg(5, sha256(ack).digest())
+        proof = msg(1, msg(1, num(1, 1) + msg(2, key.sign(doc)))) + num(2, time)
+        if timeout:
+            body = msg(1, packet) + msg(2, proof) + msg(3, num(2, 1)) + num(4, 1)
+        else:
+            body = msg(1, packet) + msg(2, ack) + msg(3, proof) + msg(4, num(2, 1))
+        item = any_msg(
+            b"/ibc.core.channel.v1.Msg"
+            + (b"Timeout" if timeout else b"Acknowledgement"),
+            body + msg(5, a),
+        )
+
+        def queries(h):
+            return [
+                msg(
+                    6,
+                    msg(1, msg(1, addr) + msg(2, b"utia"))
+                    + msg(2, b"/cosmos.bank.v1beta1.Query/Balance"),
+                )
+                for addr in (a, b)
+            ]
+
+        return [[], [tx(0, 0, item)], []], [5 if expired else 0], queries
+
+    records = compare(net, scenario, configure)
+    values = [
+        dict(fields(next(fields(r))[1]))[7]
+        for q, r, _ in records
+        if next(fields(q))[0] == 6
+    ]
+    assert (b"1017000" in values[-1]) == (
+        nonrefundable and not fallback and retries <= 0
+    )
+
+
+if __name__ == "__main__":
+    for net in ["empty", "v9-empty"]:
+        run(net, True, True, retries=2)
+        run(net, True, True, retries=2, expired=True)
+        for timeout in (False, True):
+            for nonrefundable, fallback in [
+                (False, False),
+                (True, False),
+                (True, True),
+            ]:
+                run(net, timeout, nonrefundable, fallback)
