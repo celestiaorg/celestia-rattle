@@ -105,6 +105,94 @@ fn target<'a>(any: &Msg<'a>) -> Res<&'a [u8]> {
     }
 }
 
+fn timestamp(raw: &[u8]) -> Res<String> {
+    let t = Msg::parse(raw)?;
+    let v = crate::unbond::sortable_time(t.n(1) as i64 as i128, 0)?;
+    Ok(format!("{}Z", String::from_utf8_lossy(&v[..19])))
+}
+fn invalid(code: usize, space: &'static [u8], reason: &str) -> Option<crate::gov::Failure> {
+    Some((code, space, reason.as_bytes().to_vec()))
+}
+fn validate(any: &Msg) -> Res<Option<crate::gov::Failure>> {
+    let url = any.b(1);
+    let m = Msg::parse(any.b(2))?;
+    if url == GENERIC && m.b(1).is_empty() {
+        return Ok(invalid(1, b"undefined", "msg type cannot be empty"));
+    }
+    if url == SEND || url == STAKE {
+        let limits = m.many(1);
+        if url == SEND && limits.is_empty() {
+            return Ok(invalid(
+                10,
+                b"sdk",
+                "spend limit cannot be nil: invalid coins",
+            ));
+        }
+        for item in limits {
+            let coin = Msg::parse(item)?;
+            if coin.b(2).is_empty() {
+                return Ok(invalid(
+                    111222,
+                    b"undefined",
+                    "runtime error: invalid memory address or nil pointer dereference",
+                ));
+            }
+            let n = crate::txdecode::canonical_int(coin.b(2))?;
+            if url == SEND && (n.starts_with(b"-") || n == b"0") {
+                return Ok(invalid(
+                    10,
+                    b"sdk",
+                    "spend limit must be positive: invalid coins",
+                ));
+            }
+            if url == STAKE && n.starts_with(b"-") {
+                return Ok(invalid(
+                    12,
+                    b"authz",
+                    &format!(
+                        "negative coin amount: {}{}: max tokens should be positive",
+                        String::from_utf8_lossy(&n),
+                        String::from_utf8_lossy(coin.b(1))
+                    ),
+                ));
+            }
+        }
+        if url == STAKE && m.n(4) == 0 {
+            return Ok(invalid(4, b"authz", "unknown authorization type"));
+        }
+        if url == SEND {
+            let mut seen = std::collections::BTreeSet::new();
+            if m.many(2).into_iter().any(|addr| !seen.insert(addr)) {
+                return Ok(invalid(8, b"bank", "duplicate entry"));
+            }
+        }
+    }
+    crate::transfer_auth::validate(any)
+}
+
+// Generic grants check the registered SDK handler, independently of
+// whether this particular grantee can successfully execute it.
+fn registered(url: &[u8], fibre: bool) -> bool {
+    crate::txdecode::known(url, !fibre)
+        && (routable(url, fibre)
+            || supports(url)
+            || crate::params::governance_only(url)
+            || crate::feegrant::supports(url)
+            || crate::signal::supports(url)
+            || crate::circuit::supports(url)
+            || crate::hyperlane::supports(url)
+            || crate::ibc::signer(url) != 0
+            || crate::ibc::parameter(url).is_some()
+            || crate::promise::supports(url)
+            || matches!(
+                url,
+                crate::payment::URL
+                    | crate::distribution::SPEND
+                    | crate::bank::UPDATE
+                    | crate::slashing::SUBMIT
+            ))
+}
+
 pub fn change(
     cache: &mut Cache,
     tree: &Tree,
@@ -117,48 +205,89 @@ pub fn change(
     fibre: bool,
 ) -> Res<Option<crate::gov::Failure>> {
     let m = Msg::parse(any.b(2))?;
-    let from = bank::account(m.b(1))?;
-    let to = bank::account(m.b(2))?;
-    if from == to {
-        return Err("grantee and granter must differ");
+    if m.b(1).eq_ignore_ascii_case(m.b(2)) {
+        return Ok(invalid(
+            7,
+            b"authz",
+            "grantee and granter should be different",
+        ));
     }
+    let to = match crate::address::signer(m.b(2), "celestia") {
+        Ok(addr) => addr,
+        Err((_, reason)) => {
+            return Ok(invalid(
+                7,
+                b"sdk",
+                &format!("invalid grantee address: {reason}: invalid address"),
+            ));
+        }
+    };
+    let from = bank::account(m.b(1))?;
     let add = any.b(1) == GRANT;
     let url = if add {
         let grant = Msg::parse(m.b(3))?;
-        let authorization = Msg::parse(grant.b(1))?;
-        if let Some(e) = crate::transfer_auth::validate(&authorization)? {
-            return Ok(Some(e));
+        if grant.many(1).is_empty() {
+            return Ok(invalid(29, b"sdk", "authorization is nil: invalid type"));
         }
-        let exp = grant.b(2);
-        if !grant.many(2).is_empty() && queue(exp, &[])? <= queue(now, &[])? {
-            return Err("grant expired");
+        let authorization = Msg::parse(grant.b(1))?;
+        if let Some(e) = validate(&authorization)? {
+            return Ok(Some(e));
         }
         let old = auth::signer_record(auth, accounts, &to).ok();
         *gas += read(1 + to.len(), old.unwrap_or(&[]).len());
         if old.is_none() {
             if bank::blocked(&to) {
-                return Err("blocked grantee");
+                return Ok(invalid(
+                    4,
+                    b"sdk",
+                    &format!(
+                        "{} is not allowed to receive funds: unauthorized",
+                        String::from_utf8_lossy(m.b(2))
+                    ),
+                ));
             }
             *gas += gas::receive(auth, accounts, &to)? - gas::HAS;
         }
+        if authorization.b(1) == STAKE && Msg::parse(authorization.b(2))?.n(4) > 4 {
+            let version = if fibre { "12" } else { "8" };
+            return Ok(invalid(
+                111222,
+                b"undefined",
+                &format!(
+                    "cannot normalize authz type with types.AuthorizationType: unknown authorization type [celestiaorg/cosmos-sdk@v0.52.{version}/x/staking/types/authz.go:193]"
+                ),
+            ));
+        }
         target(&authorization)?
     } else {
+        if m.b(3).is_empty() {
+            return Ok(invalid(
+                18,
+                b"sdk",
+                "missing msg method name: invalid request",
+            ));
+        }
         m.b(3)
     };
-    if url.is_empty()
-        || add
-            && (url == EXEC
-                || !url.starts_with(b"/")
-                || url
-                    .iter()
-                    .any(|c| !(c.is_ascii_alphanumeric() || b"/._".contains(c))))
-    {
-        return Err("invalid grant target");
-    }
-    if add && !routable(url, fibre) {
+    if add && !registered(url, fibre) {
         let mut reason = url.to_vec();
         reason.extend_from_slice(b" doesn't exist.: invalid type");
         return Ok(Some((29, b"sdk", reason)));
+    }
+    if add {
+        let grant = Msg::parse(m.b(3))?;
+        let exp = grant.b(2);
+        if !grant.many(2).is_empty() && queue(exp, &[])? <= queue(now, &[])? {
+            return Ok(invalid(
+                3,
+                b"authz",
+                &format!(
+                    "expiration must be after the current block time ({}), got {}: expiration time of authorization should be more than current time",
+                    timestamp(now)?,
+                    timestamp(exp)?
+                ),
+            ));
+        }
     }
     let k = key(&from, &to, url);
     if let Some(failure) = save(
