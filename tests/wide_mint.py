@@ -5,11 +5,12 @@ from protocol import msg
 from test_bank import send
 
 
-def run(net, amount):
+def run(net, amount, denomination="utia"):
     validator = None
 
     def configure(g, a, b):
         nonlocal validator
+        g["mint"]["bond_denom"] = denomination
         validator = g["genutil"]["gen_txs"][0]["body"]["messages"][0][
             "validator_address"
         ].encode()
@@ -34,7 +35,7 @@ def run(net, amount):
                 msg(
                     6,
                     msg(2, b"/cosmos.bank.v1beta1.Query/SupplyOf")
-                    + msg(1, msg(1, b"utia")),
+                    + msg(1, msg(1, denomination.encode())),
                 ),
             ]
 

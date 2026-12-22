@@ -339,6 +339,11 @@ the input. On the reference devnets this is 1,456 of 2,295 heights. Run
 `python3 tests/test_denoms.py` to compare historical Balance, SupplyOf,
 Params and DenomMetadata responses against the Rust query service.
 Minting and fee distribution use SDK Int and LegacyDec bounds.
+The signed application calculates annual provisions from the staking
+supply in utia. It issues the mint module's configured denomination
+and distributes it alongside fees collected in other denominations.
+Run `python tests/mint_denom.py` to check mixed rewards, zero issuance,
+invalid denominations and post-restart supply queries.
 
 `mint GENESIS_NS BLOCK_NS` prints the inflation rate scaled by 10^18.
 `mint PREVIOUS_NS BLOCK_NS ANNUAL_SCALED` prints whole minted utia.
