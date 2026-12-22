@@ -2,7 +2,7 @@
 
 from gas_steps import isolated, second_block
 from protocol import msg, num
-from signed_gov import proposal, configure
+from signed_gov import configure, proposal
 from signed_scenario import compare
 from signed_spend import any_msg, coin
 

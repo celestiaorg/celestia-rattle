@@ -1,15 +1,15 @@
 """Weighted delegation overrides and threshold decisions above 128 scaled bits."""
 
-from cryptography.hazmat.primitives.asymmetric import ed25519
-from signed_scenario import compare
-from signed_rewards import operator
-from signed_registration import register
-from delegate_gas import delegate
 import hashlib
+
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from delegate_gas import delegate
+from protocol import fields, msg, num
 from signed_check import bech32
-from signed_spend import price, coin
-from signed_spend import any_msg
-from protocol import msg, num, fields
+from signed_registration import register
+from signed_rewards import operator
+from signed_scenario import compare
+from signed_spend import any_msg, coin, price
 
 
 def run(net, shortfall=False):

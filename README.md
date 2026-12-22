@@ -2293,3 +2293,6 @@ fee zero priority and proceeds to the balance check.
 `python tests/gov_gas.py` compares complete signed ABCI replies at
 successive gas limits for submission, an overdrawn initial deposit,
 voting period activation and both ordinary and weighted ballots.
+`tests/gov_cancel.py` covers cancellation with outstanding votes and
+multiple deposits, burning the fee, paying another account or crediting
+the community pool. It also checks missing and closed proposals.

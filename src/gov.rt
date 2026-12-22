@@ -1021,30 +1021,44 @@ pub struct Settlement {
     charge: u128,
 }
 
-fn drain(
-    cache: &mut Cache,
+fn collect_rows(
+    cache: &Cache,
     tree: &Tree,
     prefix: u8,
     id: usize,
-    cost: &mut usize,
-) -> Res<Vec<Vec<u8>>> {
+    cost: &mut gas::Meter,
+) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
     let keys = cache.prefix_keys(tree, &id_key(prefix, id));
     let mut rows = Vec::new();
-    *cost += 30;
-    for k in keys {
-        let raw = cache
-            .read(tree, &k)
+    if keys.is_empty() {
+        cost.charge(30, "IterNextFlat")?;
+    }
+    for key in keys {
+        let row = cache
+            .read(tree, &key)
             .ok_or("missing governance entry")?
             .to_vec();
-        let bytes = 3 * (k.len() + raw.len());
         if rows.is_empty() {
-            *cost += bytes;
+            cost.iterator(key.len(), row.len())?;
         }
-        *cost += 30 + bytes + gas::DELETE;
-        rows.push(raw);
-        cache.set(k, None);
+        cost.iterator(key.len(), row.len())?;
+        rows.push((key, row));
     }
     Ok(rows)
+}
+fn clear_votes(
+    cache: &mut Cache,
+    tree: &Tree,
+    id: usize,
+    cost: &mut gas::Meter,
+) -> Res<Vec<Vec<u8>>> {
+    let mut votes = Vec::new();
+    for (k, row) in collect_rows(cache, tree, 0x20, id, cost)? {
+        cost.charge(gas::DELETE, "Delete")?;
+        cache.set(k, None);
+        votes.push(row);
+    }
+    Ok(votes)
 }
 
 fn settle(
@@ -1058,15 +1072,14 @@ fn settle(
     accounts: &Tree,
     bank: &mut Cache,
     funds: &Tree,
-    cost: &mut usize,
+    cost: &mut gas::Meter,
 ) -> Res<Settlement> {
-    use crate::gas::{read, write};
     let mut result = Settlement::default();
     let digest = crate::sha256::hash(b"gov".to_vec());
     let from = &digest[..20];
     let module = crate::auth::signer_record(auth, accounts, from)?;
     let src = bank::balance_key(from);
-    for row in drain(cache, tree, 0x10, id, cost)? {
+    for (key, row) in collect_rows(cache, tree, 0x10, id, cost)? {
         let d = Msg::parse(&row)?;
         let n = utia(d.many(3))?;
         let charge = crate::staking::mul_div(n, rate, ONE)?.0;
@@ -1077,15 +1090,19 @@ fn settle(
             let amount = coin(refund);
             let mut tx = bank::module_payment(d.b(2), vec![&amount], b"gov")?;
             std::mem::swap(&mut tx.input, &mut tx.outputs[0]);
-            *cost += bank.move_coins(funds, &tx, &mut None, Some(module), 0, 0)? + gas::HAS;
+            bank.move_metered(funds, &tx, Some(module), 0, cost, None)?;
+            cost.charge(gas::HAS, "Has")?;
             result.refunds.push((to, refund));
         }
+        cost.charge(gas::DELETE, "Delete")?;
+        cache.set(key, None);
     }
     if burn && result.charge > 0 {
         result.burned = std::mem::take(&mut result.charge);
-        *cost += 2 * read(21, module.len())
-            + read(src.len(), bank.read(funds, &src).unwrap_or(&[]).len());
-        *cost += read(5, bank.read(funds, b"\x00utia").unwrap_or(&[]).len());
+        cost.read(21, module.len())?;
+        cost.read(21, module.len())?;
+        cost.read(src.len(), bank.read(funds, &src).unwrap_or_default().len())?;
+        let supply_size = bank.read(funds, b"\x00utia").unwrap_or_default().len();
         if let Err(err) = bank.burn(funds, result.burned, b"gov") {
             if err == "insufficient pool"
                 && let Some(detail) = detail
@@ -1099,28 +1116,30 @@ fn settle(
             }
             return Err(err);
         }
-        *cost += gas::set_balance(src.len(), bank.balance(funds, from)?);
-        *cost += match bank.read(funds, b"\x00utia") {
-            Some(v) => write(5, v.len()),
-            None => gas::DELETE,
-        };
+        cost.balance_bytes(src.len(), bank.read(funds, &src).unwrap_or(b"0"))?;
+        cost.read(5, supply_size)?;
+        match bank.read(funds, b"\x00utia") {
+            Some(v) => cost.write(5, v.len())?,
+            None => cost.charge(gas::DELETE, "Delete")?,
+        }
     }
     Ok(result)
 }
 
-fn remove(cache: &mut Cache, p: &Msg, cost: &mut usize) -> Res<()> {
+fn remove(cache: &mut Cache, p: &Msg, cost: &mut gas::Meter) -> Res<()> {
     let id = p.n(1);
     if !p.many(6).is_empty() {
         cache.set(queue(2, p.b(6), id)?, None);
-        *cost += gas::DELETE;
+        cost.charge(gas::DELETE, "Delete")?;
     }
     if !p.many(9).is_empty() {
         cache.set(queue(1, p.b(9), id)?, None);
         cache.set(id_key(4, id), None);
-        *cost += 2 * gas::DELETE;
+        cost.charge(gas::DELETE, "Delete")?;
+        cost.charge(gas::DELETE, "Delete")?;
     }
     cache.set(id_key(0, id), None);
-    *cost += gas::DELETE;
+    cost.charge(gas::DELETE, "Delete")?;
     Ok(())
 }
 
@@ -1135,27 +1154,53 @@ pub fn cancel(
     accounts: &Tree,
     bank: &mut Cache,
     funds: &Tree,
-    cost: &mut usize,
+    cost: &mut gas::Meter,
 ) -> Res<Option<Settlement>> {
     let id = m.n(1);
-    let raw = cache
-        .read(tree, &id_key(0, id))
-        .ok_or("missing proposal")?
-        .to_vec();
-    *cost += gas::read(9, raw.len());
+    let raw = cache.read(tree, &id_key(0, id));
+    cost.read(9, raw.unwrap_or_default().len())?;
+    let raw=raw.ok_or_else(||cost.reject(1,format!("collections: not found: key '{id}' of type github.com/cosmos/gogoproto/cosmos.gov.v1.Proposal")))?.to_vec();
     let p = Msg::parse(&raw)?;
+    let mut reject = |code, reason| {
+        *cost.failure = Some(bank::TxFailure {
+            code,
+            space: b"gov",
+            gas: cost.used,
+            gas_wanted: true,
+            reason,
+        });
+        "invalid cancellation"
+    };
+    if p.b(13).is_empty() {
+        let proposer = String::from_utf8_lossy(m.b(2));
+        return Err(reject(
+            21,
+            format!(
+                "proposal {id} doesn't have proposer {proposer}, so cannot be canceled: invalid proposal"
+            ),
+        ));
+    }
     if m.b(2) != p.b(13) {
         return Ok(None);
     }
-    if !matches!(p.n(3), 1 | 2)
-        || (!p.b(9).is_empty() && queue(1, p.b(9), id)? < queue(1, now, id)?)
-    {
-        return Err("closed proposal");
+    if !matches!(p.n(3), 1 | 2) {
+        return Err(reject(
+            21,
+            "proposal should be in the deposit or voting period: invalid proposal".to_string(),
+        ));
+    }
+    if !p.b(9).is_empty() && queue(1, p.b(9), id)? < queue(1, now, id)? {
+        return Err(reject(
+            20,
+            format!(
+                "voting period is already ended for this proposal {id}: voting period already ended"
+            ),
+        ));
     }
     let raw_params = cache
         .read(tree, &[0x30])
         .ok_or("missing governance params")?;
-    *cost += gas::read(1, raw_params.len());
+    cost.read(1, raw_params.len())?;
     let cp = Msg::parse(raw_params)?;
     let dest = cp.b(9).to_vec();
     let rate = amount(&params::decimal(cp.b(8))?)?;
@@ -1179,7 +1224,7 @@ pub fn cancel(
         let from = &gov[..20];
         let community = to == crate::sha256::hash(b"distribution".to_vec())[..20];
         if community {
-            *cost += gas::module_account(auth, accounts, b"distribution")?;
+            cost.module_account(auth, accounts, b"distribution")?;
         } else if bank::blocked(&to) {
             return Err("blocked cancellation destination");
         }
@@ -1193,21 +1238,20 @@ pub fn cancel(
             outputs: vec![payment(&to)],
         };
         let module = crate::auth::signer_record(auth, accounts, from)?;
-        *cost += bank.move_coins(funds, &tx, &mut None, Some(module), 0, 0)?;
-        *cost += gas::receive(auth, accounts, &to)?;
+        bank.move_metered(funds, &tx, Some(module), 0, cost, None)?;
+        cost.receive(auth, accounts, &to)?;
         if community {
-            *cost += crate::distribution::fund(
-                rewards,
-                distribution.ok_or("missing distribution store")?,
-                &tx.input,
-            )?;
+            let tree = distribution.ok_or("missing distribution store")?;
+            cost.read(1, rewards.read(tree, &[0]).unwrap_or_default().len())?;
+            crate::distribution::fund(rewards, tree, &tx.input)?;
+            cost.write(1, rewards.read(tree, &[0]).unwrap_or_default().len())?;
         }
         result.refunds.push((to, n));
     }
     if !p.many(8).is_empty() {
-        drain(cache, tree, 0x20, id, cost)?;
+        clear_votes(cache, tree, id, cost)?;
     }
-    *cost += gas::read(9, raw.len());
+    cost.read(9, raw.len())?;
     remove(cache, &p, cost)?;
     Ok(Some(result))
 }
@@ -1828,7 +1872,11 @@ pub fn finish(
         return Ok(());
     };
     let mut updates = Vec::new();
-    let mut cost = 0;
+    let mut cost = gas::Meter {
+        used: 0,
+        limit: usize::MAX,
+        failure: &mut None,
+    };
     for prefix in [2, 1] {
         let limit = queue(prefix, time, usize::MAX)?;
         for key in cache.prefix_keys(tree, &[prefix]) {
@@ -1881,7 +1929,7 @@ pub fn finish(
                 );
                 continue;
             }
-            let votes = drain(cache, tree, 0x20, id, &mut cost)?;
+            let votes = clear_votes(cache, tree, id, &mut cost)?;
             let pool = crate::sha256::hash(b"bonded_tokens_pool".to_vec());
             let t = tally(
                 &p,
