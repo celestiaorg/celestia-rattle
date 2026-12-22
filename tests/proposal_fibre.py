@@ -10,7 +10,7 @@ from signed_check import address, bech32, execute, sign
 from signed_redelegation import history, values
 
 
-def run():
+def fixture(configure=None):
     req = history("fibre")[:54]
     block = next(fields(req.pop()))[1]
     h = dict(fields(block))
@@ -42,6 +42,8 @@ def run():
     app["fibre"]["escrow_accounts"] = [
         {"signer": signer.decode(), "balance": amount, "available_balance": amount}
     ]
+    if configure:
+        configure(app, dict(fields(h[6]))[1])
     req[0] = msg(
         5,
         msg(1, init[1])
@@ -50,19 +52,31 @@ def run():
         + msg(5, json.dumps(app).encode())
         + num(6, init[6]),
     )
-    txs = [
-        sign(
+
+    def make(i, gas=400000, timeout=False):
+        payload = item.replace(owner, who)
+        if timeout:
+            payload = msg(1, b"/celestia.fibre.v1.MsgPaymentPromiseTimeout") + msg(
+                2, msg(1, who) + msg(2, dict(fields(dict(fields(item))[2]))[2])
+            )
+        return sign(
             key,
             who,
             seq=i,
             chain=init[2],
             account=2,
-            messages=[item.replace(owner, who)],
-            gas=400000,
+            messages=[payload],
+            gas=gas,
             fee_amount=20000,
         )
-        for i in range(2)
-    ]
+
+    return req, block, tx, make
+
+
+def run():
+    req, block, tx, make = fixture()
+    h = dict(fields(block))
+    txs = [make(i) for i in range(2)]
     header = num(5, 27) + msg(6, h[6])
 
     def prepare(items):
