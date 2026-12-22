@@ -76,6 +76,33 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "hyperlane":
+            from signed_warp import identifier
+
+            def call(module, name, body=b""):
+                return any_msg(
+                    b"/hyperlane." + module + b".v1.Msg" + name, msg(1, gov) + body
+                )
+
+            ism = identifier(b"router_ism")
+            hook = identifier(b"router_post_dispatch")
+            mailbox = identifier(b"hyperlane")
+            security = call(b"core.interchain_security", b"CreateNoopIsm")
+            noop = call(b"core.post_dispatch", b"CreateNoopHook")
+            create = call(
+                b"core", b"CreateMailbox", num(2, 5) + msg(3, ism) + msg(4, hook)
+            )
+            token = call(
+                b"warp", b"CreateCollateralToken", msg(2, mailbox) + msg(3, b"utia")
+            )
+            transfer = call(b"core", b"SetMailbox", msg(2, mailbox) + msg(6, b))
+            actions = [
+                [security, create],
+                [security, noop, create, token],
+                [transfer, transfer],
+                [transfer],
+                [transfer],
+            ]
         elif kind == "vesting":
 
             def vest(recipient, x, start=1791955755):
@@ -164,6 +191,7 @@ def run(net, kind):
         passed
         == {
             "bank": [True, True, False],
+            "hyperlane": [False, True, False, True, False],
             "community": [True] + [False] * 5,
             "vesting": [False, True, False, False],
             "funding": [True, False, False, False, True],
@@ -173,5 +201,5 @@ def run(net, kind):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for kind in ("bank", "community", "funding", "vesting"):
+        for kind in ("bank", "community", "funding", "vesting", "hyperlane"):
             run(net, kind)
