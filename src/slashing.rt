@@ -51,8 +51,43 @@ pub fn genesis(section: &[u8]) -> Res<Cache> {
         }
     }
     cache.set(vec![0], Some(raw));
-    if !json::array(json::get(section, b"missed_blocks").unwrap_or(b"[]"))?.is_empty() {
-        return Err("exported missed blocks unsupported");
+    let number = |row: &[u8], name: &[u8]| -> Res<usize> {
+        let raw = json::text(json::get(row, name).unwrap_or(br#""0""#))?;
+        std::str::from_utf8(raw)
+            .map_err(|_| "invalid signing integer")?
+            .parse::<i64>()
+            .map(|n| n as usize)
+            .map_err(|_| "invalid signing integer")
+    };
+    let flag = |row: &[u8], name: &[u8]| -> Res<bool> {
+        match json::get(row, name).unwrap_or(b"false") {
+            b"false" => Ok(false),
+            b"true" => Ok(true),
+            _ => Err("invalid signing flag"),
+        }
+    };
+    let empty = Tree::new();
+    for row in json::array(json::get(section, b"missed_blocks").unwrap_or(b"[]"))? {
+        let text = json::text(json::get(row, b"address")?)?;
+        let addr = address::decode(text)?;
+        if address::prefixed(&addr, b"celestiavalcons") != text {
+            return Err("invalid signing address");
+        }
+        for entry in json::array(json::get(row, b"missed_blocks").unwrap_or(b"[]"))? {
+            let index = number(entry, b"index")?;
+            if (index as i64) < 0 {
+                return Err("negative bitmap index");
+            }
+            // Genesis writes a chunk even for an explicit false bit.
+            bitmap(
+                &mut cache,
+                &empty,
+                &addr,
+                index,
+                flag(entry, b"missed")?,
+                true,
+            )?;
+        }
     }
     for row in json::array(json::get(section, b"signing_infos").unwrap_or(b"[]"))? {
         let text = json::text(json::get(row, b"address")?)?;
@@ -63,22 +98,18 @@ pub fn genesis(section: &[u8]) -> Res<Cache> {
         {
             return Err("invalid signing address");
         }
-        for field in [
-            &b"start_height"[..],
-            &b"index_offset"[..],
-            &b"missed_blocks_counter"[..],
-        ] {
-            if json::get(source, field).unwrap_or(b"\"0\"") != b"\"0\"" {
-                return Err("expected initial signing state");
-            }
-        }
-        if json::get(source, b"tombstoned").unwrap_or(b"false") != b"false"
-            || json::text(json::get(source, b"jailed_until")?)? != b"1970-01-01T00:00:00Z"
-        {
-            return Err("expected initial signing state");
-        }
         let mut info = message(1, text);
-        bytes(&mut info, 4, &[]);
+        integer(&mut info, 2, number(source, b"start_height")?);
+        let index = number(source, b"index_offset")?;
+        if (index as i64) < 0 {
+            return Err("negative signing offset");
+        }
+        integer(&mut info, 3, index);
+        let until =
+            json::utc(json::get(source, b"jailed_until").unwrap_or(br#""0001-01-01T00:00:00Z""#))?;
+        bytes(&mut info, 4, &until);
+        integer(&mut info, 5, flag(source, b"tombstoned")? as usize);
+        integer(&mut info, 6, number(source, b"missed_blocks_counter")?);
         cache.set(key(1, &addr)?, Some(info));
     }
     Ok(cache)
@@ -94,23 +125,21 @@ pub fn register(cache: &mut Cache, pk: &[u8], bonded: bool) -> Res<()> {
     let addr = &digest[..20];
     cache.set(key(3, addr)?, Some(pk.to_vec()));
     if bonded {
-        let mut info = message(1, &address::prefixed(addr, b"celestiavalcons"));
-        bytes(&mut info, 4, &[]);
-        cache.set(key(1, addr)?, Some(info));
+        self::bonded(cache, &Tree::new(), addr, 0)?;
     }
     Ok(())
 }
 
 // Chunks are indexed little-endian. The bitset payload starts with its
 // length in bits and stores each 64-bit word in big-endian byte order.
-fn update(
+fn bitmap(
     cache: &mut Cache,
     tree: &Tree,
     addr: &[u8],
     index: usize,
     missed: bool,
-    count: usize,
-) -> Res<usize> {
+    force: bool,
+) -> Res<bool> {
     let mut k = key(0x12, addr)?;
     k.extend_from_slice(&((index / 1024) as u64).to_le_bytes());
     let bit = index % 1024;
@@ -123,19 +152,16 @@ fn update(
         }
     }
     let was = old.map(|data| data[offset] & mask != 0).unwrap_or(false);
-    if was == missed {
-        return Ok(count);
+    if was == missed && !force {
+        return Ok(was);
     }
     let mut data = old.map(|b| b.to_vec()).unwrap_or_else(|| vec![0u8; 136]);
     data[..8].copy_from_slice(&1024u64.to_be_bytes());
-    data[offset] ^= mask;
-    cache.set(k, Some(data));
-    if missed {
-        count.checked_add(1)
-    } else {
-        count.checked_sub(1)
+    if was != missed {
+        data[offset] ^= mask;
     }
-    .ok_or("invalid missed vote count")
+    cache.set(k, Some(data));
+    Ok(was)
 }
 
 pub fn begin(
@@ -180,11 +206,13 @@ pub fn begin(
         let k = key(1, addr)?;
         let raw = cache.read(tree, &k).ok_or("missing signing info")?.to_vec();
         let info = Msg::parse(&raw)?;
-        if info.n(5) != 0 {
-            continue;
-        }
         let index = info.n(3);
-        let count = update(cache, tree, addr, index % window, v.n(3) == 1, info.n(6))?;
+        let missed = v.n(3) == 1;
+        let previous = bitmap(cache, tree, addr, index % window, missed, false)?;
+        let count = info
+            .n(6)
+            .wrapping_add(missed as usize)
+            .wrapping_sub(previous as usize);
         if v.n(3) == 1 {
             crate::events::block(
                 out,
@@ -197,7 +225,9 @@ pub fn begin(
                 ],
             );
         }
-        if req.n(5).saturating_sub(info.n(2)) > window && count > window.saturating_sub(min) {
+        if (req.n(5) as i64) > (info.n(2) as i64).wrapping_add(window as i64)
+            && (count as i64) > window.saturating_sub(min) as i64
+        {
             let power = Msg::parse(v.b(1))?.n(3) as u128;
             let factor = amount(params.b(5))?;
             let burned = power.checked_mul(factor).ok_or("penalty overflow")? / 1_000_000_000_000;
@@ -219,14 +249,10 @@ pub fn begin(
             let mut next = message(1, info.b(1));
             integer(&mut next, 2, info.n(2));
             bytes(&mut next, 4, &until);
+            integer(&mut next, 5, info.n(5));
             cache.set(k, Some(next));
-            // Only chunks up to the current offset can have been written.
-            for chunk in 0..=index.min(window - 1) / 1024 {
-                let mut bitmap = key(0x12, addr)?;
-                bitmap.extend_from_slice(&(chunk as u64).to_le_bytes());
-                if cache.read(tree, &bitmap).is_some() {
-                    cache.set(bitmap, None);
-                }
+            for bitmap in cache.prefix_keys(tree, &key(0x12, addr)?) {
+                cache.set(bitmap, None);
             }
             continue;
         }
@@ -238,6 +264,7 @@ pub fn begin(
             index.checked_add(1).ok_or("signing offset overflow")?,
         );
         bytes(&mut next, 4, info.b(4));
+        integer(&mut next, 5, info.n(5));
         integer(&mut next, 6, count);
         cache.set(k, Some(next));
     }

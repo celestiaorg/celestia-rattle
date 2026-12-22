@@ -381,7 +381,9 @@ That comparison excludes distribution and slashing hooks.
 With slashing genesis, Rattle builds the Ed25519 consensus key index
 and signing records for newly bonded genesis validators. It counts
 absent votes in a rolling bitmap and skips previously jailed validators
-in replay. Exported signing histories are unsupported. Replay still
+in replay. Genesis accepts exported signing info, jail times and missed
+block bitmaps. Run `python3 tests/import_slashing.py` to test recovery across
+word and chunk boundaries on v9 and v10. Replay still
 uses the reference for later bonding, staking and bank effects of
 penalties, and evidence handling. Standalone execution burns the downtime
 penalty, jails the validator, moves the remaining stake to the not-bonded
