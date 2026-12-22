@@ -1,23 +1,24 @@
 """Imported governance indexes, proposal deadlines, voting and module balances."""
 
 from hashlib import sha256
+
 from import_grants import when
-from protocol import fields, msg, num, frame, oracle
+from protocol import fields, frame, msg, num, oracle
 from signed_check import bech32, execute
 from signed_scenario import compare
 from signed_spend import any_msg
 
 
-def run(net, start):
+def run(net, start, scale=1):
     def configure(g, a, b):
         def coins(n):
-            return [dict(denom="utia", amount=str(n))]
+            return [{"denom": "utia", "amount": str(n * scale)}]
 
         module = bech32(sha256(b"gov").digest()[:20]).decode()
         bank = g["bank"]
         bank["balances"].append(dict(address=module, coins=coins(61000)))
         supply = bank["supply"][1]
-        supply["amount"] = str(int(supply["amount"]) + 61000)
+        supply["amount"] = str(int(supply["amount"]) + 61000 * scale)
 
         def proposal(i, status, t):
             voting = status != "DEPOSIT_PERIOD"
@@ -28,7 +29,7 @@ def run(net, start):
                         "@type": "/cosmos.bank.v1beta1.MsgSend",
                         "from_address": module,
                         "to_address": b.decode(),
-                        "amount": coins(1),
+                        "amount": [{"denom": "utia", "amount": "1"}],
                     }
                 ],
                 status="PROPOSAL_STATUS_" + status,
@@ -101,7 +102,8 @@ def run(net, start):
     ]
     assert replies[-16].get(1, 0) != 0
     assert b"imported" in replies[-10][7]
-    for amount in [b"30000", b"61000"]:
+    for n in (30000, 61000):
+        amount = str(n * scale).encode()
         init = next(fields(records[0][0]))[1].replace(
             b'"' + amount + b'"', b'"' + str(int(amount) + 1).encode() + b'"'
         )
@@ -112,5 +114,6 @@ def run(net, start):
 
 
 if __name__ == "__main__":
-    run("empty", 1791955755)
-    run("v9-empty", 1792048738)
+    for scale in (1, 2**231 + 17):
+        run("empty", 1791955755, scale)
+        run("v9-empty", 1792048738, scale)
