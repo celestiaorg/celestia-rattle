@@ -71,9 +71,7 @@ impl Set {
         };
         let params = json::get(staking, b"params")?;
         let max = amount(json::get(params, b"max_validators")?)? as usize;
-        if json::get(staking, b"exported").unwrap_or(b"false") == b"true" {
-            return Err("exported validator genesis unsupported");
-        }
+        let exported = json::get(staking, b"exported").unwrap_or(b"false") == b"true";
         let mut set = Set {
             signing: Cache::new(),
             max,
@@ -90,9 +88,6 @@ impl Set {
         };
         let mut creates = Vec::new();
         for record in json::array(json::get(staking, b"validators")?)? {
-            if json::get(record, b"jailed").unwrap_or(b"false") == b"true" {
-                return Err("jailed genesis validator unsupported");
-            }
             let op = address::decode(json::text(json::get(record, b"operator_address")?)?)?;
             let pk = auth::public_key(json::get(record, b"consensus_pubkey")?)?;
             let tokens = json::text(json::get(record, b"tokens")?)?;
@@ -126,11 +121,42 @@ impl Set {
                 )?);
             }
         }
-        set.active = set.select();
+        if exported {
+            let total = json::text(json::get(staking, b"last_total_power")?)?;
+            amount(total)?;
+            set.initial.set(vec![0x12], Some(message(1, total)));
+            for lv in json::array(json::get(staking, b"last_validator_powers")?)? {
+                let op = operator(json::text(json::get(lv, b"address")?)?)?;
+                let mut v = set
+                    .candidates
+                    .iter()
+                    .find(|v| v.operator == op)
+                    .ok_or("missing exported validator")?
+                    .clone();
+                v.power = usize::try_from(amount(json::text(json::get(lv, b"power")?)?)?)
+                    .map_err(|_| "power overflow")?;
+                let mut encoded = vec![];
+                integer(&mut encoded, 1, v.power);
+                set.initial.set(power_key(&op), Some(encoded));
+                set.active.push(v);
+            }
+        }
+        for (msg, op, _, gentx) in &creates {
+            if !gentx && json::get(msg, b"jailed").unwrap_or(b"false") == b"true" {
+                set.candidates.retain(|v| v.operator != *op);
+            }
+        }
+        if !exported {
+            set.active = set.select();
+        }
         for (msg, op, pk, gentx) in creates {
             let bonded = set.active.iter().any(|v| v.operator == op);
+            let promote = !gentx
+                && !exported
+                && bonded
+                && json::text(json::get(msg, b"status")?)? != b"BOND_STATUS_BONDED";
             if let Some(cache) = &mut set.slashing {
-                crate::slashing::register(cache, &pk, gentx && bonded)?;
+                crate::slashing::register(cache, &pk, (gentx && bonded) || promote)?;
             }
             create(
                 &mut set.initial,
@@ -139,7 +165,17 @@ impl Set {
                 &pk,
                 if gentx { Some(time) } else { None },
                 bonded,
+                &mut set.queue,
             )?;
+            if promote {
+                let mut key = vec![0x21, op.len() as u8];
+                key.extend_from_slice(&op);
+                set.queue
+                    .promote(&mut set.initial, &crate::state::Tree::new(), &key)?;
+            }
+            if exported && !gentx {
+                continue;
+            }
             if let Some(cache) = &mut set.distribution {
                 crate::distribution::validator(cache, &op);
                 if gentx {
@@ -159,6 +195,9 @@ impl Set {
             let operator = json::text(json::get(d, b"validator_address")?)?;
             let shares = crate::params::decimal(json::text(json::get(d, b"shares")?)?)?;
             delegation(&mut set.initial, &delegator, operator, &shares)?;
+            if exported {
+                continue;
+            }
             if let Some(cache) = &mut set.distribution {
                 crate::distribution::delegation(
                     cache,
@@ -249,7 +288,9 @@ impl Set {
                 bytes(&mut updates, 1, &u);
             }
         }
-        if first || !updates.is_empty() {
+        if !updates.is_empty()
+            || (first && cache.read(&crate::state::Tree::new(), &[0x12]).is_none())
+        {
             cache.set(vec![0x12], Some(message(1, total.to_string().as_bytes())));
         }
         cache.set(vec![0x61], Some(updates));
@@ -586,6 +627,7 @@ fn create(
     pk: &[u8],
     time: Option<&[u8]>,
     bonded: bool,
+    queue: &mut crate::unbond::Queue,
 ) -> Res<()> {
     let operator = if time.is_some() {
         json::text(json::get(msg, b"validator_address")?)?
@@ -599,20 +641,13 @@ fn create(
         let value = json::text(json::get(json::get(msg, b"value")?, b"amount")?)?;
         (value, crate::params::decimal(value)?)
     } else {
-        let epoch = b"1970-01-01T00:00:00Z";
-        if json::text(json::get(msg, b"unbonding_time")?)? != epoch
-            || json::text(json::get(json::get(msg, b"commission")?, b"update_time")?)? != epoch
-            || json::text(json::get(msg, b"unbonding_height")?)? != b"0"
-        {
-            return Err("noninitial staking record");
-        }
         (
             json::text(json::get(msg, b"tokens")?)?,
             crate::params::decimal(json::text(json::get(msg, b"delegator_shares")?)?)?,
         )
     };
     let min = json::text(json::get(msg, b"min_self_delegation")?)?;
-    if (time.is_some() && amount(min)? == 0) || amount(min)? > amount(tokens)? {
+    if time.is_some() && (amount(min)? == 0 || amount(min)? > amount(tokens)?) {
         return Err("invalid self delegation");
     }
     let desc = json::get(msg, b"description")?;
@@ -628,9 +663,9 @@ fn create(
     .enumerate()
     {
         if let Ok(raw) = json::get(desc, k.as_bytes()) {
-            let value = json::text(raw)?;
+            let value = json::unescape(raw)?;
             if !value.is_empty() {
-                bytes(&mut description, i + 1, value);
+                bytes(&mut description, i + 1, &value);
             }
         }
     }
@@ -646,19 +681,59 @@ fn create(
         bytes(&mut rates, i + 1, &crate::params::decimal(v)?);
     }
     let mut comm = message(1, &rates);
-    bytes(&mut comm, 2, time.unwrap_or(&[]));
+    let mut height = 0;
+    let mut until = vec![];
+    let mut held = 0;
+    let mut ids = vec![];
+    let mut jailed = false;
+    let mut status = if bonded { 3 } else { 1 };
+    if let Some(t) = time {
+        bytes(&mut comm, 2, t);
+    } else {
+        bytes(
+            &mut comm,
+            2,
+            &json::utc(json::get(json::get(msg, b"commission")?, b"update_time")?)?,
+        );
+        jailed = json::get(msg, b"jailed").unwrap_or(b"false") == b"true";
+        status = match json::text(json::get(msg, b"status")?)? {
+            b"BOND_STATUS_UNBONDING" => 2,
+            b"BOND_STATUS_UNBONDED" => 1,
+            b"BOND_STATUS_BONDED" => 3,
+            _ => return Err("invalid validator status"),
+        };
+        let number = |raw: &[u8]| -> Res<usize> {
+            usize::try_from(amount(json::text(raw).unwrap_or(raw))?)
+                .map_err(|_| "staking number overflow")
+        };
+        height = number(json::get(msg, b"unbonding_height")?)?;
+        until = json::utc(json::get(msg, b"unbonding_time")?)?;
+        held = number(json::get(msg, b"unbonding_on_hold_ref_count").unwrap_or(b"0"))?;
+        for raw in json::array(json::get(msg, b"unbonding_ids").unwrap_or(b"[]"))? {
+            crate::wire::number(&mut ids, number(raw)?);
+        }
+    }
     let mut record = message(1, operator);
     bytes(&mut record, 2, pk);
-    integer(&mut record, 4, if bonded { 3 } else { 1 });
+    integer(&mut record, 3, jailed as usize);
+    integer(&mut record, 4, status);
     bytes(&mut record, 5, tokens);
     bytes(&mut record, 6, &shares);
     bytes(&mut record, 7, &description);
-    bytes(&mut record, 9, &[]);
+    integer(&mut record, 8, height);
+    bytes(&mut record, 9, &until);
     bytes(&mut record, 10, &comm);
     bytes(&mut record, 11, min);
+    integer(&mut record, 12, held);
+    if !ids.is_empty() {
+        bytes(&mut record, 13, &ids);
+    }
     let mut key = vec![0x21, op.len() as u8];
     key.extend_from_slice(op);
     let tree = crate::state::Tree::new();
+    if status == 2 {
+        queue.import_validator(cache, &key, &Msg::parse(&record)?)?;
+    }
     indexes(cache, &tree, &key, Some(&record))?;
     cache.set(key, Some(record));
 
@@ -800,64 +875,72 @@ fn after_slash(prior: &Msg, tokens: &[u8]) -> Res<Vec<u8>> {
     Ok(out)
 }
 
-// Standalone simulation checks both prefunded sets and genesis delegations. No
-// unbonding queues can be silently omitted from the initial supply.
-pub fn validate_pools(app: &[u8], bank: &Cache) -> Res<()> {
-    let staking = json::get(app, b"staking")?;
-    json::get(app, b"auth")?;
-    let txs = json::get(json::get(app, b"genutil")?, b"gen_txs")?;
+// InitGenesis checks prefunded pools before genutil executes self-delegations.
+// Only fresh elections move the selected operators' existing tokens.
+impl Set {
+    pub fn validate_pools(&self, app: &[u8], bank: &mut Cache, init_error: &mut String) -> Res<()> {
+        let staking = json::get(app, b"staking")?;
+        json::get(app, b"auth")?;
+        let exported = json::get(staking, b"exported").unwrap_or(b"false") == b"true";
+        let mut to_bond = 0u128;
+        let mut total = 0u128;
+        let mut pending = 0u128;
+        for record in json::array(json::get(staking, b"unbonding_delegations").unwrap_or(b"[]"))? {
+            for e in json::array(json::get(record, b"entries")?)? {
+                pending = pending
+                    .checked_add(amount(json::text(json::get(e, b"balance")?)?)?)
+                    .ok_or("pool overflow")?;
+            }
+        }
 
-    let mut pending = 0u128;
-    for record in json::array(json::get(staking, b"unbonding_delegations").unwrap_or(b"[]"))? {
-        for e in json::array(json::get(record, b"entries")?)? {
-            pending = pending
-                .checked_add(amount(json::text(json::get(e, b"balance")?)?)?)
-                .ok_or("pool overflow")?;
+        for v in json::array(json::get(staking, b"validators")?)? {
+            let tokens = amount(json::text(json::get(v, b"tokens")?)?)?;
+            let pool = if json::text(json::get(v, b"status")?)? == b"BOND_STATUS_BONDED" {
+                &mut total
+            } else {
+                let op = operator(json::text(json::get(v, b"operator_address")?)?)?;
+                if !exported && self.active.iter().any(|v| v.operator == op) {
+                    to_bond = to_bond.checked_add(tokens).ok_or("pool overflow")?;
+                }
+                &mut pending
+            };
+            *pool = pool.checked_add(tokens).ok_or("pool overflow")?;
         }
-    }
-    let max = amount(json::get(
-        json::get(staking, b"params")?,
-        b"max_validators",
-    )?)?;
-    let records = json::array(json::get(staking, b"validators")?)?;
-    let mut created = Vec::new();
-    for tx in json::array(txs)? {
-        for m in json::array(json::get(json::get(tx, b"body")?, b"messages")?)? {
-            let value = json::get(m, b"value")?;
-            created.push(amount(json::text(json::get(value, b"amount")?)?)?);
+        let rows = json::array(json::get(json::get(app, b"bank")?, b"balances")?)?;
+        for (name, label, n) in [
+            ("bonded_tokens_pool", "bonded", total),
+            ("not_bonded_tokens_pool", "not bonded", pending),
+        ] {
+            let addr = crate::events::pool(name.as_bytes());
+            let mut coins = vec![];
+            for row in &rows {
+                if json::text(json::get(row, b"address")?)? == addr {
+                    coins = crate::bank::coins(json::get(row, b"coins")?)?;
+                    break;
+                }
+            }
+            let expected = if n > 0 {
+                format!("{n}utia")
+            } else {
+                String::new()
+            };
+            let actual = coins
+                .iter()
+                .map(|(d, n)| format!("{n}{}", String::from_utf8_lossy(d)))
+                .collect::<Vec<_>>()
+                .join(",");
+            if actual != expected {
+                *init_error = format!(
+                    "{label} pool balance is different from {label} coins: {actual} <-> {expected}: internal logic error"
+                );
+                return Err("invalid genesis balances");
+            }
         }
-    }
-    if (records.len() + created.len()) as u128 > max {
-        return Err("too many genesis validators");
-    }
-    let mut total = 0u128;
-    for n in created {
-        if n < 1_000_000 {
-            return Err("zero voting power");
+        if to_bond > 0 {
+            bank.rebond(&crate::state::Tree::new(), to_bond)?;
         }
-        total = total.checked_add(n).ok_or("pool overflow")?;
+        Ok(())
     }
-    for v in records {
-        if json::text(json::get(v, b"status")?)? != b"BOND_STATUS_BONDED" {
-            return Err("expected bonded validator");
-        }
-        let tokens = amount(json::text(json::get(v, b"tokens")?)?)?;
-        if tokens < 1_000_000 {
-            return Err("zero voting power");
-        }
-        total = total.checked_add(tokens).ok_or("pool overflow")?;
-    }
-    let tree = crate::state::Tree::new();
-    for (name, n) in [
-        ("bonded_tokens_pool", total),
-        ("not_bonded_tokens_pool", pending),
-    ] {
-        let hash = crate::sha256::hash(name.as_bytes().to_vec());
-        if bank.balance(&tree, &hash[..20])? != n {
-            return Err("staking pool balance mismatch");
-        }
-    }
-    Ok(())
 }
 
 pub const UNDELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgUndelegate";

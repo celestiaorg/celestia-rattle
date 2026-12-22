@@ -1258,3 +1258,9 @@ queues on v9 and v10. It compares four blocks of bank and staking queries,
 completion events and roots with the Rust app. Held entries remain in the
 delegation after their time bucket expires. Unbonding releases the remaining
 balance after slashing, while redelegation reports the initial balance.
+
+`python tests/import_validators.py` compares exported voting powers,
+jailed and held validators, commission timestamps, fresh elections and
+both staking pool balance errors on v9 and v10. The validator queue
+checks both completion time and height. The tests use nonzero shares
+and do not exercise deletion of a validator with no remaining shares.
