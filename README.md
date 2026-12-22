@@ -1940,3 +1940,11 @@ The list distinguishes unregistered methods from argument errors
 before opening a module store. Run `python tests/unknown_queries.py`
 for v9 and v10 routing. Registration alone does not imply that a
 method's implementation is complete.
+
+Run `python tests/query_routes.py` to compare all 175 registered paths
+with empty arguments, each advertised interface, and selected malformed
+and absent records against both v9 and v10. The interface list and
+v10 protobuf descriptor response are generated from the celestia-rs
+gRPC query tables with `python tests/generate_reflection.py`. The
+generated file embeds base64 because Rattle lacks Rust's include_bytes
+macro. See `verifier/LICENSE-celestia-rs` for the upstream license.
