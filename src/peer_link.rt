@@ -52,6 +52,8 @@ fn delimited(limit: usize, mut read: impl FnMut(&mut [u8]) -> Res<()>) -> Res<Ve
 }
 pub struct Link {
     remote: String,
+    node: Vec<u8>,
+    stats: Arc<crate::net_info::Connection>,
     socket: TcpStream,
     session: [u8; 96],
     input: usize,
@@ -60,6 +62,19 @@ pub struct Link {
     pos: usize,
 }
 impl Link {
+    fn register(&self, shared: &Shared, outbound: bool) -> Res<()> {
+        let ip = self
+            .socket
+            .peer_addr()
+            .map_err(|_| "peer address")?
+            .ip()
+            .to_string();
+        shared
+            .lock()
+            .map_err(|_| "observer lock")?
+            .network()
+            .register(&self.node, outbound, ip, &self.stats)
+    }
     fn send(&mut self, data: &[u8]) -> Res<()> {
         send_frames(
             &mut self.socket,
@@ -132,6 +147,8 @@ impl Link {
         }
         let mut link = Self {
             remote: String::new(),
+            node: vec![],
+            stats: Arc::new(crate::net_info::Connection::new(Msg::parse(local)?.b(6))),
             socket,
             session,
             input: 0,
@@ -166,6 +183,7 @@ impl Link {
             .set_read_timeout(Some(Duration::from_secs(90)))
             .map_err(|_| "peer idle timeout")?;
         link.remote = remote;
+        link.node = info;
         Ok(link)
     }
     fn transmit(&mut self, raw: &[u8]) -> Res<()> {
@@ -174,7 +192,10 @@ impl Link {
     pub fn channel(&mut self, ch: usize, raw: &[u8]) -> Res<()> {
         let mut input = vec![];
         frame(&mut input, &packets::packet(ch, true, raw));
-        self.send(&packets::run("encode", 1024, &input)?)
+        let data = packets::run("encode", 1024, &input)?;
+        self.send(&data)?;
+        self.stats.outgoing(ch, data.len());
+        Ok(())
     }
     // A downloading connection advertises no local blocks. The serving
     // connection has its own view of the live or fixed archive.
@@ -211,6 +232,7 @@ impl Link {
             let raw = delimited(1040, |dst| self.exact(dst))?;
             let mut input = vec![];
             frame(&mut input, &raw);
+            self.stats.incoming(input.len());
             let data = stream.decode(1024, &input)?;
             size += raw.len();
             if size > limit {
@@ -226,6 +248,7 @@ impl Link {
                     let mut pong = vec![];
                     frame(&mut pong, &message(2, &[]));
                     self.send(&pong)?;
+                    self.stats.outgoing(0, pong.len());
                 }
                 2 => {}
                 3 => {
@@ -280,6 +303,9 @@ impl Archive {
 }
 fn respond(socket: TcpStream, pair: &[u8], local: &[u8], store: &Archive) -> Res<()> {
     let mut link = Link::connect(socket, pair, local, None)?;
+    if let Archive::Live(shared) | Archive::Cat(shared) = store {
+        link.register(shared, false)?;
+    }
     if let Archive::Cat(shared) = store {
         return gossip(link, shared);
     }
@@ -326,7 +352,12 @@ fn listen(store: Archive, chain: &[u8], port: u16) -> Res<()> {
     };
     let local = info(&pair, &addr, chain, channels);
     let address = format!("{}@{addr}", id(&pair[32..]));
-    if !matches!(&store, Archive::Fixed(_)) {
+    if let Archive::Live(server) | Archive::Cat(server) = &store {
+        server
+            .lock()
+            .map_err(|_| "observer lock")?
+            .network()
+            .listen(&addr);
         std::thread::spawn(move || accept(listener, store, pair, local));
         eprintln!("{address}");
         Ok(())
@@ -433,6 +464,9 @@ pub struct Follower {
 }
 
 impl Follower {
+    pub fn register(&self, server: &Shared) -> Res<()> {
+        self.source.link.register(server, true)
+    }
     pub fn open(address: &str, chain: &[u8], first: usize) -> Res<Self> {
         let mut link = dial(address, chain, &[64])?;
         let (base, tip) = range(&mut link)?;
@@ -485,13 +519,14 @@ fn send_frames(socket: &mut TcpStream, key: &[u8], seq: &mut usize, data: &[u8])
     Ok(())
 }
 
-type Shared = Arc<std::sync::Mutex<crate::rpc::Server>>;
+pub type Shared = Arc<std::sync::Mutex<crate::rpc::Server>>;
 pub fn cat(port: Option<u16>, peer: Option<&str>, chain: &[u8], shared: Shared) -> Res<()> {
     if let Some(p) = port {
         listen(Archive::Cat(shared.clone()), chain, p)?;
     }
     if let Some(addr) = peer {
         let link = dial(addr, chain, crate::cat::CHANNELS)?;
+        link.register(&shared, true)?;
         std::thread::spawn(move || {
             if let Err(reason) = gossip(link, &shared) {
                 eprintln!("CAT peer disconnected: {reason}");
@@ -510,6 +545,7 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
     let key = link.session[32..64].to_vec();
     link.session[32..64].fill(0);
     let mut seq = link.output;
+    let stats = link.stats.clone();
     let mut peer = crate::cat::Peer::open(
         link.remote.clone(),
         &mut shared.lock().map_err(|_| "CAT lock")?.requests,
@@ -521,6 +557,7 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
             let raw = delimited(1040, |dst| link.exact(dst))?;
             let mut input = vec![];
             frame(&mut input, &raw);
+            link.stats.incoming(input.len());
             let packet = stream.decode(1024, &input)?;
             if stream.pending_bytes() > ((8 << 20) + 32) {
                 return Err("CAT receive capacity");
@@ -544,10 +581,11 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
                 let mut buf = vec![];
                 frame(&mut buf, &message(1, &[]));
                 send_frames(&mut socket, &key, &mut seq, &buf)?;
+                stats.outgoing(0, buf.len());
                 ping = Instant::now();
             }
             for (channel, raw) in packets_out {
-                write_cat(&mut socket, &key, &mut seq, channel, &raw)?;
+                write_cat(&stats, &mut socket, &key, &mut seq, channel, &raw)?;
             }
             let packet = match recv.recv_timeout(tick.saturating_duration_since(Instant::now())) {
                 Ok(data) => data,
@@ -561,6 +599,7 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
                     let mut pong = vec![];
                     frame(&mut pong, &message(2, &[]));
                     send_frames(&mut socket, &key, &mut seq, &pong)?;
+                    stats.outgoing(0, pong.len());
                 }
                 2 => {}
                 3 => {
@@ -570,7 +609,7 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
                         peer.receive(&mut state, packet.n(1), packet.b(3))?
                     };
                     for (channel, reply) in replies {
-                        write_cat(&mut socket, &key, &mut seq, channel, &reply)?;
+                        write_cat(&stats, &mut socket, &key, &mut seq, channel, &reply)?;
                     }
                 }
                 _ => return Err("invalid CAT packet"),
@@ -583,6 +622,7 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
 }
 
 fn write_cat(
+    stats: &crate::net_info::Connection,
     socket: &mut TcpStream,
     key: &[u8],
     seq: &mut usize,
@@ -591,10 +631,14 @@ fn write_cat(
 ) -> Res<()> {
     let mut msg = vec![];
     frame(&mut msg, &packets::packet(channel, true, data));
-    send_frames(socket, key, seq, &packets::run("encode", 1024, &msg)?)
+    let data = packets::run("encode", 1024, &msg)?;
+    send_frames(socket, key, seq, &data)?;
+    stats.outgoing(channel, data.len());
+    Ok(())
 }
 
 pub fn committee(
+    shared: &Shared,
     chain: &[u8],
     port: Option<u16>,
     peer: Option<&str>,
@@ -605,7 +649,9 @@ pub fn committee(
         return Err("round network needs multiple validators");
     }
     if let Some(addr) = peer {
-        return Ok(vec![dial(addr, chain, channels)?]);
+        let link = dial(addr, chain, channels)?;
+        link.register(shared, true)?;
+        return Ok(vec![link]);
     }
     let port = port.ok_or("missing round port")?;
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "round bind failed")?;
@@ -615,11 +661,18 @@ pub fn committee(
         .to_string();
     let pair = identity()?;
     let local = info(&pair, &addr, chain, channels);
+    shared
+        .lock()
+        .map_err(|_| "observer lock")?
+        .network()
+        .listen(&addr);
     eprintln!("{}@{addr}", id(&pair[32..]));
     let mut peers = vec![];
     while peers.len() < size - 1 {
         let (socket, _) = listener.accept().map_err(|_| "round accept failed")?;
-        peers.push(Link::connect(socket, &pair, &local, None)?);
+        let link = Link::connect(socket, &pair, &local, None)?;
+        link.register(shared, false)?;
+        peers.push(link);
     }
     Ok(peers)
 }

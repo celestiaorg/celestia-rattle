@@ -2810,10 +2810,12 @@ version comes from consensus parameters at the tip. Voting power uses
 the tip's validator set during sync and the next set otherwise.
 `python tests/status_rpc.py` exercises a power change against Rust.
 
-`net_info` reports zero peers. Optional repeated strings in field 4
-of PUBLIC_CONFIG describe the archived node's listeners, with listening
-set if any are supplied. These are static settings. No P2P listener
-is started by these commands.
+For archives, `net_info` reports zero peers. Repeated strings in field 4
+of PUBLIC_CONFIG describe the archived node's listeners. Live observers
+also report their block sync, round and CAT listeners and authenticated
+connections. Each connection has its own ID, direction, channels, duration
+and MConnection byte counts. Direct writes have zero send queue capacity.
+Run `python tests/net_info.py` to check all three transports and disconnects.
 
 ### Local transaction admission over HTTP
 
