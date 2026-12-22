@@ -116,10 +116,22 @@ def check(path, enable, rotate=False):
             if rotate and h in (2, 4):
                 for _ in range(h // 2):
                     old = step(k, 0)[2]
-                    prevotes = [step(p, 4)[1] for p in keys]
-                    for raw in prevotes:
-                        vote = dict(fields(raw))
-                        assert vote.get(3, 0) == round_number and vote[4] == msg(2)
+                    if h == 4 and round_number == 1:
+                        # A late proposal reaches just half the validators.
+                        leader = dict(fields(dict(fields(dict(fields(old))[2]))[2]))[1]
+                        offer = step(leader, 32)
+                        proposed = msg(4, offer[2]) + msg(5, offer[1])
+                        voters = [leader] + [p for p in keys if p != leader]
+                        prevotes = [step(p, 1, proposed)[1] for p in voters[:2]] + [
+                            step(p, 4)[1] for p in voters[2:]
+                        ]
+                        assert sum(dict(fields(v))[4] == msg(2) for v in prevotes) == 2
+                        step(leader, 6, b"".join(msg(6, v) for v in prevotes), True)
+                    else:
+                        prevotes = [step(p, 4)[1] for p in keys]
+                        for raw in prevotes:
+                            vote = dict(fields(raw))
+                            assert vote.get(3, 0) == round_number and vote[4] == msg(2)
 
                     def supply(items):
                         return b"".join(msg(6, v) for v in items)

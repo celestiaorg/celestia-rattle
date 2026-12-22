@@ -1300,10 +1300,10 @@ An error in a step returns text in field 15.
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
 | 3 | Supply the block and precommits. Return the decision with block (1), commit (2) and extended commit (3) when active. |
 | 4 | Sign a nil prevote when no block was signed in this round. |
-| 5 | Require a nil prevote majority and a local nil prevote. Return a nil precommit. |
+| 5 | After the prevote timeout, supply more than two thirds prevote power split without a majority or voting for nil. Requires a local prevote. Return a nil precommit. |
 | 6 | Require nil precommits exceeding two thirds of voting power. Persist the next round and return its rotated ValidatorSet (2). |
 
-A signed block checkpoint prevents a nil round transition. Locked-block
+A block prevote can be followed by a nil precommit after a split. A block precommit prevents a nil round transition. Locked-block
 reproposal is not implemented. For signing, supply a timestamp later than
 the block time. A restart
 reuses the checkpointed timestamp and block. Stage 3 only assembles a
