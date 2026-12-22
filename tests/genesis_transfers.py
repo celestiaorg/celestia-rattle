@@ -7,13 +7,52 @@ from genesis_signatures import fixture
 from protocol import fields, frame, msg, num, oracle
 from signed_check import bech32, execute, sign
 from signed_registration import register
-from signed_spend import any_msg
+from signed_spend import any_msg, coin
 from test_bank import send
 from test_multisend import multi
 
 
 def coins(n):
     return [{"denom": "utia", "amount": str(n)}]
+
+
+def grants(sender, recipient, create):
+    send_type = "/cosmos.bank.v1beta1.MsgSend"
+
+    def action(fee=False, revoke=False, to=recipient):
+        name = "MsgRevoke" if revoke else "MsgGrant"
+        module = "feegrant" if fee else "authz"
+        url = f"/cosmos.{module}.v1beta1.{name}" + ("Allowance" if fee else "")
+        item = {"@type": url, "granter": sender.decode(), "grantee": to.decode()}
+        raw = msg(1, sender) + msg(2, to)
+        if revoke and not fee:
+            item["msg_type_url"] = send_type
+            raw += msg(3, send_type.encode())
+        elif not revoke and fee:
+            kind = "/cosmos.feegrant.v1beta1.BasicAllowance"
+            item["allowance"] = {"@type": kind, "spend_limit": coins(900000)}
+            raw += msg(3, any_msg(kind.encode(), msg(1, coin(900000))))
+        elif not revoke:
+            kind = "/cosmos.authz.v1beta1.GenericAuthorization"
+            item["grant"] = {"authorization": {"@type": kind, "msg": send_type}}
+            raw += msg(3, msg(1, any_msg(kind.encode(), msg(1, send_type.encode()))))
+        return (item, any_msg(url.encode(), raw))
+
+    allow = action(True)
+    grant = action()
+    return [
+        ("grant", [[grant, create]], True),
+        ("allow", [[allow, create]], True),
+        ("both", [[create, allow, grant]], True),
+        ("replace", [[grant], [grant, create]], True),
+        ("revoke", [[grant, create], [action(revoke=True)]], True),
+        ("cancel", [[allow], [create, action(True, True)]], True),
+        ("missing grant", [[action(revoke=True), create]], False),
+        ("missing allowance", [[action(True, True), create]], False),
+        ("duplicate allowance", [[allow, create, allow]], False),
+        ("self grant", [[action(to=sender), create]], False),
+        ("self allowance", [[action(True, to=sender), create]], False),
+    ]
 
 
 def run(net):
@@ -82,6 +121,7 @@ def run(net):
         )
 
     for name, groups, valid in [
+        *grants(sender, recipient, create),
         ("before", [[move(), create]], True),
         ("after", [[create, move()]], True),
         ("alone", [[move()]], True),
@@ -134,7 +174,7 @@ def run(net):
         for i, (x, y) in enumerate(zip(expected, actual, strict=True)):
             assert x == y, (net, name, i, x[1][:230], y[1][:230])
         assert expected[0][0] == (6 if valid else 1), (net, name, expected[0][1][:200])
-    print(net, "16 signed genesis transfers matched")
+    print(net, "27 signed genesis transfers and grant cases matched")
 
 
 if __name__ == "__main__":
