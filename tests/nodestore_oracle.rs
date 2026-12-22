@@ -55,7 +55,10 @@ fn main() {
         peer_state::run(data);
         return;
     }
-    if std::env::args().nth(1).as_deref() == Some("--height-votes") {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--height-votes" | "--vote-strings")
+    ) {
         height_votes::run(data);
         return;
     }

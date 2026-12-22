@@ -129,6 +129,18 @@ pub fn run(mut data: &[u8]) {
             }
             steps.push(step);
         }
+        if std::env::args().nth(1).as_deref() == Some("--vote-strings") {
+            for r in 0..=height.round() {
+                for set in [height.prevotes(r), height.precommits(r)] {
+                    let set = set.unwrap();
+                    writeln!(out, "{}", set.bit_array_string()).unwrap();
+                    for vote in set.vote_strings() {
+                        writeln!(out, "{vote}").unwrap();
+                    }
+                }
+            }
+            continue;
+        }
         out.write_all(&Report { steps }.encode_length_delimited_to_vec())
             .unwrap();
     }

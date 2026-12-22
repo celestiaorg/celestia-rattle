@@ -2801,8 +2801,15 @@ the final block time and the default startup timeout is one second. Both
 methods verify the seen commit, including vote extensions when enabled.
 Archive views contain no peers. On live observers, `dump_consensus_state`
 also lists connected peers, with observed proposals, parts and vote bitmaps
-for round connections. Other transports have null peer state. The local
-round still uses the committed tip. Run `tests/nodestore_oracle.sh`
+for round connections. Other transports have null peer state. On a live
+`--validator` node both methods also show the current proposer, accepted
+proposal, local votes, validated quorums, block lock and decision, including
+before the first commit. The view retains up to 64 rounds per height.
+Restart restores the current signed checkpoint, its prevote certificate
+when available and the preceding nil precommits. Other observed votes are
+transient. Start times use the archive clock. Run `python tests/participant_rpc.py`
+to compare vote strings and power totals with the Rust height vote set
+through a proposer change and restart. Run `tests/nodestore_oracle.sh`
 and `python tests/round_rpc.py` to compare the reconstruction with Rust
 ConsensusState at the same clock.
 

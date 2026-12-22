@@ -1,5 +1,4 @@
-// Offline ConsensusState::new at the archived tip. Use the last block time
-// as the logical clock and the default one-second startup commit timeout.
+// Render consensus progress using the archive clock and accepted participant messages.
 use crate::{
     Res,
     block::hex,
@@ -80,38 +79,244 @@ fn last_commit(last: &Msg, commit: &Msg) -> Res<String> {
     ))
 }
 
+// Keep only messages accepted by the participant. This view never drives
+// signing, proposer selection or quorum checks.
+#[derive(Default)]
+struct Votes {
+    by_index: std::collections::BTreeMap<(usize, usize), Vec<u8>>,
+}
+impl Votes {
+    fn insert(&mut self, raw: &[u8]) -> Res<()> {
+        let v = Msg::parse(raw)?;
+        self.by_index.insert((v.n(1), v.n(7)), raw.to_vec());
+        Ok(())
+    }
+    fn json(&self, round: usize, vals: &[&[u8]]) -> Res<String> {
+        let total = power(vals)?;
+        let mut out = format!(r#"{{"round":{round}"#);
+        for (kind, name, label) in [
+            (1, "prevotes", "PREVOTE(Prevote)"),
+            (2, "precommits", "PRECOMMIT(Precommit)"),
+        ] {
+            let mut votes = vec![];
+            let mut flags = String::new();
+            let mut used = 0;
+            for (i, val) in vals.iter().enumerate() {
+                if let Some(raw) = self.by_index.get(&(kind, i)) {
+                    let v = Msg::parse(raw)?;
+                    flags.push('x');
+                    used += Msg::parse(val)?.n(3);
+                    votes.push(format!(
+                        r#""Vote{{{i}:{} {}/{round:02}/SIGNED_MSG_TYPE_{label} {} {} {} @ {}}}""#,
+                        fingerprint(v.b(6)),
+                        v.n(2),
+                        fingerprint(Msg::parse(v.b(4))?.b(1)),
+                        fingerprint(v.b(8)),
+                        fingerprint(v.b(9)),
+                        time(v.b(5))?
+                    ));
+                } else {
+                    flags.push('_');
+                    votes.push(r#""nil-Vote""#.to_string());
+                }
+            }
+            out.push_str(&format!(
+                r#","{name}":[{}],"{name}_bit_array":"{}""#,
+                votes.join(","),
+                bits(&flags, used, total)
+            ));
+        }
+        out.push('}');
+        Ok(out)
+    }
+}
+#[derive(Default)]
+pub struct Live {
+    pub genesis: Vec<u8>,
+    set: Vec<u8>,
+    round: usize,
+    step: usize,
+    proposal: Vec<u8>,
+    block: Vec<u8>,
+    votes: std::collections::BTreeMap<usize, Votes>,
+    locked: bool,
+}
+impl Live {
+    fn rotate(&mut self, r: usize, set: &[u8]) {
+        self.round = r;
+        self.set = set.to_vec();
+        self.step = 3;
+        self.proposal.clear();
+        self.block.clear();
+        self.locked = false;
+        self.votes.entry(r).or_default();
+        while self.votes.len() > 64 {
+            self.votes.pop_first();
+        }
+    }
+    pub fn restore(&mut self, genesis: &[u8], height: usize, saved: &Msg) -> Res<()> {
+        if height == 1 {
+            self.genesis = genesis.to_vec();
+        }
+        if saved.n(1) != height {
+            return Ok(());
+        }
+        let r = saved.n(7);
+        if r > 0 {
+            for v in saved.many(9) {
+                self.votes.entry(r - 1).or_default().insert(v)?;
+            }
+        }
+        self.rotate(r, saved.b(8));
+        self.proposal = if saved.b(4).is_empty() {
+            saved.b(10)
+        } else {
+            saved.b(4)
+        }
+        .to_vec();
+        for v in saved.many(11) {
+            self.votes.entry(r).or_default().insert(v)?;
+        }
+        self.block = saved.b(2).to_vec();
+        for field in [5, 6] {
+            if !saved.b(field).is_empty() {
+                self.votes.entry(r).or_default().insert(saved.b(field))?;
+                self.step = if field == 5 { 4 } else { 6 };
+            }
+        }
+        self.locked = self.step == 6 && !self.block.is_empty();
+        Ok(())
+    }
+    pub fn record(&mut self, q: &Msg, out: &Msg) -> Res<()> {
+        let stage = q.n(2);
+        if stage == 0 {
+            if self.step == 0 {
+                self.rotate(out.n(4), out.b(2));
+            }
+            return Ok(());
+        }
+        let r = q.n(7);
+        let votes = self.votes.entry(r).or_default();
+        if matches!(stage, 2 | 3 | 5 | 6) {
+            for v in q.many(6) {
+                votes.insert(v)?;
+            }
+        }
+        if stage == 6 {
+            self.rotate(r + 1, out.b(2));
+            return Ok(());
+        }
+        if matches!(stage, 1 | 2 | 4 | 5) {
+            votes.insert(out.b(1))?;
+        }
+        if stage == 32 {
+            self.proposal = out.b(1).to_vec();
+            self.block = out.b(2).to_vec();
+        } else if matches!(stage, 1 | 2) {
+            self.proposal = q.b(5).to_vec();
+            self.block = q.b(4).to_vec();
+            self.locked |= stage == 2;
+        }
+        self.step = self.step.max(match stage {
+            32 => 3,
+            1 | 4 => 4,
+            2 | 5 => 6,
+            _ => 8,
+        });
+        Ok(())
+    }
+    fn details(&self) -> Res<(String, String, String)> {
+        let mut p = "null".to_string();
+        let mut b = p.clone();
+        let mut parts = p.clone();
+        if !self.proposal.is_empty() {
+            let m = Msg::parse(&self.proposal)?;
+            p = format!(
+                r#"{{"Type":32,"height":"{}","round":{},"pol_round":{},"block_id":{},"timestamp":"{}","signature":{}}}"#,
+                m.n(2),
+                m.n(3),
+                m.n(4) as i32,
+                crate::block_rpc::id(m.b(5))?,
+                time(m.b(6))?,
+                crate::rpc::b64(m.b(7))
+            );
+            let n = Msg::parse(Msg::parse(m.b(5))?.b(2))?.n(1);
+            if n != self.block.len().div_ceil(65536) {
+                return Err("proposal parts mismatch");
+            }
+            parts = format!(
+                r#"{{"count/total":"{n}/{n}","parts_bit_array":"{}"}}"#,
+                "x".repeat(n)
+            );
+        }
+        if !self.block.is_empty() {
+            b = crate::block_rpc::block(&Msg::parse(&self.block)?)?;
+        }
+        Ok((p, b, parts))
+    }
+}
+
 pub fn query(
-    db: &Store,
-    store: &state_store::Store,
+    archive: Option<(&Store, &state_store::Store)>,
     full: bool,
     network: Option<&crate::net_info::Network>,
+    live: &Live,
 ) -> Res<String> {
-    let state = store.latest()?;
+    let state = match archive {
+        Some((_, store)) => store.latest()?,
+        None => Msg::parse(&live.genesis)?,
+    };
     let h = state.n(3);
     let last = Msg::parse(state.b(8))?;
-    let seen = db.seen(h)?;
-    let enable = Msg::parse(Msg::parse(state.b(10))?.b(5))?.n(1);
-    let commit = if enable != 0 && enable <= h {
-        let ext = db.extended_commit(h)?;
-        if crate::chain::verify_extended(ext, state.b(8), state.b(2), h, enable)? != seen {
-            return Err("extended commit differs from seen commit");
+    let (prev, signatures) = if let Some((db, _)) = archive {
+        let seen = db.seen(h)?;
+        let enable = Msg::parse(Msg::parse(state.b(10))?.b(5))?.n(1);
+        let commit = if enable != 0 && enable <= h {
+            let ext = db.extended_commit(h)?;
+            if crate::chain::verify_extended(ext, state.b(8), state.b(2), h, enable)? != seen {
+                return Err("extended commit differs from seen commit");
+            }
+            Msg::parse(ext)?
+        } else {
+            Msg::parse(seen)?
+        };
+        if commit.n(1) != h || commit.b(3) != state.b(4) {
+            return Err("commit does not match consensus state");
         }
-        Msg::parse(ext)?
+        crate::consensus::quorum(&last, &commit, state.b(2), None, true, true)?;
+
+        if full {
+            (validators(&last)?, last_commit(&last, &commit)?)
+        } else {
+            Default::default()
+        }
     } else {
-        Msg::parse(seen)?
+        (
+            r#"{"validators":[],"proposer":null}"#.to_string(),
+            "null".into(),
+        )
     };
-    if commit.n(1) != h || commit.b(3) != state.b(4) {
-        return Err("commit does not match consensus state");
-    }
-    crate::consensus::quorum(&last, &commit, state.b(2), None, true, true)?;
     let next = h + 1;
-    let current = Msg::parse(state.b(7))?;
+    let current = Msg::parse(if live.set.is_empty() {
+        state.b(7)
+    } else {
+        &live.set
+    })?;
     let vals = current.many(1);
-    let empty = vec![r#""nil-Vote""#; vals.len()].join(",");
-    let ba = bits(&"_".repeat(vals.len()), 0, power(&vals)?);
-    let votes = format!(
-        r#"[{{"round":0,"prevotes":[{empty}],"prevotes_bit_array":"{ba}","precommits":[{empty}],"precommits_bit_array":"{ba}"}}]"#
-    );
+    let round = live.round;
+    let step = live.step.max(1);
+    let votes = if live.votes.is_empty() {
+        format!("[{}]", Votes::default().json(round, &vals)?)
+    } else {
+        format!(
+            "[{}]",
+            live.votes
+                .iter()
+                .map(|(r, v)| v.json(*r, &vals))
+                .collect::<Res<Vec<_>>>()?
+                .join(",")
+        )
+    };
     let t = Msg::parse(state.b(5))?;
     let mut base = vec![];
     integer(&mut base, 1, t.n(1).wrapping_add(1));
@@ -123,10 +328,15 @@ pub fn query(
             .transpose()?
             .unwrap_or_default();
         let vs = validators(&current)?;
-        let prev = validators(&last)?;
-        let signatures = last_commit(&last, &commit)?;
+        let (proposal, block, parts) = live.details()?;
+        let (locked, locked_block, locked_parts) = if live.locked {
+            (round as i32, block.as_str(), parts.as_str())
+        } else {
+            (-1, "null", "null")
+        };
+        let decision = if step == 8 { round as i32 } else { -1 };
         Ok(format!(
-            r#"{{"round_state":{{"height":"{next}","round":0,"step":1,"start_time":"{start}","commit_time":"0001-01-01T00:00:00Z","validators":{vs},"proposal":null,"proposal_block":null,"proposal_block_parts":null,"locked_round":-1,"locked_block":null,"locked_block_parts":null,"valid_round":-1,"valid_block":null,"valid_block_parts":null,"votes":{votes},"commit_round":-1,"last_commit":{signatures},"last_validators":{prev},"triggered_timeout_precommit":false}},"peers":[{peers}]}}"#
+            r#"{{"round_state":{{"height":"{next}","round":{round},"step":{step},"start_time":"{start}","commit_time":"0001-01-01T00:00:00Z","validators":{vs},"proposal":{proposal},"proposal_block":{block},"proposal_block_parts":{parts},"locked_round":{locked},"locked_block":{locked_block},"locked_block_parts":{locked_parts},"valid_round":{locked},"valid_block":{locked_block},"valid_block_parts":{locked_parts},"votes":{votes},"commit_round":{decision},"last_commit":{signatures},"last_validators":{prev},"triggered_timeout_precommit":false}},"peers":[{peers}]}}"#
         ))
     } else {
         let addr = Msg::parse(current.b(2))?.b(1);
@@ -135,8 +345,15 @@ pub fn query(
             .position(|v| Msg::parse(v).is_ok_and(|m| m.b(1) == addr))
             .ok_or("missing proposer")?;
         let address = hex(addr);
+        let hash = if live.block.is_empty() {
+            String::new()
+        } else {
+            let raw = crate::block::report(&Msg::parse(&live.block)?);
+            hex(Msg::parse(&raw)?.b(2))
+        };
+        let lock = if live.locked { hash.as_str() } else { "" };
         Ok(format!(
-            r#"{{"round_state":{{"height/round/step":"{next}/0/1","start_time":"{start}","proposal_block_hash":"","locked_block_hash":"","valid_block_hash":"","height_vote_set":{votes},"proposer":{{"address":"{address}","index":{index}}}}}}}"#
+            r#"{{"round_state":{{"height/round/step":"{next}/{round}/{step}","start_time":"{start}","proposal_block_hash":"{hash}","locked_block_hash":"{lock}","valid_block_hash":"{lock}","height_vote_set":{votes},"proposer":{{"address":"{address}","index":{index}}}}}}}"#
         ))
     }
 }
