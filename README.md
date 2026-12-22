@@ -448,6 +448,8 @@ import precedence across 15 signed InitChain scenarios.
 initialization across v9 and v10, including cross-transaction dependencies.
 `python tests/genesis_blobs.py` checks declared blob payments, mixed messages,
 share versions and namespace validation in 18 signed v9 and v10 cases.
+`python tests/genesis_promises.py` compares 23 Fibre payment and timeout cases,
+including signed promises against balances funded in earlier gentxs.
 `python tests/genesis_order.py` checks authority errors and the responses to
 evidence and transfers before those modules import their genesis records.
 `python tests/genesis_transfers.py` checks signed sends, multisends and

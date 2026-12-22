@@ -55,8 +55,8 @@ def grants(sender, recipient, create):
     ]
 
 
-def run(net, scenarios=None, configure=None):
-    body, raw, original, key, sender, first, commit = fixture(net)
+def run(net, scenarios=None, configure=None, signing_key=None):
+    body, raw, original, key, sender, first, commit = fixture(net, signing_key)
     if configure:
         configure(original, sender)
     template = original["genutil"]["gen_txs"][0]

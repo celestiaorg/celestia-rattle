@@ -124,7 +124,7 @@ def run(net):
     print(net, len(cases), "genesis authorization cases matched")
 
 
-def fixture(net):
+def fixture(net, key=None):
     """An independently signed gentx uses account zero, even for account one."""
     from cryptography.hazmat.primitives.asymmetric import ec
     from signed_check import address, public
@@ -134,7 +134,7 @@ def fixture(net):
     body = next(fields(init))[1]
     raw = dict(fields(body))[5]
     app = json.loads(raw)
-    key = ec.generate_private_key(ec.SECP256K1())
+    key = key or ec.generate_private_key(ec.SECP256K1())
     sender = address(key)
     account, other = app["auth"]["accounts"][:2]
     old = account["address"]
