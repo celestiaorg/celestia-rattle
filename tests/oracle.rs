@@ -13,6 +13,25 @@ fn emit(data: &[u8]) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--abci-wire") {
+        let mut input = vec![];
+        std::io::stdin().read_to_end(&mut input).unwrap();
+        let mut src = input.as_slice();
+        while !src.is_empty() {
+            let size = prost::decode_length_delimiter(&mut src).unwrap();
+            let (raw, next) = src.split_at(size);
+            src = next;
+            match Request::decode(raw) {
+                Ok(req) => {
+                    let mut row = vec![1];
+                    req.encode(&mut row).unwrap();
+                    emit(&row);
+                }
+                Err(_) => emit(&[]),
+            }
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--query-paths") {
         for path in grpc_query::router().paths() {
             println!("{path}");

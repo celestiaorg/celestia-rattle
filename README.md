@@ -566,6 +566,18 @@ v9/v10 payments, altered attachments, gas and typed event bytes.
 
 ### Local ABCI connections
 
+The TCP decoder validates request fields, timestamps and durations before
+locking the application. Invalid protobuf closes that connection. A valid
+request that fails during application execution still receives an ABCI reply.
+Use `python tests/abci_socket.py` to check connection isolation and recovery.
+Run `python tests/abci_wire.py` to compare decoding and re-encoding with
+celestia-core-proto, including deterministic byte mutations. Regenerate
+the 37 request message definitions with `python tests/generate_abci.py`.
+The diagnostic `./celestia abci-wire` accepts length-delimited requests
+and returns one frame per input. Empty frames indicate decoding errors.
+Successful frames contain a byte of value 1 followed by the encoded request.
+
+
 `target/celestia-signed abci-signed-tcp 0 [JOURNAL]` starts the signed
 application on loopback with the latest-height proof policy. It prints
 the bound address and accepts concurrent ABCI connections. The journal

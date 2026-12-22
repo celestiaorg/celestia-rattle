@@ -1,0 +1,209 @@
+// celestia-core-proto request decoding. Preserve opaque transaction and
+// query bytes. Only ABCI messages use this schema.
+use crate::{
+    Res,
+    abci_schema::MESSAGES,
+    proto,
+    wire::{self, Reader},
+};
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Long,
+    Signed,
+    Unsigned,
+    Flag,
+    Data,
+    Timestamp,
+    Duration,
+    Nested(usize),
+}
+
+// The outer key uses prost's strict u32 key parser. celestia-core's
+// gogoproto fields use wrapping uint64 varints and signed int32 tags.
+fn varint(r: &mut Reader) -> Res<usize> {
+    let mut n = 0;
+    for i in 0..10 {
+        let b = r.take(1)?[0];
+        n |= ((b & 127) as usize) << (7 * i);
+        if b < 128 {
+            return Ok(n);
+        }
+    }
+    Err("invalid ABCI varint")
+}
+
+fn key(r: &mut Reader, outer: bool) -> Res<usize> {
+    let k = if outer { r.number()? } else { varint(r)? };
+    let field = (k >> 3) as i32;
+    if (outer && k > u32::MAX as usize) || field <= 0 {
+        return Err("invalid ABCI field number");
+    }
+    Ok(((field as usize) << 3) | (k & 7))
+}
+
+fn data<'a>(r: &mut Reader<'a>) -> Res<&'a [u8]> {
+    let len = varint(r)?;
+    r.take(len)
+}
+
+// Unknown groups are skipped by depth in the Go codec.
+fn skip(r: &mut Reader, mut tag: usize) -> Res<()> {
+    let mut depth = 0;
+    loop {
+        match tag & 7 {
+            0 => {
+                varint(r)?;
+            }
+            1 => {
+                r.take(8)?;
+            }
+            2 => {
+                data(r)?;
+            }
+            3 => depth += 1,
+            4 if depth > 0 => depth -= 1,
+            5 => {
+                r.take(4)?;
+            }
+            _ => return Err("invalid ABCI wire type"),
+        }
+        if depth == 0 {
+            return Ok(());
+        }
+        tag = varint(r)?;
+    }
+}
+
+fn time(raw: &[u8], duration: bool) -> Res<Vec<u8>> {
+    let mut r = Reader { rest: raw };
+    let (mut seconds, mut nanos) = (0i64, 0i32);
+    while !r.rest.is_empty() {
+        let tag = key(&mut r, false)?;
+        match tag {
+            8 => seconds = varint(&mut r)? as i64,
+            16 => nanos = varint(&mut r)? as i32,
+            0..=23 => return Err("invalid ABCI time field"),
+            _ => skip(&mut r, tag)?,
+        }
+    }
+    if duration {
+        if !(-999999999..=999999999).contains(&nanos)
+            || (seconds > 0 && nanos < 0)
+            || (seconds < 0 && nanos > 0)
+            || seconds
+                .checked_mul(1000000000)
+                .and_then(|n| n.checked_add(nanos as i64))
+                .is_none()
+        {
+            return Err("invalid ABCI duration");
+        }
+    } else if !(-62135596800..253402300800).contains(&seconds) || !(0..1000000000).contains(&nanos)
+    {
+        return Err("invalid ABCI timestamp");
+    }
+    let mut result = vec![];
+    proto::integer(&mut result, 1, seconds as usize);
+    proto::integer(&mut result, 2, nanos as usize);
+    Ok(result)
+}
+
+// Decode each occurrence within its own length delimiter, merging singular
+// submessages only after checking their individual field boundaries.
+fn decode(index: usize, parts: &[&[u8]]) -> Res<Vec<u8>> {
+    use Kind::*;
+    let (oneof, fields) = MESSAGES[index];
+    let mut output = vec![Vec::new(); fields.len()];
+    let mut children: Vec<Vec<&[u8]>> = vec![vec![]; fields.len()];
+    for part in parts {
+        let mut r = Reader { rest: part };
+        while !r.rest.is_empty() {
+            let key = key(&mut r, index == 0)?;
+            let id = key >> 3;
+            let Some(pos) = fields.iter().position(|f| f.0 == id) else {
+                skip(&mut r, key)?;
+                continue;
+            };
+            let (_, kind, many) = fields[pos];
+            if oneof {
+                for bucket in &mut output {
+                    bucket.clear();
+                }
+            }
+            let out = &mut output[pos];
+            if !many {
+                out.clear();
+            }
+            match kind {
+                Long | Signed | Unsigned | Flag => {
+                    if key & 7 != 0 {
+                        return Err("invalid ABCI integer");
+                    }
+                    let n = varint(&mut r)?;
+                    let v = match kind {
+                        Signed => n as i32 as usize,
+                        Unsigned => n as u32 as usize,
+                        Flag => (n != 0) as usize,
+                        _ => n,
+                    };
+                    proto::integer(out, id, v);
+                }
+                _ => {
+                    if key & 7 != 2 {
+                        return Err("invalid ABCI field");
+                    }
+                    let raw = data(&mut r)?;
+                    match kind {
+                        Data => {
+                            if oneof || many || !raw.is_empty() {
+                                proto::bytes(out, id, raw);
+                            }
+                        }
+                        Timestamp | Duration => {
+                            proto::bytes(out, id, &time(raw, matches!(kind, Duration))?)
+                        }
+                        Nested(child) => {
+                            if many || oneof {
+                                proto::bytes(out, id, &decode(child, &[raw])?);
+                            } else {
+                                children[pos].push(raw);
+                            }
+                        }
+                        _ => return Err("invalid ABCI type"),
+                    }
+                }
+            }
+        }
+    }
+    let mut result = vec![];
+    for (pos, (id, kind, _)) in fields.iter().enumerate() {
+        if let Nested(child) = kind
+            && !children[pos].is_empty()
+        {
+            proto::bytes(&mut result, *id, &decode(*child, &children[pos])?);
+        } else {
+            result.append(&mut output[pos]);
+        }
+    }
+    Ok(result)
+}
+
+pub fn request(raw: &[u8]) -> Res<Vec<u8>> {
+    decode(0, &[raw])
+}
+
+pub fn corpus(data: &[u8]) -> Res<Vec<u8>> {
+    let mut r = Reader { rest: data };
+    let mut out = vec![];
+    while !r.rest.is_empty() {
+        match request(r.bytes()?) {
+            Ok(msg) => {
+                wire::number(&mut out, msg.len() + 1);
+                out.push(1);
+                out.extend(msg);
+            }
+            Err(_) => wire::frame(&mut out, &[]),
+        }
+    }
+    Ok(out)
+}
