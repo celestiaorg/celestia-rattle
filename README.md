@@ -760,6 +760,8 @@ gas limits. `python tests/gov_payouts.py` checks execution by proposal and
 rollback after a later message fails.
 `python tests/connection_versions.py` checks multiple offers, feature
 subsets, failed negotiation and signed proofs of the original offer.
+`python tests/connection_conditions.py` checks state transitions, missing
+and frozen clients, and connection sequence wraparound.
 
 Run `python tests/channel_handshake.py` for signed OpenInit, OpenTry,
 OpenAck and OpenConfirm transactions. The test compares both sides of
