@@ -36,7 +36,11 @@ def check(path, enable, missing=False):
     nodes, init, _, tx = setup(path, 4, enable, make_tx=large_blob if enable else None)
     absent = min(nodes, key=lambda k: sha256(k).digest()[:20]) if missing else None
     active = [v for k, v in nodes.items() if k != absent]
-    for end in (2, 6):
+    for end in (2, 6, 9) if missing else (2, 6):
+        if end == 9:
+            # Rejoin from genesis after six decisions, including a signed
+            # transaction and two rounds where this signer was absent.
+            active.append(nodes[absent])
         with ExitStack() as stack:
             peers = []
             for i, (home, log) in enumerate(active):
@@ -91,12 +95,12 @@ def check(path, enable, missing=False):
         rounds.append(dict(fields(d[2])).get(2, 0))
         signatures = [dict(fields(v)) for tag, v in fields(d[2]) if tag == 4]
         assert len(signatures) == 4
-        assert sum(item[1] == 1 for item in signatures) == int(missing)
+        assert sum(item[1] == 1 for item in signatures) == int(missing and h <= 6)
         block = dict(fields(d[1]))
         txs.extend(v for k, v in fields(block[2]) if k == 1)
         elected.add(dict(fields(block[1]))[14])
         records.append(frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2])))
-    assert rounds == ([1, 0, 0, 0, 1, 0] if missing else [0] * 6), rounds
+    assert rounds == ([1, 0, 0, 0, 1, 0, 0, 0, 0] if missing else [0] * 6), rounds
     assert len(elected) == len(active) and txs == [tx], (len(elected), len(txs))
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
     answers = oracle(
@@ -108,8 +112,8 @@ def check(path, enable, missing=False):
     ]
     print(
         enable,
-        len(active),
-        "active validators, rounds",
+        "one validator rejoined" if missing else "all validators online",
+        "rounds",
         rounds,
         "RPC transaction and restart matched Rust",
     )

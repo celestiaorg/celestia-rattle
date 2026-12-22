@@ -15,6 +15,7 @@ const SIZE: usize = 65536;
 pub struct Network {
     peers: Vec<Link>,
     hub: bool,
+    ready: bool,
     size: usize,
     committee: usize,
 }
@@ -88,9 +89,12 @@ fn vote(peer: &mut Link) -> Res<Vec<u8>> {
     if ch != VOTE {
         return Err("expected vote channel");
     }
-    let packet = Msg::parse(&raw)?;
+    Ok(vote_payload(&raw)?.to_vec())
+}
+fn vote_payload(raw: &[u8]) -> Res<&[u8]> {
+    let packet = Msg::parse(raw)?;
     packet.check_tags(&[50], &[])?;
-    Ok(Msg::parse(packet.b(6))?.b(1).to_vec())
+    Ok(Msg::parse(packet.b(6))?.b(1))
 }
 fn send_vote(peer: &mut Link, raw: &[u8]) -> Res<()> {
     peer.channel(VOTE, &message(6, &message(1, raw)))
@@ -110,6 +114,7 @@ impl Network {
         Ok(Self {
             peers: peer_link::committee(chain, port, address, size)?,
             hub: port.is_some(),
+            ready: false,
             committee,
             size,
         })
@@ -228,5 +233,140 @@ impl Network {
             previous = self.exchange(Msg::parse(&result)?.b(1))?;
         }
         Err("round incomplete")
+    }
+}
+
+// A returning signer cannot wait for a child at the relay's tip. Supply
+// the signed precommits for that height alongside the block instead.
+// The normal Chain::advance path verifies the decision before log append.
+const SYNC: usize = 64;
+fn request(h: usize) -> Vec<u8> {
+    let mut inner = vec![];
+    integer(&mut inner, 1, h);
+    message(1, &inner)
+}
+
+fn serve_history(peer: &mut Link, h: usize, history: &[Vec<u8>]) -> Res<()> {
+    let mut expected = None;
+    loop {
+        let (channel, raw) = peer.read_channel(4096)?;
+        let packet = Msg::parse(&raw)?;
+        let height = Msg::parse(packet.b(1))?.n(1);
+        if channel != SYNC
+            || raw != request(height)
+            || height == 0
+            || height > h
+            || expected.is_some_and(|n| n != height)
+        {
+            return Err("invalid round sync height");
+        }
+        if height == h {
+            return peer.channel(STATE, &step(h, 0, 1));
+        }
+        let index = history
+            .len()
+            .checked_sub(h - height)
+            .ok_or("missing local decision")?;
+        let record = Msg::parse(&history[index])?;
+        let mut response = message(1, record.b(1));
+        if !record.b(6).is_empty() {
+            bytes(&mut response, 2, record.b(6));
+        }
+        peer.channel(SYNC, &message(3, &response))?;
+        if record.b(6).is_empty() {
+            let commit = Msg::parse(record.b(3))?;
+            let round = commit.n(2);
+            peer.channel(STATE, &step(height, round, 8))?;
+            for (i, raw) in commit.many(4).into_iter().enumerate() {
+                let sig = Msg::parse(raw)?;
+                if sig.n(1) == 1 {
+                    continue;
+                }
+                let mut v = vec![];
+                integer(&mut v, 1, 2);
+                integer(&mut v, 2, height);
+                integer(&mut v, 3, round);
+                if sig.n(1) == 2 {
+                    bytes(&mut v, 4, commit.b(3));
+                } else {
+                    bytes(&mut v, 4, &message(2, &[]));
+                }
+                bytes(&mut v, 5, sig.b(3));
+                bytes(&mut v, 6, sig.b(2));
+                integer(&mut v, 7, i);
+                bytes(&mut v, 8, sig.b(4));
+                send_vote(peer, &v)?;
+            }
+            peer.channel(STATE, &step(height + 1, 0, 1))?;
+        }
+        expected = Some(height + 1);
+    }
+}
+
+fn received_commit(peer: &mut Link, h: usize, set: &[u8], chain: &[u8]) -> Res<Vec<u8>> {
+    let (channel, raw) = peer.read_channel(4096)?;
+    let r = Msg::parse(Msg::parse(&raw)?.b(1))?.n(2);
+    if channel != STATE || raw != step(h, r, 8) {
+        return Err("missing commit step");
+    }
+    let mut env = message(1, chain);
+    integer(&mut env, 2, h);
+    bytes(&mut env, 5, set);
+    bytes(&mut env, 6, &crate::consensus::set_root(&Msg::parse(set)?)?);
+    let mut votes = crate::vote_set::Round::at(&Msg::parse(&env)?, r, 2)?;
+    loop {
+        let (channel, raw) = peer.read_channel(2 << 20)?;
+        if channel == STATE && raw == step(h + 1, 0, 1) {
+            return votes.decision(false);
+        }
+        if channel != VOTE || !votes.observe(vote_payload(&raw)?)? {
+            return Err("invalid sync precommit");
+        }
+    }
+}
+
+impl Network {
+    pub fn catch_up(
+        &mut self,
+        h: usize,
+        history: &[Vec<u8>],
+        chain: &[u8],
+        set: &crate::proposer::Committee,
+        enable: usize,
+    ) -> Res<Option<Vec<u8>>> {
+        if self.ready {
+            return Ok(None);
+        }
+        if self.hub {
+            for peer in &mut self.peers {
+                serve_history(peer, h, history)?;
+            }
+        } else {
+            let peer = &mut self.peers[0];
+            peer.channel(SYNC, &request(h))?;
+            let (channel, raw) = peer.read_channel(132 << 20)?;
+            if channel == SYNC {
+                let response = crate::chain::sync_response(&raw)?;
+                let mut decision = message(1, response.b(1));
+                let vals = set.encode();
+                if enable != 0 && h >= enable {
+                    let commit =
+                        crate::chain::verify_extended(response.b(2), &vals, chain, h, enable)?;
+                    bytes(&mut decision, 2, &commit);
+                    bytes(&mut decision, 3, response.b(2));
+                } else {
+                    if !response.many(2).is_empty() {
+                        return Err("unexpected sync extension");
+                    }
+                    bytes(&mut decision, 2, &received_commit(peer, h, &vals, chain)?);
+                }
+                return Ok(Some(message(7, &decision)));
+            }
+            if channel != STATE || raw != step(h, 0, 1) {
+                return Err("invalid relay height");
+            }
+        }
+        self.ready = true;
+        Ok(None)
     }
 }

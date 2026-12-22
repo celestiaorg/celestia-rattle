@@ -1253,8 +1253,12 @@ The relay waits for one connection from each other participant. By default
 every validator participates. To run three of four validators, pass
 `--round-size=3` to all three nodes. The group size includes the relay.
 Quorum still requires more than two thirds of the full committee's voting
-power. All participants must start at the same height and round and stay
-connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
+power. Start the relay from the most advanced decision log. A returning
+validator fetches missing blocks on channel 0x40 before signing. It verifies
+the extended commit when active and otherwise reconstructs the commit from
+signed precommits. Each accepted decision goes through the usual ABCI and
+log append path. Participants must agree on the current round after sync
+and stay connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
 precommits on channels 0x20 through 0x22. Each validator checks the parts,
 committee, signed votes, parent and ProcessProposal before advancing.
 If no participant offers the elected proposal, the group signs nil prevotes
@@ -1269,7 +1273,7 @@ for an inclusive stop after commit. Start every validator again with its
 original log and key and the new relay address. Use the separate CAT
 options for transaction relay. Run `python tests/round_net.py` with the
 nodestore and application oracles to check full and partial groups, missing
-proposers, minority refusal and restart.
+proposers, minority refusal, restart and a returning validator.
 
 ### Coordinated stdin
 
