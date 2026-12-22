@@ -394,11 +394,11 @@ transfers for schedules that start before 1970. Run
 `python3 tests/test_vesting.py` to compare the three keeper roots at
 vesting boundaries. It checks sequence numbers,
 creates recipient accounts, and maintains account-number indexes. CheckTx
-reserves declared utia fees and sequences in a separate cache. The signer
-must pay directly and specify positive gas. The network minimum applies
+reserves declared utia fees and sequences in a separate cache. The transaction must specify positive gas. The signed server
+can charge an authorized fee granter. The network minimum applies
 to declared gas. CheckTx also applies a 0.004 utia per gas node minimum,
 reports fee priority and takes the address from the message sender.
-Fee grants and full gas metering are unsupported. Run
+Gas metering remains partial. Run
 `python3 tests/test_fee.py` to compare rounding and priority with the SDK. Failed fees roll back the sequence. Failed messages keep
 the fee and sequence increment. Commit resets check state. Version 10
 (the default) checks all signers and deducts fees before running messages.
@@ -874,9 +874,9 @@ order, compact raw JSON and report malformed next-hop payloads.
 The forwarding parser uses an explicit stack. `tests/forward_depth.py`
 checks that 10,000 levels still forward and that deeper memos fall back
 to ordinary transfers, including when the nesting is in a next-hop object.
-Governance proposals can receive ICS-20 packets and acknowledge them in
-the same vote. Receiving an ICA packet through governance still requires
-nested message execution and is unsupported.
+Governance proposals can receive ICS-20 and ICA packets and write
+acknowledgements during proposal execution. ICA packets run through the
+same host message checks as direct packet delivery.
 
 A failed message rolls back the proposal's packet commitments, sequence
 numbers, capabilities, client records and token movements. The vote tally
@@ -1972,7 +1972,8 @@ acknowledgements. Protobuf cases cover unknown groups, wrong
 wire types, invalid lengths and the version-specific SDK message registry.
 `python tests/ica_execution.py` runs protobuf and proto3json packets through
 the same scenarios to check signer validation, allow lists and
-rollback of multi-message payments, staking operations, reward withdrawals,
+rollback of multi-message payments, staking operations, validator creation
+and edits, unjailing, validator commission withdrawals, reward pool deposits,
 basic, periodic and message-restricted fee allowances, grant and revoke
 operations, delegated MsgExec batches, community pool contributions, transfers, governance deposits
 and simple or weighted votes. The wildcard configuration

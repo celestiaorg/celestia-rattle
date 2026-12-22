@@ -94,6 +94,34 @@ def as_json(any_raw):
         obj.update(granter=values[1].decode(), grantee=values[2].decode())
         if 3 in values:
             obj["allowance"] = as_json(values[3])
+    elif name == "MsgWithdrawValidatorCommission":
+        obj.update(validatorAddress=values[1].decode())
+    elif name == "MsgUnjail":
+        obj.update(validatorAddr=values[1].decode())
+    elif name == "MsgDepositValidatorRewardsPool":
+        obj.update(
+            depositor=values[1].decode(),
+            validatorAddress=values[2].decode(),
+            amount=[amount(values[3])],
+        )
+    elif name in ("MsgCreateValidator", "MsgEditValidator"):
+        obj["description"] = dict(moniker=dict(fields(values[1]))[1].decode())
+        if name == "MsgCreateValidator":
+            pk = dict(fields(values[6]))
+            obj.update(
+                validator_address=values[5].decode(),
+                value=amount(values[7]),
+                minSelfDelegation=values[3].decode(),
+                commission=dict(rate="0.1", max_rate="0.2", maxChangeRate="0.05"),
+                pubkey={
+                    "@type": pk[1].decode(),
+                    "key": b64encode(dict(fields(pk[2]))[1]).decode(),
+                },
+            )
+        else:
+            obj.update(validatorAddress=values[2].decode())
+            if 3 in values:
+                obj.update(commission_rate="0.11")
     elif name == "MsgExec":
         obj.update(
             grantee=values[1].decode(),
@@ -192,6 +220,7 @@ def run(net, mode, as_text=False):
             "authz",
             "periodic",
             "exec",
+            "validator",
         ):
             state["params"]["allow_messages"] = ["*"]
 
@@ -273,6 +302,43 @@ def run(net, mode, as_text=False):
                 packet(revoke),
                 packet(grant, revoke),
                 packet(revoke),
+            ]
+        if mode == "validator":
+            from signed_registration import register
+            from edit_gas import edit
+
+            pub = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+            from signed_rewards import operator
+
+            create = register(b, pub, amount=b"10000")
+            op = operator(b)
+            reward = any_msg(
+                b"/cosmos.distribution.v1beta1.MsgDepositValidatorRewardsPool",
+                msg(1, b) + msg(2, op) + msg(3, coin(30000)),
+            )
+            commission = any_msg(
+                b"/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
+                msg(1, op),
+            )
+            unjail = any_msg(b"/cosmos.slashing.v1beta1.MsgUnjail", msg(1, op))
+            packets = [
+                packet(edit(b)),
+                packet(register(a, pub)),
+                packet(create, over),
+                packet(create),
+                packet(create),
+                packet(edit(b)),
+                packet(edit(b, msg(3, b"110000000000000000"))),
+                packet(edit(a)),
+                packet(edit(b, name=b"rolled back"), over),
+                packet(edit(b, name=b"keeper")),
+                packet(unjail),
+                packet(commission),
+                packet(reward, over),
+                packet(reward),
+                packet(commission, over),
+                packet(commission),
+                packet(commission),
             ]
         if mode == "exec":
 
@@ -498,11 +564,23 @@ def run(net, mode, as_text=False):
                     if mode == "periodic"
                     else []
                 )
+                + (
+                    [
+                        msg(
+                            6,
+                            msg(1, msg(1, op))
+                            + msg(2, b"/cosmos.staking.v1beta1.Query/Validator"),
+                        )
+                    ]
+                    if mode == "validator"
+                    else []
+                )
             ),
         )
 
     records = compare(net, scenario, configure)
     successes = {
+        "validator": [3, 5, 9, 13, 15],
         "exec": [0, 5, 9],
         "weighted": [0, 5, 8],
         "authz": [3, 5, 6],
@@ -536,6 +614,7 @@ if __name__ == "__main__":
             "periodic",
             "authz",
             "exec",
+            "validator",
             "stake",
             "multi",
             "transfer",
