@@ -1721,6 +1721,10 @@ Run `python tests/ica_crossing.py` for simultaneous upgrade offers from both
 channel ends and `python tests/ica_conditions.py` for connection versions,
 feature validation and rollback.
 
+`python tests/ica_registration.py` and `python tests/ica_metadata.py` compare
+signed ICA registrations and upgrades. They cover protobuf and proto3json,
+fallback on malformed registration metadata, disabled hosts, existing active
+channels and immutable account and connection IDs.
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine

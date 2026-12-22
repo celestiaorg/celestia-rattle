@@ -66,6 +66,7 @@ def actions(
     offset=0,
     reverse=False,
     offered=None,
+    current=None,
     remote=b"connection-4",
 ):
     def proof(seq, path, value):
@@ -82,7 +83,7 @@ def actions(
             1, msg(1, num(1, 1) + msg(2, key.sign(doc + (b"." if seq == bad else b""))))
         ) + num(2, time)
 
-    original = version(addr, "proto3")
+    original = current or version(addr, "proto3")
     new = offered or version(addr, "proto3json")
     if reverse:
         original, new = new, original

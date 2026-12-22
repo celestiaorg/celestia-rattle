@@ -18,14 +18,15 @@ def handshake(
     order=1,
     peer_port=b"transfer",
     hop=b"connection-0",
+    local_port=b"transfer",
 ):
     local = b"channel-2"
     peer = b"channel-12"
-    port = msg(1, b"transfer")
+    port = msg(1, local_port)
     prefix = b"/ibc.core.channel.v1.MsgChannelOpen"
 
     def channel(state, connection, counterparty=b""):
-        cp = msg(1, peer_port if connection == hop else b"transfer") + (
+        cp = msg(1, peer_port if connection == hop else local_port) + (
             msg(2, counterparty) if counterparty else b""
         )
         return (
