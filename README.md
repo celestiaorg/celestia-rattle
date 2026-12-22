@@ -446,6 +446,8 @@ attempts and Fibre registration before the initial validator election.
 import precedence across 15 signed InitChain scenarios.
 `python tests/genesis_hyper.py` compares signed Hyperlane, zkISM and Warp
 initialization across v9 and v10, including cross-transaction dependencies.
+`python tests/genesis_blobs.py` checks declared blob payments, mixed messages,
+share versions and namespace validation in 18 signed v9 and v10 cases.
 `python tests/genesis_order.py` checks authority errors and the responses to
 evidence and transfers before those modules import their genesis records.
 `python tests/genesis_transfers.py` checks signed sends, multisends and
