@@ -38,11 +38,12 @@ pub fn basic(any: &Msg) -> Res<Option<(usize, &'static [u8], String)>> {
             b"ibc",
             "no queries provided: invalid request".into(),
         ))),
-        RECV if Msg::parse(any.b(2))?.b(2).is_empty() => Ok(Some((
-            2,
-            b"commitment",
-            "cannot submit an empty commitment proof: invalid proof".into(),
-        ))),
+        RECV | TIMEOUT | TIMEOUT_CLOSE | PACKET_ACK => {
+            packet_error(any.b(1), &Msg::parse(any.b(2))?)
+        }
+        CHAN_INIT | CHAN_TRY | CHAN_ACK | CHAN_CONFIRM | CLOSE_INIT | CLOSE_CONFIRM => {
+            channel_error(any.b(1), &Msg::parse(any.b(2))?)
+        }
         UPDATE | SUBMIT_MISBEHAVIOUR => {
             let client = Msg::parse(Msg::parse(any.b(2))?.b(2))?;
             let Some((code, reason)) = crate::light::parts(&client)? else {
@@ -4929,19 +4930,165 @@ fn channel_state(n: usize) -> String {
 }
 type Validation = Option<(usize, &'static [u8], String)>;
 
-fn upgrade_fields_error(f: &Msg, prefix: &str) -> Res<Validation> {
-    let (code, reason) = if !matches!(f.n(1), 1 | 2) {
-        let name = if f.n(1) == 0 {
+fn missing_proof(name: &str) -> Validation {
+    Some((
+        2,
+        b"commitment",
+        format!("cannot submit an empty {name}: invalid proof"),
+    ))
+}
+fn host_error(id: &[u8], min: usize, label: &str) -> Res<Validation> {
+    let max = if min == 2 { 128 } else { 64 };
+    Ok(bad_id(text(id)?, min, max)
+        .map(|why| (2, b"host".as_slice(), format!("invalid {label} ID: {why}"))))
+}
+
+fn packet_error(url: &[u8], m: &Msg) -> Res<Validation> {
+    let sequence = Some((
+        1,
+        b"ibc".as_slice(),
+        "next sequence receive cannot be 0: invalid sequence".to_string(),
+    ));
+    if url == TIMEOUT_CLOSE && m.n(5) == 0 {
+        return Ok(sequence);
+    }
+    let (field, name) = match url {
+        RECV => (2, "commitment proof"),
+        PACKET_ACK => (3, "acknowledgement proof"),
+        _ => (2, "unreceived proof"),
+    };
+    if m.b(field).is_empty() {
+        return Ok(missing_proof(name));
+    }
+    if url == TIMEOUT && m.n(4) == 0 {
+        return Ok(sequence);
+    }
+    if url == TIMEOUT_CLOSE && m.b(3).is_empty() {
+        return Ok(missing_proof("proof of closed counterparty channel end"));
+    }
+    if url == PACKET_ACK && m.b(2).is_empty() {
+        return Ok(Some((
+            16,
+            b"channel",
+            "ack bytes cannot be empty: invalid acknowledgement".into(),
+        )));
+    }
+    let p = Msg::parse(m.b(1))?;
+    for (field, min, label) in [
+        (2, 2, "source port"),
+        (4, 2, "destination port"),
+        (3, 8, "source channel"),
+        (5, 8, "destination channel"),
+    ] {
+        let err = host_error(p.b(field), min, label)?;
+        if err.is_some() {
+            return Ok(err);
+        }
+    }
+    let h = Msg::parse(p.b(7))?;
+    let reason = if p.n(1) == 0 {
+        "packet sequence cannot be 0"
+    } else if h.n(1) == 0 && h.n(2) == 0 && p.n(8) == 0 {
+        "packet timeout height and packet timeout timestamp cannot both be 0"
+    } else if p.b(6).is_empty() {
+        "packet data bytes cannot be empty"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((13, b"channel", format!("{reason}: invalid packet"))))
+}
+
+fn channel_error(url: &[u8], m: &Msg) -> Res<Validation> {
+    if url != CHAN_INIT && url != CHAN_TRY {
+        let err = port_channel_error(m)?;
+        if err.is_some() {
+            return Ok(err);
+        }
+        if url == CHAN_ACK {
+            let err = host_error(m.b(3), 8, "counterparty channel")?;
+            if err.is_some() {
+                return Ok(err);
+            }
+        }
+        return Ok(match url {
+            CHAN_ACK if m.b(5).is_empty() => missing_proof("try proof"),
+            CHAN_CONFIRM if m.b(3).is_empty() => missing_proof("acknowledgement proof"),
+            CLOSE_CONFIRM if m.b(3).is_empty() => missing_proof("init proof"),
+            _ => None,
+        });
+    }
+    let err = host_error(m.b(1), 2, "port")?;
+    if err.is_some() {
+        return Ok(err);
+    }
+    let init = url == CHAN_INIT;
+    if !init {
+        if !m.b(2).is_empty() {
+            return Ok(Some((18,b"channel","previous channel identifier must be empty, this field has been deprecated as crossing hellos are no longer supported: invalid channel identifier".into())));
+        }
+        if m.b(5).is_empty() {
+            return Ok(missing_proof("init proof"));
+        }
+    }
+    let ch = Msg::parse(m.b(if init { 2 } else { 3 }))?;
+    let (state, label, method) = if init {
+        (1, "INIT", "Init")
+    } else {
+        (2, "TRYOPEN", "Try")
+    };
+    if ch.n(1) != state {
+        return Ok(Some((
+            5,
+            b"channel",
+            format!(
+                "channel state must be {label} in MsgChannelOpen{method}. expected: STATE_{label}, got: {}: invalid channel state",
+                channel_state(ch.n(1))
+            ),
+        )));
+    }
+    let cp = Msg::parse(ch.b(3))?;
+    if init && !cp.b(2).is_empty() {
+        return Ok(Some((
+            7,
+            b"channel",
+            "counterparty channel identifier must be empty: invalid counterparty channel".into(),
+        )));
+    }
+    if !init {
+        let err = host_error(cp.b(2), 8, "counterparty channel")?;
+        if err.is_some() {
+            return Ok(err);
+        }
+    }
+    if let Some((code, reason)) = channel_fields_error(ch.n(2), ch.many(4).len()) {
+        return Ok(Some((code, b"channel", reason)));
+    }
+    let err = host_error(ch.b(4), 10, "connection hop")?;
+    if err.is_some() {
+        return Ok(err);
+    }
+    host_error(cp.b(1), 2, "counterparty port")
+}
+fn channel_fields_error(order: usize, hops: usize) -> Option<(usize, String)> {
+    Some(if !matches!(order, 1 | 2) {
+        let name = if order == 0 {
             "ORDER_NONE_UNSPECIFIED".to_string()
         } else {
-            (f.n(1) as i32).to_string()
+            (order as i32).to_string()
         };
         (6, format!("{name}: invalid channel ordering"))
-    } else if f.many(2).len() != 1 {
+    } else if hops != 1 {
         (
             15,
             "current IBC version only supports one connection hop: too many connection hops".into(),
         )
+    } else {
+        return None;
+    })
+}
+fn upgrade_fields_error(f: &Msg, prefix: &str) -> Res<Validation> {
+    let (code, reason) = if let Some(error) = channel_fields_error(f.n(1), f.many(2).len()) {
+        error
     } else if text(f.b(3))?.trim().is_empty() {
         (
             24,

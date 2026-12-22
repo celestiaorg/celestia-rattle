@@ -1371,3 +1371,6 @@ Run `python tests/signed_upgrade_errors.py` to compare v9 and v10 rejection
 of malformed upgrade requests. These cases reuse the same account sequence
 to check that invalid channel identifiers, states, fields and missing proofs
 fail before fee collection.
+
+`python tests/signed_channel_errors.py` covers packet identifiers, timeouts,
+proof fields and open/close handshakes with multiple simultaneous errors.
