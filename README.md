@@ -2799,7 +2799,10 @@ With BLOCKS and STATE, `consensus_state` and `dump_consensus_state` reconstruct
 the initial round after a restart at the archive tip. The logical clock is
 the final block time and the default startup timeout is one second. Both
 methods verify the seen commit, including vote extensions when enabled.
-There are no live votes or peers in this view. Run `tests/nodestore_oracle.sh`
+Archive views contain no peers. On live observers, `dump_consensus_state`
+also lists connected peers, with observed proposals, parts and vote bitmaps
+for round connections. Other transports have null peer state. The local
+round still uses the committed tip. Run `tests/nodestore_oracle.sh`
 and `python tests/round_rpc.py` to compare the reconstruction with Rust
 ConsensusState at the same clock.
 

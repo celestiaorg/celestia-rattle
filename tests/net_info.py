@@ -82,6 +82,35 @@ def check(path):
                 result = json.loads(rpc(client, call(tx)))["result"]
                 assert int(result["height"]) > 1
                 current = network(origin, 3)
+                rows = json.loads(rpc(origin, None, "/dump_consensus_state"))["result"][
+                    "peers"
+                ]
+                assert (
+                    len(rows) == 3 and sum(p["peer_state"] is None for p in rows) == 2
+                )
+                row = next(p for p in rows if p["peer_state"])
+                remote = next(
+                    p
+                    for p in current["peers"]
+                    if p["node_info"]["channels"] == "20212240"
+                )
+                assert row["node_address"].startswith(remote["node_info"]["id"] + "@")
+                state = row["peer_state"]
+                assert (
+                    int(state["stats"]["votes"]) >= 2
+                    and int(state["stats"]["block_parts"]) > 0
+                ), state
+                assert int(state["round_state"]["height"]) >= int(result["height"])
+                assert state["round_state"]["round"] == 0
+                deadline = monotonic() + 5
+                while state["round_state"]["step"] != 6:
+                    assert monotonic() < deadline
+                    sleep(0.04)
+                    rows = json.loads(rpc(origin, None, "/dump_consensus_state"))[
+                        "result"
+                    ]["peers"]
+                    state = next(p["peer_state"] for p in rows if p["peer_state"])
+                assert state["round_state"]["precommits"] in ("_x", "x_")
                 for p in current["peers"]:
                     assert not p["is_outbound"]
                     for key in ("SendMonitor", "RecvMonitor"):
