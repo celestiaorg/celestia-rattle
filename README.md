@@ -1919,3 +1919,24 @@ Run `python tests/rpc_chain.py` to check the 163 signed blocks in the
 staking, IBC and blob recordings against Rust ABCI and nodestore. The
 test compares all 492 ABCI replies and both databases, and rejects
 missing commits, damaged signatures and skipped heights.
+
+### ABCI query RPC bodies
+
+`target/celestia-signed rpc JOURNAL` loads a closed signed application
+journal and reads length-delimited requests. Supply a URI beginning
+with a slash or a JSON-RPC 2.0 request body. The response frame contains
+compact JSON, or is empty for a notification. Supported methods are
+`health`, `abci_info` and `abci_query`. For the same queries on the
+current observer state, send the URI or JSON in field 6 of an
+`observe-stream` command. This interface handles bodies over stdio.
+HTTP routing, transport headers and WebSockets are outside its scope.
+
+Run `tests/rpc_oracle.sh`, `python tests/rpc_queries.py` and
+`python tests/rpc.py` after building the ABCI and nodestore oracles.
+These tests check Rust RPC encoding on live ABCI results and recorded
+Go responses from three signed chains. Regenerate the module query
+list with `python tests/generate_routes.py` after `tests/oracle.sh`.
+The list distinguishes unregistered methods from argument errors
+before opening a module store. Run `python tests/unknown_queries.py`
+for v9 and v10 routing. Registration alone does not imply that a
+method's implementation is complete.

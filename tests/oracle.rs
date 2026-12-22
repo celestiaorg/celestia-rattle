@@ -13,6 +13,12 @@ fn emit(data: &[u8]) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--query-paths") {
+        for path in grpc_query::router().paths() {
+            println!("{path}");
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "--ibc-fixture") {
         app::ibc::set_max_block_parts_count(10_000);
     }

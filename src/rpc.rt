@@ -1,0 +1,294 @@
+// CometBFT JSON-RPC over framed stdio. Keep field order, stringified int64
+// and nil/empty bytes distinct so responses match cmtjson and jsonpb.
+use crate::{
+    Res,
+    abci::{App, receive},
+    amino::quote,
+    json,
+    proto::{Msg, bytes, integer, message},
+    wire,
+};
+use std::io::Write;
+
+fn b64(data: &[u8]) -> String {
+    if data.is_empty() {
+        "null".into()
+    } else {
+        quote(&crate::payment::base64(data))
+    }
+}
+fn info(m: &Msg) -> Res<String> {
+    let mut fields = vec![];
+    for (i, k) in ["data", "version"].iter().enumerate() {
+        if !m.b(i + 1).is_empty() {
+            fields.push(format!("\"{k}\":{}", quote(m.b(i + 1))));
+        }
+    }
+    if m.n(3) != 0 {
+        fields.push(format!("\"app_version\":\"{}\"", m.n(3)));
+    }
+    if m.n(4) != 0 {
+        fields.push(format!("\"last_block_height\":\"{}\"", m.n(4) as i64));
+    }
+    if !m.b(5).is_empty() {
+        fields.push(format!("\"last_block_app_hash\":{}", b64(m.b(5))));
+    }
+    let time = Msg::parse(m.b(6))?;
+    let mut durations = vec![];
+    for (i, name) in [
+        "timeout_propose",
+        "timeout_propose_delta",
+        "timeout_prevote",
+        "timeout_prevote_delta",
+        "timeout_precommit",
+        "timeout_precommit_delta",
+        "timeout_commit",
+        "delayed_precommit_timeout",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let d = Msg::parse(time.b(i + 1))?;
+        let ns = d.n(1) as i64 as i128 * 1_000_000_000 + d.n(2) as i32 as i128;
+        durations.push(format!("\"{name}\":\"{ns}\""));
+    }
+    fields.push(format!("\"timeout_info\":{{{}}}", durations.join(",")));
+    Ok(format!("{{{}}}", fields.join(",")))
+}
+fn query(m: &Msg, path: &[u8]) -> Res<String> {
+    let value = if m.n(1) == 0
+        && m.b(7).is_empty()
+        && !path.starts_with(b"/store")
+        && !path.starts_with(b"store")
+    {
+        String::from("\"\"")
+    } else {
+        b64(m.b(7))
+    };
+    let mut proof = String::from("null");
+    if !m.many(8).is_empty() {
+        let mut ops = vec![];
+        for raw in Msg::parse(m.b(8))?.many(1) {
+            let p = Msg::parse(raw)?;
+            ops.push(format!(
+                "{{\"type\":{},\"key\":{},\"data\":{}}}",
+                quote(p.b(1)),
+                b64(p.b(2)),
+                b64(p.b(3))
+            ));
+        }
+        proof = format!("{{\"ops\":[{}]}}", ops.join(","));
+    }
+    Ok(format!(
+        "{{\"code\":{},\"log\":{},\"info\":{},\"index\":\"{}\",\"key\":{},\"value\":{},\"proofOps\":{},\"height\":\"{}\",\"codespace\":{}}}",
+        m.n(1),
+        quote(m.b(3)),
+        quote(m.b(4)),
+        m.n(5) as i64,
+        b64(m.b(6)),
+        value,
+        proof,
+        m.n(9) as i64,
+        quote(m.b(10))
+    ))
+}
+fn decode(s: &str) -> Res<Vec<u8>> {
+    let mut out = vec![];
+    let mut b = s.as_bytes();
+    while !b.is_empty() {
+        match b[0] {
+            b'%' => {
+                let code = b.get(1..3).ok_or("short URL escape")?;
+                out.extend(wire::hex(
+                    std::str::from_utf8(code).map_err(|_| "invalid escape")?,
+                )?);
+                b = &b[3..];
+                continue;
+            }
+            b'+' => out.push(32),
+            c => out.push(c),
+        }
+        b = &b[1..];
+    }
+    Ok(out)
+}
+fn scalar(raw: &[u8]) -> Res<Vec<u8>> {
+    if raw.starts_with(b"\"") {
+        json::unescape(raw)
+    } else {
+        Ok(raw.to_vec())
+    }
+}
+#[derive(Default)]
+struct Call {
+    method: Vec<u8>,
+    id: String,
+    args: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    uri: bool,
+}
+impl Call {
+    fn parse(raw: &[u8]) -> Res<Self> {
+        let mut c = Self::default();
+        if raw.starts_with(b"/") {
+            let s = std::str::from_utf8(&raw[1..]).map_err(|_| "invalid URI")?;
+            let (method, query) = s.split_once('?').unwrap_or((s, ""));
+            c.method = method.as_bytes().to_vec();
+            c.uri = true;
+            c.id = "-1".into();
+            for param in query.split('&').filter(|s| !s.is_empty()) {
+                let (k, v) = param.split_once('=').unwrap_or((param, ""));
+                c.args.entry(decode(k)?).or_insert(scalar(&decode(v)?)?);
+            }
+        } else {
+            let obj = json::parse(raw)?;
+            c.method = json::unescape(json::get(obj, b"method")?)?;
+            if let Ok(id) = json::get(obj, b"id") {
+                if id.starts_with(b"\"") {
+                    c.id = quote(&json::unescape(id)?);
+                } else if id != b"null" {
+                    if id == b"true" {
+                        return Err("true");
+                    }
+                    if id == b"false" {
+                        return Err("false");
+                    }
+                    c.id = (std::str::from_utf8(id)
+                        .map_err(|_| "invalid id")?
+                        .parse::<f64>()
+                        .map_err(|_| "invalid id")? as i64)
+                        .to_string();
+                }
+            }
+            if let Ok(params) = json::get(obj, b"params") {
+                if params.starts_with(b"[") {
+                    let names = ["path", "data", "height", "prove"];
+                    for (i, v) in json::array(params)?.iter().enumerate() {
+                        let name = names.get(i).ok_or("too many parameters")?;
+                        c.args.insert(name.as_bytes().to_vec(), scalar(v)?);
+                    }
+                } else if params != b"null" {
+                    for (k, v) in json::entries(params)? {
+                        c.args.insert(k.to_vec(), scalar(v)?);
+                    }
+                }
+            }
+        }
+        Ok(c)
+    }
+    fn arg(&self, k: &str) -> &[u8] {
+        self.args.get(k.as_bytes()).map_or(&[], |v| v.as_slice())
+    }
+    fn text(&self, k: &str) -> Res<&str> {
+        std::str::from_utf8(self.arg(k)).map_err(|_| "invalid text")
+    }
+    fn execute(&self, app: &mut App) -> Result<String, String> {
+        match self.method.as_slice() {
+            b"health" => Ok("{}".into()),
+            b"abci_info" => {
+                let response = app.handle(&message(3, &[]), None)?;
+                let body = info(&Msg::parse(Msg::parse(&response)?.b(4))?)?;
+                Ok(format!("{{\"response\":{body}}}"))
+            }
+            b"abci_query" => {
+                let path = self.arg("path");
+                let hex = self.text("data")?;
+                let hex = hex
+                    .strip_prefix("0x")
+                    .or_else(|| hex.strip_prefix("0X"))
+                    .unwrap_or(hex);
+                if let Some(reason) = wire::hex_problem(hex) {
+                    return Err(reason);
+                }
+                let height = match self.text("height")? {
+                    "" => "0",
+                    s => s,
+                }
+                .parse::<i64>()
+                .map_err(|_| "invalid height")?;
+                let prove = match self.text("prove")? {
+                    "" | "false" | "0" => false,
+                    "true" | "1" => true,
+                    _ => return Err("invalid prove".into()),
+                };
+                let mut req = message(1, &wire::hex(hex)?);
+                bytes(&mut req, 2, path);
+                integer(&mut req, 3, height as usize);
+                integer(&mut req, 4, prove as usize);
+                let response = app.handle(&message(6, &req), None)?;
+                let body = query(&Msg::parse(Msg::parse(&response)?.b(7))?, path)?;
+                Ok(format!("{{\"response\":{body}}}"))
+            }
+            _ => Err("method".into()),
+        }
+    }
+}
+fn error(id: &str, code: i32, description: &str, data: &str) -> String {
+    let extra = if data.is_empty() {
+        String::new()
+    } else {
+        format!(",\"data\":{}", quote(data.as_bytes()))
+    };
+    format!(
+        "{{\"jsonrpc\":\"2.0\"{id},\"error\":{{\"code\":{code},\"message\":\"{description}\"{extra}}}}}"
+    )
+}
+fn single(app: &mut App, raw: &[u8]) -> String {
+    let c = match Call::parse(raw) {
+        Ok(c) => c,
+        Err(e @ ("true" | "false")) => {
+            return error(
+                "",
+                -32700,
+                "Parse error. Invalid JSON",
+                &format!("error unmarshaling request: json-rpc ID ({e}) is of unknown type (bool)"),
+            );
+        }
+        Err(e) => return error("", -32600, "Invalid Request", e),
+    };
+    if c.id.is_empty() {
+        return String::new();
+    }
+    let id = format!(",\"id\":{}", c.id);
+    match c.execute(app) {
+        Ok(result) => format!("{{\"jsonrpc\":\"2.0\"{id},\"result\":{result}}}"),
+        Err(s) if s == "method" => error(&id, -32601, "Method not found", ""),
+        Err(s) => {
+            let origin = if c.uri { "http" } else { "json" };
+            error(
+                &id,
+                -32602,
+                "Invalid params",
+                &format!("error converting {origin} params to arguments: {s}"),
+            )
+        }
+    }
+}
+pub fn reply(app: &mut App, raw: &[u8]) -> Vec<u8> {
+    if raw.starts_with(b"[") {
+        if let Ok(calls) = json::array(raw) {
+            let output = calls
+                .iter()
+                .map(|c| single(app, c))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            if output.len() > 1 {
+                return format!("[{}]", output.join(",")).into_bytes();
+            }
+            return output.join("").into_bytes();
+        }
+    }
+    single(app, raw).into_bytes()
+}
+pub fn run(path: &str) -> Res<()> {
+    let mut app = App::sync_node();
+    crate::journal::Journal::read_only(path, &mut app, None)?;
+    let mut input = std::io::stdin();
+    let mut output = std::io::stdout();
+    while let Some(raw) = receive(&mut input)? {
+        let mut framed = vec![];
+        wire::frame(&mut framed, &reply(&mut app, &raw));
+        output.write_all(&framed).map_err(|_| "rpc write")?;
+        output.flush().map_err(|_| "rpc flush")?;
+    }
+    Ok(())
+}
