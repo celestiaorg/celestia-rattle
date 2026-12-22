@@ -53,12 +53,9 @@ def live(path):
                 deadline = monotonic() + 8
                 while True:
                     raw = rpc(peer, None, "/status")
-                    status = (
-                        json.loads(raw).get("result", {})
-                        if raw.startswith(b"{")
-                        else {}
-                    )
-                    h = int(status.get("sync_info", {}).get("latest_block_height", "0"))
+                    status = json.loads(raw)["result"]
+                    h = int(status["sync_info"]["latest_block_height"])
+                    assert status["validator_info"]["voting_power"] == "2"
                     if h > last:
                         break
                     assert monotonic() < deadline, status

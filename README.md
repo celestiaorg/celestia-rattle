@@ -2279,7 +2279,7 @@ from a genesis JSON file. The first stdout frame remains the InitChain
 reply. In this mode stdin starts with a height or query. With
 `observe-http` the same file supplies the genesis RPC document.
 Pass `--public-config=FILE` to expose node status and validator power
-after the first committed block. The format matches the archive's
+starting at height zero. The format matches the archive's
 PUBLIC_CONFIG. The network must match the genesis chain ID.
 `python tests/observer_genesis.py` checks three recorded chains over
 HTTP and gRPC, including restarts and a mismatched network.

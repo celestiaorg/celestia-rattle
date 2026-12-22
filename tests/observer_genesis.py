@@ -26,8 +26,15 @@ def check(addr, ch, pairs, h):
     info = dict(fields(res))
     sync = dict(fields(info[2]))
     validator = dict(fields(info[3]))
-    assert sync[3] == int(status["sync_info"]["latest_block_height"]) == h
-    assert sync[7] == 1
+    assert sync.get(3, 0) == int(status["sync_info"]["latest_block_height"]) == h
+    assert sync.get(7, 0) == int(h > 0)
+    if not h:
+        for name in ("latest", "earliest"):
+            assert status["sync_info"][name + "_block_time"] == "1970-01-01T00:00:00Z"
+            assert status["sync_info"][name + "_block_hash"] == ""
+        assert sync[4] == sync[8] == b""
+        assert int(status["validator_info"]["voting_power"]) == validator.get(3, 0)
+        return
     bid = dict(fields(dict(fields(pairs[h - 1][1]))[3]))[1]
     assert sync[1] == bid
     assert status["sync_info"]["latest_block_hash"] == bid.hex().upper()
@@ -77,8 +84,7 @@ def test(name, tmp):
                         .endswith(b'{"genesis":' + document + b"}}")
                     )
                 with grpc.insecure_channel(target) as ch:
-                    if start:
-                        check(addr, ch, pairs, start)
+                    check(addr, ch, pairs, start)
                     for i in range(start, end):
                         assert (
                             exchange(proc, decisions[i], 3)

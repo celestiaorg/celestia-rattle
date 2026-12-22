@@ -87,14 +87,8 @@ def live(init, traces, actual, stored):
                         if lo:
                             check(ch, records, expected, lo)
                         else:
-                            try:
-                                ch.unary_unary(block + "Status")(b"", timeout=5)
-                            except grpc.RpcError as e:
-                                assert e.code() == grpc.StatusCode.UNAVAILABLE
-                            else:
-                                raise AssertionError(
-                                    "empty chain reported a committed tip"
-                                )
+                            status = ch.unary_unary(block + "Status")(b"", timeout=5)
+                            assert status == msg(2, msg(4) + msg(8))
                         for i in range(lo, hi):
                             assert (
                                 exchange(proc, next(frames(traces[i])), 3)
