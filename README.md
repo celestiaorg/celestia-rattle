@@ -11,7 +11,7 @@ including genesis, transaction execution, versioned commits and state sync.
 It also provides offline consensus, evidence, block propagation and light
 client checks. The smaller executable includes data availability tools and
 an unsigned simulator. The port still lacks a live consensus reactor, P2P
-networking, validator signing and full SDK module coverage.
+networking and full SDK module coverage.
 
 ## Build
 
@@ -50,7 +50,7 @@ to order and encode fields. Regenerate them with `python3 tests/generate_amino.p
 escaping and rejection of modified transactions. The app checks sequence and timeout height, and persists the
 public key on first successful authorization. A small Rust static library
 uses RustCrypto k256, p256, SHA-256 and RIPEMD-160 to check the signature and
-the sender address through Rattle's C ABI. The executable takes no private keys.
+the sender address through Rattle's C ABI. The ABCI server takes no private keys.
 
 Build on x86-64 Linux with the pinned prebuilt Rattle tools, Cargo (Rust
 2024 edition), and a C linker. For another toolchain set RATTLE_LIB to
@@ -1150,6 +1150,28 @@ step, document, signature and timestamp (2 through 7). State is scoped
 to the input stream. The checker cannot sign or protect a live validator
 against double signing. Run `python3 tests/validator.py` for recorded
 transitions and signature rejection tests.
+
+### Local test validator
+
+Run `target/celestia-signed validator-init DIR CHAIN_ID` once with a new
+directory on a local filesystem. It writes the 32-byte Ed25519 public key
+to stdout. Keep the directory private. The signing key is unencrypted.
+Use disposable test networks only.
+
+`target/celestia-signed validator-sign DIR CHAIN_ID` accepts varint-framed
+`tendermint.privval.Message` over trusted stdin and returns framed replies.
+It supports public key, ping, vote and proposal requests. Raw signing is
+disabled. The caller controls consensus decisions. The service checks the
+chain and signing order, restores timestamps for retries and signs vote
+extensions independently. Rattle implements the protocol and state machine.
+The Rust adapter calls ed25519-dalek for key derivation and signing.
+
+The service holds an exclusive directory lock, checks the saved signature
+and atomically replaces and syncs the last signed message before replying.
+The directory format is specific to this build. Never copy a key to another
+signer or roll the directory back. Local checks cannot detect a restored
+older valid state. Run `tests/privval_oracle.sh` then `python3 tests/privval.py`
+to compare with Rust FilePv and exercise lock contention and write failures.
 
 ## Commit verification
 

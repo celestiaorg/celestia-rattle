@@ -1,0 +1,244 @@
+// Local, single-chain privval. Only the canonical consensus documents
+// produced by validator.rt can reach the Ed25519 adapter.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    validator::{self, Last},
+    wire,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+unsafe extern "C" {
+    safe fn consensus_public(seed: &[u8], out: &mut [u8]) -> bool;
+    safe fn consensus_sign(pair: &[u8], doc: &[u8], out: &mut [u8]) -> bool;
+}
+
+fn write(path: &Path, data: &[u8]) -> Res<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| "cannot create validator file")?;
+    f.write_all(data)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| "cannot persist validator file")
+}
+
+fn record(chain: &[u8], public: &[u8], signed: &[u8]) -> Vec<u8> {
+    let mut data = message(1, chain);
+    bytes(&mut data, 2, public);
+    bytes(&mut data, 3, signed);
+    let sum = hash(data.clone());
+    bytes(&mut data, 4, &sum);
+    data
+}
+
+fn init(path: &Path, chain: &[u8]) -> Res<()> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|_| "validator directory must be new")?;
+    write(&path.join(".gitignore"), b"*\n")?;
+    let mut pair = [0u8; 64];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut pair[..32]))
+        .map_err(|_| "entropy unavailable")?;
+    let (seed, key) = pair.split_at_mut(32);
+    if !consensus_public(seed, key) {
+        return Err("cannot derive validator key");
+    }
+    write(&path.join("key"), &pair)?;
+    write(&path.join("state"), &record(chain, &pair[32..], &[]))?;
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| "cannot sync validator directory")?;
+    std::io::stdout()
+        .write_all(&pair[32..])
+        .map_err(|_| "cannot return validator public key")
+}
+
+struct Signer<'a> {
+    path: &'a Path,
+    dir: File,
+    chain: &'a [u8],
+    pair: Vec<u8>,
+    last: Last,
+}
+impl<'a> Signer<'a> {
+    fn open(path: &'a Path, chain: &'a [u8]) -> Res<Self> {
+        let dir = File::open(path).map_err(|_| "missing validator directory")?;
+        dir.try_lock().map_err(|_| "validator directory locked")?;
+        for name in ["", "key", "state"] {
+            let meta =
+                fs::symlink_metadata(path.join(name)).map_err(|_| "missing validator file")?;
+            if meta.permissions().mode() & 0o077 != 0
+                || if name == "" {
+                    !meta.is_dir()
+                } else {
+                    !meta.is_file()
+                }
+            {
+                return Err("invalid validator file or permissions");
+            }
+        }
+        let pair = fs::read(path.join("key")).map_err(|_| "cannot load validator key")?;
+        let mut public = [0u8; 32];
+        if pair.len() != 64 || !consensus_public(&pair[..32], &mut public) || pair[32..] != public {
+            return Err("invalid validator key");
+        }
+        let data = fs::read(path.join("state")).map_err(|_| "cannot load validator state")?;
+        let signed = Msg::parse(&data)?.b(3);
+        if data != record(chain, &public, signed) {
+            return Err("validator state, key or chain mismatch");
+        }
+        let mut last = Last::default();
+        if !signed.is_empty() {
+            last.verify(&Msg::parse(signed)?, chain, &public)
+                .map_err(|_| "invalid last signature")?;
+        }
+        Ok(Self {
+            path,
+            dir,
+            chain,
+            pair,
+            last,
+        })
+    }
+    fn sign(&self, data: &[u8]) -> Res<Vec<u8>> {
+        let mut sig = vec![0; 64];
+        if !consensus_sign(&self.pair, data, &mut sig) {
+            return Err("validator signature failed");
+        }
+        Ok(sig)
+    }
+    fn persist(&self, signed: &[u8]) -> Res<()> {
+        // Hold the directory lock across replacement. A crash before rename
+        // leaves an unpublished scratch file, never a partially updated state.
+        let tmp = self.path.join("pending");
+        if tmp.exists() {
+            fs::remove_file(&tmp).map_err(|_| "cannot discard pending state")?;
+        }
+        write(&tmp, &record(self.chain, &self.pair[32..], signed))?;
+        fs::rename(tmp, self.path.join("state"))
+            .and_then(|_| self.dir.sync_all())
+            .map_err(|_| "cannot commit validator state")
+    }
+    fn request(&mut self, raw: &[u8]) -> Res<Vec<u8>> {
+        let env = Msg::parse(raw)?;
+        let (tag, data) = env
+            .last_message(&[1, 3, 5, 7, 9])
+            .ok_or("unknown privval request")?;
+        env.check_tags(&[tag * 8 + 2], &[])?;
+        let req = Msg::parse(data)?;
+        if tag == 7 {
+            return Ok(message(8, &[]));
+        }
+        let error = |e: &str| message(tag + 1, &message(2, &message(2, e.as_bytes())));
+        if tag == 9 {
+            return Ok(error("raw signing disabled"));
+        }
+        if req.b(if tag == 1 { 1 } else { 2 }) != self.chain {
+            return Ok(error("chain ID mismatch"));
+        }
+        if tag == 1 {
+            return Ok(message(2, &message(1, &message(1, &self.pair[32..]))));
+        }
+        req.check_tags(&[10, 18], &[])?;
+        let m = Msg::parse(req.b(1))?;
+        let proposal = tag == 5;
+        if proposal {
+            m.check_tags(&[8, 16, 24, 32, 42, 50, 58], &[])?;
+        } else {
+            m.check_tags(&[8, 16, 24, 34, 42, 50, 56, 66, 74, 82], &[])?;
+        }
+        if m.n(2) == 0
+            || if proposal {
+                m.n(1) != 32
+            } else {
+                !matches!(m.n(1), 1 | 2)
+            }
+        {
+            return Ok(error("invalid consensus message"));
+        }
+        let bid = if proposal { 5 } else { 4 };
+        let id = Msg::parse(m.b(bid))?;
+        id.check_tags(&[10, 18], &[])?;
+        Msg::parse(id.b(2))?.check_tags(&[8, 18], &[])?;
+        Msg::parse(m.b(bid + 1))?.check_tags(&[8, 16], &[])?;
+        let mut next = match self.last.prepare(&m, self.chain) {
+            Ok(n) => n,
+            Err(e) => {
+                return Ok(error(&format!(
+                    "error signing {}: {e}",
+                    if proposal { "proposal" } else { "vote" }
+                )));
+            }
+        };
+        let fresh = next.pos != self.last.pos;
+        if fresh {
+            next.signature = self.sign(&next.doc)?;
+        }
+        let mut out = vec![];
+        for i in 1..bid {
+            integer(&mut out, i, m.n(i));
+        }
+        if !m.many(bid).is_empty() {
+            bytes(&mut out, bid, m.b(bid));
+        }
+        if !m.many(bid + 1).is_empty()
+            || validator::canonical(req.b(1), self.chain, false)? != next.doc
+        {
+            bytes(&mut out, bid + 1, &next.time);
+        }
+        if proposal {
+            bytes(&mut out, 7, &next.signature);
+        } else {
+            wire::field(&mut out, 50, m.b(6));
+            integer(&mut out, 7, m.n(7));
+            bytes(&mut out, 8, &next.signature);
+            wire::field(&mut out, 74, m.b(9));
+            if m.n(1) == 2 && !validator::block(m.b(4))?.is_empty() {
+                bytes(
+                    &mut out,
+                    10,
+                    &self.sign(&validator::extension(&m, self.chain))?,
+                );
+            }
+        }
+        if fresh {
+            // Any I/O error terminates the service before a signature can escape.
+            self.persist(&out)?;
+            self.last = next;
+        }
+        Ok(message(tag + 1, &message(1, &out)))
+    }
+}
+
+pub fn run(dir: &str, chain: &[u8], create: bool) -> Res<()> {
+    if chain.is_empty() {
+        return Err("missing chain ID");
+    }
+    let path = Path::new(dir);
+    if create {
+        return init(path, chain);
+    }
+    let mut signer = Signer::open(path, chain)?;
+    let mut input = std::io::stdin();
+    let mut output = std::io::stdout();
+    while let Some(raw) = crate::abci::receive(&mut input)? {
+        let mut response = vec![];
+        wire::frame(&mut response, &signer.request(&raw)?);
+        output
+            .write_all(&response)
+            .and_then(|_| output.flush())
+            .map_err(|_| "privval output error")?;
+    }
+    Ok(())
+}

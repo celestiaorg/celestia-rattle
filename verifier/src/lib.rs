@@ -1,4 +1,4 @@
-//! Narrow C ABI for the optional Rattle verifier. No private keys enter this code.
+//! C ABI for verification, local consensus signing and protocol adapters.
 use k256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256};
@@ -450,5 +450,49 @@ pub unsafe extern "C" fn websocket_accept(
     digest.update(key);
     digest.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     out.copy_from_slice(&digest.finalize());
+    true
+}
+
+/// Derive the public half of a newly generated local validator keypair.
+///
+/// # Safety
+/// Rattle passes disjoint readable seed and writable public key slices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn consensus_public(
+    seed: *const u8,
+    n: usize,
+    out: *mut u8,
+    len: usize,
+) -> bool {
+    if n != 32 || len != 32 {
+        return false;
+    }
+    let seed = unsafe { &*seed.cast::<[u8; 32]>() };
+    let key = ed25519_dalek::SigningKey::from_bytes(seed);
+    unsafe { out.cast::<[u8; 32]>().write(key.verifying_key().to_bytes()) };
+    true
+}
+
+/// # Safety
+/// The three slices must be valid and the output must not alias either input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn consensus_sign(
+    pair: *const u8,
+    n: usize,
+    data: *const u8,
+    size: usize,
+    out: *mut u8,
+    len: usize,
+) -> bool {
+    use ed25519_dalek::Signer;
+    if n != 64 || len != 64 || size == 0 {
+        return false;
+    }
+    let pair = unsafe { &*pair.cast::<[u8; 64]>() };
+    let Ok(key) = ed25519_dalek::SigningKey::from_keypair_bytes(pair) else {
+        return false;
+    };
+    let sig = key.sign(unsafe { std::slice::from_raw_parts(data, size) });
+    unsafe { out.cast::<[u8; 64]>().write(sig.to_bytes()) };
     true
 }
