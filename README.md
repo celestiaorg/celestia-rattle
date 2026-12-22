@@ -2170,6 +2170,11 @@ before opening a module store. Run `python tests/unknown_queries.py`
 for v9 and v10 routing. Registration alone does not imply that a
 method's implementation is complete.
 
+The same generator derives request field types from the reflection descriptors.
+Run `python tests/query_wire.py` for 9,800 requests covering wrong wire types,
+truncated data, nested field errors, repeated pagination, groups and unknown
+fields. The decoder preserves the inner-to-outer field order in SDK errors.
+
 Run `python tests/query_routes.py` to compare all 175 registered paths
 with empty arguments, each advertised interface, and selected malformed
 and absent records against both v9 and v10. The interface list and
