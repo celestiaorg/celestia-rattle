@@ -274,6 +274,9 @@ def run(net, mode, as_text=False):
     key = Ed25519PrivateKey.generate()
 
     validators = []
+    promises = {}
+    promise_json = {}
+    owners = []
 
     def configure(g, a, b):
         validators.extend(
@@ -294,6 +297,34 @@ def run(net, mode, as_text=False):
                 "account_address": b.decode(),
             }
         ]
+        if mode == "promise":
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from hashlib import sha256
+            from genesis_promises import cases
+            from signed_check import address, bech32
+
+            owner = ec.generate_private_key(ec.SECP256K1())
+            owners.append(address(owner))
+            holder = bech32(sha256(b"fibre").digest()[:20])
+            funds = dict(denom="utia", amount="1500000")
+            g["bank"]["balances"].append(dict(address=holder.decode(), coins=[funds]))
+            supply = next(c for c in g["bank"]["supply"] if c["denom"] == "utia")
+            supply["amount"] = str(int(supply["amount"]) + 1500000)
+            g["fibre"]["escrow_accounts"] = [
+                dict(signer=owners[0].decode(), balance=funds, available_balance=funds)
+            ]
+            for name, txs, _ in cases(b, a, None, owner) + cases(b, a, None):
+                if name in (
+                    "pending",
+                    "timeout payout",
+                    "funded",
+                    "foreign",
+                    "signed",
+                    "short promise",
+                ):
+                    item, raw = txs[0][-1]
+                    promises[name] = raw
+                    promise_json[raw] = item
         if mode in ("vote", "weighted", "proposal"):
             g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
         if mode in ("exec", "nested"):
@@ -308,6 +339,7 @@ def run(net, mode, as_text=False):
                 )
             ]
         if mode in (
+            "promise",
             "wildcard",
             "multi",
             "utf8",
@@ -330,7 +362,14 @@ def run(net, mode, as_text=False):
             raw = b"".join(msg(1, item) for item in items)
             if as_text:
                 raw = json.dumps(
-                    {"messages": [as_json(item) for item in items]}
+                    {
+                        "messages": [
+                            promise_json[item]
+                            if item in promise_json
+                            else as_json(item)
+                            for item in items
+                        ]
+                    }
                 ).encode()
             return b'{"type":1,"data":"' + b64encode(raw) + b'"}'
 
@@ -355,6 +394,21 @@ def run(net, mode, as_text=False):
             packet(send(b, a, -3)),
             packet(pay),
         ]
+        if mode == "promise":
+            funded = promises["funded"]
+            timeout = promises["timeout payout"]
+            packets = [
+                packet(promises[k])
+                for k in ("pending", "signed", "short promise", "foreign")
+            ] + [
+                packet(funded, over),
+                packet(funded, funded),
+                packet(funded),
+                packet(funded),
+                packet(timeout, over),
+                packet(timeout),
+                packet(timeout),
+            ]
         if mode == "utf8":
             from safe_queries import request
 
@@ -869,7 +923,9 @@ def run(net, mode, as_text=False):
                 )
                 + (
                     [
-                        msg(6, msg(1, msg(1, b)) + msg(2, path))
+                        msg(
+                            6, msg(1, msg(1, owners[0] if owners else b)) + msg(2, path)
+                        )
                         for path in (
                             b"/celestia.fibre.v1.Query/EscrowAccount",
                             b"/celestia.fibre.v1.Query/Withdrawals",
@@ -883,7 +939,7 @@ def run(net, mode, as_text=False):
                             ),
                         )
                     ]
-                    if mode == "celestia" and not legacy
+                    if mode in ("celestia", "promise") and not legacy
                     else []
                 )
                 + (
@@ -915,6 +971,7 @@ def run(net, mode, as_text=False):
 
     records = compare(net, scenario, configure)
     successes = {
+        "promise": [6, 9],
         "celestia": [2, 4, 5] + ([7, 10, 12, 14] if net == "empty" else []),
         "warp": [1, 3, 4, 6, 7, 10, 13],
         "proposal": [2, 4, 5, 7, 9, 12],
@@ -946,6 +1003,9 @@ def run(net, mode, as_text=False):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
+        if net == "empty":
+            for as_text in (False, True):
+                run(net, "promise", as_text)
         run(net, "utf8")
         run(net, "expiration", True)
         for mode in (

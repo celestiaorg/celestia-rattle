@@ -2012,7 +2012,9 @@ fractional timestamps, null coins and invalid dates. Proposal cases cover submis
 legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration
 also checks all multisend input signers before execution. Celestia cases cover
 version signals, upgrade attempts and, on v10, provider registration and Fibre
-escrow deposits and withdrawal requests. Hyperlane cases create a mailbox,
+escrow deposits, withdrawal requests, payment promises and timeouts. Payment
+cases check invalid certificates, replays and rollback on a failed bank send.
+Hyperlane cases create a mailbox,
 enroll a Warp router, mint and burn synthetic tokens, and reject replayed
 deliveries. Batch cases compare
 gas charges when a later invalid payment rolls back earlier writes.
