@@ -715,6 +715,9 @@ initiate connections and transfer channels, and send ICS-20 transfers.
 Proposals can also rotate solo-machine keys and freeze clients on verified
 misbehaviour through either client message route.
 They can settle packets by acknowledgement, timeout or timeout on close.
+Transfer channel close confirmation checks the remote closed state.
+Run `python tests/signed_close.py` to compare gas charges, failed proofs,
+missing capabilities and attempts to close the same channel twice.
 The tests retry each path after an invalid proof and after a later
 message fails, then replay the settled packet to check duplicate handling.
 A failed message rolls back the proposal's packet commitments, sequence

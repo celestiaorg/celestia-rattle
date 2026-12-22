@@ -11,7 +11,16 @@ from signed_spend import any_msg, coin
 def run(net, kind):
     n = 2**196 + 77
     validator = None
-    if kind in ("ack", "timeout", "close", "freeze", "update", "rotate"):
+    solo_client = kind in (
+        "ack",
+        "timeout",
+        "close",
+        "freeze",
+        "update",
+        "rotate",
+        "channel-close",
+    )
+    if solo_client:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from signed_forwarding import settlement, escrow
 
@@ -27,7 +36,7 @@ def run(net, kind):
             from signed_transfer_errors import configure as configure_ibc
 
             configure_ibc(g, a, b)
-        if kind in ("ack", "timeout", "close", "freeze", "update", "rotate"):
+        if solo_client:
             escrow(g, a, b, key.public_key().public_bytes_raw(), now)
         p = g["gov"]["params"]
         p["min_deposit"][0]["amount"] = str(n)
@@ -141,6 +150,20 @@ def run(net, kind):
                 [prune(gov, 4)],
                 [prune(gov, 20)],
                 [prune(gov, 2)],
+            ]
+        elif kind == "channel-close":
+            from signed_transfer_errors import send as transfer
+            from signed_close import close
+
+            init, confirm, invalid, absent = close(a, b, key, now, gov)
+            missing = transfer(gov, chan=b"channel-22")
+            actions = [
+                [init],
+                [invalid],
+                [absent],
+                [confirm, missing],
+                [confirm],
+                [confirm],
             ]
         elif kind == "rotate":
             from signed_transfer_errors import send as transfer
@@ -371,7 +394,7 @@ def run(net, kind):
             )
             for user in (b, other, gov)
         )
-        if kind in ("clients", "channels", "freeze", "update", "rotate"):
+        if solo_client or kind in ("clients", "channels"):
             probes.extend(
                 msg(6, msg(2, b"/ibc.core." + path))
                 for path in (
@@ -441,6 +464,7 @@ def run(net, kind):
         passed
         == {
             "prune": [False] * 4,
+            "channel-close": [False] * 4 + [True, False],
             "rotate": [False, True, False, True],
             "freeze": [False, False, True, False],
             "update": [False, False, True, False],
@@ -468,6 +492,7 @@ if __name__ == "__main__":
         for kind in (
             "bank",
             "transfer",
+            "channel-close",
             "rotate",
             "freeze",
             "update",
