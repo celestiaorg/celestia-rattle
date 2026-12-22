@@ -94,6 +94,11 @@ def as_json(any_raw):
         obj.update(granter=values[1].decode(), grantee=values[2].decode())
         if 3 in values:
             obj["allowance"] = as_json(values[3])
+    elif name == "MsgExec":
+        obj.update(
+            grantee=values[1].decode(),
+            msgs=[as_json(v) for k, v in fields(data) if k == 2],
+        )
     elif name == "MsgGrant":
         grant = dict(fields(values[3]))
         obj.update(
@@ -168,7 +173,26 @@ def run(net, mode, as_text=False):
         ]
         if mode in ("vote", "weighted"):
             g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
-        if mode in ("wildcard", "multi", "utf8", "weighted", "authz", "periodic"):
+        if mode == "exec":
+            g["authz"]["authorization"] = [
+                dict(
+                    granter=a.decode(),
+                    grantee=b.decode(),
+                    authorization={
+                        "@type": "/cosmos.bank.v1beta1.SendAuthorization",
+                        "spend_limit": [dict(denom="utia", amount="1000")],
+                    },
+                )
+            ]
+        if mode in (
+            "wildcard",
+            "multi",
+            "utf8",
+            "weighted",
+            "authz",
+            "periodic",
+            "exec",
+        ):
             state["params"]["allow_messages"] = ["*"]
 
     def scenario(a, b, keys, tx, legacy):
@@ -249,6 +273,26 @@ def run(net, mode, as_text=False):
                 packet(revoke),
                 packet(grant, revoke),
                 packet(revoke),
+            ]
+        if mode == "exec":
+
+            def act(*items, grantee=b):
+                return any_msg(
+                    b"/cosmos.authz.v1beta1.MsgExec",
+                    msg(1, grantee) + b"".join(msg(2, item) for item in items),
+                )
+
+            packets = [
+                packet(act(other, pay)),
+                packet(act(send(a, b, 200)), over),
+                packet(act(send(a, b, 1001))),
+                packet(act(send(a, b, 900), send(a, b, 78))),
+                packet(act(send(a, b, 977)), over),
+                packet(act(send(a, b, 977))),
+                packet(act(other)),
+                packet(act(pay, grantee=a)),
+                packet(act()),
+                packet(act(pay)),
             ]
         if mode == "authz":
             pair = msg(1, b) + msg(2, a)
@@ -436,11 +480,11 @@ def run(net, mode, as_text=False):
                     [
                         msg(
                             6,
-                            msg(1, msg(1, a))
+                            msg(1, msg(1, b if mode == "exec" else a))
                             + msg(2, b"/cosmos.authz.v1beta1.Query/GranteeGrants"),
                         )
                     ]
-                    if mode == "authz"
+                    if mode in ("authz", "exec")
                     else []
                 )
                 + (
@@ -458,7 +502,12 @@ def run(net, mode, as_text=False):
         )
 
     records = compare(net, scenario, configure)
-    successes = {"weighted": [0, 5, 8], "authz": [3, 5, 6], "periodic": [1, 3, 4, 6]}
+    successes = {
+        "exec": [0, 5, 9],
+        "weighted": [0, 5, 8],
+        "authz": [3, 5, 6],
+        "periodic": [1, 3, 4, 6],
+    }
     if mode in successes:
         acks = [
             json.loads(dict(fields(attr))[2])
@@ -486,6 +535,7 @@ if __name__ == "__main__":
             "allowance",
             "periodic",
             "authz",
+            "exec",
             "stake",
             "multi",
             "transfer",
