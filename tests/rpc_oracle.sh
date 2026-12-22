@@ -14,7 +14,7 @@ for line in open('target/rpc.jsonl'):
             if f.endswith('.rlib'):
                 libs[artifact['target']['name']] = f
 args = ['rustc','--edition=2024','tests/rpc_oracle.rs','-o','target/rpc_oracle']
-for name in ['ctypes','rpc','prost','kvdb']:
+for name in ['ctypes','rpc','prost','kvdb','nodestore']:
     args.extend(['--extern', name+'='+libs[name], '-L', 'dependency='+libs[name].rsplit('/',1)[0]])
 subprocess.run(args,check=True)
 PY

@@ -12,6 +12,13 @@ fn main() {
     std::io::stdin().read_to_end(&mut data).unwrap();
     let mut rd = &data[..];
     let mut out = std::io::stdout().lock();
+    if std::env::args().nth(1).as_deref() == Some("--genesis") {
+        let doc = nodestore::GenesisDoc::from_json(&data, ctypes::Time::from_unix(1700000000, 0))
+            .unwrap();
+        let served = rpc::env::GenesisData::from_file(&data, &doc).unwrap();
+        out.write_all(served.json.as_bytes()).unwrap();
+        return;
+    }
     let mut id = 0;
     if std::env::args().nth(1).as_deref() == Some("--search") {
         use ctypes::proto::{abci, types};

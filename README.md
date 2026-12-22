@@ -2065,6 +2065,21 @@ field 2 and a catching-up flag in field 3. Without settings, Status only
 reports the archive's sync information. `python tests/block_api.py`
 checks recorded calls, including errors and proof options.
 
+### Genesis RPC
+
+Append a genesis file to the archive arguments, for example
+`target/celestia-signed rpc-http JOURNAL 0 BLOCKS STATE genesis.json`.
+The same order works with `rpc` and `rpc-pool` without the port.
+Supply the original trusted file. The server checks the chain ID and
+validates genesis fields, but cannot authenticate the file from the
+journal. Both SDK AppGenesis and CometBFT GenesisDoc are accepted.
+
+`genesis` returns documents up to 16 MiB. For larger documents, read
+`genesis_chunked` starting at chunk 0 and concatenate the base64-decoded
+bytes. `python tests/genesis_rpc.py` checks document bytes against Rust
+GenesisData at the size boundary. `python tests/rpc_http.py` also checks
+Go responses over loopback.
+
 ### Local gRPC server
 
 Run `target/celestia-signed grpc JOURNAL BLOCKS STATE PORT [PUBLIC_CONFIG]`

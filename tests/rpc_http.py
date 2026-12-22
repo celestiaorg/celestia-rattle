@@ -7,12 +7,15 @@ from subprocess import PIPE, Popen, check_output
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
-from rpc import http_cases, exe, fixture, frames
+from rpc import root, http_cases, exe, fixture, frames
 
 
 def check(name, path, store, state):
     before = path.read_bytes()
-    with Popen([exe, "rpc-http", path, "0", store, state], stdout=PIPE) as proc:
+    genesis = root.parent / "rpccorpus" / name / "genesis.json"
+    with Popen(
+        [exe, "rpc-http", path, "0", store, state, genesis], stdout=PIPE
+    ) as proc:
         try:
             host, port = proc.stdout.readline().decode().strip().split(":")
             assert host == "127.0.0.1"
@@ -50,6 +53,8 @@ def check(name, path, store, state):
                 http_cases(
                     name,
                     {
+                        "genesis",
+                        "genesis_chunked",
                         "data_commitment",
                         "data_root_inclusion_proof",
                         "prove_shares",
