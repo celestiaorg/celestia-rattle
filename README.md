@@ -2211,6 +2211,13 @@ HTTP and WebSocket clients query the same app and submit to the same local
 pool used when drafting proposals. The caller still supplies the signed
 consensus messages for each height.
 
+Add `--grpc-port=0` to bind a second loopback listener for plaintext
+gRPC. Its address is the second line on stderr. SDK reads and block
+streams use the same committed view as HTTP. Block data is available
+after the first commit. Run `python tests/observer_grpc.py` with grpcio
+installed to compare SDK responses and reconstructed block streams,
+including a restart halfway through the six-block chain.
+
 Subscribe on `/websocket` with a JSON-RPC request such as
 `{"id":42,"method":"subscribe","params":{"query":"tm.event='Tx'"}}`.
 The observer publishes after Commit, pool recheck and any log sync.
@@ -2786,7 +2793,7 @@ The default behavior is unchanged when flags are omitted.
 Run `python tests/node_options.py` after rebuilding the oracle to compare
 the local settings, restart behavior and upgrade plan with celestia-rs.
 
-The RPC, RPC pool, HTTP and gRPC commands also accept
+The RPC, RPC pool, HTTP, gRPC, observe-stream and observe-http commands also accept
 `--minimum-gas-price=PRICE`. They apply it after replaying the journal.
 The Config query reports the chosen price, and pool admission applies it
 without changing the saved blocks. Run `python tests/rpc_restart.py` for
