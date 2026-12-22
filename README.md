@@ -1821,3 +1821,23 @@ execution and final validation happen separately in `apply-chain`.
 Run `tests/nodestore_oracle.sh` then `python tests/observer.py` to compare
 each transition with the Rust ConsensusState on the same logical clock.
 `python tests/observer_parts.py` adds out-of-order parts and bad proofs.
+
+### Executing observed decisions
+
+`target/celestia-signed observe-chain` takes a framed ABCI InitChain
+request followed by one frame per height, starting at 1. Supply just
+the observer start second (3) and repeated events (8) for each height.
+The application supplies validator sets, consensus parameters and
+timeouts. Each height uses a fresh logical clock. The first complete
+decision ends the height, ignoring trailing events in that frame.
+A signed proposal alone cannot authorize execution. The observer must
+assemble the block and verify over two thirds of the voting power in
+matching precommits. It reconstructs the commit and any extensions,
+checks ancestry, time, data availability, evidence and prior application
+roots, then executes ProcessProposal, FinalizeBlock and Commit.
+
+Output uses the same framed ABCI responses as `apply-chain`. A failed or
+incomplete transcript returns no output. This is offline replay without
+a signing key or persistent store. `python tests/apply_chain.py` compares
+the responses to Rust for Ed25519 and secp256k1 chains, alternating
+whether block data arrives before or after the deciding precommit.

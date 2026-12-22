@@ -6,6 +6,7 @@ from hashlib import new, sha256
 from subprocess import check_output, run
 
 import store_blocks
+import observe_chain
 from commit_vectors import corpus, exe
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, utils
@@ -191,6 +192,7 @@ def synthetic(activate=0, secp=False):
         + msg(3, b"BLOB")
     )
     stored = b""
+    traces = []
     extensions = {}
     stream = frame(init)
     params = dict(fields(dict(fields(next(fields(init))[1]))[3]))
@@ -278,6 +280,7 @@ def synthetic(activate=0, secp=False):
                 reject(h | {13: evroot}, reason, msg(1, msg(1, item)) * n)
         previous = last
         record, bid, sig, last = signed(h)
+        traces.append(observe_chain.trace(record, signature_for, activate))
         candidates = [*txs, b"invalid", *txs]
         q = msg(1, addr) + b"".join(msg(2, t) for t in candidates)
         extra = b""
@@ -395,6 +398,7 @@ def synthetic(activate=0, secp=False):
         )
         actual = check_output([exe, "apply-chain"], input=frame(init) + raw)
         assert actual == b"".join(frame(reply) for _, reply, _ in rows), height
+    observe_chain.compare(init, traces, actual)
     store_blocks.synchronize(init, stored, states, extensions)
     bad = run(
         [exe, "apply-chain"],
