@@ -4,7 +4,7 @@ from base64 import b64encode
 from hashlib import sha256
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from ica_upgrade import HOST, NOW, PEER, host
+from ica_upgrade import HOST, NOW, PEER, host, version
 from protocol import msg, num
 from signed_forwarding import setup
 from signed_scenario import compare
@@ -56,6 +56,10 @@ def run(net, mode):
                     "account_address": b.decode(),
                 }
             ]
+        if mode in ("encoding", "metadata"):
+            g["ibc"]["channel_genesis"]["channels"][-1]["version"] = (
+                version(b, "unknown").decode() if mode == "encoding" else "{"
+            )
         if mode == "disabled":
             state["params"]["host_enabled"] = False
 
@@ -158,5 +162,15 @@ def run(net, mode):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for mode in ("ok", "disabled", "missing", "parse", "bytes", "wire", "any"):
+        for mode in (
+            "ok",
+            "encoding",
+            "metadata",
+            "disabled",
+            "missing",
+            "parse",
+            "bytes",
+            "wire",
+            "any",
+        ):
             run(net, mode)

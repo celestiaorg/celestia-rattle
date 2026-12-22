@@ -154,6 +154,16 @@ def run(net, mode, as_text=False):
             packet(send(b, a, -3)),
             packet(pay),
         ]
+        if mode == "batch":
+            zero = send(b, a, 0)
+            packets = [
+                packet(pay, zero),
+                packet(over, zero),
+                packet(zero, pay),
+                packet(pay, pay, zero),
+                packet(community, zero),
+                packet(pay),
+            ]
         if mode == "wildcard":
             packets.insert(0, packet(b""))
         if mode == "allowance":
@@ -290,6 +300,7 @@ if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         for mode in (
             "normal",
+            "batch",
             "wildcard",
             "allowance",
             "stake",

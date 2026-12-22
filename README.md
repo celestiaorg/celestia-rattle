@@ -1732,13 +1732,15 @@ proof failures, retries and restoration of the original channel.
 `python tests/ica_packets.py` delivers ordered packets with signed commitments
 and compares receive sequences and acknowledgements. The cases include
 malformed JSON, duplicate fields, base64 and byte arrays, disabled hosts
-and missing account mappings. Protobuf cases cover unknown groups, wrong
+and missing account mappings. Unsupported encodings produce error
+acknowledgements. Protobuf cases cover unknown groups, wrong
 wire types, invalid lengths and the version-specific SDK message registry.
 `python tests/ica_execution.py` runs protobuf and proto3json packets through
 the same scenarios to check signer validation, allow lists and
 rollback of multi-message payments, staking operations, reward withdrawals,
 fee allowances, community pool contributions, transfers and votes. The wildcard configuration
-also checks all multisend input signers before execution.
+also checks all multisend input signers before execution. Batch cases compare
+gas charges when a later invalid payment rolls back earlier writes.
 
 `python tests/safe_queries.py` exercises SDK queries through signed
 `MsgModuleQuerySafe` messages. It checks account and module lookups,
