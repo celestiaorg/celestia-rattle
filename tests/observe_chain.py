@@ -1,6 +1,7 @@
 """Turn generated block test data into independent consensus inputs."""
 
 from subprocess import check_output, run
+
 from commit_vectors import exe
 from protocol import fields, frame, frames, msg, num
 
@@ -56,14 +57,18 @@ def compare(init, traces, expected):
 
     orphan = msg(8, msg(3, b"ignored") + msg(9, packet(33, b"x", False)))
     partial = frame(init) + frame(next(frames(packet_trace(1, traces[0]))) + orphan)
-    failure = run([exe, "observe-chain"], input=partial, capture_output=True)
+    failure = run(
+        [exe, "observe-chain"], input=partial, check=False, capture_output=True
+    )
     assert (
         failure.returncode == 2
         and not failure.stdout
         and b"incomplete channel message" in failure.stderr
     )
     for broken in (wire[:-1], frame(init) + packet_trace(1, traces[0], True)):
-        failure = run([exe, "observe-chain"], input=broken, capture_output=True)
+        failure = run(
+            [exe, "observe-chain"], input=broken, check=False, capture_output=True
+        )
         assert failure.returncode == 2 and not failure.stdout
     for i in (0, 1):
         events = list(fields(next(frames(traces[i]))))
@@ -82,6 +87,7 @@ def compare(init, traces, expected):
             result = run(
                 [exe, "observe-chain"],
                 input=frame(init) + b"".join(traces[:i]) + frame(bad),
+                check=False,
                 capture_output=True,
             )
             assert (
@@ -91,7 +97,7 @@ def compare(init, traces, expected):
             ), result.stderr
 
 
-def packet_trace(height, raw, wrong_channel=False):
+def packet_trace(height, raw, wrong_channel=False, *, claim_nil=False):
     from packets import packet
     from test import cli
 
@@ -112,7 +118,8 @@ def packet_trace(height, raw, wrong_channel=False):
         else:
             vote = dict(fields(op[2]))
             claim = num(1, height) + num(3, vote[1]) + msg(4, vote[4])
-            batch += packet(32, msg(8, claim))
+            if vote[4] != msg(2) or claim_nil:
+                batch += packet(32, msg(8, claim))
             batch += packet(35, msg(9, claim + msg(5, num(1, 1) + num(2, 0))))
             batch += packet(33 if wrong_channel else 34, msg(6, msg(1, op[2])))
     stream = cli("packets", "encode", 37, data=batch)

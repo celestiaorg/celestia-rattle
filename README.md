@@ -1853,3 +1853,9 @@ a due timeout. Complete messages pass through the channel checks from
 `consensus receive`, including majority claims. A partial message at
 the end of the input fails replay. The packet stream has no network
 authentication, live transport or outbound gossip.
+
+`python tests/weighted_chain.py` uses four validators with powers
+4, 3, 3 and 2. It compares four consecutive commits with the Rust
+application, alternating nil votes and absent validators. Eight of
+twelve power fails to decide even with duplicates. Nine succeeds.
+The test also covers invalid signatures and conflicting peer claims.
