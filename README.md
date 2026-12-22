@@ -721,6 +721,9 @@ settled packet to check duplicate handling.
 Run `python tests/channel_handshake.py` for signed OpenInit, OpenTry,
 OpenAck and OpenConfirm transactions. The test compares both sides of
 the handshake, including proof failures, retries and gas charges.
+Run `python tests/channel_versions.py` for ordering and version negotiation.
+OpenTry verifies the proposed remote version and returns the local ICS-20
+version. OpenAck rejects an incompatible version after proof verification.
 Run `python tests/signed_close.py` to compare gas charges, failed proofs,
 missing capabilities and attempts to close the same channel twice.
 

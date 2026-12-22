@@ -9,21 +9,20 @@ from signed_spend import any_msg
 NOW = 1750000000000000000
 
 
-def handshake(key, signer, responder, bad_state=None):
+def handshake(key, signer, responder, bad_state=None, version=b"ics20-1", order=1):
     local = b"channel-2"
     peer = b"channel-12"
     port = msg(1, b"transfer")
-    version = b"ics20-1"
     prefix = b"/ibc.core.channel.v1.MsgChannelOpen"
 
     def channel(state, connection, counterparty=b""):
         cp = port + (msg(2, counterparty) if counterparty else b"")
         return (
             num(1, state)
-            + num(2, 1)
+            + num(2, order)
             + msg(3, cp)
             + msg(4, connection)
-            + msg(5, version)
+            + msg(5, b"ics20-1" if state == 3 else version)
         )
 
     def proof(seq, state):
