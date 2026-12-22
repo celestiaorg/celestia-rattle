@@ -1431,3 +1431,12 @@ filter paths before and after Commit. The SDK subspace route echoes the
 requested height but iterates the latest committed tree. Use the key route
 for historical lookups or proofs. The unconfigured P2P filter returns the
 default reply and does not establish any peer connections.
+
+`python tests/legacy_queries.py` compares 612 TxEncodeAmino and
+TxDecodeAmino replies with the live Rust application across v9 and v10.
+These services use legacy binary StdTx and its registered JSON wrappers.
+The suite covers the Go corpus, empty messages for every registered
+StdTx message type and malformed service envelopes. It does not exhaust
+nested message combinations or malformed inputs. Regenerate the type
+tables with `python tests/generate_legacy.py` using the same celestia-rs
+checkout as the oracle. The codec limits nesting to 64 levels.

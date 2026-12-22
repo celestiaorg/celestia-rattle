@@ -1,0 +1,730 @@
+// Legacy REST StdTx codec. A value here omits its enclosing length.
+// Struct field numbers are declaration positions, not protobuf tags.
+use crate::{
+    amino::quote,
+    json,
+    legacy_schema::*,
+    proto::{self, Msg},
+    wire::{self, Reader},
+};
+type R<T> = Result<T, String>;
+type Field = (&'static str, usize, bool, bool, usize);
+pub type Type = (
+    &'static str,
+    &'static str,
+    usize,
+    &'static str,
+    &'static str,
+    &'static [Field],
+    &'static [usize],
+    bool,
+);
+type Schema = &'static [Type];
+const NIL: &str = "runtime error: invalid memory address or nil pointer dereference";
+fn text(x: &[u8]) -> String {
+    String::from_utf8_lossy(x).into_owned()
+}
+fn hex(x: &[u8]) -> String {
+    x.iter().map(|v| format!("{v:02X}")).collect()
+}
+fn kind(x: &[u8]) -> &'static str {
+    match x.first() {
+        Some(34) => "string",
+        Some(91) => "array",
+        Some(123) => "object",
+        Some(116 | 102) => "bool",
+        _ => "number",
+    }
+}
+fn wrong(x: &[u8], t: &str) -> String {
+    format!(
+        "json: cannot unmarshal {} into Go value of type {t}",
+        kind(x)
+    )
+}
+fn string(x: &[u8]) -> R<String> {
+    if kind(x) != "string" {
+        return Err(wrong(x, "string"));
+    }
+    if let Ok(b) = json::unescape(x) {
+        return Ok(text(&b));
+    }
+    // Go replaces isolated UTF-16 surrogate escapes with U+FFFD.
+    let mut b = x.to_vec();
+    let mut i = 1;
+    while i < b.len() {
+        if b[i] != 92 {
+            i += 1;
+            continue;
+        }
+        if b[i..].starts_with(b"\\u") && i + 6 <= b.len() {
+            let unit = |p: usize| u16::from_str_radix(&text(&b[p + 2..p + 6]), 16).unwrap_or(0);
+            let u = unit(i);
+            if (0xd800..=0xdbff).contains(&u)
+                && i + 12 <= b.len()
+                && b[i + 6..].starts_with(b"\\u")
+                && (0xdc00..=0xdfff).contains(&unit(i + 6))
+            {
+                i += 12;
+                continue;
+            }
+            if (0xd800..=0xdfff).contains(&u) {
+                b[i + 2..i + 6].copy_from_slice(b"fffd")
+            }
+            i += 6;
+        } else {
+            i += 2
+        }
+    }
+    Ok(text(&json::unescape(&b)?))
+}
+fn wrapper(x: &[u8]) -> R<(String, &[u8])> {
+    let mut name = String::new();
+    let mut value = &x[..0];
+    if x != b"null" {
+        if kind(x) != "object" {
+            return Err(format!(
+                "cannot parse disfix JSON wrapper: {}",
+                wrong(x, "amino.disfixWrapper")
+            ));
+        }
+        for (k, v) in json::raw_entries(x)? {
+            match string(k)?.to_ascii_lowercase().as_str(){
+ "type" if v!=b"null"=>name=string(v).map_err(|_|format!("cannot parse disfix JSON wrapper: json: cannot unmarshal {} into Go struct field disfixWrapper.type of type string",kind(v)))?,
+ "value"=>value=v,_=>()}
+        }
+    }
+    if name.is_empty() {
+        return Err("JSON encoding of interfaces require non-empty type field.".into());
+    }
+    if value.is_empty() {
+        return Err("interface JSON wrapper should have non-empty value field".into());
+    }
+    Ok((name, value))
+}
+fn decimal(x: &str) -> R<Vec<u8>> {
+    if x.is_empty() {
+        return Err("decimal string cannot be empty".into());
+    }
+    let n = x.strip_prefix('-').unwrap_or(x);
+    let (a, b) = n.split_once('.').unwrap_or((n, ""));
+    if a.is_empty() || n.ends_with('.') || !a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) {
+        return Err("invalid decimal string".into());
+    }
+    if b.len() > 18 {
+        return Err(format!(
+            "value '{x}' exceeds max precision by -{} decimal places: max precision 18",
+            b.len() - 18
+        ));
+    }
+    let s = format!("{a}{b:0<18}");
+    let s = s.trim_start_matches('0');
+    Ok(if s.is_empty() {
+        b"0".to_vec()
+    } else if x.starts_with('-') {
+        format!("-{s}").into_bytes()
+    } else {
+        s.as_bytes().to_vec()
+    })
+}
+fn key(go: &str) -> usize {
+    match go {
+        "secp256k1.PubKey" => 33,
+        "ed25519.PubKey" | "secp256k1.PrivKey" => 32,
+        "ed25519.PrivKey" => 64,
+        _ => 0,
+    }
+}
+fn scalar(k: &str) -> bool {
+    matches!(
+        k,
+        "bool" | "int32" | "uint32" | "uint8" | "uint" | "int64" | "uint64"
+    )
+}
+fn field_name(go: &'static str, f: Field) -> &'static str {
+    if go == "multisig.LegacyAminoPubKey" && f.0 == "public_keys" {
+        "pubkeys"
+    } else {
+        f.0
+    }
+}
+fn field_type(s: Schema, f: Field) -> usize {
+    if f.4 < s.len() {
+        f.4
+    } else if f.3 {
+        s[f.1].2
+    } else {
+        f.1
+    }
+}
+fn encode(s: Schema, i: usize, x: &[u8], depth: usize) -> R<Vec<u8>> {
+    if depth > 64 {
+        return Err("maximum nesting depth exceeded".into());
+    }
+    let (go, k, e, _, _, fields, impls, _) = s[i];
+    let absent = x.is_empty() || x == b"null";
+    if go == "types.ModuleAccount" {
+        return Err("amino JSON of types.ModuleAccount is not supported".into());
+    }
+    if absent && go == "util.HexAddress" {
+        return Ok(vec![0; 32]);
+    }
+    if absent && (k != "struct" || key(go) > 0) {
+        return Ok(vec![]);
+    }
+    let mut out = vec![];
+    if key(go) > 0 || k == "slice" && s[e].1 == "uint8" {
+        if kind(x) != "string" {
+            return Err(wrong(x, "[]uint8"));
+        }
+        let value = string(x)?.replace(['\r', '\n'], "");
+        let b = crate::auth::unbase64(value.as_bytes()).map_err(|_| {
+            format!(
+                "illegal base64 data at input byte {}",
+                value
+                    .bytes()
+                    .position(|c| !c.is_ascii_alphanumeric() && !b"+/=".contains(&c))
+                    .unwrap_or(value.len() / 4 * 4)
+            )
+        })?;
+        if key(go) > 0 {
+            if b.len() != key(go) {
+                return Err("invalid pubkey size: invalid pubkey".into());
+            }
+        }
+        return Ok(b);
+    }
+    match go {
+        "math.Int" | "math.LegacyDec" if absent => return Ok(b"0".to_vec()),
+        "math.Int" => {
+            let n = string(x)?;
+            return crate::txdecode::canonical_int(n.as_bytes())
+                .map_err(|_| format!("math/big: cannot unmarshal {} into a *big.Int", text(x)));
+        }
+        "math.LegacyDec" => return decimal(&string(x)?),
+        "util.HexAddress" => {
+            let n = string(x)?;
+            let raw = n.strip_prefix("0x").unwrap_or(&n);
+            if raw.len() != 64 {
+                return Err("invalid hex address length".into());
+            }
+            if let Some(err) = wire::hex_problem(raw) {
+                return Err(err);
+            }
+            return Ok(wire::hex(raw)?);
+        }
+        "time.Time" => {
+            if absent {
+                return Ok(json::utc(b"\"0001-01-01T00:00:00Z\"")?);
+            }
+            if kind(x) != "string" {
+                return Err(format!(
+                    "Amino:JSON time must be an RFC3339Nano string, but got {}.",
+                    text(x)
+                ));
+            }
+            if !x.ends_with(b"Z\"") {
+                return Err(format!(
+                    "Amino:JSON time must be UTC and end with 'Z' but got {}.",
+                    text(x)
+                ));
+            }
+            return Ok(json::utc(x)?);
+        }
+        _ => (),
+    }
+    match k {
+        "ptr" => return encode(s, e, x, depth + 1),
+        "interface" => {
+            let (name, v) = wrapper(x)?;
+            let j = s
+                .iter()
+                .position(|t| t.3 == name)
+                .ok_or_else(|| format!("unrecognized concrete type name {name}"))?;
+            let t = s[j];
+            if !impls.contains(&j) {
+                return Err(format!(
+                    "reflect.Set: value of type {}{} is not assignable to type {go}",
+                    if t.7 { "*" } else { "" },
+                    t.0
+                ));
+            }
+            out = wire::hex(t.4)?;
+            let inner = encode(s, j, v, depth + 1)?;
+            if key(t.0) > 0 {
+                wire::frame(&mut out, &inner)
+            } else {
+                out.extend(inner)
+            }
+        }
+        "struct" => {
+            if !absent && kind(x) != "object" {
+                return Err(wrong(x, "map[string]json.RawMessage"));
+            }
+            let mut entries = vec![];
+            if !absent {
+                for (a, b) in json::raw_entries(x)? {
+                    entries.push((string(a)?, b))
+                }
+            }
+            let mut missing = false;
+            for (pos, &f) in fields.iter().enumerate() {
+                let name = field_name(go, f);
+                let v = entries
+                    .iter()
+                    .rev()
+                    .find(|(a, _)| a == name)
+                    .map(|p| p.1)
+                    .unwrap_or(b"");
+                let j = field_type(s, f);
+                if v.is_empty() || v == b"null" {
+                    if f.4 < s.len() && !f.3 {
+                        missing = true
+                    }
+                    if f.3 || !matches!(s[j].1, "struct" | "array") {
+                        continue;
+                    }
+                }
+                if f.3 {
+                    if kind(v) != "array" {
+                        return Err(wrong(v, "[]json.RawMessage"));
+                    }
+                    for item in json::array(v)? {
+                        proto::bytes(&mut out, pos + 1, &encode(s, j, item, depth + 1)?)
+                    }
+                    continue;
+                }
+                let b = if go == "multisig.LegacyAminoPubKey" && name == "threshold" {
+                    encode(
+                        s,
+                        s.iter().position(|t| t.1 == "uint").ok_or("missing uint")?,
+                        v,
+                        depth + 1,
+                    )?
+                } else {
+                    encode(s, j, v, depth + 1)?
+                };
+                let actual = if s[j].1 == "ptr" { s[j].2 } else { j };
+                if scalar(s[actual].1) {
+                    if !b.is_empty() && b != [0] {
+                        wire::number(&mut out, (pos + 1) * 8);
+                        out.extend(b)
+                    }
+                } else if !b.is_empty() || s[j].1 == "ptr" {
+                    proto::bytes(&mut out, pos + 1, &b)
+                }
+            }
+            if missing {
+                return Err(NIL.into());
+            }
+        }
+        "string" => return Ok(string(x)?.into_bytes()),
+        "slice" => {
+            if kind(x) != "array" {
+                return Err(wrong(x, "[]json.RawMessage"));
+            }
+            for v in json::array(x)? {
+                out.extend(encode(s, e, v, depth + 1)?)
+            }
+        }
+        "bool" => out.push(match x {
+            b"true" => 1,
+            b"false" => 0,
+            _ => return Err(wrong(x, go)),
+        }),
+        _ => {
+            let quoted = matches!(k, "uint" | "uint64" | "int64");
+            let n = if quoted {
+                if kind(x) != "string" {
+                    return Err(format!(
+                        "invalid character -- Amino:JSON int/int64/uint/uint64 expects quoted values for javascript numeric support, got: {}.",
+                        text(x)
+                    ));
+                }
+                string(x)?.trim().to_string()
+            } else {
+                if kind(x) != "number" {
+                    return Err(wrong(x, go));
+                }
+                text(x)
+            };
+            if n.is_empty() {
+                return Err("unexpected end of JSON input".into());
+            }
+            if !n.as_bytes()[0].is_ascii_digit() && !n.starts_with('-') {
+                return Err(format!(
+                    "invalid character '{}' looking for beginning of value",
+                    n.as_bytes()[0] as char
+                ));
+            }
+            let u = match k {
+                "int32" => n.parse::<i32>().map(|v| v as usize),
+                "int64" => n.parse::<i64>().map(|v| v as usize),
+                "uint32" => n.parse::<u32>().map(|v| v as usize),
+                _ => n.parse::<usize>(),
+            }
+            .map_err(|_| format!("json: cannot unmarshal number {n} into Go value of type {go}"))?;
+            wire::number(&mut out, u)
+        }
+    }
+    Ok(out)
+}
+fn marshal(s: Schema, i: usize, x: &[u8]) -> R<Vec<u8>> {
+    let raw = json::parse(x).map_err(|e| {
+        let reason = match e {
+            "bad JSON scalar" => format!(
+                "invalid character '{}' looking for beginning of value",
+                x.iter()
+                    .find(|c| !c.is_ascii_whitespace())
+                    .copied()
+                    .unwrap_or(0) as char
+            ),
+            "extra JSON data" => format!(
+                "invalid character '{}' after top-level value",
+                x.iter()
+                    .rev()
+                    .find(|c| !c.is_ascii_whitespace())
+                    .copied()
+                    .unwrap_or(0) as char
+            ),
+            "expected colon" => "invalid character '\"' after object key".into(),
+            _ => "unexpected end of JSON input".into(),
+        };
+        format!("cannot parse disfix JSON wrapper: {reason}")
+    })?;
+    let (name, v) = wrapper(raw)?;
+    if name != s[i].3 {
+        return Err(format!(
+            "UnmarshalJSON wants to decode a {} but found a {name}",
+            s[i].3
+        ));
+    }
+    let mut b = wire::hex(s[i].4)?;
+    b.extend(encode(s, i, v, 0)?);
+    Ok(b)
+}
+// Presence is significant for TxDecodeAmino. An explicit zero length
+// reaches the registered-prefix check, an omitted field fails earlier.
+fn request(data: &[u8], decode: bool) -> R<Option<&[u8]>> {
+    let mut r = Reader { rest: data };
+    let mut result = None;
+    let field = if decode {
+        "TxDecodeAminoRequest.amino_binary"
+    } else {
+        "TxEncodeAminoRequest.amino_json"
+    };
+    let types = [
+        "Varint",
+        "SixtyFourBit",
+        "LengthDelimited",
+        "StartGroup",
+        "EndGroup",
+        "ThirtyTwoBit",
+    ];
+    while !r.rest.is_empty() {
+        let tag = r.number().map_err(|_| "invalid varint")?;
+        if tag < 8 {
+            return Err("invalid tag value: 0".into());
+        }
+        if tag > 0xffffffff {
+            return Err(format!("invalid key value: {tag}"));
+        }
+        let ty = types
+            .get(tag % 8)
+            .ok_or_else(|| format!("invalid wire type value: {}", tag % 8))?;
+        if tag >> 3 == 1 {
+            if tag != 10 {
+                return Err(format!(
+                    "{field}: invalid wire type: {ty} (expected LengthDelimited)"
+                ));
+            }
+            let n = r.number().map_err(|_| format!("{field}: invalid varint"))?;
+            result = Some(
+                r.take(n)
+                    .map_err(|_| format!("{field}: buffer underflow"))?,
+            );
+        } else {
+            r.skip(tag).map_err(|err| {
+                if err.contains("varint") {
+                    "invalid varint"
+                } else {
+                    "buffer underflow"
+                }
+            })?
+        }
+    }
+    Ok(result)
+}
+pub fn query(data: &[u8], decode: bool, legacy: bool) -> Result<Vec<u8>, (usize, String)> {
+    let run = || -> R<Vec<u8>> {
+        let input =
+            request(data, decode).map_err(|e| format!("failed to decode Protobuf message: {e}"))?;
+        let x = input.unwrap_or_default();
+        if input.is_none() || (!decode && x.is_empty()) {
+            return Err(format!(
+                "rpc error: code = InvalidArgument desc = invalid empty tx {}",
+                if decode { "bytes" } else { "json" }
+            ));
+        }
+        let (s, i) = if legacy { (V9, ROOT9) } else { (V10, ROOT10) };
+        let b = if decode {
+            unmarshal(s, i, x)?
+        } else {
+            marshal(s, i, crate::txdecode::go_string(x).as_bytes())?
+        };
+        Ok(proto::message(1, &b))
+    };
+    run().map_err(|e| {
+        if e == NIL || e.starts_with("reflect.Set:") {
+            (111222, format!("{e}: panic"))
+        } else if e.starts_with("invalid pubkey size:") {
+            (6, format!("{e}: unknown request"))
+        } else {
+            (18, format!("{e}: invalid request"))
+        }
+    })
+}
+
+fn wrap(name: &str, v: String) -> String {
+    format!("{{\"type\":\"{name}\",\"value\":{v}}}")
+}
+fn num(k: &str, n: usize) -> String {
+    match k {
+        "int64" => format!("\"{}\"", n as i64),
+        "int32" => format!("{}", n as i32),
+        "uint64" | "uint" => format!("\"{n}\""),
+        "bool" => format!("{}", n != 0),
+        _ => n.to_string(),
+    }
+}
+fn decode(s: Schema, i: usize, x: &[u8], depth: usize, used: &mut usize, zero: bool) -> R<String> {
+    if depth > 64 {
+        return Err("maximum nesting depth exceeded".into());
+    }
+    let (go, k, e, _, _, fields, impls, _) = s[i];
+    if go == "types.ModuleAccount" {
+        return Err("amino JSON of types.ModuleAccount is not supported".into());
+    }
+    let mut r = Reader { rest: x };
+    if key(go) > 0 {
+        if x.is_empty() && zero {
+            return Ok("null".into());
+        }
+        let b = x;
+        if b.len() != key(go) {
+            return Err("invalid pubkey size: invalid pubkey".into());
+        }
+        return Ok(quote(&crate::payment::base64(b)));
+    }
+    match go {
+        "math.Int" => return Ok(quote(if x.is_empty() { b"0" } else { x })),
+        "math.LegacyDec" => {
+            if x.is_empty() {
+                return Ok(quote(b"0"));
+            }
+            let digits = x.strip_prefix(b"-").unwrap_or(x);
+            if !digits.iter().all(|c| c.is_ascii_digit()) {
+                return Err("invalid decimal string".into());
+            }
+            let value = format!("{:0>19}", text(digits));
+            let (a, b) = value.split_at(value.len() - 18);
+            return Ok(format!(
+                "\"{}{a}.{b}\"",
+                if x.starts_with(b"-") { "-" } else { "" }
+            ));
+        }
+        "time.Time" => {
+            let t = Msg::parse(x)?;
+            let time = text(&crate::unbond::sortable_time(
+                t.n(1) as i64 as i128,
+                t.n(2),
+            )?);
+            return Ok(format!(
+                "\"{}Z\"",
+                time.trim_end_matches('0').trim_end_matches('.')
+            ));
+        }
+        "util.HexAddress" => return Ok(format!("\"0x{:0>64}\"", hex(x).to_lowercase())),
+        _ => (),
+    }
+    match k {
+        "ptr" => decode(s, e, x, depth + 1, used, zero),
+        "interface" => {
+            if x.is_empty() {
+                return Ok("null".into());
+            }
+            let p = r.take(4).map_err(|_| "EOF while reading prefix bytes.")?;
+            *used = 4;
+            let prefix = hex(p);
+            let j = impls
+                .iter()
+                .copied()
+                .find(|&id| s[id].4.eq_ignore_ascii_case(&prefix))
+                .ok_or_else(|| format!("unrecognized prefix bytes {prefix}"))?;
+            let b = if key(s[j].0) > 0 {
+                r.bytes().map_err(|_| "buffer too small")?
+            } else {
+                r.rest
+            };
+            let v = decode(s, j, b, depth + 1, &mut 0, false)?;
+            Ok(wrap(s[j].3, v))
+        }
+        "string" => Ok(quote(x)),
+        "slice" if s[e].1 == "uint8" => Ok(if x.is_empty() {
+            "null".into()
+        } else {
+            quote(&crate::payment::base64(x))
+        }),
+        "slice" => {
+            let mut values = vec![];
+            while !r.rest.is_empty() {
+                values.push(num(s[e].1, r.number()?))
+            }
+            Ok(format!("[{}]", values.join(",")))
+        }
+        "struct" => {
+            let mut values = vec![Vec::<String>::new(); fields.len()];
+            let mut last = 0;
+            while !r.rest.is_empty() {
+                let before = r.rest;
+                *used = x.len() - before.len();
+                let tag = r.number().map_err(|_| {
+                    if last == 0 && fields.first().is_some_and(|f| f.3) {
+                        "expected repeated field number 1 or greater, got 0"
+                    } else {
+                        "buffer too small"
+                    }
+                })?;
+                let id = tag >> 3;
+                let f = if id > 0 { fields.get(id - 1) } else { None };
+                if (id == 0 || id >= 1 << 29) && last == 0 && fields.first().is_some_and(|f| f.3) {
+                    return Err("expected repeated field number 1 or greater, got 0".into());
+                }
+                if id < last || id == last && !f.is_some_and(|f| f.3) {
+                    let tail = if last == fields.len() {
+                        *used += before.len() - r.rest.len();
+                        r.rest
+                    } else {
+                        before
+                    };
+                    return Err(format!(
+                        "encountered fieldnNum: {id}, but we have already seen fnum: {last}\nbytes:{}",
+                        hex(tail)
+                    ));
+                }
+                last = id;
+                *used = x.len() - r.rest.len();
+                let Some(&f) = f else {
+                    r.skip(tag)?;
+                    continue;
+                };
+                let j = field_type(s, f);
+                let ty = if s[j].1 == "ptr" { s[j].2 } else { j };
+                let is_num = scalar(s[ty].1);
+                if tag % 8 != if is_num { 0 } else { 2 } {
+                    let kinds = [
+                        "(U)Varint",
+                        "8Byte",
+                        "ByteLength",
+                        "3",
+                        "4",
+                        "4Byte",
+                        "6",
+                        "7",
+                    ];
+                    return Err(format!(
+                        "expected field type {} for # {id} of {go}, got {}",
+                        if is_num { kinds[0] } else { kinds[2] },
+                        kinds[tag % 8]
+                    ));
+                }
+                let v = if is_num {
+                    let n = r.number().map_err(|_| "buffer too small")?;
+                    if go == "multisig.LegacyAminoPubKey" && id == 1 {
+                        num("uint", n)
+                    } else {
+                        num(s[ty].1, n)
+                    }
+                } else {
+                    let array = if f.3 {
+                        "error reading array contents: "
+                    } else {
+                        ""
+                    };
+                    let len = r.number().map_err(|_| format!("{array}buffer too small"))?;
+                    let raw = r.take(len).map_err(|_| {
+                        format!("{array}insufficient bytes decoding []byte of length {len}")
+                    })?;
+                    *used = x.len() - r.rest.len() - len;
+                    let mut nested = 0;
+                    decode(s, j, raw, depth + 1, &mut nested, false).map_err(|e| {
+                        *used += nested;
+                        format!("{array}{e}")
+                    })?
+                };
+                values[id - 1].push(v)
+            }
+            let mut entries = vec![];
+            for (idx, &f) in fields.iter().enumerate() {
+                let v = &mut values[idx];
+                let multi = go == "multisig.LegacyAminoPubKey";
+                if v.is_empty() && f.4 < s.len() && !f.3 {
+                    return Err(NIL.into());
+                }
+                if v.is_empty() && f.2 && !multi && (s[f.1].0 != "*time.Time" || zero) {
+                    continue;
+                }
+                let j = field_type(s, f);
+                let a = if f.3 {
+                    if v.is_empty() && s[f.1].0 != "types.Coins" && !multi {
+                        "null".into()
+                    } else {
+                        format!("[{}]", v.join(","))
+                    }
+                } else if let Some(item) = v.pop() {
+                    item
+                } else if multi {
+                    quote(b"0")
+                } else if zero && s[j].0 == "time.Time" {
+                    quote(b"0001-01-01T00:00:00Z")
+                } else if s[j].0 == "*time.Time" {
+                    decode(s, j, b"", depth + 1, &mut 0, true)?
+                } else if s[j].1 == "ptr" {
+                    "null".into()
+                } else {
+                    decode(s, j, b"", depth + 1, &mut 0, true)?
+                };
+                entries.push(format!("\"{}\":{a}", field_name(go, f)))
+            }
+            Ok(format!("{{{}}}", entries.join(",")))
+        }
+        _ => Ok(num(k, if x.is_empty() { 0 } else { r.number()? })),
+    }
+}
+fn unmarshal(s: Schema, i: usize, x: &[u8]) -> R<Vec<u8>> {
+    let t = s[i];
+    if !x.starts_with(&wire::hex(t.4)?) {
+        return Err(format!(
+            "UnmarshalBinaryBare expected to read prefix bytes {} (since it is registered concrete) but got {}{}",
+            t.4.to_uppercase(),
+            hex(&x[..x.len().min(4)]),
+            if x.len() >= 4 { "..." } else { "" }
+        ));
+    }
+    let raw = &x[4..];
+    let mut used = 0;
+    let v = decode(s, i, raw, 0, &mut used, false).map_err(|e| {
+        if e.ends_with(NIL) {
+            return NIL.into();
+        }
+        if e.ends_with("amino JSON of types.ModuleAccount is not supported") {
+            return "amino JSON of types.ModuleAccount is not supported".into();
+        }
+        format!(
+            "unmarshal to {} failed after {used} bytes ({e}): {}",
+            t.0,
+            hex(raw)
+        )
+    })?;
+    Ok(wrap(t.3, v).into_bytes())
+}
