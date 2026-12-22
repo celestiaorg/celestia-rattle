@@ -109,13 +109,19 @@ def genesis(pk, a):
     return msg(5, encode(init)), h, dict(fields(init[1]))
 
 
-def synthetic():
+def synthetic(activate=0):
     key = ed25519.Ed25519PrivateKey.generate()
     pk = key.public_key().public_bytes_raw()
     addr = sha256(pk).digest()[:20]
     sender = ec.generate_private_key(ec.SECP256K1())
     a = address(sender)
     init, h, time = genesis(pk, a)
+    if activate:
+        body = dict(fields(next(fields(init))[1]))
+        cp = dict(fields(body[3]))
+        cp[5] = num(1, activate)
+        body[3] = encode(cp)
+        init = msg(5, encode(body))
     reply = oracle(frame(init))[0][1]
     assert next(fields(reply))[0] == 6, reply[:200]
     resp = dict(fields(next(fields(reply))[1]))
@@ -154,6 +160,9 @@ def synthetic():
         + msg(2, dict(fields(sample(1)))[2])
         + msg(3, b"BLOB")
     )
+    stream = frame(init)
+    params = dict(fields(dict(fields(next(fields(init))[1]))[3]))
+    maximum = dict(fields(params[1]))[1]
     for height, txs in enumerate([[], [tx(0)], [blob], [], [tx(2)], []], 1):
         ods = cli("construct", 128, 64, data=b"".join(map(frame, txs)))
         h.update({3: height, 4: encode(time), 7: cli("hash", data=ods)})
@@ -232,7 +241,76 @@ def synthetic():
                 leaf = sha256(b"\x00" + item).digest()
                 evroot = leaf if n == 1 else sha256(b"\x01" + leaf * 2).digest()
                 reject(h | {13: evroot}, reason, msg(1, msg(1, item)) * n)
+        previous = last
         record, bid, sig, last = signed(h)
+        candidates = [*txs, b"invalid", *txs]
+        q = msg(1, addr) + b"".join(msg(2, t) for t in candidates)
+        extra = b""
+        if activate and height > activate:
+            payload = b"extension" if height % 2 else b""
+            doc = (
+                (msg(1, payload) if payload else b"")
+                + b"\x11"
+                + (height - 1).to_bytes(8, "little")
+                + msg(4, h[2])
+            )
+            signature = key.sign(frame(doc))
+            q += msg(4, msg(1, payload) + msg(2, signature))
+            extended = dict(fields(previous))
+            extended[4] += (msg(5, payload) if payload else b"") + msg(6, signature)
+            extra = msg(6, encode(extended)) + num(7, activate)
+            bad = run(
+                [exe, "propose-chain"],
+                input=frame(init) + frame(q[:-1] + bytes([q[-1] ^ 1])) + raw,
+                capture_output=True,
+                check=False,
+            )
+            assert (
+                bad.returncode == 2
+                and b"extension signature" in bad.stderr
+                and not bad.stdout
+            ), bad.stderr
+        simulated = check_output(
+            [exe, "propose-chain"], input=frame(init) + frame(q) + raw
+        )
+        request, reply, block = frames(simulated)
+        rec = next(frames(record))
+        pre = rec + b"".join(msg(4, t) for t in candidates) + num(5, maximum) + extra
+        expected = list(
+            frames(check_output(["target/nodestore_oracle"], input=raw + frame(pre)))
+        )[-1]
+        assert request == expected, (height, len(request), len(expected))
+        assert reply == oracle(stream + frame(expected))[-1][1]
+        known = dict(fields(rec))[1]
+        assert block == known, (
+            height,
+            len(block),
+            len(known),
+            [k for k, v in fields(block) if v != dict(fields(known)).get(k)],
+        )
+        if height == 4:
+            single = votes + msg(5, first_time)
+            ev = msg(1, msg(1, single))
+            evrec = next(
+                frames(signed(h | {13: sha256(b"\x00" + single).digest()}, ev)[0])
+            )
+            expected_ev = list(
+                frames(
+                    check_output(
+                        ["target/nodestore_oracle"],
+                        input=raw + frame(evrec + pre[len(rec) :]),
+                    )
+                )
+            )[-1]
+            req_ev, reply_ev, block_ev = frames(
+                check_output(
+                    [exe, "propose-chain"],
+                    input=frame(init) + frame(q + msg(3, ev)) + raw,
+                )
+            )
+            assert req_ev == expected_ev
+            assert reply_ev == oracle(stream + frame(expected_ev))[-1][1]
+            assert block_ev == dict(fields(evrec))[1]
         raw += record
         requests = frames(check_output(["target/nodestore_oracle"], input=raw))
         stream = frame(init) + b"".join(
@@ -267,10 +345,13 @@ def synthetic():
         capture_output=True,
     )
     assert bad.returncode == 2 and not bad.stdout
-    print("six signed blocks matched all SDK replies and rejected a changed commit")
+    print(
+        f"extension activation {activate}, seven proposals and six signed blocks matched"
+    )
 
 
 if __name__ == "__main__":
     for n in ("empty", "blob"):
         real(n)
     synthetic()
+    synthetic(2)

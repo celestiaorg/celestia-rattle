@@ -1,7 +1,7 @@
 use ctypes::{
     Block, ValidatorSet,
     proto::{
-        abci::{Request, RequestProcessProposal, request::Value},
+        abci::{Request, RequestPrepareProposal, RequestProcessProposal, request::Value},
         types,
     },
 };
@@ -14,6 +14,14 @@ struct Record {
     block: types::Block,
     #[prost(message, required, tag = "2")]
     vals: types::ValidatorSet,
+    #[prost(bytes = "vec", repeated, tag = "4")]
+    candidates: Vec<Vec<u8>>,
+    #[prost(int64, tag = "5")]
+    max: i64,
+    #[prost(message, optional, tag = "6")]
+    extended: Option<types::ExtendedCommit>,
+    #[prost(int64, tag = "7")]
+    activate: i64,
 }
 fn main() {
     let mut input = vec![];
@@ -40,7 +48,45 @@ fn main() {
             data_root_hash: block.data.hash(),
             header: f.header.clone(),
         };
-        for value in [Value::ProcessProposal(p), Value::FinalizeBlock(f)] {
+        let values = if r.max > 0 {
+            let ec = if let Some(x) = r.extended {
+                ctypes::ExtendedCommit::from_proto(&x).unwrap()
+            } else {
+                block
+                    .last_commit
+                    .as_ref()
+                    .unwrap()
+                    .wrapped_extended_commit()
+            };
+            let local = nodestore::execution::build_extended_commit_info(
+                &ec,
+                previous.as_ref().unwrap_or(&set),
+                1,
+                &ctypes::params::AbciParams {
+                    vote_extensions_enable_height: r.activate,
+                },
+            )
+            .unwrap();
+            let budget = ctypes::block::max_data_bytes(
+                r.max,
+                block.evidence.byte_size(),
+                set.validators.len(),
+            )
+            .unwrap();
+            vec![Value::PrepareProposal(RequestPrepareProposal {
+                max_tx_bytes: budget,
+                txs: r.candidates,
+                local_last_commit: Some(local),
+                misbehavior: p.misbehavior,
+                height: p.height,
+                time: p.time,
+                next_validators_hash: p.next_validators_hash,
+                proposer_address: p.proposer_address,
+            })]
+        } else {
+            vec![Value::ProcessProposal(p), Value::FinalizeBlock(f)]
+        };
+        for value in values {
             output
                 .write_all(&Request { value: Some(value) }.encode_length_delimited_to_vec())
                 .unwrap();

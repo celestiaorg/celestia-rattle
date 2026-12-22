@@ -1157,6 +1157,25 @@ node store and executes a six-block chain with fresh test keys, bank
 sends and a blob payment. It also checks rejection of changed signatures,
 wrong roots, versions and timestamps, and invalid or repeated evidence.
 
+### Prepare the next block
+
+`target/celestia-signed propose-chain` reads a framed trusted InitChain,
+one framed candidate message and zero or more signed records in the
+`apply-chain` format. Candidate fields are proposer address (1), repeated
+raw transactions (2), optional EvidenceList (3) and repeated extensions
+(4). Supply transactions in mempool selection order. When vote extensions
+are active at the last committed height, include one extension message per
+validator in commit order. Each contains payload (1) and Ed25519 signature
+(2), or is empty for a non-commit vote.
+
+The command replays the prefix, calculates proposal time and capacity,
+verifies extensions and evidence and runs PrepareProposal. It returns
+three frames containing the ABCI request, response and unsigned protobuf
+Block. The caller chooses a proposer from the current set. No validator
+keys or live consensus round are involved. `tests/apply_chain.py` checks
+both extension modes, authenticated double-vote evidence, corrupted
+extension signatures, duplicate candidates and the resulting block bytes.
+
 ## Historical state reads
 
 `./celestia state-query` takes one frame containing the existing `state`

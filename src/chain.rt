@@ -141,7 +141,8 @@ impl Chain {
     }
 }
 
-pub fn audit(data: &[u8], signed: bool) -> Res<Vec<u8>> {
+pub fn audit(data: &[u8], command: &str) -> Res<Vec<u8>> {
+    let signed = command != "abci-audit";
     let mut app = App::sync_node();
     let mut rd = Reader { rest: data };
     let first = rd.bytes()?;
@@ -162,11 +163,16 @@ pub fn audit(data: &[u8], signed: bool) -> Res<Vec<u8>> {
     )?;
     let mut out = vec![];
     frame(&mut out, &response);
+    let candidate = if command == "propose-chain" {
+        Some(Msg::parse(rd.bytes()?)?)
+    } else {
+        None
+    };
     let records = rd.rest;
     let mut history = vec![];
     let mut seen = std::collections::BTreeSet::new();
     let mut blocks = Reader { rest: records };
-    let converted = if signed {
+    let converted = if signed && !(candidate.is_some() && records.is_empty()) {
         requests(records, &chain.chain, &chain.current.root())?
     } else {
         vec![]
@@ -209,6 +215,9 @@ pub fn audit(data: &[u8], signed: bool) -> Res<Vec<u8>> {
         frame(&mut out, &response);
         frame(&mut out, &app.handle(&message(11, &[]), None)?);
     }
+    if let Some(q) = candidate {
+        return chain.propose(&mut app, &q, &history, &mut seen);
+    }
     Ok(out)
 }
 
@@ -228,25 +237,7 @@ fn check_parent(
     crate::proto::integer(&mut target, 3, height);
     crate::proto::bytes(&mut target, 4, id);
     crate::consensus::verify(&Msg::parse(&target)?, chain, trusted)?;
-    let mut votes = vec![];
-    let mut total = 0i64;
-    let set = Msg::parse(vals)?;
-    let commit = Msg::parse(block.b(4))?;
-    for (v, s) in set.many(1).iter().zip(commit.many(4)) {
-        let sig = Msg::parse(s)?;
-        if sig.n(1) == 1 {
-            continue;
-        }
-        let val = Msg::parse(v)?;
-        if sig.b(2) != val.b(1) {
-            return Err("wrong parent signer");
-        }
-        let t = Msg::parse(sig.b(3))?;
-        let power = val.n(3) as i64;
-        votes.push((t.n(1) as i64, t.n(2), power));
-        total += power;
-    }
-    let (sec, ns) = crate::consensus::weighted_median(&mut votes, total);
+    let (sec, ns) = median(&Msg::parse(vals)?, &Msg::parse(block.b(4))?)?;
     if sec as i128 * 1_000_000_000 + ns as i128 != time {
         return Err("wrong median time");
     }
@@ -344,12 +335,7 @@ pub fn requests(data: &[u8], chain: &[u8], genesis: &[u8]) -> Res<Vec<u8>> {
             }
         }
         let mut shared = message(2, &commit);
-        for item in Msg::parse(block.b(3))?.many(1) {
-            let report = crate::evidence::report(&Msg::parse(&message(1, item))?)?;
-            for mis in Msg::parse(&report)?.many(3) {
-                bytes(&mut shared, 3, mis);
-            }
-        }
+        misbehavior(&mut shared, 3, block.b(3))?;
         bytes(&mut shared, 4, &crate::light::header_hash(&h));
         integer(&mut shared, 5, h.n(3));
         bytes(&mut shared, 6, h.b(4));
@@ -448,5 +434,196 @@ impl Chain {
             }
         }
         Ok(())
+    }
+}
+
+fn misbehavior(out: &mut Vec<u8>, tag: usize, list: &[u8]) -> Res<()> {
+    let items = Msg::parse(list)?;
+    items.check_tags(&[], &[10])?;
+    for item in items.many(1) {
+        let report = crate::evidence::report(&Msg::parse(&message(1, item))?)?;
+        for mis in Msg::parse(&report)?.many(3) {
+            bytes(out, tag, mis);
+        }
+    }
+    Ok(())
+}
+
+fn median(set: &Msg, commit: &Msg) -> Res<(i64, usize)> {
+    let mut votes = vec![];
+    let mut total = 0i64;
+
+    for (v, s) in set.many(1).iter().zip(commit.many(4)) {
+        let sig = Msg::parse(s)?;
+        if sig.n(1) == 1 {
+            continue;
+        }
+        let val = Msg::parse(v)?;
+        if sig.b(2) != val.b(1) {
+            return Err("wrong parent signer");
+        }
+        let t = Msg::parse(sig.b(3))?;
+        let power = val.n(3) as i64;
+        votes.push((t.n(1) as i64, t.n(2), power));
+        total += power;
+    }
+    let (sec, ns) = crate::consensus::weighted_median(&mut votes, total);
+    Ok((sec, ns))
+}
+
+// Extension payloads are separate from the seen commit. They appear only
+// in PrepareProposal and must never change the commit hash in the header.
+fn extended(set: &Msg, last: &Msg, chain: &[u8], activate: usize, ext: Vec<&[u8]>) -> Res<Vec<u8>> {
+    let active = activate != 0 && last.n(1) >= activate;
+    if ext.len() != if active { set.many(1).len() } else { 0 } {
+        return Err("wrong extension count");
+    }
+    let mut info = vec![];
+    integer(&mut info, 1, last.n(2));
+    for (i, (raw, sig)) in set.many(1).iter().zip(last.many(4)).enumerate() {
+        let v = Msg::parse(raw)?;
+        let flag = Msg::parse(sig)?.n(1);
+        let mut val = message(1, v.b(1));
+        integer(&mut val, 3, v.n(3));
+        let mut vote = message(1, &val);
+        if active {
+            let e = Msg::parse(ext[i])?;
+            e.check_tags(&[10, 18], &[])?;
+            if flag == 2 {
+                let mut m = vec![];
+                integer(&mut m, 2, last.n(1));
+                integer(&mut m, 3, last.n(2));
+                bytes(&mut m, 9, e.b(1));
+                let doc = crate::validator::extension(&Msg::parse(&m)?, chain);
+                let pk = Msg::parse(v.b(2))?;
+                if pk.b(1).len() != 32
+                    || e.b(2).len() != 64
+                    || !crate::validator_signature(pk.b(1), &doc, e.b(2))
+                {
+                    return Err("invalid vote extension signature");
+                }
+                crate::wire::field(&mut vote, 26, e.b(1));
+                bytes(&mut vote, 4, e.b(2));
+            } else if !e.b(1).is_empty() || !e.b(2).is_empty() {
+                return Err("extension on non-commit vote");
+            }
+        }
+        integer(&mut vote, 5, flag);
+        bytes(&mut info, 2, &vote);
+    }
+    Ok(info)
+}
+
+impl Chain {
+    fn propose(
+        &self,
+        app: &mut App,
+        q: &Msg,
+        history: &[Msg],
+        seen: &mut std::collections::BTreeSet<Vec<u8>>,
+    ) -> Res<Vec<u8>> {
+        q.check_tags(&[10, 26], &[18, 34])?;
+        if !self.current.contains(q.b(1)) {
+            return Err("invalid proposer");
+        }
+        let params = Msg::parse(&self.params)?;
+        let limits = Msg::parse(params.b(1))?;
+        let max = if limits.n(1) == usize::MAX {
+            128 * 1024 * 1024
+        } else {
+            limits.n(1)
+        };
+        let (budget, _) =
+            crate::consensus::data_budget(max as i64, q.b(3).len() as i64, self.current.len());
+        if budget < 0 {
+            return Err("negative proposal budget");
+        }
+        let initial = message(3, &message(2, &[]));
+        let (commit, vals) = match history.last() {
+            Some(r) => (r.b(3), r.b(2)),
+            None => (initial.as_slice(), &[][..]),
+        };
+        let last = Msg::parse(commit)?;
+        let set = Msg::parse(vals)?;
+        let (sec, ns) = if self.height == 1 {
+            (
+                self.time.div_euclid(1000000000) as i64,
+                self.time.rem_euclid(1000000000) as usize,
+            )
+        } else {
+            median(&set, &last)?
+        };
+        let now = sec as i128 * 1000000000 + ns as i128;
+        if self.height > 1 && now <= self.time {
+            return Err("non-increasing proposal time");
+        }
+        let mut time = vec![];
+        integer(&mut time, 1, sec as usize);
+        integer(&mut time, 2, ns);
+        let mut req = vec![];
+        integer(&mut req, 1, budget as usize);
+        for tx in q.many(2) {
+            bytes(&mut req, 2, tx);
+        }
+        bytes(
+            &mut req,
+            3,
+            &extended(
+                &set,
+                &last,
+                &self.chain,
+                Msg::parse(params.b(5))?.n(1),
+                q.many(4),
+            )?,
+        );
+        let evroot = crate::block::evidence(q.b(3))?;
+        misbehavior(&mut req, 4, q.b(3))?;
+        integer(&mut req, 5, self.height);
+        bytes(&mut req, 6, &time);
+        bytes(&mut req, 7, &self.next.root());
+        bytes(&mut req, 8, q.b(1));
+        let request = message(16, &req);
+        let reply = app.handle(&request, None)?;
+        let (tag, response) = Msg::parse(&reply)?.variant()?;
+        if tag != 17 {
+            return Err("proposal preparation failed");
+        }
+        let selected = Msg::parse(response)?;
+        let mut data = vec![];
+        for tx in selected.many(1) {
+            bytes(&mut data, 1, tx);
+        }
+        if data.len() > budget as usize {
+            return Err("transaction data exceeds proposal budget");
+        }
+        integer(&mut data, 5, selected.n(2));
+        bytes(&mut data, 6, selected.b(3));
+        let mut version = vec![];
+        integer(&mut version, 1, 11);
+        integer(&mut version, 2, Msg::parse(params.b(4))?.n(1));
+        let mut header = message(1, &version);
+        bytes(&mut header, 2, &self.chain);
+        integer(&mut header, 3, self.height);
+        bytes(&mut header, 4, &time);
+        bytes(&mut header, 5, last.b(3));
+        bytes(&mut header, 6, &crate::consensus::commit(&last)?);
+        bytes(&mut header, 7, selected.b(3));
+        bytes(&mut header, 8, &self.current.root());
+        bytes(&mut header, 9, &self.next.root());
+        bytes(&mut header, 10, &crate::params::block_hash(&limits));
+        crate::wire::field(&mut header, 90, &self.app);
+        bytes(&mut header, 12, &self.results);
+        bytes(&mut header, 13, &evroot);
+        bytes(&mut header, 14, q.b(1));
+        let mut block = message(1, &header);
+        bytes(&mut block, 2, &data);
+        bytes(&mut block, 3, q.b(3));
+        bytes(&mut block, 4, commit);
+        self.validate_block(&Msg::parse(&message(1, &block))?, history, seen, now)?;
+        let mut out = vec![];
+        for raw in [&request, &reply, &block] {
+            frame(&mut out, raw);
+        }
+        Ok(out)
     }
 }
