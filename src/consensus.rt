@@ -1,0 +1,213 @@
+// Stateless Tendermint type checks and full signed commit verification.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    square::merkle,
+    validator, wire,
+};
+
+fn id(raw: &[u8], required: bool) -> Res<Vec<u8>> {
+    let m = Msg::parse(raw)?;
+    let p = Msg::parse(m.b(2))?;
+    if !matches!(m.b(1).len(), 0 | 32) || !matches!(p.b(2).len(), 0 | 32) {
+        return Err("invalid_hash_length");
+    }
+    let value = validator::block(raw).map_err(|_| "invalid_block_id")?;
+    if (value.is_empty() && required) || p.n(1) > 2049 {
+        return Err("invalid_block_id");
+    }
+    Ok(value)
+}
+
+fn validator_bytes(v: &Msg) -> Res<Vec<u8>> {
+    let pk = Msg::parse(v.b(2))?;
+    if pk.b(1).len() != 32 || pk.check_tags(&[10], &[]).is_err() {
+        return Err("invalid_public_key");
+    }
+    if hash(pk.b(1).to_vec())[..20] != *v.b(1) || v.n(3) > i64::MAX as usize {
+        return Err("invalid_validator");
+    }
+    let mut leaf = message(1, &message(1, pk.b(1)));
+    integer(&mut leaf, 2, v.n(3));
+    Ok(leaf)
+}
+
+fn set_root(set: &Msg) -> Res<Vec<u8>> {
+    let mut addresses = vec![];
+    let mut leaves = vec![];
+    let mut power = 0u128;
+    for raw in set.many(1) {
+        let v = Msg::parse(raw)?;
+        leaves.push(validator_bytes(&v)?);
+        if v.n(3) == 0 {
+            return Err("invalid_validator_set");
+        }
+        power += v.n(3) as u128;
+        addresses.push(v.b(1));
+    }
+    addresses.sort();
+    let proposer = Msg::parse(set.b(2))?;
+    if power == 0
+        || power > i64::MAX as u128 / 8
+        || addresses.windows(2).any(|a| a[0] == a[1])
+        || !addresses.contains(&proposer.b(1))
+        || validator_bytes(&proposer).is_err()
+    {
+        return Err("invalid_validator_set");
+    }
+    Ok(merkle(&leaves))
+}
+
+fn commit(c: &Msg) -> Res<Vec<u8>> {
+    if c.n(1) > i64::MAX as usize {
+        return Err("invalid_height");
+    }
+    if c.n(2) > i32::MAX as usize {
+        return Err("invalid_round");
+    }
+    id(c.b(3), c.n(1) != 0)?;
+    let mut leaves = vec![];
+    for raw in c.many(4) {
+        let sig = Msg::parse(raw)?;
+        let t = Msg::parse(sig.b(3))?;
+        match sig.n(1) {
+            1 if sig.b(2).is_empty()
+                && sig.b(4).is_empty()
+                && (sig.many(3).is_empty() || t.n(1) as i64 == -62135596800 && t.n(2) == 0) => {}
+            2 | 3
+                if sig.b(2).len() == 20
+                    && (1..=64).contains(&sig.b(4).len())
+                    && t.n(2) < 1_000_000_000 => {}
+            _ => return Err("invalid_commit_sig"),
+        }
+        leaves.push(raw.to_vec());
+    }
+    if leaves.is_empty() {
+        if c.n(1) != 0 {
+            return Err("invalid_commit");
+        }
+        return Ok(hash(vec![]));
+    }
+    Ok(merkle(&leaves))
+}
+
+fn precommit(c: &Msg, s: &Msg, chain: &[u8]) -> Res<Vec<u8>> {
+    let mut vote = vec![8, 2];
+    integer(&mut vote, 2, c.n(1));
+    integer(&mut vote, 3, c.n(2));
+    if s.n(1) == 2 {
+        bytes(&mut vote, 4, c.b(3));
+    }
+    if !s.many(3).is_empty() {
+        bytes(&mut vote, 5, s.b(3));
+    }
+    validator::canonical(&vote, chain, false)
+}
+
+fn verify(req: &Msg, chain: &[u8], trusted: &[u8]) -> Res<Vec<u8>> {
+    let set = Msg::parse(req.b(1))?;
+    if chain.is_empty() || set_root(&set)? != trusted {
+        return Err("unexpected validator root");
+    }
+    let c = Msg::parse(req.b(2))?;
+    let root = commit(&c)?;
+    if req.n(3) == 0 || req.n(3) != c.n(1) || id(req.b(4), true)? != id(c.b(3), true)? {
+        return Err("unexpected commit target");
+    }
+    let signatures = c.many(4);
+    let vals = set.many(1);
+    if signatures.len() != vals.len() {
+        return Err("wrong signature count");
+    }
+    let mut total = 0u128;
+    let mut signed = 0u128;
+    for (raw, s) in vals.iter().zip(signatures) {
+        let v = Msg::parse(raw)?;
+        let sig = Msg::parse(s)?;
+        total += v.n(3) as u128;
+        if sig.n(1) == 1 {
+            continue;
+        }
+        let key = Msg::parse(v.b(2))?;
+        if sig.b(2) != v.b(1)
+            || !crate::validator_signature(key.b(1), &precommit(&c, &sig, chain)?, sig.b(4))
+        {
+            return Err("invalid precommit");
+        }
+        if sig.n(1) == 2 {
+            signed += v.n(3) as u128;
+        }
+    }
+    if 3 * signed <= 2 * total {
+        return Err("insufficient voting power");
+    }
+    Ok(root)
+}
+
+pub fn run(args: &[String], data: &[u8]) -> Res<Vec<u8>> {
+    let m = Msg::parse(data)?;
+    if args[0] == "verify-commit" && args.len() == 3 {
+        return verify(&m, args[1].as_bytes(), &wire::hex(&args[2])?);
+    }
+    if args[0] != "consensus" || args.len() < 2 {
+        return Err("expected consensus type");
+    }
+    match args[1].as_str() {
+        "block_id" => id(data, false),
+        "header" => {
+            if m.b(2).len() > 50 {
+                return Err("invalid_chain_id_length");
+            }
+            if m.n(3) == 0 || m.n(3) > i64::MAX as usize {
+                return Err("invalid_height");
+            }
+            if m.b(14).len() != 20 {
+                return Err("invalid_address_length");
+            }
+            id(m.b(5), false)?;
+            if m.b(8).is_empty() {
+                return Ok(vec![]);
+            }
+            crate::light::block_hash(&m).map_err(|_| "invalid_hash_length")
+        }
+        "validator" => validator_bytes(&m),
+        "validator_set" => set_root(&m),
+        "commit" => commit(&m),
+        "commit-vote" if args.len() == 4 => {
+            commit(&m)?;
+            let index = args[3].parse::<usize>().map_err(|_| "invalid index")?;
+            let sig = Msg::parse(m.many(4).get(index).ok_or("invalid index")?)?;
+            precommit(&m, &sig, args[2].as_bytes())
+        }
+        "proposal" | "vote" => {
+            let proposal = args[1] == "proposal";
+            if m.n(2) > i64::MAX as usize || !proposal && m.n(2) == 0 {
+                return Err("invalid_height");
+            }
+            if m.n(3) > i32::MAX as usize {
+                return Err("invalid_round");
+            }
+            if proposal {
+                if m.n(1) != 32 || (m.n(4) as i32) < -1 || !(1..=64).contains(&m.b(7).len()) {
+                    return Err("invalid_proposal");
+                }
+                id(m.b(5), true)?;
+            } else {
+                let bid = id(m.b(4), false)?;
+                if !matches!(m.n(1), 1 | 2)
+                    || m.b(6).len() != 20
+                    || m.n(7) > i32::MAX as usize
+                    || !(1..=64).contains(&m.b(8).len())
+                    || m.b(10).len() > 64
+                    || (!m.b(9).is_empty() && m.b(10).is_empty())
+                    || (!m.b(10).is_empty() && (m.n(1) != 2 || bid.is_empty()))
+                {
+                    return Err("invalid_vote");
+                }
+            }
+            Ok(data.to_vec())
+        }
+        _ => Err("unsupported consensus type"),
+    }
+}

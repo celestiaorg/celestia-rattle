@@ -877,3 +877,18 @@ step, document, signature and timestamp (2 through 7). State is scoped
 to the input stream. The checker cannot sign or protect a live validator
 against double signing. Run `python3 tests/validator.py` for recorded
 transitions and signature rejection tests.
+
+## Commit verification
+
+`target/celestia-signed verify-commit CHAIN_ID VALIDATOR_ROOT_HEX` accepts
+a protobuf with a validator set (1), commit (2), expected height (3) and
+expected block ID (4). Supply the root and target from trusted inputs.
+It checks every non-absent Ed25519 precommit, including nil votes, and
+requires strictly more than two thirds of total voting power for the target.
+It returns the commit hash. This command does not establish a trust anchor.
+
+The same binary accepts `consensus TYPE` for structural checks on encoded
+block_id, header, validator, validator_set, commit, vote and proposal
+messages. These checks alone do not authenticate the messages.
+`python3 tests/consensus.py` exercises the Tendermint reference vectors
+and uses Python cryptography for independent signed quorum tests.
