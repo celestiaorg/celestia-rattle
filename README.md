@@ -2174,6 +2174,15 @@ send a frame containing a single field 1 with an ABCI Echo, Flush, Info or
 Query request to receive one framed reply. All fragmented messages must
 finish within their height.
 
+A complete signed decision can replace any height transcript. Put one
+message in field 7 containing the CometBFT Block in field 1, Commit in
+field 2 and ExtendedCommit in field 3 when vote extensions are enabled.
+The observer derives its validator set locally. Signatures, state links,
+data commitments and the extension policy are checked on both input paths.
+`observe-chain` and `observe-store` accept the same mixed inputs. Run
+`python tests/rpc_chain.py` for 163 signed Go blocks and
+`python tests/apply_chain.py` for mixed heights and extension checks.
+
 An optional exclusive append log stores the original InitChain and
 validated height transcripts. Each append is synced before replying.
 Restart with the same InitChain bytes. The command replays the whole

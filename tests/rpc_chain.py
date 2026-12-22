@@ -57,6 +57,13 @@ def test(name):
     assert blocks == reference("--store", content=stored), name
     assert state == reference("--state", "save", content=states), name
     assert journal
+    decisions = init + b"".join(frame(msg(7, msg(1, b) + msg(2, c))) for b, c in pairs)
+    assert check_output([exe, "observe-chain"], input=decisions) == replies
+    assert list(frames(check_output([exe, "observe-store"], input=decisions))) == [
+        blocks,
+        state,
+        journal,
+    ]
     first = init + frame(pairs[0][0]) + frame(pairs[0][1])
     for bad in (
         init + frame(pairs[0][0]),

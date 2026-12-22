@@ -157,6 +157,21 @@ def compare_stores(init, traces, stored, states):
     expected = check_output(
         [exe, "node-recover"], input=frame(init) + frame(blocks) + frame(state)
     )
+    mixed = frame(init)
+    for i, (raw, trace) in enumerate(zip(records, traces, strict=True)):
+        rec = dict(fields(next(frames(raw))))
+        body = msg(1, rec[1]) + msg(2, rec[3])
+        if 6 in rec:
+            if i == 1:
+                for ext in [b"", msg(3, rec[6][:-1] + bytes([rec[6][-1] ^ 1]))]:
+                    bad = mixed + frame(msg(7, body + ext))
+                    failure = run(
+                        [exe, "observe-store"], input=bad, capture_output=True
+                    )
+                    assert failure.returncode == 2 and not failure.stdout
+            body += msg(3, rec[6])
+        mixed += frame(msg(7, body)) if i % 2 else trace
+    assert check_output([exe, "observe-store"], input=mixed) == expected
     traces = frame(init) + b"".join(packet_trace(i, t) for i, t in enumerate(traces, 1))
     result = check_output([exe, "observe-store"], input=traces)
     b, s, j = frames(result)
