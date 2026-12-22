@@ -1252,3 +1252,9 @@ and rejection of direct calls by ordinary accounts.
 Voted minimum gas prices take effect after EndBlock. The signed spending
 suite checks the update event, both minfee query paths and fee rejection
 after a price increase.
+
+`python tests/import_staking.py` restores unbonding and redelegation
+queues on v9 and v10. It compares four blocks of bank and staking queries,
+completion events and roots with the Rust app. Held entries remain in the
+delegation after their time bucket expires. Unbonding releases the remaining
+balance after slashing, while redelegation reports the initial balance.
