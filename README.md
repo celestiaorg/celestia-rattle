@@ -1264,3 +1264,9 @@ jailed and held validators, commission timestamps, fresh elections and
 both staking pool balance errors on v9 and v10. The validator queue
 checks both completion time and height. The tests use nonzero shares
 and do not exercise deletion of a validator with no remaining shares.
+
+`python tests/import_gov.py` compares 160 queries across two versions,
+signed voting on an imported proposal, deposit expiry, tally deadlines,
+module backing and total supply errors. Imported proposal messages use
+the supported ICA JSON message subset, including bank sends. Other
+message types can still prevent a governance history from loading.

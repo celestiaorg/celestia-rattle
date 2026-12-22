@@ -1,0 +1,193 @@
+// Governance v1 genesis records and their time-ordered secondary indexes.
+use crate::{
+    Res, bank,
+    cache::Cache,
+    events,
+    json::{array, get, text, unescape, utc},
+    proto::{Msg, bytes, integer},
+};
+
+fn rows<'a>(data: &'a [u8], name: &[u8]) -> Res<Vec<&'a [u8]>> {
+    array(get(data, name).unwrap_or(b"[]"))
+}
+fn string(out: &mut Vec<u8>, tag: usize, data: &[u8], name: &[u8]) -> Res<()> {
+    if let Ok(v) = get(data, name) {
+        if v != b"null" {
+            let value = unescape(v)?;
+            if !value.is_empty() {
+                bytes(out, tag, &value);
+            }
+        }
+    }
+    Ok(())
+}
+fn number(raw: &[u8]) -> Res<usize> {
+    usize::try_from(crate::mint::amount(text(raw).unwrap_or(raw))?)
+        .map_err(|_| "governance ID overflow")
+}
+fn enumeration(raw: &[u8], names: &[&[u8]]) -> Res<usize> {
+    if let Some(index) = names.iter().position(|s| *s == text(raw).unwrap_or(raw)) {
+        return Ok(index);
+    }
+    number(raw)
+}
+fn coins(raw: &[u8], name: &[u8]) -> Res<bank::Limits> {
+    Ok(bank::coins(get(raw, name).unwrap_or(b"[]"))?
+        .into_iter()
+        .map(|(d, n)| (d.to_vec(), n))
+        .collect())
+}
+fn proposal_record(p: &[u8]) -> Res<Vec<u8>> {
+    let mut record = vec![];
+    integer(&mut record, 1, number(get(p, b"id")?)?);
+    for m in rows(p, b"messages")? {
+        bytes(&mut record, 2, &crate::ica_json::action(m)?);
+    }
+    let status = enumeration(
+        get(p, b"status").unwrap_or(b"0"),
+        &[
+            b"PROPOSAL_STATUS_UNSPECIFIED",
+            b"PROPOSAL_STATUS_DEPOSIT_PERIOD",
+            b"PROPOSAL_STATUS_VOTING_PERIOD",
+            b"PROPOSAL_STATUS_PASSED",
+            b"PROPOSAL_STATUS_REJECTED",
+            b"PROPOSAL_STATUS_FAILED",
+        ],
+    )?;
+    integer(&mut record, 3, status);
+    if let Ok(t) = get(p, b"final_tally_result") {
+        if t != b"null" {
+            let mut tally = vec![];
+            for (i, k) in [
+                "yes_count",
+                "abstain_count",
+                "no_count",
+                "no_with_veto_count",
+            ]
+            .iter()
+            .enumerate()
+            {
+                string(&mut tally, i + 1, t, k.as_bytes())?;
+            }
+            bytes(&mut record, 4, &tally);
+        }
+    }
+    for (tag, k) in [
+        (5, "submit_time"),
+        (6, "deposit_end_time"),
+        (8, "voting_start_time"),
+        (9, "voting_end_time"),
+    ] {
+        if tag == 8 {
+            bank::put(&mut record, 7, &coins(p, b"total_deposit")?);
+        }
+        let raw = get(p, k.as_bytes()).unwrap_or(b"null");
+        if raw != b"null" {
+            bytes(&mut record, tag, &utc(raw)?);
+        } else if (status == 1 && tag == 6) || (status == 2 && tag == 9) {
+            return Err("missing proposal deadline");
+        }
+    }
+    for (i, k) in ["metadata", "title", "summary", "proposer"]
+        .iter()
+        .enumerate()
+    {
+        string(&mut record, i + 10, p, k.as_bytes())?;
+    }
+    integer(
+        &mut record,
+        14,
+        (get(p, b"expedited") == Ok(b"true")) as usize,
+    );
+    string(&mut record, 15, p, b"failed_reason")?;
+    Ok(record)
+}
+pub fn restore(app: &[u8], section: &[u8], cache: &mut Cache, err: &mut String) -> Res<()> {
+    use crate::gov::{proposal, queue, vote_key};
+    let mut total = bank::Limits::new();
+    for d in rows(section, b"deposits")? {
+        let id = number(get(d, b"proposal_id")?)?;
+        let depositor = text(get(d, b"depositor")?)?;
+        let mut key = vote_key(id, &bank::account(depositor)?);
+        key[0] = 0x10;
+        let mut value = vec![];
+        integer(&mut value, 1, id);
+        bytes(&mut value, 2, depositor);
+        let amount = coins(d, b"amount")?;
+        bank::put(&mut value, 3, &amount);
+        for (denom, n) in amount {
+            let value = total.entry(denom).or_default();
+            *value = value.checked_add(n).ok_or("deposit overflow")?;
+        }
+        cache.set(key, Some(value));
+    }
+    for vote in rows(section, b"votes")? {
+        let id = number(get(vote, b"proposal_id")?)?;
+        let voter = text(get(vote, b"voter")?)?;
+        let mut value = vec![];
+        integer(&mut value, 1, id);
+        bytes(&mut value, 2, voter);
+        for opt in rows(vote, b"options")? {
+            let mut item = vec![];
+            integer(
+                &mut item,
+                1,
+                enumeration(
+                    get(opt, b"option")?,
+                    &[
+                        b"VOTE_OPTION_UNSPECIFIED",
+                        b"VOTE_OPTION_YES",
+                        b"VOTE_OPTION_ABSTAIN",
+                        b"VOTE_OPTION_NO",
+                        b"VOTE_OPTION_NO_WITH_VETO",
+                    ],
+                )?,
+            );
+            string(&mut item, 2, opt, b"weight")?;
+            bytes(&mut value, 4, &item);
+        }
+        string(&mut value, 5, vote, b"metadata")?;
+        cache.set(vote_key(id, &bank::account(voter)?), Some(value));
+    }
+    for p in rows(section, b"proposals")? {
+        let value = proposal_record(p)?;
+        let m = Msg::parse(&value)?;
+        let id = m.n(1);
+        let active = m.n(3) == 2;
+        if active || m.n(3) == 1 {
+            let key = if active {
+                queue(1, m.b(9), id)?
+            } else {
+                queue(2, m.b(6), id)?
+            };
+            cache.set(key, Some(id.to_be_bytes().to_vec()));
+        }
+        proposal(cache, id, active, value, &mut 0);
+    }
+    if let Ok(bank) = get(app, b"bank") {
+        let holder = events::pool(b"gov");
+        let mut balances = bank::Limits::new();
+        for row in rows(bank, b"balances")? {
+            if text(get(row, b"address")?)? == holder {
+                balances = coins(row, b"coins")?;
+                break;
+            }
+        }
+        if balances != total {
+            let display = |m: bank::Limits| {
+                String::from_utf8_lossy(&events::coin_list(
+                    &m.into_iter().collect::<Vec<_>>(),
+                    false,
+                ))
+                .into_owned()
+            };
+            *err = format!(
+                "expected module account was {} but we got {}: internal logic error",
+                display(balances),
+                display(total)
+            );
+            return Err("invalid genesis balances");
+        }
+    }
+    Ok(())
+}
