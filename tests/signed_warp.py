@@ -164,15 +164,30 @@ def synthetic(a, b, keys, tx, identifier, call, legacy):
             + msg(8, msg(1, b"utia") + msg(2, b"1")),
         )
 
-    assign = warp(b"SetToken", msg(3, b) + msg(4, ism))
+    low = identifier(b"router_ism", 1, 1)
+    high = identifier(b"router_ism", 1, 2)
+
+    def route(target, d):
+        return msg(2, msg(1, target) + num(2, d))
+
+    def register(target, d):
+        return call(
+            b"core.interchain_security", (b"CreateRoutingIsm", route(target, d))
+        )
+
+    assign = warp(b"SetToken", msg(3, b) + msg(4, high))
+    enable = msg(
+        1, b"/hyperlane.core.interchain_security.v1.MsgSetRoutingIsmDomain"
+    ) + msg(2, msg(1, low) + route(ism, 6) + msg(3, a))
     unroll = warp(b"UnrollRemoteRouter", num(3, 6), b)
     cases = [
         [tx(0, 0, *setup)],
-        [tx(0, 1, create, enroll, assign)],
+        [tx(0, 1, create, enroll, register(ism, 5), register(low, 6), assign)],
         [tx(0, 2, receive)],
-        [tx(0, 3, burn(40))],
-        [tx(0, 4, burn(60))],
-        [tx(0, 5, assign)],
+        [tx(0, 3, enable, receive)],
+        [tx(0, 4, burn(40))],
+        [tx(0, 5, burn(60))],
+        [tx(0, 6, assign)],
         [tx(1, 0, unroll, unroll)],
         [tx(1, 1, unroll)],
         [tx(1, 2, unroll)],
@@ -188,7 +203,7 @@ def synthetic(a, b, keys, tx, identifier, call, legacy):
                     + msg(2, b"/hyperlane.warp.v1.Query/" + method),
                 )
 
-    return cases, [0] * 5 + [1, 1, 0, 1, 0], queries
+    return cases, [0, 0, 8, 0, 0, 0] + [1, 1, 0, 1, 0], queries
 
 
 def payments(a, b, keys, tx, identifier, call, legacy):
@@ -250,7 +265,49 @@ def payments(a, b, keys, tx, identifier, call, legacy):
     return cases, codes, lambda h: [query]
 
 
+def routing(a, b, keys, tx, identifier, call, legacy):
+    package = b"core.interchain_security"
+    default = identifier(b"router_ism")
+    alternate = identifier(b"router_ism", 0, 1)
+    router = identifier(b"router_ism", 1, 2)
+    missing = identifier(b"router_ism", 0, 7)
+    create = call(package, (b"CreateNoopIsm", b""))
+
+    def route(d, target=default):
+        return msg(2, msg(1, target) + num(2, d))
+
+    def register(*items):
+        return call(package, (b"CreateRoutingIsm", b"".join(items)))
+
+    def update(name, data):
+        return msg(1, b"/hyperlane." + package + b".v1.Msg" + name) + msg(
+            2, msg(1, router) + data
+        )
+
+    def change(r, owner=a):
+        return update(b"SetRoutingIsmDomain", r + msg(3, owner))
+
+    remove = update(b"RemoveRoutingIsmDomain", num(2, 6) + msg(3, a))
+    move = update(b"UpdateRoutingIsmOwner", msg(2, a) + msg(3, b))
+    renounce = update(b"UpdateRoutingIsmOwner", msg(2, b) + num(4, 1))
+    cases = [
+        [tx(0, 0, create, create)],
+        [tx(0, 1, register(route(6), route(6)))],
+        [tx(0, 2, register(route(6), route(5)))],
+        [tx(0, 3, change(route(6, alternate)))],
+        [tx(0, 4, change(route(7, missing)))],
+        [tx(0, 5, remove, remove)],
+        [tx(0, 6, change(route(7)))],
+        [tx(0, 7, move)],
+        [tx(0, 8, remove)],
+        [tx(1, 0, renounce)],
+    ]
+    query = msg(6, msg(2, b"/hyperlane.core.interchain_security.v1.Query/Isms"))
+    return cases, [0, 11, 0, 0, 7, 0, 0, 0, 9, 0], lambda h: [query]
+
+
 if __name__ == "__main__":
     for name in ("empty", "v9-empty"):
+        check(name, routing)
         check(name, synthetic)
         check(name, payments)

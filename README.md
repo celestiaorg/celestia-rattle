@@ -621,7 +621,7 @@ allowance queries compared against both celestia-rs networks.
 ### Hyperlane and Warp
 
 The signed app supports fresh Hyperlane and Warp state, mailbox ownership,
-no-op security modules and hooks, incremental Merkle hooks, gas paymasters
+no-op and routing security modules, no-op and Merkle hooks, gas paymasters
 and fee claims. The collateral path handles enrolled routers, required
 Merkle hooks, default gas payments, inbound message IDs and replay checks.
 The verifier library provides Keccak-256. No-op security modules are for
@@ -1174,3 +1174,8 @@ The same test exercises direct gas payments, transfer and renunciation
 of paymaster ownership, and claims. App v9 pays the submitted coins and
 can accumulate multiple denominations. App v10 uses the submitted amount
 as a cap on the destination quote.
+
+Routing ISMs support nested origin-domain selection, route edits and
+ownership changes. A cycle stops verification. The signed Warp suite checks
+v9 and v10 domain replacement, failed authorization and a missing nested
+route followed by a successful retry of the same inbound message.
