@@ -758,3 +758,14 @@ The 526 execution-mode vectors include node fee minimums, multi-signer
 simulation, and rechecks of previously admitted transactions. Only the
 offline vector runner assumes prior admission on recheck. It has no
 connection to a live chain or journal.
+
+The complete suite includes 48 multisignature cases and 1,200 randomized
+transactions for a total of 4,144 vectors. A multisignature account may
+contain an unselected Ed25519 member. Selecting it consumes the Ed25519
+gas charge and fails with the SDK unsupported-key error. Mixed messages
+share the ordered signer list. The app checks every selected signature
+before persisting any signer updates.
+
+The Fibre certificate test compares five complete CheckTx replies against
+the Rust app. It also signs four modified bodies with an ephemeral relayer
+so an invalid outer signature cannot mask a certificate error.

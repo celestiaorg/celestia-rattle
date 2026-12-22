@@ -1,4 +1,4 @@
-"""Exercise the signed ante code on the reference gas boundary fixtures."""
+"""Exercise the signed ante code on all reference ante vector suites."""
 from base64 import b64decode
 from collections import Counter
 import codecs
@@ -71,3 +71,5 @@ if __name__=="__main__":
     compare("celestia")
     compare("basic")
     compare("modes")
+    compare("multisig")
+    compare("fuzz")
