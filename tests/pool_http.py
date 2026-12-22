@@ -52,6 +52,11 @@ def signed(path, stream, expected, replay, results):
     broadcast, status, listing, count = frames(replay)
     with server(path) as fetch:
         assert json.loads(fetch(count))["result"]["total"] == "0"
+        malformed = b"[" + broadcast + b",false]"
+        assert json.loads(fetch(malformed, 500))["error"]["code"] == -32700
+        oversized = b"[" + b",".join([broadcast] * 11) + b"]"
+        assert json.loads(fetch(oversized))["error"]["code"] == -32600
+        assert json.loads(fetch(count))["result"]["total"] == "0"
         with ThreadPoolExecutor(max_workers=4) as pool:
             admissions = [json.loads(r) for r in pool.map(fetch, [broadcast] * 8)]
         assert sum(r.get("result") == results[0] for r in admissions) == 1

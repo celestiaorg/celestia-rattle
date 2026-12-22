@@ -2124,3 +2124,12 @@ Rust app, races identical submissions, verifies restart behavior and
 replays Go pool requests. Nine decoder messages use the reference
 suite's formatting normalization. The separate gRPC service follows
 celestia-rs in returning UNIMPLEMENTED for BroadcastAPI BroadcastTx.
+
+JSON-RPC batches accept up to ten requests, including notifications.
+The server validates the envelopes before running any calls, then
+executes them in order. Notifications produce no replies. A batch
+does not roll back earlier calls if a later handler fails.
+`python tests/rpc_requests.py` compares parsing and dispatch with the
+Rust server. The local JSON reader still limits nesting to 64 levels
+and some syntax diagnostics differ. The HTTP adapter accepts form
+arguments on POST paths as well as GET query strings.

@@ -19,6 +19,47 @@ fn main() {
         out.write_all(served.json.as_bytes()).unwrap();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--requests") {
+        while !rd.is_empty() {
+            let n = prost::decode_length_delimiter(&mut rd).unwrap();
+            let (body, rest) = rd.split_at(n);
+            rd = rest;
+            let text = match rpc::server::parse_requests(std::str::from_utf8(body).unwrap()) {
+                Err(e) => RpcResponse::parse_error(&e).encode(),
+                Ok(items) if items.len() > 10 => RpcResponse::invalid_request(
+                    None,
+                    "batch request exceeds maximum (10) allowed number of requests",
+                )
+                .encode(),
+                Ok(items) => {
+                    let results: Vec<_> = items
+                        .into_iter()
+                        .filter(|r| r.id.is_some())
+                        .map(|r| {
+                            {
+                                if r.method == "health" {
+                                    RpcResponse::ok(r.id, &J::obj([]))
+                                } else {
+                                    RpcResponse::method_not_found(r.id)
+                                }
+                            }
+                            .encode()
+                        })
+                        .collect();
+                    if results.len() > 1 {
+                        format!("[{}]", results.join(","))
+                    } else {
+                        results.join("")
+                    }
+                }
+            };
+            let mut size = vec![];
+            prost::encode_length_delimiter(text.len(), &mut size).unwrap();
+            out.write_all(&size).unwrap();
+            out.write_all(text.as_bytes()).unwrap();
+        }
+        return;
+    }
     let mut id = 0;
     if std::env::args().nth(1).as_deref() == Some("--search") {
         use ctypes::proto::{abci, types};
