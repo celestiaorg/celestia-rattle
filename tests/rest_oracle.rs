@@ -28,8 +28,14 @@ struct Reply {
     path: String,
     #[prost(bytes, tag = "4")]
     data: Vec<u8>,
+    #[prost(bytes, tag = "5")]
+    value: Vec<u8>,
 }
 fn main() {
+    if let Some(port) = std::env::args().nth(1) {
+        let port = port.parse::<u16>().unwrap();
+        app::comet::set_rpc_address(Some(format!("http://127.0.0.1:{port}")));
+    }
     let app = AbciApp::new(app::App::new());
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
@@ -53,7 +59,11 @@ fn main() {
             &mut |p, d, h| {
                 reply.path = p.to_owned();
                 reply.data = d.to_vec();
-                app.grpc_query(p, d, h).map_err(|e| rest_error_status(p, e))
+                let result = app.grpc_query(p, d, h).map_err(|e| rest_error_status(p, e));
+                if let Ok((bytes, _)) = &result {
+                    reply.value = bytes.clone()
+                }
+                result
             },
         );
         reply.status = out.status.into();

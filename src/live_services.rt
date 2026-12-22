@@ -1,0 +1,199 @@
+// Live SDK node queries use the same authenticated stores as local RPC.
+// Sending an HTTP request to our own process under the app lock would deadlock.
+use crate::{
+    Res, block_store,
+    mempool::Pool,
+    node_services::failure,
+    proto::{Msg, bytes, integer, message},
+    state_store, wire,
+};
+pub struct Node<'a> {
+    pub blocks: &'a block_store::Store,
+    pub state: &'a state_store::Store,
+    pub pool: &'a Pool,
+    pub config: &'a [u8],
+}
+fn consensus(raw: &[u8]) -> Vec<u8> {
+    crate::address::prefixed(raw, b"celestiavalcons")
+}
+fn rpc_error(why: &str) -> Vec<u8> {
+    failure(
+        2,
+        &format!(
+            "error in json rpc client, with http response metadata: (Status: 200 OK, Protocol HTTP/1.1). RPC error -32603 - Internal error: {why}"
+        ),
+    )
+}
+impl Node<'_> {
+    fn validators(&self, h: usize, raw: &[u8]) -> Res<Vec<u8>> {
+        let p = Msg::parse(raw)?;
+        let limit = if p.n(3) == 0 { 100 } else { p.n(3) };
+        if p.n(2) > i64::MAX as usize {
+            return Ok(failure(3, "offset must greater than 0"));
+        }
+        if limit > i64::MAX as usize {
+            return Ok(failure(3, "limit must greater than 0"));
+        }
+        let set = self.state.validators(h)?;
+        let list = Msg::parse(&set)?.many(1);
+        let (a, b) = match crate::state_rpc::page(
+            list.len(),
+            Some((p.n(2) / limit + 1) as i64),
+            Some(limit as i64),
+        ) {
+            Ok(bounds) => bounds,
+            Err(e) => return Ok(rpc_error(&e)),
+        };
+        let mut out = vec![];
+        integer(&mut out, 1, h);
+        for raw in &list[a..b] {
+            let v = Msg::parse(raw)?;
+            let (kind, pk) = Msg::parse(v.b(2))?.variant()?;
+            let key = match kind {
+                1 => "/cosmos.crypto.ed25519.PubKey",
+                2 => "/cosmos.crypto.secp256k1.PubKey",
+                _ => return Err("invalid validator key"),
+            };
+            let mut any = message(1, key.as_bytes());
+            bytes(&mut any, 2, &message(1, pk));
+            let mut val = message(1, &consensus(v.b(1)));
+            bytes(&mut val, 2, &any);
+            integer(&mut val, 3, v.n(3));
+            integer(&mut val, 4, v.n(4));
+            bytes(&mut out, 2, &val)
+        }
+        let mut page = vec![];
+        integer(&mut page, 2, list.len());
+        bytes(&mut out, 3, &page);
+        Ok(message(1, &out))
+    }
+    fn block(&self, h: usize) -> Res<Vec<u8>> {
+        let raw = self.blocks.load(h)?.ok_or("missing block")?;
+        let block = Msg::parse(&raw)?;
+        let header = Msg::parse(block.b(1))?;
+        let mut sdk_header = vec![];
+        for i in 1..=13 {
+            if i == 3 {
+                integer(&mut sdk_header, 3, h)
+            } else if !header.many(i).is_empty() {
+                bytes(&mut sdk_header, i, header.b(i))
+            }
+        }
+        bytes(&mut sdk_header, 14, &consensus(header.b(14)));
+        // The SDK sees the CometBFT JSON projection, which excludes Data.hash.
+        // Header.data_hash remains part of both returned headers.
+        let d = Msg::parse(block.b(2))?;
+        let mut data = vec![];
+        for tx in d.many(1) {
+            bytes(&mut data, 1, tx)
+        }
+        integer(&mut data, 5, d.n(5));
+        let mut core = message(1, block.b(1));
+        let mut sdk = message(1, &sdk_header);
+        for body in [&mut core, &mut sdk] {
+            bytes(body, 2, &data);
+            bytes(body, 3, block.b(3));
+            bytes(body, 4, block.b(4));
+        }
+        let mut out = message(1, self.blocks.meta(h)?.b(1));
+        bytes(&mut out, 2, &core);
+        bytes(&mut out, 3, &sdk);
+        Ok(message(1, &out))
+    }
+    fn statuses(&self, q: &Msg, batch: bool) -> Res<Vec<u8>> {
+        let ids = if batch { q.many(1) } else { vec![q.b(1)] };
+        if ids.len() > 20 {
+            return Ok(failure(3, "maximum of 20 tx ids allowed"));
+        }
+        if ids.is_empty() {
+            return Ok(failure(3, "tx ids cannot be empty"));
+        }
+        if !batch && ids[0].is_empty() {
+            return Ok(failure(3, "tx id cannot be empty"));
+        }
+        let mut out = vec![];
+        for id in ids {
+            let hex = std::str::from_utf8(id).map_err(|_| "bad transaction ID")?;
+            if let Some(e) = crate::wire::hex_problem(hex) {
+                return Ok(failure(3, &format!("invalid tx id: {e}")));
+            }
+            let hash = wire::hex(hex)?;
+            if hash.len() != 32 {
+                return Ok(rpc_error(&format!(
+                    "failed to get tx key from hash: incorrect tx key size. Expected 32 bytes, got {}",
+                    hash.len()
+                )));
+            }
+            let mut status = vec![];
+            if let Some(data) = self.blocks.transaction(&hash) {
+                let r = Msg::parse(data)?;
+                for tag in 1..=3 {
+                    integer(&mut status, tag, r.n(tag));
+                }
+                wire::field(&mut status, 34, r.b(4));
+                bytes(&mut status, 5, b"COMMITTED");
+                wire::field(&mut status, 50, r.b(5));
+                integer(&mut status, 7, r.n(6));
+                integer(&mut status, 8, r.n(7));
+                for signer in r.many(8) {
+                    bytes(&mut status, 9, signer)
+                }
+            } else {
+                let (state, code, err) = self.pool.lookup(&hash);
+                integer(&mut status, 3, code as usize);
+                wire::field(&mut status, 34, err);
+                bytes(&mut status, 5, state.as_bytes());
+            }
+            if !batch {
+                return Ok(message(1, &status));
+            }
+            let mut row = message(1, id);
+            bytes(&mut row, 2, &status);
+            bytes(&mut out, 1, &row);
+        }
+        Ok(message(1, &out))
+    }
+    pub fn query(&self, path: &str, q: &Msg) -> Res<Option<Vec<u8>>> {
+        let method = path.rsplit('/').next().unwrap_or("");
+        let result = match method {
+            "TxStatus" | "TxStatusBatch" => self.statuses(q, method == "TxStatusBatch")?,
+            "GetSyncing" => {
+                let mut out = vec![];
+                integer(&mut out, 1, Msg::parse(self.config)?.n(3));
+                message(1, &out)
+            }
+            "GetNodeInfo" if !self.config.is_empty() => {
+                let status =
+                    crate::block_api::status(self.blocks, self.state, &Msg::parse(self.config)?)?;
+                let mut out = message(1, Msg::parse(&status)?.b(1));
+                let mut info = message(1, b"celestia-app");
+                bytes(&mut info, 2, b"celestia-rattle");
+                bytes(&mut out, 2, &info);
+                message(1, &out)
+            }
+            "GetLatestBlock"
+            | "GetBlockByHeight"
+            | "GetLatestValidatorSet"
+            | "GetValidatorSetByHeight" => {
+                let latest = method.starts_with("GetLatest");
+                let h = if latest { self.blocks.tip() } else { q.n(1) };
+                if h as i64 > self.blocks.tip() as i64 {
+                    return Ok(Some(failure(
+                        3,
+                        "requested block height is bigger then the chain length",
+                    )));
+                }
+                if let Err(e) = crate::block_rpc::height(self.blocks, Some(h as i64)) {
+                    return Ok(Some(rpc_error(&e)));
+                }
+                if method.contains("Validator") {
+                    self.validators(h, q.b(if latest { 1 } else { 2 }))?
+                } else {
+                    self.block(h)?
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
+    }
+}

@@ -2525,6 +2525,14 @@ and rejects transaction broadcasts through ABCI. Methods that require
 an RPC client return the offline status. `python3 tests/node_services.py`
 checks v9 and v10 against the in-memory Rust application.
 
+The live observer also answers SDK block, validator-set, sync and
+transaction-status queries through REST and gRPC after a commit.
+GetNodeInfo uses the configured public identity and identifies this
+build as celestia-rattle. The SDK block projection omits Data.hash,
+as in Rust's JSON-RPC conversion. The CometBFT BlockAPI stream retains
+the original bytes. Run `python3 tests/live_services.py` with grpcio to
+compare against Rust's SDK client reading the same loopback RPC server.
+
 ### SDK REST gateway
 
 `target/celestia-signed rest-http JOURNAL PORT` serves the SDK REST API
