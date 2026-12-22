@@ -1086,6 +1086,16 @@ impl Keeper<'_> {
         Ok(())
     }
     fn open(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
+        let default = compatible_version();
+        let version = if m.many(3).is_empty() {
+            default.as_slice()
+        } else {
+            m.b(3)
+        };
+        if !supports_version(vec![&default], version)? {
+            self.failure=Some((9,b"connection","connection handshake open init failed: version is not supported: invalid connection version".into()));
+            return Err("unsupported connection version");
+        }
         let id = text(m.b(1))?;
         let raw = self.get(&client_path(id))?;
         let any = Msg::parse(&raw)?;
@@ -1107,12 +1117,6 @@ impl Keeper<'_> {
         let mut paths = self.read(index.as_bytes()).unwrap_or_default();
         bytes(&mut paths, 1, connection.as_bytes());
         self.set(index.as_bytes(), &paths);
-        let mut version = message(1, b"1");
-        bytes(&mut version, 2, b"ORDER_ORDERED");
-        bytes(&mut version, 2, b"ORDER_UNORDERED");
-        if !m.b(3).is_empty() && m.b(3) != version {
-            return Err("unsupported connection version");
-        }
         let mut end = message(1, m.b(1));
         bytes(&mut end, 2, &version);
         integer(&mut end, 3, 1);
@@ -1277,9 +1281,6 @@ impl Keeper<'_> {
         Ok(raw)
     }
     fn handshake(&mut self, m: &Msg, out: &mut Results, confirm: bool) -> Res<()> {
-        let mut version = message(1, b"1");
-        bytes(&mut version, 2, b"ORDER_ORDERED");
-        bytes(&mut version, 2, b"ORDER_UNORDERED");
         let (id, raw, height, proof) = if confirm {
             let id = text(m.b(1))?;
             (
@@ -1289,10 +1290,24 @@ impl Keeper<'_> {
                 m.b(2),
             )
         } else {
-            if !m.b(2).is_empty() || m.many(6).len() != 1 || m.b(6) != version {
-                return Err("unsupported connection negotiation");
-            }
             let id = format!("connection-{}", self.next(b"nextConnectionSequence")?);
+            let Some(version) = pick_version(m.many(6))? else {
+                let proposed = m
+                    .many(6)
+                    .into_iter()
+                    .map(version_text)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let local = version_text(&compatible_version());
+                self.failure = Some((
+                    10,
+                    b"connection",
+                    format!(
+                        "connection handshake open try failed: failed to find a matching counterparty version ([{proposed}]) from the supported version list ([{local}]): connection version negotiation failed"
+                    ),
+                ));
+                return Err("unsupported connection negotiation");
+            };
             let mut end = message(1, m.b(1));
             bytes(&mut end, 2, &version);
             integer(&mut end, 3, 2);
@@ -1315,7 +1330,10 @@ impl Keeper<'_> {
         }
         bytes(&mut peer, 3, &message(1, b"ibc"));
         let mut expected = message(1, cp.b(1));
-        bytes(&mut expected, 2, conn.b(2));
+        // The proof authenticates the complete offer, before negotiation.
+        for v in if confirm { conn.many(2) } else { m.many(6) } {
+            bytes(&mut expected, 2, v);
+        }
         integer(&mut expected, 3, if confirm { 3 } else { 1 });
         bytes(&mut expected, 4, &peer);
         integer(&mut expected, 5, conn.n(5));
@@ -1329,7 +1347,9 @@ impl Keeper<'_> {
             false,
         )?;
         let mut end = message(1, conn.b(1));
-        bytes(&mut end, 2, conn.b(2));
+        for v in conn.many(2) {
+            bytes(&mut end, 2, v);
+        }
         integer(&mut end, 3, if confirm { 3 } else { 2 });
         bytes(&mut end, 4, conn.b(4));
         integer(&mut end, 5, conn.n(5));
@@ -1362,7 +1382,15 @@ impl Keeper<'_> {
         let path = format!("connections/{}", text(m.b(1))?);
         let raw = self.handshake_connection(text(m.b(1))?, false)?;
         let conn = Msg::parse(&raw)?;
-        if conn.n(3) != 1 || conn.b(2) != m.b(3) || m.b(2).is_empty() {
+        if !supports_version(conn.many(2), m.b(3))? {
+            let version = version_text(m.b(3));
+            self.failure = Some((
+                6,
+                b"connection",
+                format!(
+                    "connection handshake open ack failed: the counterparty selected version {version} is not supported by versions selected on INIT: invalid connection state"
+                ),
+            ));
             return Err("unexpected connection ack");
         }
         let cp = Msg::parse(conn.b(4))?;
@@ -6668,6 +6696,56 @@ fn version_error(raw: Option<&[u8]>, prefix: &str) -> Res<Validation> {
         if text(f)?.trim().is_empty() {
             return bad(&format!("feature cannot be blank, index {i}"));
         }
+    }
+    Ok(None)
+}
+
+fn compatible_version() -> Vec<u8> {
+    let mut version = message(1, b"1");
+    bytes(&mut version, 2, b"ORDER_ORDERED");
+    bytes(&mut version, 2, b"ORDER_UNORDERED");
+    version
+}
+fn version_text(raw: &[u8]) -> String {
+    let value = crate::compact::render(b"/ibc.core.connection.v1.Version", raw, false);
+    String::from_utf8_lossy(&value).into_owned()
+}
+// Init and Ack may select a nonempty subset of the offered features.
+fn supports_version(versions: Vec<&[u8]>, proposal: &[u8]) -> Res<bool> {
+    let proposed = Msg::parse(proposal)?;
+    let features = proposed.many(2);
+    for raw in versions {
+        let local = Msg::parse(raw)?;
+        if local.b(1) == proposed.b(1) {
+            let supported = local.many(2);
+            return Ok(!features.is_empty() && features.iter().all(|f| supported.contains(f)));
+        }
+    }
+    Ok(false)
+}
+// Try uses the first matching identifier and preserves local feature order.
+fn pick_version(versions: Vec<&[u8]>) -> Res<Option<Vec<u8>>> {
+    let raw = compatible_version();
+    let local = Msg::parse(&raw)?;
+    for v in versions {
+        let remote = Msg::parse(v)?;
+        if remote.b(1) != local.b(1) {
+            continue;
+        }
+        let features = remote.many(2);
+        let shared: Vec<_> = local
+            .many(2)
+            .into_iter()
+            .filter(|f| features.contains(f))
+            .collect();
+        if shared.is_empty() {
+            return Ok(None);
+        }
+        let mut selected = message(1, local.b(1));
+        for feature in shared {
+            bytes(&mut selected, 2, feature);
+        }
+        return Ok(Some(selected));
     }
     Ok(None)
 }

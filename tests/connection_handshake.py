@@ -8,20 +8,28 @@ from signed_spend import any_msg
 from channel_handshake import NOW
 
 
-def handshake(key, signer, responder, bad=0):
+def handshake(key, signer, responder, bad=0, *, offered=(), selected=None):
     client = b"06-solomachine-0"
     remote = b"07-tendermint-3"
     local = b"connection-1"
     peer = b"connection-9"
     prefix = b"/ibc.core.connection.v1.MsgConnectionOpen"
     version = msg(1, b"1") + msg(2, b"ORDER_ORDERED") + msg(2, b"ORDER_UNORDERED")
+    version = selected or version
+    versions = offered or (version,)
     store = msg(3, msg(1, b"ibc"))
     height = num(2, 1)
 
     def proof(seq, state):
         path = b"connections/" + peer
         cp = msg(1, client) + (msg(2, local) if state != 1 else b"") + store
-        value = msg(1, remote) + msg(2, version) + num(3, state) + msg(4, cp)
+        values = versions if state == 1 else (version,)
+        value = (
+            msg(1, remote)
+            + b"".join(msg(2, v) for v in values)
+            + num(3, state)
+            + msg(4, cp)
+        )
         doc = (
             num(1, seq)
             + num(2, NOW + seq)
@@ -38,7 +46,7 @@ def handshake(key, signer, responder, bad=0):
                 prefix + b"Try",
                 msg(1, client)
                 + msg(4, msg(1, remote) + msg(2, peer) + store)
-                + msg(6, version)
+                + b"".join(msg(6, v) for v in versions)
                 + msg(7, height)
                 + msg(8, proof(1, 1))
                 + msg(12, signer),
@@ -51,7 +59,10 @@ def handshake(key, signer, responder, bad=0):
     return (
         any_msg(
             prefix + b"Init",
-            msg(1, client) + msg(2, msg(1, remote) + store) + msg(5, signer),
+            msg(1, client)
+            + msg(2, msg(1, remote) + store)
+            + (msg(3, offered[0]) if offered else b"")
+            + msg(5, signer),
         ),
         any_msg(
             prefix + b"Ack",

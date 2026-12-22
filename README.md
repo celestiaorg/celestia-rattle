@@ -758,6 +758,8 @@ Run `python tests/connection_handshake.py` for both sides of the connection
 handshake, including missing connections, failed proofs, retry, replay and
 gas limits. `python tests/gov_payouts.py` checks execution by proposal and
 rollback after a later message fails.
+`python tests/connection_versions.py` checks multiple offers, feature
+subsets, failed negotiation and signed proofs of the original offer.
 
 Run `python tests/channel_handshake.py` for signed OpenInit, OpenTry,
 OpenAck and OpenConfirm transactions. The test compares both sides of
