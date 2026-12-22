@@ -1120,3 +1120,7 @@ selected root. The historical cache cannot flush into live state.
 `tests/distribution_queries.py` compares those queries, validator lists
 and slash pagination to Rust at each commit. `tests/module_accounts.py`
 checks read-only module account creation and versioned permissions.
+
+`python tests/redelegation_queries.py` checks indexed and exact
+Redelegations lookups, including historical destination share conversion,
+pagination and absent records.
