@@ -429,6 +429,9 @@ power changes before the first block. They include delegated validator
 creation through `MsgExec`, grant failures and nested commission formats.
 The signed application imports
 validators first and runs the election after all genesis messages.
+`python tests/genesis_governance.py` checks signed proposal submission,
+deposits, cancellation, legacy votes, weighted votes and errors before
+block one. Later genesis transactions see earlier proposal changes.
 `python tests/genesis_transfers.py` checks signed sends, multisends and
 vesting account creation before and after registration, including
 separate transactions that spend from the same account. It also checks
