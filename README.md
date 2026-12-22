@@ -660,6 +660,8 @@ heights, connection and channel lookups and filtered pagination.
 Run `python3 tests/membership_queries.py` for upgrade lookups and read-only
 ICS-23 membership checks against stored Tendermint clients. The query uses
 the same two-layer ICS-23 verifier as packet execution.
+Run `python3 tests/ibc_pages.py` to compare list cursors and unreceived
+sequence queries for ordered and unordered channels.
 
 Fresh chains can create Tendermint and solo-machine clients, apply Ed25519
 Tendermint headers, rotate solo keys, freeze solo clients on signed conflicting

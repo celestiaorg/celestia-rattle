@@ -2974,30 +2974,30 @@ pub fn query(
             }
         }
     } else {
-        return Ok(Ok(list_query(tree, root, chain, at, path, raw)?));
+        return list_query(tree, root, path, &q, &height);
     }
     bytes(&mut result, tag, &height);
     Ok(Ok(result))
 }
 
-fn list_query(
-    tree: &Tree,
-    root: usize,
-    chain: &[u8],
-    at: usize,
-    path: &str,
-    raw: &[u8],
-) -> Res<Vec<u8>> {
-    let q = Msg::parse(raw)?;
+fn list_query(tree: &Tree, root: usize, path: &str, q: &Msg, height: &[u8]) -> Res<Reply> {
+    if path == "channel.v1.Query/ConnectionChannels" {
+        if let Some(why) = bad_id(text(q.b(1))?, 10, 64) {
+            return Ok(invalid(why));
+        }
+    } else if path.starts_with("channel.v1.Query/") && path != "channel.v1.Query/Channels" {
+        let (port, chan) = (text(q.b(1))?, text(q.b(2))?);
+        if let Some(why) = bad_id(port, 2, 128).or_else(|| bad_id(chan, 8, 64)) {
+            return Ok(invalid(why));
+        }
+    }
     let mut result = vec![];
-    let mut height = vec![];
-    integer(&mut height, 1, revision(chain)?);
-    integer(&mut height, 2, at);
     let mut height_tag = 3;
     match path {
         "connection.v1.Query/Connections" => {
-            let (rows, page) = crate::state::page(tree, root, b"connections/", q.b(1), false)?;
+            let (rows, page) = crate::state::page(tree, root, b"connections", q.b(1), false)?;
             for (id, v) in rows {
+                let id = id.strip_prefix(b"/").ok_or("invalid connection key")?;
                 let c = Msg::parse(v)?;
                 let mut row = message(1, id);
                 bytes(&mut row, 2, c.b(1));
@@ -3014,13 +3014,29 @@ fn list_query(
         "channel.v1.Query/Channels" | "channel.v1.Query/ConnectionChannels" => {
             let all = path.ends_with("/Channels");
             let page = if all { q.b(1) } else { q.b(2) };
-            let (rows, next) =
-                crate::state::keyed_page(tree, root, b"channelEnds/", page, false, |_, v| {
-                    Ok(all || Msg::parse(v)?.b(4) == q.b(1))
-                })?;
+            let mut found = Vec::new();
+            let (rows, next) = if all {
+                crate::state::page(tree, root, b"channelEnds", page, false)?
+            } else {
+                let (_, next) =
+                    crate::state::keyed_page(tree, root, b"channelEnds", page, false, |k, v| {
+                        if Msg::parse(v)?.b(4) != q.b(1) {
+                            return Ok(false);
+                        }
+                        found.push((k.to_vec(), v.to_vec()));
+                        Ok(true)
+                    })?;
+                (
+                    found
+                        .iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                        .collect(),
+                    next,
+                )
+            };
             for (key, v) in rows {
                 let (port, channel) = text(key)?
-                    .strip_prefix("ports/")
+                    .strip_prefix("/ports/")
                     .and_then(|s| s.split_once("/channels/"))
                     .ok_or("bad channel key")?;
                 let c = Msg::parse(v)?;
@@ -3043,7 +3059,7 @@ fn list_query(
             let ack = path.ends_with("Acknowledgements");
             let group = if ack { "acks" } else { "commitments" };
             let path = channel_path(q.b(1), q.b(2))?;
-            let prefix = format!("{group}/{path}/sequences/");
+            let prefix = format!("{group}/{path}/sequences");
             let filter = q.numbers(4)?;
             let mut packet = |seq: usize, value: &[u8]| {
                 let mut row = message(1, q.b(1));
@@ -3054,7 +3070,7 @@ fn list_query(
             };
             if ack && !filter.is_empty() {
                 for seq in filter {
-                    if let Some(v) = tree.at(root, format!("{prefix}{seq}").as_bytes()) {
+                    if let Some(v) = tree.at(root, format!("{prefix}/{seq}").as_bytes()) {
                         packet(seq, v);
                     }
                 }
@@ -3062,7 +3078,13 @@ fn list_query(
                 let (rows, page) =
                     crate::state::page(tree, root, prefix.as_bytes(), q.b(3), false)?;
                 for (k, v) in rows {
-                    packet(text(k)?.parse().map_err(|_| "invalid packet sequence")?, v);
+                    packet(
+                        text(k)?
+                            .trim_start_matches('/')
+                            .parse()
+                            .map_err(|_| "invalid packet sequence")?,
+                        v,
+                    );
                 }
                 bytes(&mut result, 2, &page);
             }
@@ -3070,14 +3092,43 @@ fn list_query(
         "channel.v1.Query/UnreceivedPackets" | "channel.v1.Query/UnreceivedAcks" => {
             let ack = path.ends_with("Acks");
             let path = channel_path(q.b(1), q.b(2))?;
+            let mut next = None;
+            if !ack {
+                let Some(ch) = tree.at(root, format!("channelEnds/{path}").as_bytes()) else {
+                    return Ok(missing(format!(
+                        "port-id: {}, channel-id {}: channel not found",
+                        text(q.b(1))?,
+                        text(q.b(2))?
+                    )));
+                };
+                if Msg::parse(ch)?.n(2) == 2 {
+                    let Some(v) = tree.at(root, format!("nextSequenceRecv/{path}").as_bytes())
+                    else {
+                        return Ok(missing(format!(
+                            "destination port: {}, destination channel: {}: sequence receive not found",
+                            text(q.b(1))?,
+                            text(q.b(2))?
+                        )));
+                    };
+                    next = Some(usize::from_be_bytes(
+                        v.try_into().map_err(|_| "invalid sequence")?,
+                    ));
+                }
+            }
             let group = if ack { "commitments" } else { "receipts" };
             let mut packed = vec![];
-            for seq in q.numbers(3)? {
-                if tree
-                    .at(root, format!("{group}/{path}/sequences/{seq}").as_bytes())
-                    .is_some()
-                    == ack
-                {
+            for (i, seq) in q.numbers(3)?.into_iter().enumerate() {
+                if seq == 0 {
+                    return Ok(invalid(format!("packet sequence {i} cannot be 0")));
+                }
+                let gap = if let Some(n) = next {
+                    seq >= n
+                } else {
+                    tree.at(root, format!("{group}/{path}/sequences/{seq}").as_bytes())
+                        .is_some()
+                        == ack
+                };
+                if gap {
                     crate::wire::number(&mut packed, seq);
                 }
             }
@@ -3086,8 +3137,8 @@ fn list_query(
         }
         _ => return Err("unsupported IBC query"),
     }
-    bytes(&mut result, height_tag, &height);
-    Ok(result)
+    bytes(&mut result, height_tag, height);
+    Ok(Ok(result))
 }
 
 pub fn relay(url: &[u8]) -> bool {
