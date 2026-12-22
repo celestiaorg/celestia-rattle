@@ -729,6 +729,13 @@ client availability, remote port names and the channel sequence limit.
 Run `python tests/signed_close.py` to compare gas charges, failed proofs,
 missing capabilities and attempts to close the same channel twice.
 
+When the client allowlist includes `09-localhost`, a pair of transfer
+channels can relay over `connection-localhost`. The sentinel proof selects
+a lookup of the current IBC store. A receipt prevents timeout refunds.
+Run `python tests/localhost_packets.py` for a signed voucher round trip,
+missing and mismatched commitments, timeouts, rollback, duplicate relays
+and a single transaction that both opens the channels and settles a packet.
+
 A failed message rolls back the proposal's packet commitments, sequence
 numbers, capabilities, client records and token movements. The vote tally
 and deposit settlement survive. Run `python3 tests/gov_payouts.py` to
