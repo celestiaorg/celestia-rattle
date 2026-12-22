@@ -16,7 +16,7 @@ from participants import setup
 from protocol import fields, frame, frames, msg, num, oracle
 
 
-def run(path, leader, locked=False, enable=1):
+def run(path, leader, locked=False, enable=1, shared=False):
     keys, init, time, _ = setup(path, 4, enable)
     order = sorted(keys, key=lambda key: sha256(key).digest()[:20])
     time[1] += 1
@@ -45,25 +45,25 @@ def run(path, leader, locked=False, enable=1):
 
         committee = step(0, 0)[2]
         if locked:
-            # Three validators prevote the same proposal. Only the next
-            # proposer receives all three votes before its timeout.
+            # One validator receives all three prevotes before timing out.
+            holder = 2 if shared else 1
             first = step(0, 32)
             prevotes = [step(i, 1, proposal=first)[1] for i in range(3)]
             absent = step(3, 4)[1]
             split = prevotes[:2] + [absent]
-            step(1, 5, prevotes, error=True)
-            signed = step(1, 2, prevotes, proposal=first)[1]
+            step(holder, 5, prevotes, error=True)
+            signed = step(holder, 2, prevotes, proposal=first)[1]
             assert dict(fields(signed))[4] == dict(fields(first[1]))[5]
-            step(1, 5, split, error=True)
-            commits = [step(i, 5, split)[1] for i in (0, 2, 3)]
+            step(holder, 5, split, error=True)
+            commits = [step(i, 5, split)[1] for i in range(4) if i != holder]
             step(0, 2, prevotes, proposal=first, error=True)
-            step(1, 6, commits[:2], error=True)
+            step(holder, 6, commits[:2], error=True)
         else:
             prevotes = [step(i, 4)[1] for i in range(4)]
             commits = [step(i, 5, prevotes)[1] for i in range(4)]
-        # Only the next proposer persists the transition and draft.
+        # Only the next proposer persists the transition.
         step(1, 6, commits)
-        if locked:
+        if locked and not shared:
             state = json.loads(rpc(urls[1], None, "/dump_consensus_state"))["result"][
                 "round_state"
             ]
@@ -73,8 +73,14 @@ def run(path, leader, locked=False, enable=1):
                 and state["proposal"] is None
             )
             step(1, 4, r=1, error=True)
-        offer = step(1, 32, r=1)
-        if locked:
+        if shared:
+            for proof in ([], prevotes[:2], split, commits):
+                step(1, 32, r=1, proposal=first, proof=proof, error=True)
+            # The proposer must obtain the lock over the network on restart.
+            offer = first
+        else:
+            offer = step(1, 32, r=1)
+        if locked and not shared:
             assert offer[2] == first[2] and offer[3] == prevotes
             assert dict(fields(offer[1])).get(4, 0) == 0
             chain = dict(fields(dict(fields(init))[5]))[2]
@@ -138,6 +144,8 @@ def run(path, leader, locked=False, enable=1):
         "relay" if leader else "spoke",
         "with lock",
         locked,
+        "shared",
+        shared,
         "extensions",
         enable,
         "and matched Rust through height two",
@@ -151,3 +159,5 @@ if __name__ == "__main__":
         for enable in (0, 1):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), leader, True, enable)
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), leader, True, enable, True)

@@ -1273,7 +1273,12 @@ a block retains its lock across a nil precommit majority. If elected, it
 reproposes that block and sends the prior prevotes after the block parts.
 Every recipient verifies the earlier round, signatures, voting power and
 block ID. A locked validator refuses a different block or a nil prevote.
-The group can stall when the next proposer lacks the locked block.
+Before the next proposal, participants share their locked blocks over the
+block sync channel and the associated signed prevotes on the vote channel.
+The relay forwards the highest reported proof round. An unlocked proposer
+validates this candidate before signing. The group can still stall when
+the proposer is absent, different locks conflict or it has already signed
+a different proposal.
 The relay waits for all configured participants and stops on exchange
 errors. This does not handle arbitrary disconnects, peer discovery or the
 asynchronous schedule of a CometBFT node.
@@ -1287,7 +1292,8 @@ proposers, minority refusal, restart and a returning validator. Run
 `python tests/round_recovery.py` to interrupt a nil round after only one
 participant has persisted the next proposal and then reconnect the group.
 The test includes split prevotes, a locked proposer acting as relay or
-spoke, Rust verification of the reproposal and its prevote certificate,
+spoke, a different validator sharing its lock with the new proposer,
+Rust verification of the reproposal and its prevote certificate,
 and ABCI comparisons after restart.
 
 ### Coordinated stdin
@@ -1304,7 +1310,7 @@ An error in a step returns text in field 15.
 
 | Stage | Input and result |
 | --- | --- |
-| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4) and saved nil precommits (5). |
+| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4), saved nil precommits (5) and a carried lock (6) when present. |
 | 32 | Elected proposer prepares a block at this height. Returns signed proposal (1), block (2) and prior prevotes (3) for reproposals. |
 | 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
@@ -1313,7 +1319,10 @@ An error in a step returns text in field 15.
 | 5 | After the prevote timeout, supply more than two thirds prevote power split without a majority or voting for nil. Requires a local prevote. Return a nil precommit. |
 | 6 | Require nil precommits exceeding two thirds of voting power. Persist the next round and return its rotated ValidatorSet (2). |
 
-A block prevote can be followed by a nil precommit after a split. If a
+A block prevote can be followed by a nil precommit after a split. A carried
+lock contains the block (1), prior round (2) and repeated prevotes (3).
+An unlocked proposer can use stage 32 with this block in field 4 and its
+prevotes in field 8. If a
 proposal has a nonnegative proof-of-lock round, pass each stage 32
 response field 3 as field 8 in both stages 1 and 2. For signing, supply
 a timestamp later than the block time. A restart reuses the checkpointed
