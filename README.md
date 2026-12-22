@@ -2258,6 +2258,8 @@ and a signed withdrawal. Distribution uses 18-place scaled amounts.
 Staking tokens still have a 128-bit limit. `tests/wide_staking.py` uses
 shares above 128 bits for validator registration, delegation, unbonding,
 cancellation, redelegation, reward claims and queries on both versions.
+`tests/wide_votes.py` checks the same precision in weighted governance
+votes, including a delegator overriding a validator on two proposals.
 
 The signed staking tests in `tests/application_cases.sh` retry each
 operation at the gas used by the previous failed attempt. They compare
