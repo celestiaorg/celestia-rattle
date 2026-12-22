@@ -1205,3 +1205,7 @@ collection, which can return a different validator's location.
 community-pool spending and bank transfers. It compares successful execution,
 insufficient funds, a transfer disabled by an earlier proposal message,
 and rollback across the bank, auth and distribution stores.
+
+The same test covers auth, distribution and slashing parameter proposals,
+including post-vote validation failures, rollback of a multi-message update,
+and rejection of direct calls by ordinary accounts.

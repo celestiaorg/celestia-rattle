@@ -16,7 +16,7 @@ def any_msg(url, body):
     return msg(1, url) + msg(2, body)
 
 
-def check(net):
+def check(net, parameters=False):
     validators = []
 
     def configure(g, a, b):
@@ -66,25 +66,61 @@ def check(net):
             msg(1, gov) + msg(2, msg(1, b"utia")),
         )
         cases = [[tx(0, 0, delegate), tx(1, 0, fund)]]
-        for i, proposal in enumerate(
-            [
-                propose(spend(1000)),
-                propose(spend(2000), spend(10**12)),
-                propose(send(gov, b, 1)),
-                propose(disable, send(gov, b, 1)),
-                propose(spend(1)),
-            ],
-            1,
-        ):
+        proposals = [
+            propose(spend(1000)),
+            propose(spend(2000), spend(10**12)),
+            propose(send(gov, b, 1)),
+            propose(disable, send(gov, b, 1)),
+            propose(spend(1)),
+        ]
+        if parameters:
+
+            def update(module, raw):
+                return any_msg(
+                    b"/cosmos." + module + b".v1beta1.MsgUpdateParams",
+                    msg(1, gov) + msg(2, raw),
+                )
+
+            auth = b"".join(num(i, v) for i, v in enumerate([500, 8, 11, 600, 1150], 1))
+            dist = (
+                msg(1, b"50000000000000000") + msg(2, b"0") + msg(3, b"0") + num(4, 1)
+            )
+            slash = (
+                num(1, 500)
+                + msg(2, b"500000000000000000")
+                + msg(3, num(1, 300))
+                + msg(4, b"20000000000000000")
+                + msg(5, b"1000000000000000")
+            )
+            proposals = [
+                propose(update(b"auth", auth)),
+                propose(update(b"distribution", dist)),
+                propose(update(b"slashing", slash)),
+                propose(update(b"auth", auth + num(2, 0))),
+                propose(
+                    update(b"distribution", msg(1, b"30000000000000000")),
+                    update(b"slashing", num(1, 0) + slash[len(num(1, 500)) :]),
+                ),
+                propose(
+                    update(
+                        b"distribution",
+                        msg(1, b"1000000000000000001") + msg(2, b"0") + msg(3, b"0"),
+                    )
+                ),
+            ]
+        for i, proposal in enumerate(proposals, 1):
             cases.extend([[tx(0, i, proposal, vote(i))], [], []])
         queries = [
             msg(6, msg(2, url))
             for url in (
                 b"/cosmos.gov.v1.Query/Proposals",
+                b"/cosmos.auth.v1beta1.Query/Params",
+                b"/cosmos.distribution.v1beta1.Query/Params",
+                b"/cosmos.slashing.v1beta1.Query/Params",
                 b"/cosmos.distribution.v1beta1.Query/CommunityPool",
             )
         ]
-        return cases, [0] * 7, lambda h: queries
+        return cases, [0] * (len(proposals) + 2), lambda h: queries
 
     replies = compare(net, scenario, configure)
     events = [
@@ -94,6 +130,11 @@ def check(net):
         for k, data in fields(next(fields(r))[1])
         if k == 1 and b"active_proposal" in data
     ]
+    if parameters:
+        assert len(events) == 6
+        assert all(b"proposal_passed" in x for x in events[:3])
+        assert all(b"proposal_failed" in x for x in events[3:])
+        return
     assert len(events) == 5
     assert b"proposal_passed" in events[0] and b"proposal_passed" in events[4]
     assert b"community pool does not have sufficient" in events[1]
@@ -101,6 +142,28 @@ def check(net):
     assert b"transfers are currently disabled" in events[3]
 
 
+def unauthorized(a, b, keys, tx, legacy):
+    messages = [
+        any_msg(
+            b"/cosmos." + module + b".v1beta1.MsgUpdateParams", msg(1, a) + msg(2, b"")
+        )
+        for module in (b"auth", b"distribution", b"slashing")
+    ]
+    messages.append(
+        any_msg(
+            b"/cosmos.distribution.v1beta1.MsgCommunityPoolSpend",
+            msg(1, a) + msg(2, b) + msg(3, coin(1)),
+        )
+    )
+    return (
+        [[tx(0, i, m)] for i, m in enumerate(messages)],
+        [1, 13, 13, 13],
+        lambda h: [],
+    )
+
+
 if __name__ == "__main__":
     for name in ("empty", "v9-empty"):
+        compare(name, unauthorized)
+        check(name, True)
         check(name)
