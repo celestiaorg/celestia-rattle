@@ -1155,3 +1155,9 @@ The signed ValidatePaymentPromise query reads block time from the historical
 mint record. It checks chain, timing, height, payment status, escrow and
 signature without committing a payment. `python tests/promise_queries.py`
 covers four recorded promises, changed signatures and empty requests.
+
+`python tests/hyper_queries.py` compares Hyperlane mailbox, delivery,
+security module, gas configuration and hook reads, Warp collateral tokens
+and routers, and zkISM records. Hyperlane reverse cursors are exclusive.
+The signed executable uses the Keccak backend to derive Merkle hook roots.
+Synthetic token supply is outside the supported collateral path.

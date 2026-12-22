@@ -1,0 +1,189 @@
+// Hyperlane map cursors differ from the SDK collections used by zkISM.
+use crate::{
+    Res,
+    hyperlane::{digest, hex, key},
+    proto::{Msg, bytes, integer, message},
+    state::Tree,
+    wire,
+};
+
+fn number(raw: &[u8]) -> Res<usize> {
+    let h = raw.strip_prefix(b"0x").unwrap_or(raw);
+    if h.len() != 64 || !h.iter().all(u8::is_ascii_hexdigit) {
+        return Err("invalid hex address");
+    }
+    usize::from_str_radix(
+        std::str::from_utf8(&h[48..]).map_err(|_| "invalid hex address")?,
+        16,
+    )
+    .map_err(|_| "invalid hex address")
+}
+
+fn pair(left: &[u8], right: &[u8]) -> Res<Vec<u8>> {
+    let mut data = left.to_vec();
+    data.extend_from_slice(right);
+    digest(&data)
+}
+
+fn project(prefix: &[u8], raw: &[u8]) -> Res<Vec<u8>> {
+    if prefix == [1] {
+        let t = Msg::parse(raw)?;
+        let mut out = message(1, t.b(1));
+        wire::field(&mut out, 18, t.b(2));
+        integer(&mut out, 3, t.n(3));
+        for i in [4, 5, 7] {
+            wire::field(&mut out, (8 * i + 2) as u8, t.b(i))
+        }
+        return Ok(out);
+    }
+    if prefix != [2, 4] {
+        return Ok(raw.to_vec());
+    }
+    let hook = Msg::parse(raw)?;
+    let tree = Msg::parse(hook.b(4))?;
+    let branches = tree.many(1);
+    if branches.len() != 32 {
+        return Err("invalid Merkle hook");
+    }
+    let mut zero = vec![0; 32];
+    let mut root = zero.clone();
+    for (i, branch) in branches.iter().enumerate() {
+        if branch.len() != 32 {
+            return Err("invalid Merkle branch");
+        }
+        root = if tree.n(2) >> i & 1 == 1 {
+            pair(branch, &root)?
+        } else {
+            pair(&root, &zero)?
+        };
+        zero = pair(&zero, &zero)?;
+    }
+    let mut wrapped = hook.b(4).to_vec();
+    bytes(&mut wrapped, 3, &root);
+    let mut result = message(1, hook.b(1));
+    wire::field(&mut result, 18, hook.b(3));
+    bytes(&mut result, 3, hook.b(2));
+    bytes(&mut result, 4, &wrapped);
+    Ok(result)
+}
+
+fn page(tree: &Tree, root: usize, prefix: &[u8], skip: usize, request: &[u8]) -> Res<Vec<u8>> {
+    let p = Msg::parse(request)?;
+    let limit = if p.n(3) == 0 { 100 } else { p.n(3) };
+    if limit > 1000 {
+        return Err("max limit of 1000 exceeded");
+    }
+    if p.n(2) != 0 {
+        return Err("offset is not supported");
+    }
+    let reverse = p.n(5) != 0;
+    let cursor = if !p.b(1).is_empty() && skip != prefix.len() {
+        p.b(1)
+            .strip_prefix(&prefix[skip..])
+            .ok_or("invalid pair cursor")?
+    } else {
+        p.b(1)
+    };
+    let mut out = vec![];
+    let mut next = vec![];
+    let mut last = &[][..];
+    for (i, (k, v)) in tree.window(root, prefix, cursor, reverse).enumerate() {
+        if i == limit {
+            bytes(&mut next, 1, if reverse { last } else { &k[skip..] });
+            break;
+        }
+        last = &k[skip..];
+        bytes(&mut out, 1, &project(prefix, v)?)
+    }
+    bytes(&mut out, 2, &next);
+    Ok(out)
+}
+
+fn zk(tree: &Tree, root: usize, method: &str, q: &Msg) -> Res<Vec<u8>> {
+    match method {
+        "Isms" => crate::state::records(tree, root, &[0], q.b(1), true),
+        "Ism" => Ok(message(
+            1,
+            tree.at(root, &key(&[0], number(q.b(1))?))
+                .ok_or("missing zkISM")?,
+        )),
+        "Messages" => {
+            let p = Msg::parse(q.b(2))?;
+            let mut request = vec![];
+            wire::field(&mut request, 10, p.b(1));
+            integer(&mut request, 2, p.n(2));
+            integer(
+                &mut request,
+                3,
+                if p.n(3) == 0 { 100 } else { p.n(3).min(100) },
+            );
+            integer(&mut request, 4, p.n(4));
+            integer(&mut request, 5, p.n(5));
+            let (rows, page) =
+                crate::state::page(tree, root, &key(&[1], number(q.b(1))?), &request, true)?;
+            let mut out = vec![];
+            for (k, _) in rows {
+                bytes(&mut out, 1, &hex(k))
+            }
+            bytes(&mut out, 2, &page);
+            Ok(out)
+        }
+        _ => Err("unknown zkISM query"),
+    }
+}
+
+pub fn query(tree: &Tree, root: usize, path: &str, data: &[u8]) -> Res<Vec<u8>> {
+    let q = Msg::parse(data)?;
+    let (service, method) = path
+        .split_once(".v1.Query/")
+        .ok_or("invalid query service")?;
+    let prefix: &[u8] = match (service, method) {
+        ("/celestia.zkism", _) => return zk(tree, root, method, &q),
+        ("/hyperlane.core", "Mailbox" | "Mailboxes") => &[0, 1],
+        ("/hyperlane.core.interchain_security", "Ism" | "Isms") => &[1, 0],
+        ("/hyperlane.core.post_dispatch", "Igp" | "Igps") => &[2, 1],
+        ("/hyperlane.core.post_dispatch", "NoopHook" | "NoopHooks") => &[2, 5],
+        ("/hyperlane.core.post_dispatch", "MerkleTreeHook" | "MerkleTreeHooks") => &[2, 4],
+        ("/hyperlane.warp", "Token" | "Tokens") => &[1],
+        ("/hyperlane.core", "Delivered") => {
+            let mut k = key(&[0, 3], number(q.b(1))?);
+            let id = q.b(2).strip_prefix(b"0x").unwrap_or(q.b(2));
+            k.extend_from_slice(&wire::hex(
+                std::str::from_utf8(id).map_err(|_| "invalid message ID")?,
+            )?);
+            let mut out = vec![];
+            integer(&mut out, 1, tree.at(root, &k).is_some() as usize);
+            return Ok(out);
+        }
+        ("/hyperlane.core.post_dispatch", "DestinationGasConfigs") => {
+            let mut out = vec![];
+            for (_, cfg) in tree.prefix(root, &key(&[2, 3], number(q.b(1))?)) {
+                bytes(&mut out, 1, cfg)
+            }
+            return Ok(out);
+        }
+        ("/hyperlane.warp", "RemoteRouters") => {
+            return page(tree, root, &key(&[2], number(q.b(1))?), 1, q.b(2));
+        }
+        ("/hyperlane.warp", "BridgedSupply") => {
+            let t = Msg::parse(
+                tree.at(root, &key(&[1], number(q.b(1))?))
+                    .ok_or("missing warp token")?,
+            )?;
+            if t.n(3) != 1 {
+                return Err("expected collateral token");
+            }
+            let mut c = message(1, t.b(5));
+            bytes(&mut c, 2, if t.b(6).is_empty() { b"0" } else { t.b(6) });
+            return Ok(message(1, &c));
+        }
+        _ => return Err("unknown Hyperlane query"),
+    };
+    if method.ends_with('s') {
+        return page(tree, root, prefix, prefix.len(), q.b(1));
+    }
+    let raw = tree
+        .at(root, &key(prefix, number(q.b(1))?))
+        .ok_or("missing Hyperlane record")?;
+    Ok(message(1, &project(prefix, raw)?))
+}
