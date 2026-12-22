@@ -133,6 +133,39 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind == "validator":
+            from signed_registration import register
+            from signed_rewards import operator
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PrivateKey as ValidatorKey,
+            )
+
+            validator_key = ValidatorKey.generate().public_key().public_bytes_raw()
+            create = register(gov, validator_key, amount=b"2000000")
+            op = operator(gov)
+            edit = any_msg(
+                b"/cosmos.staking.v1beta1.MsgEditValidator",
+                msg(1, msg(1, b"updated")) + msg(2, op),
+            )
+            signal = any_msg(
+                b"/celestia.signal.v1.MsgSignalVersion", msg(1, op) + num(2, 11)
+            )
+            attempt = any_msg(b"/celestia.signal.v1.MsgTryUpgrade", msg(1, gov))
+            unjail = any_msg(b"/cosmos.slashing.v1beta1.MsgUnjail", msg(1, op))
+            provider = any_msg(
+                b"/celestia.valaddr.v1.MsgSetFibreProviderInfo",
+                msg(1, op) + msg(2, b"node.example.org:9090"),
+            )
+            provision = [] if legacy else [provider]
+            payment = spend(gov, coin(3000000))
+            actions = [
+                [signal],
+                [payment, create, edit, signal, *provision, create],
+                [payment, create],
+                [edit, signal, *provision, unjail],
+                [edit, signal, *provision, attempt],
+                [create],
+            ]
         elif kind == "ica-delivery":
             from base64 import b64encode
             from ica_packets import receive
@@ -519,7 +552,7 @@ def run(net, kind):
             1000000
             if kind.startswith("ica-")
             else 600000
-            if kind in ("localhost", "client-upgrade")
+            if kind in ("localhost", "client-upgrade", "validator")
             else 300000
         )
         for i, items in enumerate(actions, 1):
@@ -592,6 +625,25 @@ def run(net, kind):
                     ),
                 )
             )
+        if kind == "validator":
+            probes.extend(
+                [
+                    msg(6, msg(2, b"/celestia.signal.v1.Query/GetUpgrade")),
+                    msg(
+                        6,
+                        msg(1, num(1, 11))
+                        + msg(2, b"/celestia.signal.v1.Query/VersionTally"),
+                    ),
+                    msg(
+                        6,
+                        msg(1, msg(1, op))
+                        + msg(2, b"/cosmos.staking.v1beta1.Query/Validator"),
+                    ),
+                    msg(
+                        6, msg(2, b"/celestia.valaddr.v1.Query/AllBondedFibreProviders")
+                    ),
+                ]
+            )
         if kind == "vesting":
             probes.extend(
                 msg(6, msg(1, msg(1, other)) + msg(2, path))
@@ -638,6 +690,7 @@ def run(net, kind):
             "clients": [False, True, True, False],
             "channels": [False, True, False, True],
             "bank": [True, True, False],
+            "validator": [False, False, True, False, True, False],
             "staking": [False, True, False, True, True],
             "redelegate": [True, False, True, False, False],
             "withdraw": [True, False, True, False, True],
@@ -654,6 +707,7 @@ if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         for kind in (
             "bank",
+            "validator",
             "transfer",
             "localhost",
             "open-ack",

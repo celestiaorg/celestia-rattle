@@ -974,7 +974,7 @@ pub fn submit<'a>(
             *failure = Some((13, b"gov", reason));
             return Err("invalid proposal authority");
         }
-        if url != bank::MULTI {
+        if url != bank::MULTI && !validator_message(url) {
             field?;
         }
         if url == EXEC_LEGACY {
@@ -1531,11 +1531,140 @@ fn store<'a>(stores: &'a [crate::state::Store], name: &[u8]) -> Res<&'a Tree> {
         .tree)
 }
 
+// The validator messages use the operator encoding of the governance
+// account. TryUpgrade takes a normal account address.
+fn validator_message(url: &[u8]) -> bool {
+    matches!(
+        url,
+        crate::staking::CREATE
+            | crate::staking::EDIT
+            | crate::slashing::UNJAIL
+            | crate::valaddr::SET
+            | crate::signal::SIGNAL
+            | crate::signal::TRY
+    )
+}
+
+fn validator_action(
+    url: &[u8],
+    m: &Msg,
+    cp: &Msg,
+    chain: &[u8],
+    height: usize,
+    time: &[u8],
+    stores: &[crate::state::Store],
+    stake: &mut Cache,
+    validators: &mut crate::staking::Set,
+    bank: &mut Cache,
+    auth: &mut Cache,
+    rewards: &mut Cache,
+    signals: &mut Cache,
+    providers: &mut Cache,
+    gas: &mut gas::Meter,
+    events: &mut crate::events::Results,
+) -> Res<Option<String>> {
+    use crate::staking;
+    let tree = store(stores, b"staking")?;
+    let now = Msg::parse(time)?.n(1);
+    let rejection = |(code, reason): (usize, String)| {
+        if code == 18 {
+            format!("{reason}: invalid request")
+        } else {
+            reason
+        }
+    };
+    match url {
+        staking::CREATE => {
+            if let Some(error) = staking::registration_error(stake, tree, m, cp, gas)? {
+                return Ok(Some(rejection(error)));
+            }
+            let accounts = store(stores, b"acc")?;
+            let funds = store(stores, b"bank")?;
+            let (op, n) = validators.register(
+                stake,
+                tree,
+                rewards,
+                store(stores, b"distribution")?,
+                m,
+                time,
+                height,
+                gas,
+                |meter, op, n| gas::bond(meter, auth, accounts, bank, funds, op, n, false, now),
+            )?;
+            bank.bond(funds, &op, n, false)?;
+            crate::auth::track(auth, accounts, &op, now, n, false)?;
+            events.create_validator(&op, m.b(5), n);
+        }
+        staking::EDIT => {
+            if let Some(error) = staking::edit(stake, tree, m, time, gas, events)? {
+                return Ok(Some(rejection(error)));
+            }
+        }
+        crate::slashing::UNJAIL => {
+            let op = staking::operator(m.b(1))?;
+            if let Some((_, why)) =
+                validators.unjail(stake, tree, store(stores, b"slashing")?, &op, gas)?
+            {
+                return Ok(Some(why));
+            }
+        }
+        crate::valaddr::SET => {
+            let op = staking::operator(m.b(1))?;
+            let cons = match crate::valaddr::register(providers, stake, tree, &op, m.b(2), gas) {
+                Err("missing validator") => {
+                    return Ok(Some(
+                        "validator not found: validator does not exist: invalid validator".into(),
+                    ));
+                }
+                result => result?,
+            };
+            events.provider(&op, &cons, m.b(2));
+        }
+        _ => {
+            let op = if url == crate::signal::SIGNAL {
+                staking::operator(m.b(1))?
+            } else {
+                bank::account(m.b(1))?
+            };
+            let version = Msg::parse(cp.b(4))?.n(1);
+            if let Err(reason) = crate::signal::apply(
+                signals,
+                store(stores, b"signal")?,
+                stake,
+                tree,
+                &op,
+                url,
+                m,
+                chain,
+                height,
+                version,
+                gas,
+            ) {
+                return Ok(Some(match reason {
+                    "upgrade is already pending" if url == crate::signal::SIGNAL => {
+                        format!("can not signal version: {reason}")
+                    }
+                    "upgrade is already pending" => format!("can not try upgrade: {reason}"),
+                    "invalid upgrade version" => format!(
+                        "can not upgrade to version 0 because it is less than or equal to current version 0: {reason}"
+                    ),
+                    "validator does not exist" => reason.into(),
+                    _ => return Err(reason),
+                }));
+            }
+            events.signal(url, &op, m.b(1))
+        }
+    }
+    Ok(None)
+}
+
 // Stage each proposal's writes separately so a later message failure
 // discards its earlier changes while leaving the vote outcome committed.
 fn execute(
     gov: &mut Cache,
     circuit: &mut Cache,
+    signals: &mut Cache,
+    providers: &mut Cache,
     fibre: &mut crate::fibre::Block,
     hyper: &mut crate::hyperlane::Block,
     ibc: &mut crate::abci::IbcBlock,
@@ -1740,6 +1869,49 @@ fn execute(
                 let reason = why
                     .or_else(|| failure.map(|f| f.reason))
                     .unwrap_or_else(|| err.to_string());
+                return Ok(Some((index, reason.into_bytes())));
+            }
+            events.end_block(&mut emitted)?;
+            continue;
+        }
+        if validator_message(url) {
+            let mut meter = gas::Meter {
+                used: 0,
+                limit: usize::MAX,
+                failure: &mut None,
+            };
+            let mut events = crate::events::Results::default();
+            let tree = store(stores, b"consensus")?;
+            let raw = pending
+                .iter()
+                .rev()
+                .chain(updates.iter().rev())
+                .find(|(name, _, _)| name == b"consensus")
+                .map(|(_, _, v)| v.as_slice())
+                .or_else(|| tree.at(tree.root, b"Consensus"))
+                .ok_or("missing consensus params")?;
+            let result = validator_action(
+                url,
+                &m,
+                &Msg::parse(raw)?,
+                chain,
+                height,
+                time,
+                stores,
+                stake,
+                validators.as_mut().ok_or("missing staking")?,
+                bank,
+                auth,
+                rewards,
+                signals,
+                providers,
+                &mut meter,
+                &mut events,
+            );
+            if let Some(f) = meter.failure.take() {
+                return Ok(Some((index, f.reason.into_bytes())));
+            }
+            if let Some(reason) = result? {
                 return Ok(Some((index, reason.into_bytes())));
             }
             events.end_block(&mut emitted)?;
@@ -2171,6 +2343,8 @@ fn execute(
 pub fn finish(
     detail: &mut String,
     circuit: &mut Cache,
+    signals: &mut Cache,
+    providers: &mut Cache,
     fibre: &mut crate::fibre::Block,
     hyper: &mut crate::hyperlane::Block,
     ibc: &mut crate::abci::IbcBlock,
@@ -2285,12 +2459,17 @@ pub fn finish(
                 let mut staking_snapshot = None;
                 for item in p.many(2) {
                     let url = Msg::parse(item)?.b(1);
-                    if url == crate::ibc::RECV || crate::staking::delegation_message(url) {
+                    if url == crate::ibc::RECV
+                        || crate::staking::delegation_message(url)
+                        || validator_message(url)
+                    {
                         staking_snapshot = Some((stake.mark(), validators.clone()));
                         break;
                     }
                 }
                 let ibc_mark = ibc.mark();
+                let signal_mark = signals.mark();
+                let provider_mark = providers.mark();
                 let fibre_mark = fibre.cache.mark();
                 let hyper_mark = hyper.mark();
                 let circuit_mark = circuit.mark();
@@ -2299,6 +2478,8 @@ pub fn finish(
                 let reason = execute(
                     cache,
                     circuit,
+                    signals,
+                    providers,
                     fibre,
                     hyper,
                     ibc,
@@ -2324,6 +2505,8 @@ pub fn finish(
                     grants.revert(grant_marks.0);
                     allowances.revert(grant_marks.1);
                     ibc.revert(ibc_mark);
+                    signals.revert(signal_mark);
+                    providers.revert(provider_mark);
                     fibre.cache.revert(fibre_mark);
                     hyper.revert(hyper_mark);
                     if let Some((mark, prior)) = staking_snapshot {
