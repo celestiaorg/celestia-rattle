@@ -1028,3 +1028,18 @@ validation error. It checks selected semantics separately from server
 dispatch, including vote extension messages. The application does not
 generate vote extensions. Run `python3 tests/abci_types.py` for the
 69 reference cases.
+
+## Evidence verification
+
+`target/celestia-signed consensus evidence` accepts framed protobuf requests.
+Field 1 carries a CometBFT Evidence envelope. The response contains its hash,
+height and repeated ABCI Misbehavior records in fields 1–3. Fields 4 and 5
+report structural and historical errors. Treat the projection as untrusted
+until both checks succeed.
+
+Historical verification requires the chain ID in field 2, current height and
+Unix nanoseconds in 3–4, age limits in blocks and nanoseconds in 5–6, and
+store height in 7. Supply trusted records in repeated field 8 (height,
+header, commit) and field 9 (height, validator set). Without a chain ID only
+structural validation runs. This tool does not maintain an evidence pool.
+`python tests/evidence.py` checks decisions, hashes, list roots and ABCI bytes.
