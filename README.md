@@ -1709,6 +1709,12 @@ abstract before invoking v1 checks. Like celestia-rs, the application
 has no legacy proposal handlers and reports the missing route after
 checking authority and deposit requirements.
 
+`python tests/ica_upgrade.py` follows signed ICA host channel upgrades from
+Open through Try and Confirm, with both automatic and explicit reopening.
+It also checks the controller-only acknowledgement callback and its error
+receipt. Voted upgrade actions use the same keeper, with rollback if a
+later proposal action fails.
+
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
 key. It compares 34 v9 and v10 histories, including acknowledgement error

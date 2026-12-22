@@ -22,6 +22,8 @@ def run(net, kind):
         "open-ack",
         "connection-ack",
         "connection-confirm",
+        "ica-open",
+        "ica-ack",
         "open-confirm",
     )
     if kind == "client-upgrade":
@@ -52,6 +54,10 @@ def run(net, kind):
             configure_local(g, a, b)
         if solo_client:
             escrow(g, a, b, key.public_key().public_bytes_raw(), now)
+            if kind.startswith("ica-"):
+                from ica_upgrade import host
+
+                host(g, b)
         p = g["gov"]["params"]
         p["min_deposit"][0]["amount"] = str(n)
         p["voting_period"] = "2s"
@@ -113,6 +119,18 @@ def run(net, kind):
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
         if kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
+        elif kind in ("ica-open", "ica-ack"):
+            from ica_upgrade import actions as upgrade_actions
+            from signed_transfer_errors import send as transfer
+
+            steps = upgrade_actions(key, gov, b, kind[4:])
+            missing = transfer(gov, chan=b"channel-22")
+            actions = [
+                [steps[0], missing],
+                [steps[0]],
+                [steps[1], missing],
+                *[[step] for step in steps[1:]],
+            ]
         elif kind == "client-upgrade":
             upgrade, _, _ = messages(gov)
             actions = [
@@ -437,7 +455,13 @@ def run(net, kind):
                 [spend(b, coin(0))],
                 [spend(b"bad", coin(1))],
             ]
-        gas = 600000 if kind in ("localhost", "client-upgrade") else 300000
+        gas = (
+            1000000
+            if kind.startswith("ica-")
+            else 600000
+            if kind in ("localhost", "client-upgrade")
+            else 300000
+        )
         for i, items in enumerate(actions, 1):
             proposal = tx(0, i + 1, propose(n, *items), vote(i), gas=gas)
             cases.extend([[proposal], [], []])
@@ -544,6 +568,8 @@ def run(net, kind):
             "timeout": [False, False, True, True],
             "close": [False, False, True, True],
             "transfer": [False, True, False, False, True],
+            "ica-open": [False, True, False, True, True],
+            "ica-ack": [False, True, False, True],
             "client-upgrade": [False, False, False, True, False],
             "clients": [False, True, True, False],
             "channels": [False, True, False, True],
@@ -579,6 +605,8 @@ if __name__ == "__main__":
             "close",
             "clients",
             "client-upgrade",
+            "ica-open",
+            "ica-ack",
             "channels",
             "community",
             "funding",
