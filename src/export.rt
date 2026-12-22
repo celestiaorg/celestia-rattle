@@ -1,0 +1,734 @@
+// The app export ABI is a sequence of framed values. Modules that use
+// protobuf are emitted as Any, retaining the registered genesis type.
+use crate::{
+    Res,
+    address::{encode, prefixed},
+    amino::json_quote as quote,
+    proto::{Msg, bytes, integer, message},
+    state::{Store, Tree},
+    wire::frame,
+};
+use std::io::Write;
+
+struct View<'a> {
+    stores: &'a [Store],
+    roots: &'a [usize],
+}
+#[derive(Clone, Copy)]
+struct Data<'a>(&'a Tree, usize);
+impl<'a> Data<'a> {
+    fn get(self, k: &[u8]) -> Res<&'a [u8]> {
+        self.0.at(self.1, k).ok_or("missing export record")
+    }
+    fn all(self, p: &[u8]) -> crate::state::Range<'a> {
+        self.0.prefix(self.1, p)
+    }
+    fn copy(self, out: &mut Vec<u8>, prefix: u8, tag: usize) {
+        for (_, v) in self.all(&[prefix]) {
+            bytes(out, tag, v)
+        }
+    }
+}
+fn number(b: &[u8]) -> Res<usize> {
+    Ok(usize::from_be_bytes(
+        b.try_into().map_err(|_| "invalid state number")?,
+    ))
+}
+fn coin(denom: &[u8], amount: &[u8]) -> Vec<u8> {
+    let mut c = message(1, denom);
+    bytes(&mut c, 2, amount);
+    c
+}
+fn bank(d: Data) -> Res<Vec<u8>> {
+    let mut out = message(1, d.get(&[5])?);
+    let mut last = &[][..];
+    let mut row = vec![];
+    for (k, v) in d.all(&[2]) {
+        let end = 2 + *k.get(1).ok_or("invalid balance key")? as usize;
+        let addr = k.get(2..end).ok_or("invalid balance address")?;
+        if addr != last {
+            if !row.is_empty() {
+                bytes(&mut out, 2, &row)
+            }
+            row = message(1, &encode(addr));
+            last = addr
+        }
+        bytes(&mut row, 2, &coin(&k[end..], v))
+    }
+    if !row.is_empty() {
+        bytes(&mut out, 2, &row)
+    }
+    for (k, v) in d.all(&[0]) {
+        bytes(&mut out, 3, &coin(&k[1..], v))
+    }
+    d.copy(&mut out, 1, 4);
+    for (k, v) in d.all(&[4]) {
+        let mut e = message(1, &k[1..]);
+        integer(&mut e, 2, (v == [8, 1]) as usize);
+        bytes(&mut out, 5, &e)
+    }
+    Ok(out)
+}
+fn staking(d: Data) -> Res<(Vec<u8>, String)> {
+    let mut out = message(1, d.get(&[0x51])?);
+    bytes(&mut out, 2, Msg::parse(d.get(&[0x12])?)?.b(1));
+    let mut validators = vec![];
+    for (k, power) in d.all(&[17]) {
+        let mut item = message(
+            1,
+            &prefixed(k.get(2..).ok_or("invalid operator")?, b"celestiavaloper"),
+        );
+        integer(&mut item, 2, Msg::parse(power)?.n(1));
+        bytes(&mut out, 3, &item);
+        let mut key = k.to_vec();
+        key[0] = 0x21;
+        let val = Msg::parse(d.get(&key)?)?;
+        let addr = crate::staking::consensus_key(&val)?;
+        let pk = Msg::parse(Msg::parse(val.b(2))?.b(2))?;
+        let power = crate::mint::amount(val.b(5))? / 1_000_000;
+        let name = quote(crate::txdecode::go_string(Msg::parse(val.b(7))?.b(1)).as_bytes());
+        validators.push(format!("{{\"address\":\"{}\",\"name\":{name},\"power\":\"{power}\",\"pub_key\":{{\"type\":\"tendermint/PubKeyEd25519\",\"value\":{}}}}}",crate::block::hex(&addr[2..]),quote(&crate::payment::base64(pk.b(1)))));
+    }
+    for (p, t) in [(0x21, 4), (0x31, 5), (0x32, 6), (0x34, 7)] {
+        d.copy(&mut out, p, t)
+    }
+    integer(&mut out, 8, 1);
+    Ok((out, format!("[{}]", validators.join(","))))
+}
+fn consensus(d: Data) -> Res<String> {
+    let cp = Msg::parse(d.get(b"Consensus")?)?;
+    let b = Msg::parse(cp.b(1))?;
+    let e = Msg::parse(cp.b(2))?;
+    let dur = Msg::parse(e.b(2))?;
+    let nanos = dur.n(1) as i64 as i128 * 1000000000 + dur.n(2) as i32 as i128;
+    let keys = Msg::parse(cp.b(3))?
+        .many(1)
+        .into_iter()
+        .map(quote)
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(
+        "{{\"abci\":{{\"vote_extensions_enable_height\":\"{}\"}},\"block\":{{\"max_bytes\":\"{}\",\"max_gas\":\"{}\"}},\"evidence\":{{\"max_age_duration\":\"{nanos}\",\"max_age_num_blocks\":\"{}\",\"max_bytes\":\"{}\"}},\"validator\":{{\"pub_key_types\":[{keys}]}},\"version\":{{\"app\":\"0\"}}}}",
+        Msg::parse(cp.b(5))?.n(1),
+        b.n(1) as i64,
+        b.n(2) as i64,
+        e.n(1),
+        e.n(3)
+    ))
+}
+impl<'a> View<'a> {
+    fn data(&self, name: &str) -> Res<Data<'a>> {
+        let (s, &r) = self
+            .stores
+            .iter()
+            .zip(self.roots)
+            .find(|(s, _)| s.name == name.as_bytes())
+            .ok_or("missing module store")?;
+        Ok(Data(&s.tree, r))
+    }
+    fn module(&self, name: &str, staking: &[u8]) -> Res<Vec<u8>> {
+        let mut b = vec![];
+        let package = match name {
+            "genutil" => return Ok(b"{\"gen_txs\":[]}".to_vec()),
+            "forwarding" | "upgrade" | "vesting" => return Ok(b"{}".to_vec()),
+            "staking" => {
+                b.extend_from_slice(staking);
+                "cosmos.staking.v1beta1"
+            }
+            "bank" => {
+                b = bank(self.data(name)?)?;
+                "cosmos.bank.v1beta1"
+            }
+            "auth" => {
+                let d = self.data("acc")?;
+                bytes(&mut b, 1, d.get(&[0])?);
+                d.copy(&mut b, 1, 2);
+                "cosmos.auth.v1beta1"
+            }
+            "blob" => {
+                bytes(&mut b, 1, self.data(name)?.get(b"params")?);
+                "celestia.blob.v1"
+            }
+            "minfee" => {
+                let p = self.data(name)?.get(b"params")?;
+                bytes(&mut b, 1, Msg::parse(p)?.b(1));
+                bytes(&mut b, 2, p);
+                "celestia.minfee.v1"
+            }
+            "mint" => {
+                bytes(
+                    &mut b,
+                    2,
+                    Msg::parse(self.data(name)?.get(b"Minter")?)?.b(5),
+                );
+                "celestia.mint.v1"
+            }
+            "valaddr" => {
+                for (k, v) in self.data(name)?.all(&[1]) {
+                    let mut row = message(1, &prefixed(&k[1..], b"celestiavalcons"));
+                    bytes(&mut row, 2, v);
+                    bytes(&mut b, 1, &row)
+                }
+                "celestia.valaddr.v1"
+            }
+            "fibre" => {
+                let d = self.data(name)?;
+                bytes(&mut b, 1, d.get(b"params")?);
+                for (p, t) in [(2, 2), (3, 3), (5, 4)] {
+                    d.copy(&mut b, p, t)
+                }
+                let mut time = vec![34];
+                time.extend_from_slice(d.get(&[7])?);
+                time.extend_from_slice(b"Z\"");
+                bytes(&mut b, 5, &crate::json::utc(&time)?);
+                "celestia.fibre.v1"
+            }
+            "capability" => {
+                let d = self.data(name)?;
+                integer(&mut b, 1, number(d.get(b"index")?)?);
+                let p = b"capability_index";
+                for (k, v) in d.all(p) {
+                    let mut row = vec![];
+                    integer(&mut row, 1, number(&k[p.len()..])?);
+                    bytes(&mut row, 2, v);
+                    bytes(&mut b, 2, &row)
+                }
+                "capability.v1"
+            }
+            "circuit" => {
+                let d = self.data(name)?;
+                for (k, v) in d.all(&[1]) {
+                    let mut row = message(1, &encode(&k[1..]));
+                    bytes(&mut row, 2, v);
+                    bytes(&mut b, 1, &row)
+                }
+                for (k, _) in d.all(&[2]) {
+                    bytes(&mut b, 2, &k[1..])
+                }
+                "cosmos.circuit.v1"
+            }
+            "authz" => {
+                for (k, v) in self.data(name)?.all(&[1]) {
+                    let (from, rest) = lp(&k[1..])?;
+                    let (to, _) = lp(rest)?;
+                    let g = Msg::parse(v)?;
+                    let mut row = message(1, &encode(from));
+                    bytes(&mut row, 2, &encode(to));
+                    bytes(&mut row, 3, g.b(1));
+                    if !g.many(2).is_empty() {
+                        bytes(&mut row, 4, g.b(2))
+                    }
+                    bytes(&mut b, 1, &row)
+                }
+                "cosmos.authz.v1beta1"
+            }
+            "feegrant" => {
+                self.data(name)?.copy(&mut b, 0, 1);
+                "cosmos.feegrant.v1beta1"
+            }
+            "evidence" => {
+                self.data(name)?.copy(&mut b, 0, 1);
+                "cosmos.evidence.v1beta1"
+            }
+            "gov" => {
+                let d = self.data(name)?;
+                integer(&mut b, 1, number(d.get(&[3])?)?);
+                for (p, t) in [(16, 2), (32, 3), (0, 4)] {
+                    d.copy(&mut b, p, t)
+                }
+                bytes(&mut b, 8, d.get(&[48])?);
+                if let Ok(c) = d.get(&[49]) {
+                    if !c.is_empty() {
+                        bytes(&mut b, 9, c)
+                    }
+                }
+                "cosmos.gov.v1"
+            }
+            "packetfowardmiddleware" => {
+                for (k, v) in self.data(name)?.all(b"") {
+                    let mut row = message(1, k);
+                    bytes(&mut row, 2, v);
+                    bytes(&mut b, 2, &row)
+                }
+                "packetforward.v1"
+            }
+            "transfer" => {
+                let d = self.data(name)?;
+                bytes(&mut b, 1, d.get(&[1])?);
+                let mut traces = vec![];
+                for (_, v) in d.all(&[2]) {
+                    let t = Msg::parse(v)?;
+                    let mut key = t.b(1).to_vec();
+                    if !key.is_empty() {
+                        key.push(47)
+                    }
+                    key.extend_from_slice(t.b(2));
+                    traces.push((key, v))
+                }
+                traces.sort_by(|a, b| a.0.cmp(&b.0));
+                for (_, v) in traces {
+                    bytes(&mut b, 2, v)
+                }
+                bytes(&mut b, 3, d.get(b"params")?);
+                let prefix = b"totalEscrowForDenom/";
+                for (k, v) in d.all(prefix) {
+                    bytes(&mut b, 4, &coin(&k[prefix.len()..], Msg::parse(v)?.b(1)))
+                }
+                "ibc.applications.transfer.v1"
+            }
+            "slashing" => {
+                b = slashing(self.data(name)?)?;
+                "cosmos.slashing.v1beta1"
+            }
+            "distribution" => {
+                b = distribution(self.data(name)?)?;
+                "cosmos.distribution.v1beta1"
+            }
+            "hyperlane" => {
+                b = hyperlane(self.data(name)?)?;
+                "hyperlane.core.v1"
+            }
+            "warp" => {
+                b = warp(self.data(name)?)?;
+                "hyperlane.warp.v1"
+            }
+            "zkism" => {
+                b = zkism(self.data(name)?)?;
+                "celestia.zkism.v1"
+            }
+            "ibc" => {
+                b = ibc(self.data(name)?)?;
+                "ibc.core.types.v1"
+            }
+            "interchainaccounts" => {
+                b = ica(self.data("icahost")?)?;
+                "ibc.applications.interchain_accounts.genesis.v1"
+            }
+            _ => return Err("unknown export module"),
+        };
+        let mut any = message(1, format!("/{package}.GenesisState").as_bytes());
+        if !b.is_empty() {
+            bytes(&mut any, 2, &b)
+        }
+        Ok(any)
+    }
+}
+const MODULES: &[&str] = &[
+    "auth",
+    "authz",
+    "bank",
+    "blob",
+    "capability",
+    "circuit",
+    "distribution",
+    "evidence",
+    "feegrant",
+    "fibre",
+    "forwarding",
+    "genutil",
+    "gov",
+    "hyperlane",
+    "ibc",
+    "interchainaccounts",
+    "minfee",
+    "mint",
+    "packetfowardmiddleware",
+    "slashing",
+    "staking",
+    "transfer",
+    "upgrade",
+    "valaddr",
+    "vesting",
+    "warp",
+    "zkism",
+];
+pub fn run(args: &[String]) -> Res<()> {
+    if args.len() > 3 {
+        return Err("expected export [latest|HEIGHT [JOURNAL [CHAIN_ID]]]");
+    }
+    let height = match args.first().map(String::as_str) {
+        None | Some("latest") => None,
+        Some(v) => Some(v.parse().map_err(|_| "invalid export height")?),
+    };
+    let (h, stores, roots) = crate::abci::committed_view(
+        height,
+        args.get(1).map(String::as_str),
+        args.get(2).map(String::as_str),
+    )?;
+    let view = View {
+        stores: &stores,
+        roots: &roots,
+    };
+    if view.data("fibre").is_err() {
+        return Err("unknown store fibre: Internal IO error");
+    }
+    let (state, validators) = staking(view.data("staking")?)?;
+    let mut out = vec![];
+    frame(&mut out, (h + 1).to_string().as_bytes());
+    frame(&mut out, validators.as_bytes());
+    frame(&mut out, consensus(view.data("consensus")?)?.as_bytes());
+    for &name in MODULES {
+        frame(&mut out, name.as_bytes());
+        frame(&mut out, &view.module(name, &state)?)
+    }
+    std::io::stdout()
+        .write_all(&out)
+        .map_err(|_| "failed to write export")
+}
+
+fn lp(k: &[u8]) -> Res<(&[u8], &[u8])> {
+    let (n, rest) = k.split_first().ok_or("missing address")?;
+    rest.split_at_checked(*n as usize).ok_or("short address")
+}
+fn slashing(d: Data) -> Res<Vec<u8>> {
+    let mut out = message(1, d.get(&[0])?);
+    let mut missed = vec![];
+    for (k, v) in d.all(&[1]) {
+        let mut row = message(1, &prefixed(lp(&k[1..])?.0, b"celestiavalcons"));
+        let mut blocks = row.clone();
+        bytes(&mut row, 2, v);
+        bytes(&mut out, 2, &row);
+        let mut prefix = k.to_vec();
+        prefix[0] = 0x12;
+        let mut index = 0;
+        for (_, bits) in d.all(&prefix) {
+            if bits.len() != 136 {
+                return Err("invalid missed block bitmap");
+            }
+            for word in bits[8..].chunks_exact(8) {
+                let mask = number(word)?;
+                for bit in 0..64 {
+                    if mask >> bit & 1 == 1 {
+                        let mut m = vec![];
+                        integer(&mut m, 1, index + bit);
+                        integer(&mut m, 2, 1);
+                        bytes(&mut blocks, 2, &m)
+                    }
+                }
+                index += 64
+            }
+        }
+        bytes(&mut missed, 3, &blocks)
+    }
+    out.extend(missed);
+    Ok(out)
+}
+fn distribution(d: Data) -> Res<Vec<u8>> {
+    let mut out = message(1, d.get(&[9])?);
+    bytes(&mut out, 2, d.get(&[0])?);
+    for (k, v) in d.all(&[3]) {
+        let mut row = message(1, &encode(lp(&k[1..])?.0));
+        bytes(&mut row, 2, &encode(v));
+        bytes(&mut out, 3, &row)
+    }
+    if let Ok(proposer) = d.get(&[1]) {
+        let pk = Msg::parse(proposer)?.b(1);
+        if !pk.is_empty() {
+            bytes(&mut out, 4, &prefixed(pk, b"celestiavalcons"))
+        }
+    }
+    for (p, tag) in [(2, 5), (7, 6), (5, 7), (6, 8), (4, 9), (8, 10)] {
+        for (k, v) in d.all(&[p]) {
+            let (op, tail) = lp(&k[1..])?;
+            let val = prefixed(op, b"celestiavaloper");
+            let mut row = message(1, &val);
+            match p {
+                2 => {
+                    for c in Msg::parse(v)?.many(1) {
+                        bytes(&mut row, 2, c)
+                    }
+                }
+                4 => {
+                    row = message(1, &encode(lp(tail)?.0));
+                    bytes(&mut row, 2, &val);
+                    bytes(&mut row, 3, v)
+                }
+                5 => {
+                    integer(&mut row, 2, number(tail)?.swap_bytes());
+                    bytes(&mut row, 3, v)
+                }
+                8 => {
+                    let (h, period) = tail.split_at_checked(8).ok_or("short slash key")?;
+                    integer(&mut row, 2, number(h)?);
+                    integer(&mut row, 3, number(period)?);
+                    bytes(&mut row, 4, v)
+                }
+                _ => bytes(&mut row, 2, v),
+            }
+            bytes(&mut out, tag, &row)
+        }
+    }
+    Ok(out)
+}
+
+fn warp(d: Data) -> Res<Vec<u8>> {
+    let mut out = message(1, d.get(&[0])?);
+    d.copy(&mut out, 1, 2);
+    for (k, v) in d.all(&[2]) {
+        let mut row = vec![];
+        integer(
+            &mut row,
+            1,
+            number(k.get(1..9).ok_or("short Warp router key")?)?,
+        );
+        bytes(&mut row, 2, v);
+        bytes(&mut out, 3, &row)
+    }
+    Ok(out)
+}
+fn zkism(d: Data) -> Res<Vec<u8>> {
+    use crate::hyperlane::{hex, id, key};
+    let mut out = vec![];
+    let mut ids = std::collections::BTreeMap::new();
+    for (_, v) in d.all(&[0]) {
+        let addr = Msg::parse(v)?.b(1);
+        ids.insert(addr, id(addr)?);
+        bytes(&mut out, 1, v)
+    }
+    let mut submitted = vec![];
+    for (addr, i) in ids {
+        let prefix = key(&[1], i);
+        let mut row = message(1, addr);
+        let initial = row.len();
+        for (k, _) in d.all(&prefix) {
+            bytes(&mut row, 2, &hex(&k[prefix.len()..]))
+        }
+        if row.len() > initial {
+            bytes(&mut out, 2, &row)
+        }
+        if let Ok(v) = d.get(&key(&[2], i)) {
+            let mut item = message(1, addr);
+            integer(
+                &mut item,
+                2,
+                (v.first().copied().unwrap_or(0) != 0) as usize,
+            );
+            bytes(&mut submitted, 3, &item)
+        }
+    }
+    out.extend(submitted);
+    Ok(out)
+}
+fn hyperlane(d: Data) -> Res<Vec<u8>> {
+    let mut isms = vec![];
+    for (_, v) in d.all(&[1, 0]) {
+        bytes(&mut isms, 1, v)
+    }
+    for (k, v) in d.all(&[1, 2]) {
+        let (mailbox, tail) = k[2..].split_at_checked(8).ok_or("short mailbox key")?;
+        let (validator, index) = lp(tail)?;
+        let mut row = vec![];
+        integer(&mut row, 1, number(mailbox)?);
+        bytes(&mut row, 2, &crate::hyperlane::hex(validator));
+        integer(&mut row, 3, number(index)?);
+        bytes(&mut row, 4, v);
+        bytes(&mut isms, 2, &row)
+    }
+    let mut post = vec![];
+    for (p, tag) in [(1, 1), (3, 2), (4, 3), (5, 4)] {
+        for (k, v) in d.all(&[2, p]) {
+            if tag == 2 {
+                let mut cfg = v.to_vec();
+                integer(
+                    &mut cfg,
+                    4,
+                    number(k.get(2..10).ok_or("short gas config key")?)?,
+                );
+                bytes(&mut post, tag, &cfg)
+            } else {
+                bytes(&mut post, tag, v)
+            }
+        }
+    }
+    let mut out = message(1, &isms);
+    bytes(&mut out, 2, &post);
+    for (_, v) in d.all(&[0, 1]) {
+        bytes(&mut out, 3, v)
+    }
+    for (k, _) in d.all(&[0, 3]) {
+        let (mailbox, id) = k[2..].split_at_checked(8).ok_or("short mailbox key")?;
+        let mut row = vec![];
+        integer(&mut row, 1, number(mailbox)?);
+        bytes(&mut row, 2, &crate::hyperlane::hex(id));
+        bytes(&mut out, 4, &row)
+    }
+    for seq in 4u8..=6 {
+        if let Ok(raw) = d.get(&[0, seq]) {
+            integer(&mut out, 1 + seq as usize, number(raw)?)
+        }
+    }
+    Ok(out)
+}
+fn ica(d: Data) -> Res<Vec<u8>> {
+    let mut out = message(1, &message(4, &[8, 1]));
+    let mut host = vec![];
+    for (tag, p) in [(1, "activeChannel/"), (2, "owner/")] {
+        for (k, v) in d.all(p.as_bytes()) {
+            let mut it = k[p.len()..].split(|&c| c == 47);
+            let port = it.next().ok_or("missing port")?;
+            let mut row = message(1, it.next().ok_or("missing connection")?);
+            bytes(&mut row, 2, port);
+            bytes(&mut row, 3, v);
+            bytes(&mut host, tag, &row)
+        }
+    }
+    bytes(&mut host, 3, b"icahost");
+    bytes(&mut host, 4, d.get(b"params")?);
+    bytes(&mut out, 2, &host);
+    Ok(out)
+}
+
+fn ibc(d: Data) -> Res<Vec<u8>> {
+    let mut out = vec![];
+    let mut clients = vec![];
+    let mut states = vec![];
+    let mut metadata = vec![];
+    let mut paths = vec![];
+    let mut records = std::collections::BTreeMap::new();
+    for (k, v) in d.all(b"clients/") {
+        let tail = &k[8..];
+        let Some(n) = tail.iter().position(|&c| c == 47) else {
+            continue;
+        };
+        let id = &tail[..n];
+        let rel = &tail[n + 1..];
+        records.entry(id).or_insert_with(Vec::new).push((rel, v))
+    }
+    for (id, rows) in records {
+        let mut md = vec![];
+        let mut cs = vec![];
+        let mut tm = false;
+        let mut client = false;
+        let mut connections = None;
+        for (k, v) in rows {
+            if k == b"clientState" {
+                client = true;
+                tm = Msg::parse(v)?.b(1) == b"/ibc.lightclients.tendermint.v1.ClientState";
+                let mut row = message(1, id);
+                bytes(&mut row, 2, v);
+                bytes(&mut clients, 1, &row)
+            } else if k == b"connections" {
+                connections = Some(v)
+            } else if k.starts_with(b"iterateConsensusStates")
+                || k.starts_with(b"consensusStates/")
+                    && (k.ends_with(b"/processedHeight") || k.ends_with(b"/processedTime"))
+            {
+                // celestia-rs converts these store keys through from_utf8_lossy.
+                let mut item = message(1, String::from_utf8_lossy(k).as_bytes());
+                if !v.is_empty() {
+                    bytes(&mut item, 2, v)
+                }
+                bytes(&mut md, 2, &item)
+            } else if let Some(s) = k.strip_prefix(b"consensusStates/") {
+                if s.contains(&47) {
+                    continue;
+                }
+                let h = std::str::from_utf8(s).map_err(|_| "invalid consensus height")?;
+                let (a, b) = h.split_once('-').unwrap_or(("0", h));
+                let mut height = vec![];
+                integer(&mut height, 1, a.parse().unwrap_or(0));
+                integer(&mut height, 2, b.parse().unwrap_or(0));
+                let mut item = message(1, &height);
+                bytes(&mut item, 2, v);
+                bytes(&mut cs, 2, &item)
+            }
+        }
+        for (target, tag, data) in [
+            (&mut states, 2, cs),
+            (&mut metadata, 3, if tm { md } else { vec![] }),
+        ] {
+            if !data.is_empty() {
+                let mut row = message(1, id);
+                row.extend(data);
+                bytes(target, tag, &row)
+            }
+        }
+        if client {
+            if let Some(c) = connections {
+                let mut row = message(1, id);
+                for path in Msg::parse(c)?.many(1) {
+                    bytes(&mut row, 2, path)
+                }
+                bytes(&mut paths, 2, &row)
+            }
+        }
+    }
+    clients.extend(states);
+    clients.extend(metadata);
+    bytes(&mut clients, 4, d.get(b"clientParams")?);
+    integer(&mut clients, 6, number(d.get(b"nextClientSequence")?)?);
+    bytes(&mut out, 1, &clients);
+    let mut connections = vec![];
+    for (k, v) in d.all(b"connections/") {
+        let c = Msg::parse(v)?;
+        let mut row = message(1, &k[12..]);
+        bytes(&mut row, 2, c.b(1));
+        for ver in c.many(2) {
+            bytes(&mut row, 3, ver)
+        }
+        integer(&mut row, 4, c.n(3));
+        bytes(&mut row, 5, c.b(4));
+        integer(&mut row, 6, c.n(5));
+        bytes(&mut connections, 1, &row)
+    }
+    connections.extend(paths);
+    integer(
+        &mut connections,
+        3,
+        number(d.get(b"nextConnectionSequence")?)?,
+    );
+    bytes(&mut connections, 4, d.get(b"connectionParams")?);
+    bytes(&mut out, 2, &connections);
+    let mut channels = vec![];
+    for (tag, p) in [
+        (1, "channelEnds/"),
+        (2, "acks/"),
+        (3, "commitments/"),
+        (4, "receipts/"),
+        (5, "nextSequenceSend/"),
+        (6, "nextSequenceRecv/"),
+        (7, "nextSequenceAck/"),
+    ] {
+        for (k, v) in d.all(p.as_bytes()) {
+            let parts: Vec<_> = k.split(|&c| c == 47).collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let mut row = vec![];
+            if tag == 1 {
+                let c = Msg::parse(v)?;
+                integer(&mut row, 1, c.n(1));
+                integer(&mut row, 2, c.n(2));
+                bytes(&mut row, 3, c.b(3));
+                for h in c.many(4) {
+                    bytes(&mut row, 4, h)
+                }
+                if !c.b(5).is_empty() {
+                    bytes(&mut row, 5, c.b(5))
+                }
+                bytes(&mut row, 6, parts[2]);
+                bytes(&mut row, 7, parts[4]);
+                integer(&mut row, 8, c.n(6));
+            } else {
+                bytes(&mut row, 1, parts[2]);
+                bytes(&mut row, 2, parts[4]);
+                if tag < 5 {
+                    let Ok(seq) = String::from_utf8_lossy(parts[parts.len() - 1]).parse() else {
+                        continue;
+                    };
+                    integer(&mut row, 3, seq);
+                    if !v.is_empty() {
+                        bytes(&mut row, 4, v)
+                    }
+                } else {
+                    integer(&mut row, 3, number(v)?)
+                }
+            }
+            bytes(&mut channels, tag, &row)
+        }
+    }
+    integer(&mut channels, 8, number(d.get(b"nextChannelSequence")?)?);
+    bytes(&mut channels, 9, d.get(b"channelParams")?);
+    bytes(&mut out, 3, &channels);
+    Ok(out)
+}

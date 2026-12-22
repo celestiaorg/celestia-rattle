@@ -44,6 +44,7 @@ fn main() {
             requests.push(Request::decode_length_delimited(&mut buf).unwrap());
         }
     }
+    let export = std::env::args().any(|arg| arg == "--export");
     let mut keys = BTreeMap::new();
     let mut regular = false;
     for req in requests {
@@ -57,6 +58,9 @@ fn main() {
             request::Value::Flush(_) => response::Value::Flush(ResponseFlush {}),
             v => app.handle(v),
         };
+        if export {
+            continue;
+        }
         let mut delta = Vec::new();
         if matches!(response, response::Value::Commit(_)) {
             let shared = app.shared();
@@ -174,5 +178,25 @@ fn main() {
             .encode_to_vec(),
         );
         emit(&delta);
+    }
+    if export {
+        let app = app.shared();
+        let state = match app.lock().unwrap().export_app_state(None) {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2)
+            }
+        };
+        emit(state.height.to_string().as_bytes());
+        emit(state.validators.to_string().as_bytes());
+        emit(state.consensus_params.to_string().as_bytes());
+        for (name, value) in state.modules {
+            emit(name.as_bytes());
+            match value {
+                app::export::ModuleGenesis::Proto(any) => emit(&any.encode_to_vec()),
+                app::export::ModuleGenesis::Json(json) => emit(json.to_string().as_bytes()),
+            }
+        }
     }
 }

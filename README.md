@@ -1440,3 +1440,32 @@ StdTx message type and malformed service envelopes. It does not exhaust
 nested message combinations or malformed inputs. Regenerate the type
 tables with `python tests/generate_legacy.py` using the same celestia-rs
 checkout as the oracle. The codec limits nesting to 64 levels.
+
+## Export a committed application state
+
+The signed executable accepts a stream of length-delimited ABCI Request
+messages or a closed journal. It reconstructs the application, selects
+the requested committed height and emits the SDK export. For a snapshot
+journal, supply the chain ID used for restoration.
+
+```sh
+target/celestia-signed export latest <requests.bin >export.bin
+target/celestia-signed export 5 state.journal >height-5.bin
+target/celestia-signed export latest restored.journal my-chain >restored.bin
+```
+
+The output uses unsigned varint lengths. The first three frames contain
+the next initial height in decimal ASCII, the CometBFT validator array
+as JSON and consensus parameters as JSON. Each subsequent pair holds
+the module name and its serialized GenesisState packed as protobuf Any.
+The four modules with raw JSON exports are genutil, forwarding, upgrade
+and vesting. See `tests/export.py` for the reader. A separate conversion
+to genesis JSON is still required for a node's genesis file.
+
+The exporter includes all 27 modules from celestia-rs export_app_state.
+Pre-upgrade v9 states lack the Fibre store and fail export like the Rust
+app. Journal reads verify the checksum chain and application hashes and
+never create files. An uncommitted FinalizeBlock is excluded. Run
+`python tests/export.py` for the 32 devnet histories and four historical
+exports, `python tests/export_imports.py` for six imported states and
+`python tests/export_journal.py` for journal and snapshot recovery.
