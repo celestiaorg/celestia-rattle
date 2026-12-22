@@ -152,6 +152,56 @@ def as_json(any_raw):
         obj.update(signer=values[1].decode())
     elif name == "MsgSetFibreProviderInfo":
         obj.update(signer=values[1].decode(), host=values[2].decode())
+    elif name == "MsgCreateNoopIsm":
+        obj.update(creator=values[1].decode())
+    elif name == "MsgCreateNoopHook":
+        obj.update(owner=values[1].decode())
+    elif name == "MsgCreateMailbox":
+        obj.update(
+            owner=values[1].decode(),
+            localDomain=values[2],
+            defaultIsm=values[3].decode(),
+            default_hook=values[4].decode(),
+        )
+    elif name == "MsgCreateMerkleTreeHook":
+        obj.update(owner=values[1].decode(), mailboxId=values[2].decode())
+    elif name == "MsgSetMailbox":
+        obj.update(
+            owner=values[1].decode(),
+            mailboxId=values[2].decode(),
+            requiredHook=values[5].decode(),
+        )
+    elif name == "MsgCreateSyntheticToken":
+        obj.update(owner=values[1].decode(), originMailbox=values[2].decode())
+    elif name == "MsgEnrollRemoteRouter":
+        remote = dict(fields(values[3]))
+        obj.update(
+            owner=values[1].decode(),
+            tokenId=values[2].decode(),
+            remoteRouter=dict(
+                receiverDomain=remote[1],
+                receiverContract=remote[2].decode(),
+                gas=remote[3].decode(),
+            ),
+        )
+    elif name == "MsgProcessMessage":
+        obj.update(
+            mailboxId=values[1].decode(),
+            relayer=values[2].decode(),
+            metadata=values[3].decode(),
+            message=values[4].decode(),
+        )
+    elif name == "MsgRemoteTransfer":
+        obj.update(
+            sender=values[1].decode(),
+            tokenId=values[2].decode(),
+            destinationDomain=values[3],
+            recipient=values[4].decode(),
+            amount=values[5].decode(),
+            customHookId=values[6].decode(),
+            gasLimit=values[7].decode(),
+            maxFee=amount(values[8]),
+        )
     elif name == "MsgExec":
         obj.update(
             grantee=values[1].decode(),
@@ -209,6 +259,17 @@ def as_json(any_raw):
     return obj
 
 
+def warp_setup(owner, key):
+    from signed_warp import setup_warp, identifier
+
+    def call(name, data, who=owner):
+        return any_msg(
+            b"/hyperlane." + name + b".v1.Msg" + data[0], msg(1, who) + data[1]
+        )
+
+    return setup_warp(owner, [key], identifier, call)
+
+
 def run(net, mode, as_text=False):
     key = Ed25519PrivateKey.generate()
 
@@ -257,6 +318,7 @@ def run(net, mode, as_text=False):
             "exec",
             "validator",
             "celestia",
+            "warp",
             "vesting",
         ):
             state["params"]["allow_messages"] = ["*"]
@@ -451,6 +513,38 @@ def run(net, mode, as_text=False):
                             packet(deposit, withdraw),
                         ]
                     )
+        if mode == "warp":
+            from signed_warp import identifier, deliver
+
+            actions, create, enroll, raw, mailbox, warp = warp_setup(b, keys[1])
+            process = deliver(b, mailbox, raw)
+            token = identifier(b"router_app", 2)
+            burn = warp(
+                b"RemoteTransfer",
+                num(3, 6)
+                + msg(4, b"0x" + raw[9:41].hex().encode())
+                + msg(5, b"75")
+                + msg(6, identifier(b"router_post_dispatch"))
+                + msg(7, b"1000")
+                + msg(8, coin(1)),
+            )
+            packets = [
+                packet(actions[0], over),
+                packet(*actions[:2]),
+                packet(actions[2], over),
+                packet(actions[2]),
+                packet(*actions[3:]),
+                packet(create, over),
+                packet(create),
+                packet(enroll),
+                packet(deliver(a, mailbox, raw)),
+                packet(process, over),
+                packet(process),
+                packet(process),
+                packet(burn, over),
+                packet(burn),
+                packet(burn),
+            ]
         if mode == "exec":
 
             def act(*items, grantee=b):
@@ -767,12 +861,25 @@ def run(net, mode, as_text=False):
                     if mode == "vesting"
                     else []
                 )
+                + (
+                    [
+                        msg(
+                            6,
+                            msg(1, msg(1, token))
+                            + msg(2, b"/hyperlane.warp.v1.Query/" + method),
+                        )
+                        for method in (b"Token", b"BridgedSupply", b"RemoteRouters")
+                    ]
+                    if mode == "warp"
+                    else []
+                )
             ),
         )
 
     records = compare(net, scenario, configure)
     successes = {
         "celestia": [2, 4, 5] + ([7, 10, 12, 14] if net == "empty" else []),
+        "warp": [1, 3, 4, 6, 7, 10, 13],
         "proposal": [2, 4, 5, 7, 9, 12],
         "vesting": [3, 6, 8, 10],
         "validator": [3, 5, 9, 13, 15],
@@ -811,6 +918,7 @@ if __name__ == "__main__":
             "exec",
             "validator",
             "celestia",
+            "warp",
             "vesting",
             "stake",
             "multi",

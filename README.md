@@ -1981,7 +1981,9 @@ and simple or weighted votes. Proposal cases cover submission, cancellation,
 legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration
 also checks all multisend input signers before execution. Celestia cases cover
 version signals, upgrade attempts and, on v10, provider registration and Fibre
-escrow deposits and withdrawal requests. Batch cases compare
+escrow deposits and withdrawal requests. Hyperlane cases create a mailbox,
+enroll a Warp router, mint and burn synthetic tokens, and reject replayed
+deliveries. Batch cases compare
 gas charges when a later invalid payment rolls back earlier writes.
 
 `python tests/safe_wire.py` compares 100 signed transactions through all 39

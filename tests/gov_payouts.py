@@ -23,6 +23,7 @@ def run(net, kind):
         "connection-ack",
         "connection-confirm",
         "ica-delivery",
+        "ica-warp",
         "ica-escrow",
         "ica-open",
         "ica-ack",
@@ -67,11 +68,11 @@ def run(net, kind):
                 from ica_upgrade import host
 
                 host(g, b)
-                if kind == "ica-escrow":
+                if kind in ("ica-escrow", "ica-warp"):
                     g["interchainaccounts"]["host_genesis_state"]["params"][
                         "allow_messages"
                     ] = ["*"]
-                if kind in ("ica-delivery", "ica-escrow"):
+                if kind in ("ica-delivery", "ica-escrow", "ica-warp"):
                     g["interchainaccounts"]["host_genesis_state"][
                         "interchain_accounts"
                     ] = [
@@ -229,7 +230,7 @@ def run(net, kind):
                     [commission],
                     [reward, commission],
                 ]
-        elif kind in ("ica-delivery", "ica-escrow"):
+        elif kind in ("ica-delivery", "ica-escrow", "ica-warp"):
             from base64 import b64encode
             from ica_packets import receive
             from signed_transfer_errors import send as transfer
@@ -267,6 +268,15 @@ def run(net, kind):
                 one = deliver(1, deposit)
                 two = deliver(2, withdraw, over)
                 three = deliver(3, withdraw)
+            if kind == "ica-warp":
+                from ica_execution import warp_setup
+                from signed_warp import identifier, deliver as process
+
+                setup, create, enroll, raw, mailbox, _ = warp_setup(b, keys[1])
+                token = identifier(b"router_app", 2)
+                one = deliver(1, *setup)
+                two = deliver(2, create, over)
+                three = deliver(3, create, enroll, process(b, mailbox, raw))
             actions = [[one, missing], [one], [two], [three, missing], [three]]
         elif kind.startswith("ica-"):
             from ica_upgrade import actions as upgrade_actions
@@ -680,6 +690,15 @@ def run(net, kind):
                     ),
                 ]
             )
+        if kind == "ica-warp":
+            probes.extend(
+                msg(
+                    6,
+                    msg(1, msg(1, token))
+                    + msg(2, b"/hyperlane.warp.v1.Query/" + method),
+                )
+                for method in (b"Token", b"BridgedSupply", b"RemoteRouters")
+            )
         if kind == "ica-escrow":
             probes.extend(
                 msg(6, msg(1, msg(1, b)) + msg(2, path))
@@ -764,6 +783,7 @@ def run(net, kind):
             "close": [False, False, True, True],
             "transfer": [False, True, False, False, True],
             "ica-delivery": [False, True, True, False, True],
+            "ica-warp": [False, True, True, False, True],
             "ica-escrow": [False, True, True, False, True],
             "ica-open": [False, True, False, True, True],
             "ica-ack": [False, True, False, True],
@@ -815,6 +835,7 @@ if __name__ == "__main__":
             "clients",
             "client-upgrade",
             "ica-delivery",
+            "ica-warp",
             "ica-open",
             "ica-ack",
             "ica-cancel",
