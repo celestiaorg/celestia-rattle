@@ -1749,6 +1749,8 @@ when a later query fails.
 and after signed delegation, unbonding and redelegation messages.
 `python tests/safe_clients.py` sends ICS23 membership and upgrade queries
 through the same router, including a client upgraded within the transaction.
+`python tests/ica_close.py` compares host channel closure before and during
+upgrades, including proof retries and repeated close confirmations.
 
 `python tests/signed_upgrade_ack.py` restores ICA host channel states and
 authenticates the channel and upgrade proofs with an ephemeral solo-machine
