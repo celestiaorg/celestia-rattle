@@ -46,7 +46,35 @@ def mutations(tx):
         ),
         ("memo", b, [False, 1, {}, [], None]),
         ("rate", m["commission"], ["xyz", "1.", "1.2.3", 5, None]),
-        ("signatures", tx, [[42]]),
+        (
+            "signatures",
+            tx,
+            [
+                [x]
+                for x in (
+                    42,
+                    "!",
+                    "A",
+                    "AB",
+                    "AB==",
+                    "!!!",
+                    "TQ=",
+                    "zzzz=",
+                    "AA==x",
+                    "AA=Z",
+                    "A=",
+                    "==",
+                    "AA-+",
+                    "A_",
+                )
+            ],
+        ),
+        (
+            "timeout_height",
+            b,
+            ["", "invalid", -1, "-1", "18446744073709551616", True, 1.5, None],
+        ),
+        ("mode", signer["mode_info"]["single"], ["invalid", "1", 10000, False]),
     ]:
         for value in values:
             yield key, obj, key, value
