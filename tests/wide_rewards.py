@@ -58,5 +58,5 @@ def run(net, amount):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for amount in (2**129, 2**150):
+        for amount in (2**129, 2**150, 2**180, 2**220, 2**254):
             run(net, amount)

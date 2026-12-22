@@ -337,7 +337,7 @@ The replay runner reports the number of heights with no bank writes in
 the input. On the reference devnets this is 1,456 of 2,295 heights. Run
 `python3 tests/test_denoms.py` to compare historical Balance, SupplyOf,
 Params and DenomMetadata responses against the Rust query service.
-The arithmetic accepts nonnegative values fitting in 128 bits after scaling.
+Minting and fee distribution use SDK Int and LegacyDec bounds.
 
 `mint GENESIS_NS BLOCK_NS` prints the inflation rate scaled by 10^18.
 `mint PREVIOUS_NS BLOCK_NS ANNUAL_SCALED` prints whole minted utia.
@@ -2242,8 +2242,10 @@ QuerySequence, Info, simulation and proposal calls against celestia-rs.
 It covers both versions with and without existing reservations.
 `python tests/wide_mint.py` compares annual provisions, coin creation
 and supply through three commits with larger initial allocations.
-The scaled annual value can exceed 128 bits. The amount minted in a
-single block must still fit in 128 bits.
+Initial allocations through 2^254 utia exercise amounts above 128 bits
+in a single block. The standalone mint calculator can also project beyond
+the SDK storage range. Application execution checks the LegacyDec bound
+before truncating the provision to whole tokens.
 
 `python tests/wide_rewards.py` exercises reward ratios, the community
 pool, commission, historical distribution queries and repeated claims.
