@@ -2423,6 +2423,13 @@ require contiguous signed blocks. Run `python tests/abci_heights.py`
 to compare skipped and repeated heights, a failed block followed by a
 later header, CheckTx timeouts and journal recovery against celestia-rs.
 
+The signed server can also commit directly after InitChain. This saves
+the initial validator updates, module balances and minter before any
+block hooks run. The journal stores an explicit Commit request for this
+case. Earlier readers cannot replay that record. Run
+`python tests/genesis_commit.py` to compare the initial state and two
+following blocks, including a restart after the genesis commit.
+
 If multiple FinalizeBlock requests succeed before Commit, their writes
 share a single working version. The journal saves the requests together
 in one checksummed record at Commit. Restarting before Commit discards

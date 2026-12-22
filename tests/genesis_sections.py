@@ -33,6 +33,8 @@ def compare(net):
             )
             requests = [msg(5, body)]
             if name != "minfee":
+                if name == "mint":
+                    requests.extend([commit, msg(3)])
                 requests.append(first)
                 if name != "mint":
                     requests.extend([commit, second, commit])
