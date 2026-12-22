@@ -1,0 +1,95 @@
+"""Walk each successive SDK gas charge by resubmitting at the prior failure's gasUsed."""
+
+from subprocess import check_output
+
+from protocol import frame, frames, msg, fields, oracle
+from signed_check import sign, send, bech32
+from signed_gas import blobs
+from signed_scenario import compare, exe
+from test_multisend import multi
+from test_bank import B
+
+
+def run(net):
+    def funded(a, b, keys, tx, legacy):
+        nonlocal signer, other, key
+        signer, other, key = a, b, keys[0]
+        return [[]], [], lambda h: []
+
+    signer = other = key = None
+    records = compare(net, funded)
+    init = records[0][0]
+    chain = dict(fields(next(fields(init))[1]))[2]
+    block = next(fields(records[1][0]))[1]
+    dest = bech32(bytes([37]) * 20)
+    count = 0
+    seen = set()
+    for title, items in [
+        ("transfer", [send(signer, other, 10)]),
+        ("create", [send(signer, dest, 990000)]),
+        ("repeated", [multi(signer).replace(B, dest)]),
+        ("self", [send(signer, signer, 1), send(signer, other, 87)]),
+        ("blob", [blobs(signer, 478)]),
+        ("insufficient", [send(signer, other, 990001)]),
+    ]:
+        limit = 60000
+        while True:
+            tx = sign(
+                key,
+                signer,
+                seq=0,
+                chain=chain,
+                account=2,
+                messages=items,
+                gas=limit,
+                fee_amount=10000,
+            )
+            raw = frame(init) + frame(msg(20, msg(1, tx) + block)) + frame(msg(11))
+            expected = [r for _, r, _ in oracle(raw)]
+            got = list(frames(check_output([exe, "abci-signed"], input=raw)))
+
+            def result(replies):
+                value = dict(fields(next(fields(replies[1]))[1]))[2]
+                return dict(fields(value))
+
+            exp = result(expected)
+            if got != expected:
+                actual = result(got)
+                print(
+                    title,
+                    limit,
+                    [
+                        (k, str(exp.get(k))[:130], str(actual.get(k))[:130])
+                        for k in exp.keys() | actual.keys()
+                        if exp.get(k) != actual.get(k)
+                    ],
+                )
+                raise AssertionError("ABCI reply mismatch")
+            count += 1
+            if exp.get(1) != 11:
+                assert exp.get(1, 0) == (5 if title == "insufficient" else 0), (
+                    title,
+                    exp.get(1),
+                    exp.get(3),
+                )
+                break
+            seen.add(exp[3].split(b"location: ")[1].split(b";")[0])
+            assert limit < exp[6] < 300000
+            limit = exp[6]
+        print(net, title, count, limit)
+    assert seen.issuperset(
+        {
+            b"Has",
+            b"ReadFlat",
+            b"ReadPerByte",
+            b"WriteFlat",
+            b"WritePerByte",
+            b"Delete",
+            b"pay for blob",
+        }
+    )
+
+
+if __name__ == "__main__":
+    for net in ("empty", "v9-empty"):
+        run(net)

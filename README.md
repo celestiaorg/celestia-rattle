@@ -63,6 +63,7 @@ The signature comparison also requires Python cryptography 45 or newer.
 tests/oracle.sh
 python3 tests/signed_check.py
 python3 tests/signed_gas.py
+python3 tests/gas_steps.py
 python3 tests/signed_staking.py
 python3 tests/signed_rewards.py
 python3 tests/signed_fibre.py
@@ -77,7 +78,10 @@ events and handler events. The signed path charges transaction size,
 signature verification, circuit checks, auth indexes, fee transfers,
 MsgSend bank accesses and blob shares. The gas boundary suite compares
 30 signed bank and blob commitments, including failures that retain
-fees and sequence changes but roll back messages. Error logs, gas used
+fees and sequence changes but roll back messages. The gas step test
+resubmits transfers, multisends and blob payments at each successive
+failure's gasUsed, comparing the full replies including exact operation
+descriptors and rollback roots with v9 and v10. Error logs, gas used
 on some failures and CheckTx-specific reads remain incomplete. The
 staking suite checks twelve transactions at, above and below the gas
 limit, including repeated withdrawals in a single transaction. Unsigned simulations skip SDK gas accounting.
