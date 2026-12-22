@@ -1633,6 +1633,14 @@ the next block. The peer must have the first missing block through
 HEIGHT + 1. Run `python3 tests/peer_resume.py` to check restart and
 vote extension handling.
 
+Use `observe-http PORT LOG --follow=ID@127.0.0.1:PORT` with trusted
+InitChain input or `--genesis=FILE` for continuous replication. The node
+waits for a child before executing its parent and polls every 500 ms
+when caught up. This mode replaces stdin control and cannot be combined
+with local signing or `--sync-from`. If the connection fails, restart
+with the same log and the producer’s current peer address. Run
+`python3 tests/follow_peer.py` to compare two nodes across restarts.
+
 Add `--sync-port=0` to `observe-http` to serve the running observer’s
 committed blocks. Its temporary peer address appears on stderr after the
 HTTP, gRPC and REST addresses. The peer shares the observer’s block

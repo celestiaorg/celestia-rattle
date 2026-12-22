@@ -339,45 +339,55 @@ fn accept(listener: TcpListener, store: Archive, pair: [u8; 64], local: Vec<u8>)
     Ok(())
 }
 
-// Require a pinned node ID, a numeric loopback socket and an explicit
-// target. A peer's advertised height never controls allocation or replay.
+// Require a pinned node ID and numeric loopback address. Keep at most
+// one unexecuted lookahead block regardless of the reported peer tip.
 pub struct Source {
     link: Link,
     next: usize,
     lookahead: usize,
 }
+
+fn dial(address: &str, chain: &[u8]) -> Res<Link> {
+    let (id, addr) = address
+        .split_once('@')
+        .ok_or("expected ID@127.0.0.1:port")?;
+    let addr = addr
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| "expected numeric address")?;
+    if !addr.ip().is_loopback() || id.len() != 40 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("expected loopback peer with node ID");
+    }
+    let socket = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|_| "peer connection failed")?;
+    let local = socket.local_addr().map_err(|_| "peer address")?;
+    let pair = identity()?;
+    let node = info(&pair, &local.to_string(), chain);
+    let mut link = Link::connect(socket, &pair, &node, Some(&id.to_ascii_lowercase()))?;
+    link.transmit(&message(5, &[]))?;
+    Ok(link)
+}
+
+fn range(link: &mut Link) -> Res<(usize, usize)> {
+    let status = link.await_sync(5, 4096)?;
+    let reply = Msg::parse(&status)?;
+    reply.check_tags(&[42], &[])?;
+    let limits = Msg::parse(reply.b(5))?;
+    let base = limits.n(2);
+    let tip = limits.n(1);
+    if base > tip || tip > i64::MAX as usize || (base == 0 && tip != 0) {
+        return Err("invalid peer range");
+    }
+    Ok((base, tip))
+}
+
 impl Source {
     pub fn open(address: &str, chain: &[u8], first: usize, target: usize) -> Res<Self> {
         if first == 0 || first > target || target >= i64::MAX as usize {
             return Err("invalid sync target");
         }
-        let (id, addr) = address
-            .split_once('@')
-            .ok_or("expected ID@127.0.0.1:port")?;
-        let addr = addr
-            .parse::<std::net::SocketAddr>()
-            .map_err(|_| "expected numeric address")?;
-        if !addr.ip().is_loopback() || id.len() != 40 || !id.bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            return Err("expected loopback peer with node ID");
-        }
-        let socket = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-            .map_err(|_| "peer connection failed")?;
-        let local = socket.local_addr().map_err(|_| "peer address")?;
-        let pair = identity()?;
-        let node = info(&pair, &local.to_string(), chain);
-        let mut link = Link::connect(socket, &pair, &node, Some(&id.to_ascii_lowercase()))?;
-        link.transmit(&message(5, &[]))?;
-        link.transmit(&message(4, &[]))?;
-        let status = link.await_sync(5, 4096)?;
-        let reply = Msg::parse(&status)?;
-        reply.check_tags(&[42], &[])?;
-        let limits = Msg::parse(reply.b(5))?;
-        if limits.n(2) == 0
-            || limits.n(2) > first
-            || limits.n(1) <= target
-            || limits.n(1) > i64::MAX as usize
-        {
+        let mut link = dial(address, chain)?;
+        let (base, tip) = range(&mut link)?;
+        if base > first || tip <= target {
             return Err("peer lacks requested sync range");
         }
         Ok(Self {
@@ -397,5 +407,50 @@ impl Source {
         // Packet overhead is counted separately from the protobuf limit.
         let raw = self.link.await_sync(3, 132 * 1024 * 1024)?;
         Ok(Some(raw))
+    }
+}
+
+pub struct Follower {
+    source: Source,
+    previous: Option<Vec<u8>>,
+}
+
+impl Follower {
+    pub fn open(address: &str, chain: &[u8], first: usize) -> Res<Self> {
+        let mut link = dial(address, chain)?;
+        let (base, tip) = range(&mut link)?;
+        if base > first {
+            return Err("peer pruned required block");
+        }
+        Ok(Self {
+            source: Source {
+                link,
+                next: first,
+                lookahead: tip,
+            },
+            previous: None,
+        })
+    }
+
+    // Socket reads and waiting for the next commit happen outside the
+    // application mutex. The observer verifies both the decision and the block.
+    pub fn pair(&mut self) -> Res<(Vec<u8>, &[u8])> {
+        loop {
+            if let Some(raw) = self.source.next()? {
+                if let Some(block) = self.previous.replace(raw) {
+                    return Ok((block, self.previous.as_deref().ok_or("missing lookahead")?));
+                }
+                continue;
+            }
+            self.source.link.transmit(&message(4, &[]))?;
+            let (base, tip) = range(&mut self.source.link)?;
+            if base > self.source.next {
+                return Err("peer pruned required block");
+            }
+            self.source.lookahead = tip;
+            if tip < self.source.next {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
     }
 }
