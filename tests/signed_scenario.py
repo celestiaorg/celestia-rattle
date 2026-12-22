@@ -36,7 +36,7 @@ def compare(net, scenario, configure=None):
     )
     other = {"denom": "atom", "amount": "1000"}
     g["bank"]["balances"][-2]["coins"].insert(0, other)
-    g["bank"]["supply"].insert(0, other)
+    g["bank"]["supply"].insert(0, other.copy())
     if configure:
         configure(g, a, b)
     reqs = [

@@ -288,8 +288,10 @@ vesting balance for matching denominations. Run
 After the signed build, `python3 tests/signed_rewards.py` compares
 direct signatures, signer addresses, events and four commitments against
 the Rust ante handler and router. Reward calculation accounts for slash events between the delegation and
-claim, including claims on jailed validators. Exported distribution histories
-remain unsupported.
+claim, including claims on jailed validators. Genesis accepts reward histories, commissions,
+delegator starting records, withdrawal destinations, slash events and the
+community pool. Run `python3 tests/import_distribution.py` for redirected
+commission payouts and rejection of mismatched module balances.
 
 ## Mint
 

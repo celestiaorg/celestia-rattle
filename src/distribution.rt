@@ -17,7 +17,7 @@ fn key(prefix: u8, op: &[u8]) -> Vec<u8> {
     k
 }
 
-pub fn genesis(app: &[u8]) -> Res<Option<Cache>> {
+pub fn genesis(app: &[u8], init_error: &mut String) -> Res<Option<Cache>> {
     let Ok(section) = json::get(app, b"distribution") else {
         return Ok(None);
     };
@@ -43,26 +43,114 @@ pub fn genesis(app: &[u8]) -> Res<Option<Cache>> {
         b"false" => {}
         _ => return Err("invalid withdrawal flag"),
     }
-    for field in [
-        "outstanding_rewards",
-        "validator_accumulated_commissions",
-        "validator_historical_rewards",
-        "validator_current_rewards",
-        "delegator_starting_infos",
-        "validator_slash_events",
-        "delegator_withdraw_infos",
-    ] {
-        if !json::array(json::get(section, field.as_bytes()).unwrap_or(b"[]"))?.is_empty() {
-            return Err("exported distribution state unsupported");
+    use crate::json::{array, get, text};
+    cache.set(vec![9], Some(params));
+    let pool = dec_coins(get(section, b"fee_pool")?, b"community_pool")?;
+    let mut holdings = pool.clone();
+    cache.set(vec![0], Some(pool));
+    let rows = |name: &[u8]| array(get(section, name).unwrap_or(b"[]"));
+    let val = |row: &[u8]| crate::staking::operator(text(get(row, b"validator_address")?)?);
+    let del = |row: &[u8]| bank::account(text(get(row, b"delegator_address")?)?);
+    let number = |row: &[u8], name: &[u8]| -> Res<usize> {
+        let v = get(row, name).unwrap_or(b"0");
+        let value = amount(if v.starts_with(b"\"") { text(v)? } else { v })?;
+        usize::try_from(value).map_err(|_| "distribution counter overflow")
+    };
+    for row in rows(b"delegator_withdraw_infos")? {
+        let addr = bank::account(text(get(row, b"withdraw_address")?)?)?;
+        cache.set(key(3, &del(row)?), Some(addr));
+    }
+    for row in rows(b"outstanding_rewards")? {
+        let rewards = dec_coins(row, b"outstanding_rewards")?;
+        holdings = combine(&holdings, &rewards, 1)?;
+        cache.set(key(2, &val(row)?), Some(rewards));
+    }
+    for row in rows(b"validator_accumulated_commissions")? {
+        let commission = dec_coins(get(row, b"accumulated")?, b"commission")?;
+        cache.set(key(7, &val(row)?), Some(commission));
+    }
+    for row in rows(b"validator_historical_rewards")? {
+        let r = get(row, b"rewards")?;
+        let mut raw = dec_coins(r, b"cumulative_reward_ratio")?;
+        integer(&mut raw, 2, number(r, b"reference_count")?);
+        cache.set(history_key(&val(row)?, number(row, b"period")?), Some(raw));
+    }
+    for row in rows(b"validator_current_rewards")? {
+        let r = get(row, b"rewards")?;
+        let mut raw = dec_coins(r, b"rewards")?;
+        integer(&mut raw, 2, number(r, b"period")?);
+        cache.set(key(6, &val(row)?), Some(raw));
+    }
+    for row in rows(b"delegator_starting_infos")? {
+        let info = get(row, b"starting_info")?;
+        let mut raw = vec![];
+        integer(&mut raw, 1, number(info, b"previous_period")?);
+        bytes(&mut raw, 2, &decimal(text(get(info, b"stake")?)?)?);
+        integer(&mut raw, 3, number(info, b"height")?);
+        cache.set(pair(4, &val(row)?, &del(row)?), Some(raw));
+    }
+    for row in rows(b"validator_slash_events")? {
+        let event = get(row, b"validator_slash_event")?;
+        let fraction = decimal(text(get(event, b"fraction")?)?)?;
+        slash_record(
+            &mut cache,
+            &val(row)?,
+            number(row, b"height")?,
+            number(row, b"period")?,
+            &fraction,
+        );
+    }
+    // Distribution backs the integer part of each combined liability.
+    // Commission and current rewards are already included in outstanding.
+    if let Ok(bank) = get(app, b"bank") {
+        let module = address::encode(&crate::sha256::hash(b"distribution".to_vec())[..20]);
+        let mut balances = Vec::new();
+        for row in array(get(bank, b"balances")?)? {
+            if text(get(row, b"address")?)? == module {
+                balances = bank::coins(get(row, b"coins")?)?;
+                break;
+            }
+        }
+        let mut expected = vec![];
+        for c in Msg::parse(&holdings)?.many(1) {
+            let coin = Msg::parse(c)?;
+            let n = amount(coin.b(2))? / SCALE;
+            if n > 0 {
+                expected.push((coin.b(1), n));
+            }
+        }
+        if balances != expected {
+            let display = |coins: &[(&[u8], u128)]| {
+                coins
+                    .iter()
+                    .map(|(d, n)| format!("{n}{}", String::from_utf8_lossy(d)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            *init_error = format!(
+                "distribution module balance does not match the module holdings: {} <-> {}: internal logic error",
+                display(&balances),
+                display(&expected)
+            );
+            return Err("invalid genesis balances");
         }
     }
-    let pool = json::get(section, b"fee_pool")?;
-    if !json::array(json::get(pool, b"community_pool")?)?.is_empty() {
-        return Err("nonempty initial community pool");
-    }
-    cache.set(vec![9], Some(params));
-    cache.set(vec![0], Some(Vec::new()));
     Ok(Some(cache))
+}
+
+fn dec_coins(row: &[u8], field: &[u8]) -> Res<Vec<u8>> {
+    let mut raw = vec![];
+    let mut prev = &[][..];
+    for c in json::array(json::get(row, field).unwrap_or(b"[]"))? {
+        let d = bank::denom(json::text(json::get(c, b"denom")?)?)?;
+        if d <= prev {
+            return Err("invalid distribution denomination order");
+        }
+        let n = amount(&decimal(json::text(json::get(c, b"amount")?)?)?)?;
+        append(&mut raw, d, n);
+        prev = d;
+    }
+    Ok(raw)
 }
 
 fn history_key(op: &[u8], period: usize) -> Vec<u8> {
@@ -300,13 +388,22 @@ pub fn query(
             if !req.b(1).starts_with(b"celestiavaloper1") {
                 return Err("invalid operator");
             }
+            let op = address::decode(req.b(1))?;
+            let id = stores
+                .iter()
+                .position(|s| s.name == b"staking")
+                .ok_or("no staking")?;
+            let at = *roots.get(id).ok_or("missing staking root")?;
+            if stores[id].tree.at(at, &key(0x21, &op)).is_none() {
+                return Err("validator does not exist");
+            }
             key(
                 if method == "ValidatorCommission" {
                     7
                 } else {
                     2
                 },
-                &address::decode(req.b(1))?,
+                &op,
             )
         }
         "DelegatorWithdrawAddress" => {
@@ -349,14 +446,17 @@ pub fn slash(
         fraction += 1;
     }
     let period = close(cache, tree, op, tokens)?;
+    slash_record(cache, op, height, period, fraction.to_string().as_bytes());
+    Ok(())
+}
+fn slash_record(cache: &mut Cache, op: &[u8], height: usize, period: usize, fraction: &[u8]) {
     let mut event = key(8, op);
     event.extend_from_slice(&height.to_be_bytes());
     event.extend_from_slice(&period.to_be_bytes());
     let mut raw = Vec::new();
     integer(&mut raw, 1, period);
-    bytes(&mut raw, 2, fraction.to_string().as_bytes());
+    bytes(&mut raw, 2, fraction);
     cache.set(event, Some(raw));
-    Ok(())
 }
 
 fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> {
