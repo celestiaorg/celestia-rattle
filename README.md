@@ -2225,6 +2225,20 @@ ProcessProposal at the 600-message boundary. It covers protobuf tags up
 to MaxInt32, JSON key folding, duplicate fields, malformed escapes and
 Go's 10,000-level JSON nesting limit.
 
+`target/celestia-signed ica-decode 10` accepts varint-framed CosmosTx
+JSON and returns framed decoder results. Use `9` for the earlier schema.
+The first byte is 0 for success, 1 for a decoding error or 2 for a
+recovered SDK panic. Successful results contain the protobuf CosmosTx
+after the status byte. A nil message is represented by type URL `/`.
+The decoder uses the SDK registry, accepts original and camel-case field
+names, and applies the version-specific forwarding and Hyperlane schemas.
+The message decoder limits recursive descent to 100 levels.
+
+After rebuilding `tests/oracle.sh`, run `python tests/ica_decoder.py`
+for 3,520 cases per version across all 128 registered SDK message types
+and nested fields. Run `python tests/ica_json_fields.py` for the signed
+transfer cases with duplicate fields, escaped keys and null defaults.
+
 `python tests/ica_packets.py` delivers ordered packets with signed commitments
 and compares receive sequences and acknowledgements. The cases include
 malformed JSON, duplicate fields, base64 and byte arrays, disabled hosts
