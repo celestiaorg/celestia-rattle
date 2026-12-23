@@ -1797,7 +1797,7 @@ impl Chain {
         bytes(&mut envelope, 5, &set_bytes);
         bytes(&mut envelope, 6, &self.current.root());
         integer(&mut envelope, 7, enable);
-        let quorum = |kind: usize, id: &[u8], decision: bool| -> Res<Vec<u8>> {
+        let quorum = |kind: usize, id: &[u8], decision: bool| -> Res<(Vec<u8>, bool)> {
             let mut votes = crate::vote_set::Round::at(&Msg::parse(&envelope)?, round, kind)?;
             for vote in q.many(6) {
                 if !votes.observe(vote)? {
@@ -1819,7 +1819,7 @@ impl Chain {
                     bytes(&mut result, 3, &votes.decision(true)?);
                 }
             }
-            Ok(result)
+            Ok((result, !split))
         };
         if matches!(stage, 4..=6) {
             let nil = message(2, &[]);
@@ -1828,15 +1828,16 @@ impl Chain {
             }
             let precommitted = same_height && !prior.b(6).is_empty();
             let block_vote = precommitted && Msg::parse(prior.b(6))?.b(4) != nil;
-            if (stage == 4 && (locked || (same_height && !prior.b(2).is_empty())))
+            if (stage == 4 && same_height && !prior.b(2).is_empty())
                 || (stage == 5 && block_vote)
                 || (stage == 6 && same_height && !prior.b(2).is_empty() && !precommitted)
             {
                 return Err("cannot abandon a block checkpoint");
             }
-            if stage > 4 {
-                quorum(stage - 4, &nil, false)?;
-            }
+            // A split prevote set allows a nil precommit without unlocking.
+            // Nil precommits alone never establish a prevote majority.
+            let majority = stage > 4 && quorum(stage - 4, &nil, false)?.1;
+            let unlock = locked && stage == 5 && majority;
             if stage == 6 {
                 if round >= i32::MAX as usize {
                     return Err("round overflow");
@@ -1869,7 +1870,7 @@ impl Chain {
                 return Err("local prevote required");
             }
             let field = stage + 1;
-            if resume && !prior.b(field).is_empty() {
+            if resume && !prior.b(field).is_empty() && !unlock {
                 return Ok(message(1, prior.b(field)));
             }
             let stamp = if resume { prior.b(3) } else { q.b(3) };
@@ -1878,13 +1879,30 @@ impl Chain {
             if stamp.is_empty() || crate::promise::timestamp(&ts)? <= self.time {
                 return Err("invalid nil vote time");
             }
-            let mut checkpoint = if resume {
+            let mut checkpoint = if unlock {
+                // Remove the carried certificate from the durable checkpoint
+                // before signing. Keep all current-round signatures intact.
+                let mut raw = vec![];
+                let mut reader = Reader { rest: &saved };
+                while !reader.rest.is_empty() {
+                    let before = reader.rest;
+                    let tag = reader.number()?;
+                    reader.skip(tag)?;
+                    if tag >> 3 != 12 {
+                        raw.extend_from_slice(&before[..before.len() - reader.rest.len()]);
+                    }
+                }
+                raw
+            } else if resume {
                 saved.clone()
             } else {
                 let mut raw = vec![];
                 integer(&mut raw, 1, self.height);
                 bytes(&mut raw, 3, stamp);
                 integer(&mut raw, 7, round);
+                if locked {
+                    bytes(&mut raw, 12, carried);
+                }
                 if round > 0 {
                     bytes(&mut raw, 8, &set_bytes);
                     for v in prior.many(9) {
@@ -1893,11 +1911,32 @@ impl Chain {
                 }
                 raw
             };
+            // A late nil majority can arrive after we precommitted nil
+            // on a split. Persist the unlock without signing a second vote.
+            if unlock && !prior.b(6).is_empty() {
+                signer.save_round(&checkpoint)?;
+                let mut result = message(1, prior.b(6));
+                integer(&mut result, 4, 1);
+                return Ok(result);
+            }
             let mut unsigned = vec![];
             integer(&mut unsigned, 1, stage - 3);
             integer(&mut unsigned, 2, self.height);
             integer(&mut unsigned, 3, round);
-            bytes(&mut unsigned, 4, &nil);
+            // With no proposal, a locked validator prevotes its previously
+            // validated block. A precommit on this path is always nil.
+            let vote_id = if stage == 4 && locked {
+                let header = Msg::parse(Msg::parse(lock.b(1))?.b(1))?;
+                if crate::promise::timestamp(&ts)?
+                    <= crate::promise::timestamp(&Msg::parse(header.b(4))?)?
+                {
+                    return Err("vote time must follow block time");
+                }
+                crate::block::candidate(lock.b(1), &self.chain, &self.current.root(), self.height)?
+            } else {
+                nil
+            };
+            bytes(&mut unsigned, 4, &vote_id);
             bytes(&mut unsigned, 5, stamp);
             bytes(&mut unsigned, 6, addr);
             integer(&mut unsigned, 7, index);
@@ -1905,7 +1944,9 @@ impl Chain {
             let signed = signer.consensus(&unsigned, false)?;
             bytes(&mut checkpoint, field, &signed);
             signer.save_round(&checkpoint)?;
-            return Ok(message(1, &signed));
+            let mut result = message(1, &signed);
+            integer(&mut result, 4, unlock as usize);
+            return Ok(result);
         }
         if resume && prior.b(2).is_empty() && stage != 3 {
             return Err("nil vote already checkpointed");
@@ -1917,7 +1958,7 @@ impl Chain {
             }
             if resume {
                 prior.b(2)
-            } else if locked {
+            } else if locked && q.b(4).is_empty() {
                 lock.b(1)
             } else if !q.b(4).is_empty() {
                 if q.many(8).is_empty() {
@@ -1945,17 +1986,15 @@ impl Chain {
         }
         let id = crate::block::candidate(block, &self.chain, &self.current.root(), self.height)?;
         if stage == 3 {
-            return quorum(2, &id, true);
+            return Ok(quorum(2, &id, true)?.0);
         }
-        if locked && block != lock.b(1) {
-            return Err("proposal conflicts with locked block");
-        }
+        let replacing = locked && block != lock.b(1);
         // The proposer may learn a certified block from a peer. Receiving a
         // certificate does not itself lock the recipient. Preserve the proof
         // used for a local proposal so that a retry reproduces it exactly.
         let proof = if stage != 32 {
             q.many(8)
-        } else if locked {
+        } else if locked && !replacing {
             lock.many(3)
         } else if resume {
             prior.many(13)
@@ -1970,6 +2009,9 @@ impl Chain {
         } else {
             Msg::parse(q.b(5))?.n(4)
         };
+        if replacing && (pol == usize::MAX || pol <= lock.n(2)) {
+            return Err("proposal conflicts with locked block");
+        }
         if pol == usize::MAX {
             if header.b(14) != proposer.b(1) || !proof.is_empty() {
                 return Err("unexpected proposer or prevote proof");
@@ -2046,7 +2088,7 @@ impl Chain {
             bytes(&mut raw, 2, block);
             bytes(&mut raw, 3, stamp);
             integer(&mut raw, 7, round);
-            if locked {
+            if locked && !replacing {
                 bytes(&mut raw, 12, carried);
             } else if stage == 32 {
                 for v in &proof {

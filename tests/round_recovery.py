@@ -16,7 +16,7 @@ from participants import setup
 from protocol import fields, frame, frames, msg, num, oracle
 
 
-def run(path, leader, locked=False, enable=1, shared=False):
+def run(path, leader, locked=False, enable=1, shared=False, transition=None):
     keys, init, time, _ = setup(path, 4, enable)
     order = sorted(keys, key=lambda key: sha256(key).digest()[:20])
     time[1] += 1
@@ -46,10 +46,15 @@ def run(path, leader, locked=False, enable=1, shared=False):
         committee = step(0, 0)[2]
         if locked:
             # One validator receives all three prevotes before timing out.
-            holder = 2 if shared else 1
+            holder = (
+                (3 if transition == "peer" else 2)
+                if transition
+                else (2 if shared else 1)
+            )
             first = step(0, 32)
-            prevotes = [step(i, 1, proposal=first)[1] for i in range(3)]
-            absent = step(3, 4)[1]
+            missing = 2 if holder == 3 else 3
+            prevotes = [step(i, 1, proposal=first)[1] for i in range(4) if i != missing]
+            absent = step(missing, 4)[1]
             split = prevotes[:2] + [absent]
             step(holder, 5, prevotes, error=True)
             signed = step(holder, 2, prevotes, proposal=first)[1]
@@ -61,44 +66,96 @@ def run(path, leader, locked=False, enable=1, shared=False):
         else:
             prevotes = [step(i, 4)[1] for i in range(4)]
             commits = [step(i, 5, prevotes)[1] for i in range(4)]
-        # Only the next proposer persists the transition.
-        step(1, 6, commits)
-        if locked and not shared:
-            state = json.loads(rpc(urls[1], None, "/dump_consensus_state"))["result"][
-                "round_state"
-            ]
-            assert (
-                state["round"] == 1
-                and state["locked_round"] == 0
-                and state["proposal"] is None
-            )
-            step(1, 4, r=1, error=True)
-        if shared:
-            for proof in ([], prevotes[:2], split, commits):
-                step(1, 32, r=1, proposal=first, proof=proof, error=True)
-            # The proposer must obtain the lock over the network on restart.
-            offer = first
+        final_round = 2 if transition else 1
+        if transition:
+            for i in range(4):
+                step(i, 6, commits)
+            peers = [i for i in range(4) if i != holder]
+            if transition == "nil":
+                votes = [step(i, 4, r=1)[1] for i in peers]
+            else:
+                second = step(1, 32, r=1)
+                assert second[2] != first[2]
+                step(holder, 1, r=1, proposal=second, error=True)
+                votes = [step(i, 1, r=1, proposal=second)[1] for i in peers]
+            carried = step(holder, 4, r=1)[1]
+            assert dict(fields(carried))[4] == dict(fields(first[1]))[5]
+            assert step(holder, 4, r=1)[1] == carried
+            step(holder, 5, votes[:2], r=1, error=True)
+            if transition == "nil":
+                if enable:
+                    late = step(holder, 5, votes[:2] + [carried], r=1)[1]
+                    assert 6 in step(holder, 0)
+                commits = [step(i, 5, votes, r=1)[1] for i in range(4)]
+                if enable:
+                    assert commits[holder] == late
+                assert 6 not in step(holder, 0)
+            else:
+                step(0, 2, votes, r=1, proposal=second)
+                split = votes[:2] + [carried]
+                commits = [step(i, 5, split, r=1)[1] for i in (1, 2, 3)]
+                assert 6 in step(holder, 0)
+            for i in range(4):
+                step(i, 6, commits, r=1)
+            if transition == "nil":
+                offer = step(2, 32, r=2)
+                assert offer[2] != first[2] and not offer[3]
+            else:
+                assert 6 in step(holder, 0)
+                if holder == 2:
+                    for bad in (prevotes, votes[:2], split):
+                        step(2, 32, r=2, proposal=second, proof=bad, error=True)
+                        assert 6 in step(holder, 0)
+                offer = step(2, 32, r=2, proposal=second, proof=votes)
+                assert offer[2] == second[2] and offer[3] == votes
+                if holder != 2:
+                    step(holder, 1, r=2, proposal=offer, proof=split, error=True)
+                    assert 6 in step(holder, 0)
+                    step(holder, 1, r=2, proposal=offer, proof=votes)
+                assert 6 not in step(holder, 0)
+            state = json.loads(rpc(urls[holder], None, "/dump_consensus_state"))[
+                "result"
+            ]["round_state"]
+            assert state["locked_round"] == -1
         else:
-            offer = step(1, 32, r=1)
-        if locked and not shared:
-            assert offer[2] == first[2] and offer[3] == prevotes
-            assert dict(fields(offer[1])).get(4, 0) == 0
-            chain = dict(fields(dict(fields(init))[5]))[2]
-            request = msg(1, chain) + num(2, 1) + msg(5, committee) + num(7, enable)
-            request += b"".join(msg(8, num(1, 2) + msg(5, v)) for v in offer[3])
-            request += msg(8, num(1, 1) + num(2, 1)) + msg(9, offer[1])
-            check_output(
-                ["target/nodestore_oracle", "--height-votes"], input=frame(request)
-            )
-            for proof in (
-                [],
-                prevotes[:2],
-                prevotes[:2] + prevotes[:1],
-                split,
-                commits,
-            ):
-                step(1, 1, r=1, proposal=offer, proof=proof, error=True)
-        assert step(1, 0)[4] == 1 and 4 not in step(0, 0)
+            # Only the next proposer persists the transition.
+            step(1, 6, commits)
+            if locked and not shared:
+                state = json.loads(rpc(urls[1], None, "/dump_consensus_state"))[
+                    "result"
+                ]["round_state"]
+                assert (
+                    state["round"] == 1
+                    and state["locked_round"] == 0
+                    and state["proposal"] is None
+                )
+
+            if shared:
+                for proof in ([], prevotes[:2], split, commits):
+                    step(1, 32, r=1, proposal=first, proof=proof, error=True)
+                # The proposer must obtain the lock over the network on restart.
+                offer = first
+            else:
+                offer = step(1, 32, r=1)
+            if locked and not shared:
+                assert offer[2] == first[2] and offer[3] == prevotes
+                assert dict(fields(offer[1])).get(4, 0) == 0
+                chain = dict(fields(dict(fields(init))[5]))[2]
+                request = msg(1, chain) + num(2, 1) + msg(5, committee) + num(7, enable)
+                request += b"".join(msg(8, num(1, 2) + msg(5, v)) for v in offer[3])
+                request += msg(8, num(1, 1) + num(2, 1)) + msg(9, offer[1])
+                check_output(
+                    ["target/nodestore_oracle", "--height-votes"], input=frame(request)
+                )
+                for proof in (
+                    [],
+                    prevotes[:2],
+                    prevotes[:2] + prevotes[:1],
+                    split,
+                    commits,
+                ):
+                    step(1, 1, r=1, proposal=offer, proof=proof, error=True)
+            assert step(1, 0)[4] == 1 and 4 not in step(0, 0)
 
     if leader:
         order[0], order[1] = order[1], order[0]
@@ -128,7 +185,7 @@ def run(path, leader, locked=False, enable=1, shared=False):
     for h, raw in enumerate(list(frames(logs[0]))[1:], 1):
         d = dict(fields(dict(fields(raw))[7]))
         if h == 1:
-            assert d[1] == offer[2] and dict(fields(d[2]))[2] == 1
+            assert d[1] == offer[2] and dict(fields(d[2]))[2] == final_round
         records.append(frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2])))
     assert len(records) == 2
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
@@ -140,7 +197,10 @@ def run(path, leader, locked=False, enable=1, shared=False):
         r for _, r, _ in answers
     ]
     print(
-        "Recovered round one from",
+        "Recovered round",
+        final_round,
+        transition,
+        "from",
         "relay" if leader else "spoke",
         "with lock",
         locked,
@@ -161,3 +221,7 @@ if __name__ == "__main__":
                 run(Path(tmp), leader, True, enable)
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), leader, True, enable, True)
+    for transition in ("nil", "proposer", "peer"):
+        for enable in (0, 1):
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), False, True, enable, transition=transition)

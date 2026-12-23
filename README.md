@@ -1280,19 +1280,23 @@ the signatures and full committee quorum before advancing. Larger round
 gaps are unsupported. Participants must stay connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
 precommits on channels 0x20 through 0x22. Each validator checks the parts,
 committee, signed votes, parent and ProcessProposal before advancing.
-If no participant offers the elected proposal, the group signs nil prevotes
-and nil precommits. Each node verifies both majorities and checkpoints the
-next round before rotating to the next proposer. A validator that precommitted
+If the elected proposal is missing, each validator prevotes its locked block
+or nil when unlocked. A split or a nil majority permits a nil precommit.
+Each node verifies the votes and checkpoints the next round on a nil
+precommit majority. A validator that precommitted
 a block retains its lock across a nil precommit majority. If elected, it
 reproposes that block and sends the prior prevotes after the block parts.
 Every recipient verifies the earlier round, signatures, voting power and
-block ID. A locked validator refuses a different block or a nil prevote.
+block ID. A different proposal requires a verified prevote majority from
+a later round than the lock and earlier than the current round. A newer
+nil prevote majority also releases the lock, even if the validator already
+precommitted nil on a split.
 Before the next proposal, participants share their locked blocks over the
 block sync channel and the associated signed prevotes on the vote channel.
-The relay forwards the highest reported proof round. An unlocked proposer
+The relay forwards the highest reported proof round. The proposer
 validates this candidate before signing. The group can still stall when
-the proposer is absent, different locks conflict or it has already signed
-a different proposal.
+a locked majority lacks a proposer or a signer has already signed a
+different proposal in this round.
 The relay waits for all configured participants and stops on exchange
 errors. This does not handle arbitrary disconnects, peer discovery or the
 asynchronous schedule of a CometBFT node.
@@ -1308,7 +1312,8 @@ participant has persisted the next proposal and then reconnect the group.
 The test includes split prevotes, a locked proposer acting as relay or
 spoke, a different validator sharing its lock with the new proposer,
 Rust verification of the reproposal and its prevote certificate,
-and ABCI comparisons after restart.
+and ABCI comparisons after restart. Two-round cases exercise lock release
+by a nil majority and by a newer block certificate at the proposer or a peer.
 
 ### Coordinated stdin
 
@@ -1329,13 +1334,13 @@ An error in a step returns text in field 15.
 | 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
 | 3 | Supply the block and precommits. Return the decision with block (1), commit (2) and extended commit (3) when active. |
-| 4 | Sign a nil prevote when no block was signed in this round. |
-| 5 | After the prevote timeout, supply more than two thirds prevote power split without a majority or voting for nil. Requires a local prevote. Return a nil precommit. |
+| 4 | When a proposal is missing, prevote the carried block or nil if unlocked. |
+| 5 | After the prevote timeout, supply more than two thirds prevote power split without a majority or voting for nil. Requires a local prevote. Return a nil precommit (1) and flag a newly released lock (4). |
 | 6 | Require nil precommits exceeding two thirds of voting power. Persist the next round and return its rotated ValidatorSet (2). |
 
 A block prevote can be followed by a nil precommit after a split. A carried
 lock contains the block (1), prior round (2) and repeated prevotes (3).
-An unlocked proposer can use stage 32 with this block in field 4 and its
+A proposer can use stage 32 with this block in field 4 and its
 prevotes in field 8. If a
 proposal has a nonnegative proof-of-lock round, pass each stage 32
 response field 3 as field 8 in both stages 1 and 2. For signing, supply
