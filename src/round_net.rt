@@ -17,6 +17,7 @@ pub struct Network {
     hub: bool,
     voting: bool,
     joined_height: Option<usize>,
+    reverse_sync: Option<(Vec<usize>, usize)>,
     listener: Option<peer_link::RoundListener>,
     resumed: bool,
     size: usize,
@@ -166,6 +167,7 @@ impl Network {
             hub: port.is_some(),
             voting,
             joined_height: None,
+            reverse_sync: None,
             listener,
             resumed: false,
             committee,
@@ -178,13 +180,20 @@ impl Network {
     // when folding replies so scheduling cannot change the selected proof
     // or the association between peer indexes and returned votes.
     fn gather<T: Send>(&mut self, read: impl Fn(&mut Link) -> Res<T> + Sync) -> Res<Vec<T>> {
+        self.gather_indexed(|_, peer| read(peer))
+    }
+    fn gather_indexed<T: Send>(
+        &mut self,
+        read: impl Fn(usize, &mut Link) -> Res<T> + Sync,
+    ) -> Res<Vec<T>> {
         let mut results = vec![];
         for batch in self.peers.chunks_mut(32) {
             std::thread::scope(|scope| {
                 let mut readers = vec![];
-                for peer in batch {
+                for (offset, peer) in batch.iter_mut().enumerate() {
+                    let index = results.len() + offset;
                     let read = &read;
-                    readers.push(scope.spawn(move || read(peer)));
+                    readers.push(scope.spawn(move || read(index, peer)));
                 }
                 for reader in readers {
                     results.push(reader.join().unwrap_or(Err("round reader failed")));
@@ -456,18 +465,17 @@ fn request(h: usize) -> Vec<u8> {
     message(1, &inner)
 }
 
-fn serve_history(peer: &mut Link, h: usize, history: &[Vec<u8>]) -> Res<()> {
-    let mut expected = None;
+fn sync_height(peer: &mut Link) -> Res<usize> {
+    let (channel, raw) = peer.read_channel(4096)?;
+    let height = Msg::parse(Msg::parse(&raw)?.b(1))?.n(1);
+    if channel != SYNC || height == 0 || raw != request(height) {
+        return Err("invalid round sync height");
+    }
+    Ok(height)
+}
+fn serve_history(peer: &mut Link, h: usize, history: &[Vec<u8>], mut height: usize) -> Res<()> {
     loop {
-        let (channel, raw) = peer.read_channel(4096)?;
-        let packet = Msg::parse(&raw)?;
-        let height = Msg::parse(packet.b(1))?.n(1);
-        if channel != SYNC
-            || raw != request(height)
-            || height == 0
-            || height > h
-            || expected.is_some_and(|n| n != height)
-        {
+        if height > h {
             return Err("invalid round sync height");
         }
         if height == h {
@@ -509,7 +517,11 @@ fn serve_history(peer: &mut Link, h: usize, history: &[Vec<u8>]) -> Res<()> {
             }
             peer.channel(STATE, &step(height + 1, 0, 1))?;
         }
-        expected = Some(height + 1);
+        let next = sync_height(peer)?;
+        if next != height + 1 {
+            return Err("invalid round sync height");
+        }
+        height = next;
     }
 }
 
@@ -535,6 +547,46 @@ fn received_commit(peer: &mut Link, h: usize, set: &[u8], chain: &[u8]) -> Res<V
     }
 }
 
+fn read_history(
+    peer: &mut Link,
+    h: usize,
+    chain: &[u8],
+    set: &crate::proposer::Committee,
+    enable: usize,
+) -> Res<Option<Vec<u8>>> {
+    let (channel, raw) = peer.read_channel(132 << 20)?;
+    decode_history(peer, h, chain, set, enable, channel, &raw)
+}
+fn decode_history(
+    peer: &mut Link,
+    h: usize,
+    chain: &[u8],
+    set: &crate::proposer::Committee,
+    enable: usize,
+    channel: usize,
+    raw: &[u8],
+) -> Res<Option<Vec<u8>>> {
+    if channel == SYNC {
+        let response = crate::chain::sync_response(raw)?;
+        let mut decision = message(1, response.b(1));
+        let vals = set.encode();
+        if enable != 0 && h >= enable {
+            let commit = crate::chain::verify_extended(response.b(2), &vals, chain, h, enable)?;
+            bytes(&mut decision, 2, &commit);
+            bytes(&mut decision, 3, response.b(2));
+        } else {
+            if !response.many(2).is_empty() {
+                return Err("unexpected sync extension");
+            }
+            bytes(&mut decision, 2, &received_commit(peer, h, &vals, chain)?);
+        }
+        return Ok(Some(message(7, &decision)));
+    }
+    if channel != STATE || raw != step(h, 0, 1) {
+        return Err("invalid relay height");
+    }
+    Ok(None)
+}
 impl Network {
     pub fn catch_up(
         &mut self,
@@ -572,7 +624,9 @@ impl Network {
                             }
                         };
                         peer.track_round(self.committee)?;
-                        if let Err(reason) = serve_history(&mut peer, h, history) {
+                        if let Err(reason) = sync_height(&mut peer)
+                            .and_then(|start| serve_history(&mut peer, h, history, start))
+                        {
                             eprintln!("round sync rejected: {reason}");
                             continue;
                         }
@@ -586,7 +640,48 @@ impl Network {
             return Ok(None);
         }
         if self.hub {
-            self.gather(|peer| serve_history(peer, h, history))?;
+            // Hold the initial requests while the relay replays a longer log.
+            // Heights only select a source. Every decision still goes through
+            // the normal verifier and application before the next request.
+            let (mut heights, mut source) = match self.reverse_sync.take() {
+                Some((heights, index)) => (heights, Some(index)),
+                None => (self.gather(sync_height)?, None),
+            };
+            loop {
+                let continuing = source.is_some();
+                let Some(i) = source.take().or_else(|| {
+                    heights
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, tip)| **tip > h)
+                        .max_by_key(|(_, tip)| *tip)
+                        .map(|(i, _)| i)
+                }) else {
+                    break;
+                };
+                let peer = &mut self.peers[i];
+                let response = (|| {
+                    if !continuing {
+                        peer.channel(STATE, &step(heights[i], 0, 2))?;
+                    }
+                    peer.channel(SYNC, &request(h))?;
+                    read_history(peer, h, chain, set, enable)
+                })();
+                match response {
+                    Err("peer read" | "peer write") => {
+                        self.peers.remove(i);
+                        heights.remove(i);
+                    }
+                    Err(e) => return Err(e),
+                    Ok(Some(decision)) if h < heights[i] => {
+                        self.reverse_sync = Some((heights, i));
+                        return Ok(Some(decision));
+                    }
+                    Ok(None) if h == heights[i] => break,
+                    _ => return Err("inconsistent relay sync height"),
+                }
+            }
+            self.gather_indexed(|i, peer| serve_history(peer, h, history, heights[i]))?;
             for peer in &self.peers {
                 peer.round_timeout(self.timeout)?;
             }
@@ -594,25 +689,18 @@ impl Network {
             let peer = &mut self.peers[0];
             peer.channel(SYNC, &request(h))?;
             let (channel, raw) = peer.read_channel(132 << 20)?;
-            if channel == SYNC {
-                let response = crate::chain::sync_response(&raw)?;
-                let mut decision = message(1, response.b(1));
-                let vals = set.encode();
-                if enable != 0 && h >= enable {
-                    let commit =
-                        crate::chain::verify_extended(response.b(2), &vals, chain, h, enable)?;
-                    bytes(&mut decision, 2, &commit);
-                    bytes(&mut decision, 3, response.b(2));
-                } else {
-                    if !response.many(2).is_empty() {
-                        return Err("unexpected sync extension");
-                    }
-                    bytes(&mut decision, 2, &received_commit(peer, h, &vals, chain)?);
+            let result = if channel == STATE && raw == step(h, 0, 2) {
+                let start = sync_height(peer)?;
+                if start >= h {
+                    return Err("invalid reverse sync height");
                 }
-                return Ok(Some(message(7, &decision)));
-            }
-            if channel != STATE || raw != step(h, 0, 1) {
-                return Err("invalid relay height");
+                serve_history(peer, h, history, start)?;
+                read_history(peer, h, chain, set, enable)?
+            } else {
+                decode_history(peer, h, chain, set, enable, channel, &raw)?
+            };
+            if result.is_some() {
+                return Ok(result);
             }
         }
         self.joined_height = Some(h);

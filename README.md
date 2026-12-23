@@ -1503,7 +1503,10 @@ first round after a positive discovery window, or sooner if every signer
 connects. This bounds waiting for new connections. An in-progress handshake
 has its own timeout. Unfilled slots stay available for late signers.
 Quorum still requires more than two thirds of the full committee's voting
-power. Start the relay from the most advanced decision log. A returning
+power. At startup the relay compares the next height requested by each
+peer with its local height. If behind, it fetches decisions from the most
+advanced peer first. It can switch sources on a transport failure. The
+relay then serves missing decisions to the other validators. A returning
 validator fetches missing blocks on channel 0x40 before signing. It verifies
 the extended commit when active and otherwise reconstructs the commit from
 signed precommits. Each accepted decision goes through the usual ABCI and
@@ -1561,8 +1564,9 @@ For a restartable relay, give it a fixed port and `--home=DIR`. On each
 spoke use `--round-reconnect-ms=10000` with the pinned `--round-peer`
 address. This optional retry window covers initial dialing and redialing
 after a transport failure. Each connection attempt has its own socket
-timeouts. The relay must restart with its original home, signer and log
-at least as far ahead as every reconnecting validator. Each spoke checks
+timeouts. Restart the relay with its original home, signer and log.
+Run `python tests/round_net.py` for both sync directions, including
+a relay six blocks behind and a signed blob transaction. Each spoke checks
 the pinned identity and synchronizes again before voting. Run
 `python tests/round_reconnect.py` for two relay restarts during one run.
 

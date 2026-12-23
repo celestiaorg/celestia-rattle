@@ -5,7 +5,6 @@ import json
 from base64 import b64encode
 from hashlib import sha256
 from pathlib import Path
-from subprocess import check_output
 from tempfile import TemporaryDirectory
 from time import sleep
 
@@ -13,8 +12,8 @@ from apply_chain import sign, blobs, sample
 from broadcast_commit import rpc
 from follow_peer import node
 from participants import setup
-from protocol import frame, frames, fields, num, msg, oracle
-from commit_vectors import exe
+from protocol import frame, frames, fields, num, msg
+from live_votes import verify_history
 
 
 def large_blob(key, addr, chain):
@@ -32,7 +31,7 @@ def large_blob(key, addr, chain):
     return msg(1, tx) + msg(2, dict(fields(sample(size)))[2]) + msg(3, b"BLOB")
 
 
-def check(path, enable, missing=False):
+def check(path, enable, missing=False, behind=False):
     nodes, init, _, tx = setup(path, 4, enable, make_tx=large_blob if enable else None)
     absent = min(nodes, key=lambda k: sha256(k).digest()[:20]) if missing else None
     active = [v for k, v in nodes.items() if k != absent]
@@ -40,7 +39,7 @@ def check(path, enable, missing=False):
         if end == 9:
             # Rejoin from genesis after six decisions, including a signed
             # transaction and two rounds where this signer was absent.
-            active.append(nodes[absent])
+            active.insert(0 if behind else len(active), nodes[absent])
         with ExitStack() as stack:
             peers = []
             for i, (home, log) in enumerate(active):
@@ -85,11 +84,11 @@ def check(path, enable, missing=False):
     members = sorted((sha256(k).digest()[:20], k) for k in nodes)
     vals = [msg(1, a) + msg(2, msg(1, p)) + num(3, 2) for a, p in members]
     committee = b"".join(msg(1, v) for v in vals) + msg(2, vals[0])
-    records = []
+    rows = list(frames(logs[0]))[1:]
     elected = set()
     txs = []
     rounds = []
-    for h, raw in enumerate(list(frames(logs[0]))[1:], 1):
+    for h, raw in enumerate(rows, 1):
         d = dict(fields(dict(fields(raw))[7]))
         assert (3 in d) == bool(enable and h >= enable)
         rounds.append(dict(fields(d[2])).get(2, 0))
@@ -99,20 +98,14 @@ def check(path, enable, missing=False):
         block = dict(fields(d[1]))
         txs.extend(v for k, v in fields(block[2]) if k == 1)
         elected.add(dict(fields(block[1]))[14])
-        records.append(frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2])))
     assert rounds == ([1, 0, 0, 0, 1, 0, 0, 0, 0] if missing else [0] * 6), rounds
     assert len(elected) == len(active) and txs == [tx], (len(elected), len(txs))
-    calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
-    answers = oracle(
-        frame(init)
-        + b"".join(frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls))
-    )
-    assert list(frames(check_output([exe, "observe-chain"], input=logs[0]))) == [
-        r for _, r, _ in answers
-    ]
+    verify_history(init, rows, [committee] * len(rows), enable)
     print(
         enable,
-        "one validator rejoined" if missing else "all validators online",
+        "relay rejoined"
+        if behind
+        else ("one validator rejoined" if missing else "all validators online"),
         "rounds",
         rounds,
         "RPC transaction and restart matched Rust",
@@ -159,3 +152,5 @@ if __name__ == "__main__":
             check(Path(tmp), enable)
         with TemporaryDirectory() as tmp:
             check(Path(tmp), enable, True)
+        with TemporaryDirectory() as tmp:
+            check(Path(tmp), enable, True, behind=True)
