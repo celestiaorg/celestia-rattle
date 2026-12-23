@@ -1,0 +1,135 @@
+// Read CometBFT addrbook.json and export newly learned loopback peers.
+// A seed selection is sampled independently for each inbound request.
+use crate::{Res, json};
+use std::{
+    collections::BTreeMap,
+    hash::{BuildHasher, Hasher, RandomState},
+    net::{IpAddr, SocketAddr},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn text(raw: &[u8]) -> Res<&str> {
+    std::str::from_utf8(json::text(raw)?).map_err(|_| "invalid address book text")
+}
+fn endpoint(raw: &[u8]) -> Res<(String, SocketAddr)> {
+    let id = text(json::get(raw, b"id")?)?.to_ascii_lowercase();
+    let ip = text(json::get(raw, b"ip")?)?
+        .parse::<IpAddr>()
+        .map_err(|_| "invalid address book IP")?;
+    let port = u16::try_from(json::unsigned(json::get(raw, b"port")?)?)
+        .map_err(|_| "invalid address book port")?;
+    Ok((id, SocketAddr::new(ip.to_canonical(), port)))
+}
+pub struct Book {
+    new: Vec<String>,
+    old: Vec<String>,
+}
+impl Book {
+    pub fn load(raw: &[u8], local: bool) -> Res<Self> {
+        let obj = json::parse(raw)?;
+        text(json::get(obj, b"key")?)?;
+        let mut entries = BTreeMap::new();
+        for entry in json::array(json::get(obj, b"addrs")?)? {
+            let (id, addr) = endpoint(json::get(entry, b"addr")?)?;
+            if id.len() != 40 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            if local && (!addr.ip().is_loopback() || addr.port() == 0) {
+                continue;
+            }
+            let new = json::unsigned(json::get(entry, b"bucket_type")?)? == 1;
+            entries.insert(id, (addr, new));
+        }
+        let mut out = Self {
+            new: vec![],
+            old: vec![],
+        };
+        for (id, (addr, new)) in entries {
+            let peers = if new { &mut out.new } else { &mut out.old };
+            peers.push(format!("{id}@{addr}"));
+        }
+        Ok(out)
+    }
+    pub fn list(&self) {
+        for item in self.new.iter().chain(&self.old) {
+            println!("{item}");
+        }
+    }
+    pub fn selection(&self) -> Res<Vec<u8>> {
+        let size = self.new.len() + self.old.len();
+        let n = (size * 23 / 100).max(size.min(32)).min(250);
+        let count = ((30 * n + 50) / 100)
+            .max(n.saturating_sub(self.old.len()))
+            .min(self.new.len());
+        let random = RandomState::new();
+        let mut peers = vec![];
+        for (group, want) in [(&self.new, count), (&self.old, n - count)] {
+            let mut items = group.iter().map(String::as_str).collect::<Vec<_>>();
+            items.sort_by_cached_key(|s| random.hash_one(s));
+            peers.extend(items.into_iter().take(want));
+        }
+        crate::peer::pex_addresses(&peers, true)
+    }
+}
+
+// Discovery is limited to numeric loopback addresses. Their network
+// groups use the first 16 IPv4 bits or the first 32 IPv6 bits.
+fn record(value: &str) -> Res<(String, String)> {
+    let (id, socket) = value.split_once('@').ok_or("missing peer identity")?;
+    let addr = socket
+        .parse::<SocketAddr>()
+        .map_err(|_| "invalid peer socket")?;
+    if !addr.ip().is_loopback() || id.len() != 40 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid local peer");
+    }
+    let group = match addr.ip() {
+        IpAddr::V4(v) => std::net::Ipv4Addr::from(u32::from(v) & 0xffff0000).to_string(),
+        IpAddr::V6(_) => "::".to_owned(),
+    };
+    Ok((
+        format!(
+            r#"{{"id":"{}","ip":"{}","port":{}}}"#,
+            id.to_ascii_lowercase(),
+            addr.ip(),
+            addr.port()
+        ),
+        group,
+    ))
+}
+
+pub fn export(source: &str, peers: &[String], entropy: &[u8]) -> Res<String> {
+    let key = crate::block::hex(&entropy[..12]).to_lowercase();
+    let (src, origin) = record(source)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "address book clock")?;
+    let stamp = crate::unbond::sortable_time(now.as_secs() as i128, now.subsec_nanos() as usize)?;
+    let time = std::str::from_utf8(&stamp).map_err(|_| "timestamp")?;
+    let state = RandomState::new();
+    let hash = |data: &[u8]| {
+        let mut h = state.build_hasher();
+        h.write(data);
+        h.finish()
+    };
+    let mut buckets = BTreeMap::new();
+    for peer in peers {
+        let (addr, group) = record(peer)?;
+        let slot = hash(format!("{key}{group}{origin}").as_bytes()) % 32;
+        let mut material = format!("{key}{origin}").into_bytes();
+        material.extend_from_slice(&slot.to_be_bytes());
+        let index = hash(&material) % 256;
+        let rows = buckets
+            .entry(index)
+            .or_insert_with(std::collections::VecDeque::new);
+        if rows.len() > 64 {
+            rows.pop_front();
+        }
+        rows.push_back(format!(r#"{{"addr":{addr},"src":{src},"buckets":[{index}],"attempts":0,"bucket_type":1,"last_attempt":"{time}Z","last_success":"0001-01-01T00:00:00Z","last_ban_time":"0001-01-01T00:00:00Z"}}"#));
+    }
+    let rows = buckets
+        .into_values()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(r#"{{"key":"{key}","addrs":[{rows}]}}"#))
+}

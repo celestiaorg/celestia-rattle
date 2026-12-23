@@ -1747,6 +1747,20 @@ its own temporary address, then answers one CometBFT PEX request per
 connection on channel 0. Use port 0 for an automatically assigned port.
 The list is fixed for the lifetime of the seed.
 
+The seed also accepts a CometBFT `addrbook.json` on stdin, up to 16 MiB.
+It filters to loopback addresses and samples fresh entries on each request
+with a 30 percent bias toward new addresses. The sample size is 23 percent
+of known peers, with a minimum of 32 when available and a maximum of 250.
+`target/celestia-signed peer-book` reads the same JSON and prints all
+known addresses offline. It uses identity, address and bucket type and
+ignores retry and ban timestamps.
+
+`target/celestia-signed peer-discover-book CHAIN_ID SEED_ADDRESS` writes a
+new address book as JSON on stdout. Each candidate records its source
+and starts in a new-address bucket. A crowded bucket retains up to 65
+entries. The export is a single discovery result. It does not merge
+previous attempts, successes, or bans.
+
 `target/celestia-signed peer-discover CHAIN_ID SEED_ADDRESS` pins the seed
 identity and prints unique loopback candidates. For block sync, follow,
 CAT and round peers, replace a direct address with

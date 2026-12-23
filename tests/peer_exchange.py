@@ -3,7 +3,7 @@
 import json
 from contextlib import contextmanager
 from subprocess import PIPE, Popen, check_output, run
-from tempfile import TemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryFile
 
 from commit_vectors import exe, root
 from protocol import fields, frame, frames, msg, num
@@ -54,6 +54,43 @@ def seed(command, data):
                 proc.wait(timeout=5)
 
 
+def read_book(raw):
+    with NamedTemporaryFile() as fp:
+        fp.write(raw)
+        fp.flush()
+        expected = check_output([RUST, "book", fp.name]).splitlines()
+    got = check_output([exe, "peer-book"], input=raw).splitlines()
+    assert sorted(got) == sorted(expected)
+    return got
+
+
+def book_selection():
+    go = json.loads((root / "p2p/go-vectors.json").read_text())["files"][
+        "addrbook_json"
+    ].encode()
+    assert len(read_book(go)) == 5
+    data = json.loads(go)
+    # Public fixture addresses are visible offline and filtered by a local seed.
+    for i in range(200):
+        entry = dict(
+            data["addrs"][0],
+            addr={"id": f"{i:040x}", "ip": "127.0.0.1", "port": 8000 + i},
+            bucket_type=1 if i < 100 else 2,
+        )
+        data["addrs"].append(entry)
+    raw = json.dumps(data).encode()
+    assert len(read_book(raw)) == 205
+    with seed([exe, "peer-seed", CHAIN, "0"], raw) as addr:
+        for _ in range(3):
+            result = check_output(
+                [exe, "peer-discover", CHAIN, addr], timeout=10
+            ).splitlines()
+            assert len(set(result)) == 46
+            assert sum(int(x.split(b"@")[0], 16) < 100 for x in result) == 14
+            assert all(b"@127.0.0.1:" in x for x in result)
+    print("Go and Rust address books and biased selection matched")
+
+
 def check(peers):
     data = "".join(p + "\n" for p in peers).encode()
 
@@ -62,6 +99,18 @@ def check(peers):
 
     with seed([exe, "peer-seed", CHAIN, "0"], data) as addr:
         assert discover(addr) == data
+        book = check_output([exe, "peer-discover-book", CHAIN, addr], timeout=10)
+        saved = read_book(book)
+        assert set(saved) <= set(data.splitlines())
+        assert len(saved) == min(65, len(peers))
+        for entry in json.loads(book)["addrs"]:
+            assert entry["src"]["id"] == addr.split("@")[0]
+            assert entry["bucket_type"] == 1 and entry["attempts"] == 0
+            assert 0 <= entry["buckets"][0] < 256
+        with seed([exe, "peer-seed", CHAIN, "0"], book) as restored:
+            chosen = discover(restored).splitlines()
+            assert len(chosen) == min(32, len(saved))
+            assert set(chosen) <= set(saved)
         assert check_output(
             [RUST, CHAIN, addr, "pex"], input=data, timeout=10
         ) == encode(peers)
@@ -87,6 +136,7 @@ def check(peers):
 
 if __name__ == "__main__":
     vectors()
+    book_selection()
     check([])
     check(["a" * 40 + "@127.0.0.1:1234", "b" * 40 + "@[::1]:1234"])
     check([f"{i:040x}@127.0.0.1:{10000 + i}" for i in range(250)])

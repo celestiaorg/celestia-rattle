@@ -8,6 +8,15 @@ use std::{io::Write, time::Duration};
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args = std::env::args().collect::<Vec<_>>();
+    if args[1] == "book" {
+        let path = std::path::Path::new(&args[2]);
+        let book = p2p::pex::AddrBook::new(None, false);
+        book.load_from_file(path).unwrap();
+        for peer in book.known_addresses() {
+            println!("{}", peer.addr);
+        }
+        return;
+    }
     let cat = args.get(3);
     let pex = cat.is_some_and(|m| m == "pex");
     let channels = if pex {
