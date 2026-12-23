@@ -1,0 +1,214 @@
+// CometBFT statesync over authenticated loopback MConnection. A peer
+// supplies the snapshot bytes. The caller supplies the trusted app hash.
+use crate::{
+    Res,
+    abci::App,
+    journal::Journal,
+    peer_link::Link,
+    proto::{Msg, bytes, integer, message},
+    snapshot::{Image, Sync},
+};
+pub const CHANNELS: &[u8] = &[0x60, 0x61];
+const LIST: usize = 0x60;
+const CHUNK: usize = 0x61;
+
+const RECENT: usize = 10;
+pub fn images(chain: &str, path: &str, count: &str) -> Res<Vec<Image>> {
+    let count = count
+        .parse::<usize>()
+        .map_err(|_| "invalid snapshot count")?;
+    if !(1..=RECENT).contains(&count) {
+        return Err("expected one to ten snapshots");
+    }
+    let mut app = App::sync_node();
+    Journal::read_only(path, &mut app, Some(chain))?;
+    if app.chain_id() != chain.as_bytes() {
+        return Err("snapshot chain mismatch");
+    }
+    let tip = app.snapshot_state()?.0;
+    let mut images = vec![];
+    let mut remaining = 128 << 20;
+    for h in (app.snapshot_range().0..=tip).rev().take(count) {
+        let image = match Image::new(h, &app) {
+            Ok(img) => img,
+            Err("upgrade stores not yet committed") if h != tip => continue,
+            Err(why) => return Err(why),
+        };
+        if image.data.len() > remaining {
+            break;
+        }
+        remaining -= image.data.len();
+        images.push(image);
+    }
+    if images.is_empty() {
+        return Err("no snapshots available");
+    }
+    Ok(images)
+}
+
+fn position(height: usize, format: usize, index: usize) -> Vec<u8> {
+    let mut raw = vec![];
+    integer(&mut raw, 1, height);
+    integer(&mut raw, 2, format);
+    integer(&mut raw, 3, index);
+    raw
+}
+
+pub enum Source {
+    Fixed(Vec<Image>),
+    Live(crate::abci::SnapshotReader),
+}
+impl Source {
+    fn list(&self) -> Res<Vec<Vec<u8>>> {
+        match self {
+            Self::Fixed(images) => Ok(images.iter().map(|img| img.meta.clone()).collect()),
+            Self::Live(reader) => {
+                let raw = reader.list()?;
+                Ok(Msg::parse(&raw)?
+                    .many(1)
+                    .into_iter()
+                    .take(RECENT)
+                    .map(|m| m.to_vec())
+                    .collect())
+            }
+        }
+    }
+    fn chunk(&self, q: &Msg, request: &[u8]) -> Res<Vec<u8>> {
+        match self {
+            Self::Fixed(images) => Ok(images
+                .iter()
+                .find(|img| (q.n(1), q.n(2)) == (img.height, 3))
+                .and_then(|img| img.data.chunks(crate::snapshot::CHUNK).nth(q.n(3)))
+                .unwrap_or_default()
+                .to_vec()),
+            Self::Live(reader) => Ok(Msg::parse(&reader.chunk(request)?)?.b(1).to_vec()),
+        }
+    }
+}
+pub fn serve(mut link: Link, source: &Source) -> Res<()> {
+    loop {
+        let (ch, raw) = link.read_channel(4096)?;
+        if ch == LIST && raw == message(1, &[]) {
+            for meta in source.list()? {
+                link.channel(LIST, &message(2, &meta))?;
+            }
+            continue;
+        }
+        let envelope = Msg::parse(&raw)?;
+        envelope.check_tags(&[26], &[])?;
+        let q = Msg::parse(envelope.b(3))?;
+        q.check_tags(&[8, 16, 24], &[])?;
+        if ch != CHUNK || q.n(1) == 0 || q.n(2) > u32::MAX as usize || q.n(3) > u32::MAX as usize {
+            return Err("invalid snapshot chunk request");
+        }
+        let mut reply = position(q.n(1), q.n(2), q.n(3));
+        let chunk = source.chunk(&q, &reply)?;
+        if !chunk.is_empty() {
+            bytes(&mut reply, 4, &chunk);
+        } else {
+            integer(&mut reply, 5, 1);
+        }
+        link.channel(CHUNK, &message(4, &reply))?;
+    }
+}
+
+fn apply(sync: &mut Sync, app: &mut App, id: usize, data: &[u8]) -> Res<usize> {
+    let reply = sync.request(app, id, &Msg::parse(data)?)?;
+    Ok(Msg::parse(&reply)?.n(1))
+}
+
+pub fn fetch(chain: &str, peer: &str, height: &str, hash: &str, path: &str) -> Res<()> {
+    let height = height
+        .parse::<usize>()
+        .map_err(|_| "invalid snapshot height")?;
+    let hash = crate::wire::hex(hash)?;
+    if height == 0 || height >= i64::MAX as usize || hash.len() != 32 || chain.is_empty() {
+        return Err("expected trusted height, chain ID and 32-byte app hash");
+    }
+    let mut app = App::sync_node();
+    let mut sync = Sync::new(chain, None, 0);
+    let mut link = crate::peer_link::dial(peer, chain.as_bytes(), CHANNELS)?;
+    link.channel(LIST, &message(1, &[]))?;
+    let mut announcements = 0;
+    let chunks = loop {
+        let (channel, packet) = link.read_channel(4100000)?;
+        let envelope = Msg::parse(&packet)?;
+        envelope.check_tags(&[18], &[])?;
+        let meta = envelope.b(2);
+        let s = Msg::parse(meta)?;
+        if channel != LIST
+            || packet.len() > 4000000
+            || s.n(1) == 0
+            || s.n(3) == 0
+            || s.n(3) > 1024
+            || s.b(4).is_empty()
+        {
+            return Err("invalid snapshot advertisement");
+        }
+        announcements += 1;
+        if s.n(1) == height && s.n(2) == 3 {
+            let mut offer = message(1, meta);
+            bytes(&mut offer, 2, &hash);
+            if apply(&mut sync, &mut app, 13, &offer)? != 1 {
+                return Err("rejected snapshot offer");
+            }
+            break s.n(3);
+        }
+        if s.n(1) < height || announcements == RECENT {
+            return Err("requested snapshot unavailable");
+        }
+    };
+    for i in 0..chunks {
+        let request = message(3, &position(height, 3, i));
+        let mut retries = 0;
+        loop {
+            link.channel(CHUNK, &request)?;
+            let packet = loop {
+                let (ch, packet) = link.read_channel(16400000)?;
+                // The reactor can advertise up to ten recent snapshots
+                // before replying to the first ChunkRequest.
+                if ch == LIST
+                    && announcements < RECENT
+                    && packet.len() <= 4000000
+                    && !Msg::parse(&packet)?.b(2).is_empty()
+                {
+                    announcements += 1;
+                    continue;
+                }
+                if ch != CHUNK || packet.len() > 16000000 {
+                    return Err("expected snapshot chunk");
+                }
+                break packet;
+            };
+            let outer = Msg::parse(&packet)?;
+            outer.check_tags(&[34], &[])?;
+            let part = Msg::parse(outer.b(4))?;
+            part.check_tags(&[8, 16, 24, 34, 40], &[])?;
+            if (part.n(1), part.n(2), part.n(3)) != (height, 3, i)
+                || part.n(5) != 0
+                || part.b(4).is_empty()
+            {
+                return Err("missing or unexpected snapshot chunk");
+            }
+            let mut q = vec![];
+            integer(&mut q, 1, i);
+            bytes(&mut q, 2, part.b(4));
+            match apply(&mut sync, &mut app, 15, &q)? {
+                1 => break,
+                3 if retries < 2 => retries += 1,
+                _ => return Err("snapshot restore failed"),
+            }
+        }
+    }
+    let (restored, data) = sync.completed.take().ok_or("incomplete snapshot")?;
+    if restored != height || app.committed != hash {
+        return Err("restored app hash mismatch");
+    }
+    // Open the journal only after the entire state has been verified.
+    let mut current = App::sync_node();
+    let mut journal = Journal::open(path, &mut current, Some(chain))?;
+    if !current.vacant() {
+        return Err("destination journal already initialized");
+    }
+    journal.snapshot(height, &data, &hash)
+}

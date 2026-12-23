@@ -19,7 +19,10 @@ async fn main() {
     }
     let cat = args.get(3);
     let pex = cat.is_some_and(|m| m == "pex");
-    let channels = if pex {
+    let snapshot = cat.is_some_and(|m| m == "snapshot");
+    let channels = if snapshot {
+        vec![0x60, 0x61]
+    } else if pex {
         vec![p2p::pex::PEX_CHANNEL]
     } else if cat.is_some() {
         vec![49, 50]
@@ -57,7 +60,16 @@ async fn main() {
         conn.writer,
         &channels
             .iter()
-            .map(|ch| ChannelDescriptor::new(*ch, 1))
+            .map(|ch| {
+                if snapshot {
+                    ChannelDescriptor {
+                        recv_message_capacity: if *ch == 0x60 { 4_000_000 } else { 16_000_000 },
+                        ..ChannelDescriptor::new(*ch, 1)
+                    }
+                } else {
+                    ChannelDescriptor::new(*ch, 1)
+                }
+            })
             .collect::<Vec<_>>(),
         MConnConfig::default(),
     )
@@ -68,6 +80,34 @@ async fn main() {
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
     let mut input = data.as_slice();
+    if snapshot {
+        use celestia_core_proto::tendermint::statesync::{Message, message::Sum};
+        use prost::Message as _;
+        while !input.is_empty() {
+            let raw = take(&mut input);
+            let message = Message::decode(raw).unwrap();
+            assert_eq!(message.encode_to_vec(), raw);
+            let (channel, request) = match message.sum.unwrap() {
+                Sum::SnapshotsRequest(_) => (0x60, true),
+                Sum::SnapshotsResponse(_) => (0x60, false),
+                Sum::ChunkRequest(_) => (0x61, true),
+                Sum::ChunkResponse(_) => (0x61, false),
+            };
+            if request != serve {
+                assert!(link.send(channel, raw.to_vec()).await);
+            } else {
+                let (ch, data) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(ch, channel);
+                assert!(data == raw, "unexpected state sync packet");
+            }
+        }
+        link.flush_stop();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        return;
+    }
     if pex {
         use celestia_core_proto::tendermint::p2p as pb;
         use prost::Message as _;

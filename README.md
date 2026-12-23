@@ -1145,6 +1145,41 @@ the snapshot tests round-trip each devnet through the celestia-rs importer,
 recompress and split the stream, exercise retries and restarts, and compare
 the remaining FinalizeBlock and Commit replies byte for byte.
 
+### Peer state sync
+
+The signed binary serves SDK snapshots on CometBFT channels 0x60 and
+0x61 over authenticated loopback connections. Use an independently
+trusted app hash for the exact committed height being restored.
+
+```sh
+target/celestia-signed snapshot-listen CHAIN_ID SOURCE_JOURNAL PORT [COUNT]
+target/celestia-signed snapshot-fetch CHAIN_ID PEER HEIGHT APP_HASH_HEX DEST_JOURNAL
+target/celestia-signed abci-signed-snapshots CHAIN_ID DEST_JOURNAL
+```
+
+The listener replays a closed chain-specific snapshot journal and prints
+its temporary peer address. It prepares the latest committed snapshot by
+default. COUNT can request up to ten recent heights within a combined
+128 MiB compressed limit. For a running application, add
+`--snapshot-port=0` to `abci-signed-snapshots-tcp`. Its peer address goes to
+stderr. The ABCI socket address stays on stdout. The peer serves the latest
+ten retained snapshots, respecting the same schedule and pruning as ABCI.
+A snapshot pruned during download can return a missing chunk.
+
+The client pins the peer and chain, selects the requested height and
+format, and retries each digest mismatch up to twice. It applies the
+chunks through the ABCI restore path. It opens the destination journal
+only after verifying the reconstructed commitment. Existing initialized
+journals cannot be replaced. This command restores the application only.
+The caller still needs a trusted consensus state and block history to
+resume a validator.
+
+Build both oracles with `tests/oracle.sh` and `tests/peer_oracle.sh`.
+Run `python tests/state_peer.py --all` to test both sides of the wire
+against celestia-rs transport and protobufs on 32 devnets. The test also
+compares post-restore ABCI replies with the Rust application.
+`python tests/live_snapshots.py` covers pending blocks, retention and restart.
+
 ## Consensus write-ahead log tools
 
 These offline commands use the CometBFT consensus WAL format, separate
