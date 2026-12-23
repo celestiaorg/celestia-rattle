@@ -2237,7 +2237,7 @@ rollback of multi-message payments, staking operations, validator creation
 and edits, unjailing, validator commission withdrawals, reward pool deposits,
 continuous and delayed vesting, grant pruning, basic, periodic and
 message-restricted fee allowances, grant and revoke
-operations, delegated MsgExec batches (up to eight nested levels), community pool contributions, transfers, governance deposits
+operations, delegated MsgExec batches, community pool contributions, transfers, governance deposits
 and simple or weighted votes. Administrative cases compare the gas and
 acknowledgements for unauthorized SDK, Celestia and IBC changes, including
 invalid parameters and rollback of a preceding transfer. Other cases cover
@@ -2246,6 +2246,10 @@ without attached blob data. Registered controller messages without a handler
 return an invalid route acknowledgement after signer checks and validation.
 An SDK panic instead aborts the receive, allowing the same packet and proof
 sequence to be retried. The suite verifies both paths against celestia-rs.
+Run `python tests/ica_envelopes.py` to compare FinalizeBlock with packets
+above the admission limit, the ten-level and 100-call interface unpacking
+budgets per top-level message, and a retry after a recovered SDK panic.
+Nested receive callbacks still have a separate limit of eight.
 Run `python tests/ica_relay.py` to compare IBC
 client creation, connection and channel opens, acknowledgement pruning and
 nested receives across both packet encodings. An outer packet failure rolls

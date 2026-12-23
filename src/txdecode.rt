@@ -190,6 +190,21 @@ const INTERFACES: [&str; 10] = [
 ];
 
 fn unpack(raw: &[u8], iface: usize, depth: usize, left: &mut usize) -> Result<(), String> {
+    unpack_mode(None, raw, iface, depth, left)
+}
+
+// Host packets use the same per-message registry limits as SDK transactions.
+// Their concrete messages are decoded with gogoproto's unknown-field rules.
+pub fn unpack_host(raw: &[u8], legacy: bool) -> Result<(), String> {
+    unpack_mode(Some(legacy), raw, 0, 10, &mut 100)
+}
+fn unpack_mode(
+    host: Option<bool>,
+    raw: &[u8],
+    iface: usize,
+    depth: usize,
+    left: &mut usize,
+) -> Result<(), String> {
     if depth == 0 {
         return Err("max depth exceeded".into());
     }
@@ -201,23 +216,31 @@ fn unpack(raw: &[u8], iface: usize, depth: usize, left: &mut usize) -> Result<()
         return Ok(());
     }
     *left -= 1;
-    let i = resolve(any.b(1), false)?;
     let ty = INTERFACES[iface];
     if iface == 9 {
         return Err(format!("no registered implementations of type {ty}"));
     }
-    if TYPES[i].3 & (1 << iface) == 0 {
-        return Err(format!(
+    let wrong_type = || {
+        format!(
             "no concrete type registered for type URL {} against interface *{ty}",
-            String::from_utf8_lossy(any.b(1))
-        ));
+            go_string(any.b(1))
+        )
+    };
+    let i = resolve(any.b(1), host.unwrap_or(false))
+        .map_err(|why| if host.is_some() { wrong_type() } else { why })?;
+    if TYPES[i].3 & (1 << iface) == 0 {
+        return Err(wrong_type());
     }
-    walk(any.b(2), i, true, false, true)?;
+    if host.is_some() {
+        host_wire(any.b(2), Some(i), 0, &mut vec![])?;
+    } else {
+        walk(any.b(2), i, true, false, true)?;
+    }
     let msg = parse(any.b(2))?;
     let children: &[(usize, usize)] = match TYPES[i].0 {
         "cosmos.authz.v1beta1.MsgExec" => &[(2, 0)],
         "cosmos.authz.v1beta1.MsgGrant" => {
-            return unpack(parse(msg.b(3))?.b(1), 2, depth - 1, left);
+            return unpack_mode(host, parse(msg.b(3))?.b(1), 2, depth - 1, left);
         }
         "cosmos.crypto.multisig.LegacyAminoPubKey" => &[(2, 1)],
         "cosmos.evidence.v1beta1.MsgSubmitEvidence" => &[(2, 5)],
@@ -243,15 +266,25 @@ fn unpack(raw: &[u8], iface: usize, depth: usize, left: &mut usize) -> Result<()
                         .into(),
                 );
             }
-            return unpack(parse(msg.b(3))?.b(1), 1, depth - 1, left);
+            return unpack_mode(host, parse(msg.b(3))?.b(1), 1, depth - 1, left);
         }
         "ibc.lightclients.solomachine.v3.ConsensusState" => &[(1, 1)],
         "ibc.lightclients.solomachine.v3.Header" => &[(3, 1)],
         _ => &[],
     };
     for &(field, kind) in children {
+        let repeated = matches!(
+            TYPES[i].0,
+            "cosmos.authz.v1beta1.MsgExec"
+                | "cosmos.crypto.multisig.LegacyAminoPubKey"
+                | "cosmos.gov.v1.MsgSubmitProposal"
+        );
+        if !repeated {
+            unpack_mode(host, msg.b(field), kind, depth - 1, left)?;
+            continue;
+        }
         for child in msg.many(field) {
-            unpack(child, kind, depth - 1, left)?;
+            unpack_mode(host, child, kind, depth - 1, left)?;
         }
     }
     Ok(())
@@ -259,111 +292,99 @@ fn unpack(raw: &[u8], iface: usize, depth: usize, left: &mut usize) -> Result<()
 
 // CosmosTx is delivered inside ICS-27, outside the ADR-027 transaction
 // envelope. Its protobuf decoder skips unknown fields, including groups.
-pub fn cosmos_tx(data: &[u8], legacy: bool) -> Result<Vec<u8>, String> {
-    fn wire(e: &str) -> String {
-        if e == "varint overflow" {
-            "proto: integer overflow".into()
-        } else {
-            "unexpected EOF".into()
-        }
+fn host_error(e: &str) -> String {
+    if e == "varint overflow" {
+        "proto: integer overflow".into()
+    } else {
+        "unexpected EOF".into()
     }
-    fn check(
-        data: &[u8],
-        ty: Option<usize>,
-        depth: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<(), String> {
-        if depth > 100 {
-            return Err("max depth exceeded".into());
+}
+fn host_wire(
+    data: &[u8],
+    ty: Option<usize>,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if depth > 100 {
+        return Err("max depth exceeded".into());
+    }
+    let mut r = Reader { rest: data };
+    let name = ty
+        .map(|i| TYPES[i].0.rsplit('.').next().unwrap())
+        .unwrap_or("CosmosTx");
+    // gogoproto skips groups by nesting level, without matching field numbers.
+    let mut groups = 0usize;
+    while !r.rest.is_empty() {
+        let tag = r.number().map_err(host_error)?;
+        let n = tag >> 3;
+        let wt = tag & 7;
+        if groups == 0 && wt == 4 {
+            return Err(format!("proto: {name}: wiretype end group for non-group"));
         }
-        let mut r = Reader { rest: data };
-        let name = ty
-            .map(|i| TYPES[i].0.rsplit('.').next().unwrap())
-            .unwrap_or("CosmosTx");
-        // gogoproto skips groups by nesting level, without matching field numbers.
-        let mut groups = 0usize;
-        while !r.rest.is_empty() {
-            let tag = r.number().map_err(wire)?;
-            let n = tag >> 3;
-            let wt = tag & 7;
-            if groups == 0 && wt == 4 {
-                return Err(format!("proto: {name}: wiretype end group for non-group"));
-            }
-            if groups == 0 && n as i32 <= 0 {
-                return Err(format!(
-                    "proto: {name}: illegal tag {} (wire type {tag})",
-                    n as i32
-                ));
-            }
-            let field = match ty {
-                _ if groups > 0 => None,
-                None if n == 1 => Some((1, 11, id("google.protobuf.Any"), true, 0)),
-                None => None,
-                Some(i) => TYPES[i].4.iter().find(|f| f.0 == n).copied(),
+        if groups == 0 && n as i32 <= 0 {
+            return Err(format!(
+                "proto: {name}: illegal tag {} (wire type {tag})",
+                n as i32
+            ));
+        }
+        let field = match ty {
+            _ if groups > 0 => None,
+            None if n == 1 => Some((1, 11, id("google.protobuf.Any"), true, 0)),
+            None => None,
+            Some(i) => TYPES[i].4.iter().find(|f| f.0 == n).copied(),
+        };
+        if let Some((_, kind, _, many, _)) = field {
+            let want = match kind {
+                1 | 6 | 16 => 1,
+                2 | 7 | 15 => 5,
+                9 | 11 | 12 => 2,
+                _ => 0,
             };
-            if let Some((_, kind, _, many, _)) = field {
-                let want = match kind {
-                    1 | 6 | 16 => 1,
-                    2 | 7 | 15 => 5,
-                    9 | 11 | 12 => 2,
-                    _ => 0,
-                };
-                if wt != want && !(wt == 2 && many) {
-                    return Err(format!("proto: wrong wireType = {wt} for field {n}"));
-                }
+            if wt != want && !(wt == 2 && many) {
+                return Err(format!("proto: wrong wireType = {wt} for field {n}"));
             }
-            match wt {
-                0 => {
-                    r.number().map_err(wire)?;
+        }
+        match wt {
+            0 => {
+                r.number().map_err(host_error)?;
+            }
+            1 => {
+                r.take(8).map_err(host_error)?;
+            }
+            2 => {
+                let len = r.number().map_err(host_error)?;
+                if len > isize::MAX as usize {
+                    return Err("proto: negative length found during unmarshaling".into());
                 }
-                1 => {
-                    r.take(8).map_err(wire)?;
-                }
-                2 => {
-                    let len = r.number().map_err(wire)?;
-                    if len > isize::MAX as usize {
-                        return Err("proto: negative length found during unmarshaling".into());
-                    }
-                    let value = r.take(len).map_err(wire)?;
-                    if let Some((_, kind, child, _, custom)) = field {
-                        check_custom(custom, value)?;
-                        if kind == 11 {
-                            check(value, Some(child), depth + 1, out)?;
-                            if ty.is_none() {
-                                crate::proto::bytes(out, 1, value);
-                            }
+                let value = r.take(len).map_err(host_error)?;
+                if let Some((_, kind, child, _, custom)) = field {
+                    check_custom(custom, value)?;
+                    if kind == 11 {
+                        host_wire(value, Some(child), depth + 1, out)?;
+                        if ty.is_none() {
+                            crate::proto::bytes(out, 1, value);
                         }
                     }
                 }
-                3 => groups += 1,
-                4 => groups -= 1,
-                5 => {
-                    r.take(4).map_err(wire)?;
-                }
-                _ => return Err(format!("proto: illegal wireType {wt}")),
             }
+            3 => groups += 1,
+            4 => groups -= 1,
+            5 => {
+                r.take(4).map_err(host_error)?;
+            }
+            _ => return Err(format!("proto: illegal wireType {wt}")),
         }
-        if groups != 0 {
-            return Err("unexpected EOF".into());
-        }
-        Ok(())
     }
+    if groups != 0 {
+        return Err("unexpected EOF".into());
+    }
+    Ok(())
+}
+pub fn cosmos_tx(data: &[u8], legacy: bool) -> Result<Vec<u8>, String> {
     let mut out = vec![];
-    check(data, None, 0, &mut out)?;
-    let tx = parse(&out)?;
-    for item in tx.many(1) {
-        let any = parse(item)?;
-        let url = any.b(1);
-        if url.is_empty() {
-            continue;
-        }
-        let Some(i) = sdk_message(url, legacy) else {
-            return Err(format!(
-                "no concrete type registered for type URL {} against interface *types.Msg",
-                go_string(url)
-            ));
-        };
-        check(any.b(2), Some(i), 0, &mut vec![])?;
+    host_wire(data, None, 0, &mut out)?;
+    for item in parse(&out)?.many(1) {
+        unpack_host(item, legacy)?;
     }
     Ok(out)
 }
