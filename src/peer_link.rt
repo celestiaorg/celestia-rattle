@@ -427,6 +427,10 @@ pub struct Source {
     link: Link,
     next: usize,
     lookahead: usize,
+    backups: Vec<String>,
+    chain: Vec<u8>,
+    target: Option<usize>,
+    server: Option<Shared>,
 }
 
 pub fn dial(address: &str, chain: &[u8], channels: &[u8]) -> Res<Link> {
@@ -484,32 +488,117 @@ fn range(link: &mut Link) -> Res<(usize, usize)> {
 }
 
 impl Source {
+    fn connect(address: &str, chain: &[u8], first: usize, target: Option<usize>) -> Res<Self> {
+        let Some(seed) = address.strip_prefix("pex:") else {
+            let mut link = dial(address, chain, &[64])?;
+            let (base, tip) = range(&mut link)?;
+            if base > first || target.is_some_and(|h| tip <= h) {
+                return Err("peer lacks requested sync range");
+            }
+            return Ok(Self {
+                link,
+                next: first,
+                lookahead: target.map_or(tip, |h| h + 1),
+                backups: vec![],
+                chain: chain.to_vec(),
+                target,
+                server: None,
+            });
+        };
+        // Only an explicit pex: request delegates candidate identities to
+        // the pinned seed. Limit connection attempts even for large books.
+        let mut candidates = lookup(chain, seed)?;
+        candidates.truncate(8);
+        let mut best = None;
+        let mut backups = vec![];
+        let mut best_tip = 0;
+        for address in candidates {
+            let Ok(mut link) = direct(&address, chain, &[64]) else {
+                continue;
+            };
+            let Ok((base, tip)) = range(&mut link) else {
+                continue;
+            };
+            if base > first || target.is_some_and(|h| tip <= h) {
+                continue;
+            }
+            if best.is_none() || tip > best_tip {
+                if let Some((prior, _)) = best.replace((address, link)) {
+                    backups.push(prior);
+                }
+                best_tip = tip;
+            } else {
+                backups.push(address);
+            }
+        }
+        let (_, link) = best.ok_or("no discovered peer covers the requested block range")?;
+        Ok(Self {
+            link,
+            next: first,
+            lookahead: target.map_or(best_tip, |h| h + 1),
+            backups,
+            chain: chain.to_vec(),
+            target,
+            server: None,
+        })
+    }
     pub fn open(address: &str, chain: &[u8], first: usize, target: usize) -> Res<Self> {
         if first == 0 || first > target || target >= i64::MAX as usize {
             return Err("invalid sync target");
         }
-        let mut link = dial(address, chain, &[64])?;
-        let (base, tip) = range(&mut link)?;
-        if base > first || tip <= target {
-            return Err("peer lacks requested sync range");
-        }
-        Ok(Self {
-            link,
-            next: first,
-            lookahead: target + 1,
-        })
+        Self::connect(address, chain, first, Some(target))
     }
-    pub fn next(&mut self) -> Res<Option<Vec<u8>>> {
-        if self.next > self.lookahead {
-            return Ok(None);
+    // Resume at the first unread height. Keep any child already received
+    // so the application checks the parent link across the switch.
+    fn replace(&mut self) -> Res<bool> {
+        while let Some(address) = self.backups.pop() {
+            let Ok(mut link) = direct(&address, &self.chain, &[64]) else {
+                continue;
+            };
+            let Ok((base, tip)) = range(&mut link) else {
+                continue;
+            };
+            if base > self.next || self.target.is_some_and(|h| tip <= h) {
+                continue;
+            }
+            if let Some(server) = &self.server {
+                link.register(server, true)?;
+            }
+            self.link = link;
+            self.lookahead = self.target.map_or(tip, |h| h + 1);
+            return Ok(true);
         }
+        Ok(false)
+    }
+    fn read_block(&mut self) -> Res<Vec<u8>> {
         let mut height = vec![];
         integer(&mut height, 1, self.next);
         self.link.transmit(&message(1, &height))?;
-        self.next += 1;
-        // Packet overhead is counted separately from the protobuf limit.
-        let raw = self.link.await_sync(3, 132 * 1024 * 1024)?;
-        Ok(Some(raw))
+        self.link.await_sync(3, 132 * 1024 * 1024)
+    }
+    pub fn next(&mut self) -> Res<Option<Vec<u8>>> {
+        while self.next <= self.lookahead {
+            match self.read_block() {
+                Ok(raw) => {
+                    self.next += 1;
+                    return Ok(Some(raw));
+                }
+                Err(reason) => {
+                    if !self.replace()? {
+                        return Err(reason);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+    fn refresh(&mut self) -> Res<usize> {
+        self.link.transmit(&message(4, &[]))?;
+        let (base, tip) = range(&mut self.link)?;
+        if base > self.next {
+            return Err("peer pruned required block");
+        }
+        Ok(tip)
     }
 }
 
@@ -517,29 +606,18 @@ pub struct Follower {
     source: Source,
     previous: Option<Vec<u8>>,
 }
-
 impl Follower {
-    pub fn register(&self, server: &Shared) -> Res<()> {
-        self.source.link.register(server, true)
+    pub fn register(&mut self, server: &Shared) -> Res<()> {
+        self.source.link.register(server, true)?;
+        self.source.server = Some(server.clone());
+        Ok(())
     }
     pub fn open(address: &str, chain: &[u8], first: usize) -> Res<Self> {
-        let mut link = dial(address, chain, &[64])?;
-        let (base, tip) = range(&mut link)?;
-        if base > first {
-            return Err("peer pruned required block");
-        }
         Ok(Self {
-            source: Source {
-                link,
-                next: first,
-                lookahead: tip,
-            },
+            source: Source::connect(address, chain, first, None)?,
             previous: None,
         })
     }
-
-    // Socket reads and waiting for the next commit happen outside the
-    // application mutex. The observer verifies both the decision and the block.
     pub fn pair(&mut self) -> Res<(Vec<u8>, &[u8])> {
         loop {
             if let Some(raw) = self.source.next()? {
@@ -548,13 +626,15 @@ impl Follower {
                 }
                 continue;
             }
-            self.source.link.transmit(&message(4, &[]))?;
-            let (base, tip) = range(&mut self.source.link)?;
-            if base > self.source.next {
-                return Err("peer pruned required block");
+            match self.source.refresh() {
+                Ok(tip) => self.source.lookahead = tip,
+                Err(reason) => {
+                    if !self.source.replace()? {
+                        return Err(reason);
+                    }
+                }
             }
-            self.source.lookahead = tip;
-            if tip < self.source.next {
+            if self.source.lookahead < self.source.next {
                 std::thread::sleep(Duration::from_millis(500));
             }
         }

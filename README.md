@@ -13,7 +13,7 @@ client checks. The smaller executable includes data availability tools and
 an unsigned simulator. Loopback peers support authenticated block sync and
 CAT transaction gossip. A fixed group can rotate past an absent proposer
 using signed nil rounds on loopback. An elected validator can repropose
-its locked block with a verified prevote certificate. Peer exchange supports pinned loopback seeds. Automatic peer selection,
+its locked block with a verified prevote certificate. Peer exchange supports pinned loopback seeds. Automatic consensus peer selection,
 general lock changes and some SDK message routes remain incomplete.
 
 ## Build
@@ -1879,6 +1879,16 @@ CAT and round peers, replace a direct address with
 `DESTINATION_ID@pex:SEED_ID@127.0.0.1:PORT` to look up a specific identity.
 The client authenticates both nodes and checks the chain on both connections.
 It never selects an alternative ID if the requested peer is absent.
+
+For block sync and following, use `pex:SEED_ID@127.0.0.1:PORT` to let
+a trusted seed supply candidate IDs. The client authenticates up to eight
+loopback candidates, checks their block ranges, and picks the highest tip
+that covers the required heights. On connection loss it tries the other
+eligible candidates, resuming at the first unread height. A disconnected
+candidate is dropped for this run. Invalid consensus decisions still
+stop execution. A responsive peer with a stale tip can delay following.
+Run `python tests/peer_selection.py` to exercise a live peer switch with
+and without vote extensions.
 
 For offline encoding, `./celestia peer pex` accepts framed requests.
 Set field 1 to 1 for PexRequest or supply addresses in repeated field 2
