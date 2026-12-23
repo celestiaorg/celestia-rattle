@@ -2125,6 +2125,9 @@ and MsgUpdateClient with signed solo-machine evidence. Basic validation
 precedes the transaction meter. Signature failures leave the client active,
 while valid conflicting messages freeze it and prevent subsequent updates.
 
+`python tests/client_headers.py` compares 58 Tendermint header and evidence
+cases on both SDK versions before keeper lookup. Use `--corpus` to run
+720 light verifier inputs through CheckTx and both simulation endpoints.
 `python tests/client_status.py` compares signed updates, misbehaviour reports
 and upgrades after governance changes the client allowlist, with frozen
 clients, missing consensus states and foreign message types.
