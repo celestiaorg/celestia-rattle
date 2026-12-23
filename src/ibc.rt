@@ -2686,6 +2686,37 @@ impl Keeper<'_> {
         self.send_packet(m, out)?;
         Ok(())
     }
+    fn full_denom(&mut self, denom: &[u8]) -> Res<String> {
+        let Some(hash) = text(denom)?.strip_prefix("ibc/") else {
+            return Ok(text(denom)?.to_string());
+        };
+        if let Some(why) = hash_error(hash) {
+            self.failure = Some((
+                3,
+                b"transfer",
+                format!("{why}: invalid denomination for cross-chain transfer"),
+            ));
+            return Err("invalid denomination hash");
+        }
+        let mut key = vec![2];
+        key.extend_from_slice(&crate::wire::hex(hash)?);
+        let Some(trace) = self.transfer_read(&key) else {
+            let why = if hash.is_empty() {
+                "denomination trace not found".to_string()
+            } else {
+                format!("{hash}: denomination trace not found")
+            };
+            self.failure = Some((6, b"transfer", why));
+            return Err("unknown voucher");
+        };
+        let t = Msg::parse(&trace)?;
+        let (path, base) = (text(t.b(1))?, text(t.b(2))?);
+        Ok(if path.is_empty() {
+            base.to_string()
+        } else {
+            format!("{path}/{base}")
+        })
+    }
     fn send_packet(&mut self, m: &Msg, out: &mut Results) -> Res<usize> {
         let path = channel_path(m.b(1), m.b(2))?;
         let Some(params) = self.transfer_read(b"params") else {
@@ -2760,22 +2791,7 @@ impl Keeper<'_> {
             return Err("missing transfer capability");
         }
 
-        let full = if let Some(s) = d.strip_prefix(b"ibc/") {
-            let mut key = vec![2];
-            key.extend_from_slice(&crate::wire::hex(text(s)?)?);
-            let Some(trace) = self.transfer_read(&key) else {
-                self.failure = Some((
-                    6,
-                    b"transfer",
-                    format!("{}: denomination trace not found", text(s)?),
-                ));
-                return Err("unknown voucher");
-            };
-            let t = Msg::parse(&trace)?;
-            format!("{}/{}", text(t.b(1))?, text(t.b(2))?)
-        } else {
-            text(d)?.to_string()
-        };
+        let full = self.full_denom(d)?;
         let returning = full.starts_with(&format!("transfer/{}/", text(m.b(2))?));
         let amount = if value == crate::transfer_auth::UNLIMITED {
             let key = bank::key(&from, d);
@@ -3168,17 +3184,25 @@ impl Keeper<'_> {
         raw_amount: &[u8],
         out: &mut Results,
     ) -> Res<()> {
-        let receiver = transfer_fields(incoming.b(6))
-            .map_err(|_| "invalid original packet")
-            .and_then(|f| bank::account(&f[1]))
-            .or_else(|_| address::decode(sender))?;
         let (local, amount) = self.refund_coin(full, raw_amount, callback, Some("recovery"))?;
+        // When the original receiver is not a local account, use the
+        // sender bytes on this chain. Join only packet decoding failures.
+        let packet = transfer_fields(incoming.b(6));
+        let receiver = match packet.as_ref().ok().and_then(|f| address::multi_account(&f[1]).ok()) {
+            Some(address) => address,
+            None => address::remote(sender).map_err(|why| {
+                let reason = if let Err(first) = packet { format!("{first}\n{why}") } else { why };
+                let reason = format!(
+                    "{callback} callback failed: failed to get user recoverable account: failed to decode bech32 addresses: {reason}"
+                );
+                self.failure = Some((1, b"undefined", reason));
+                "missing recovery address"
+            })?,
+        };
         let n = amount.as_str();
 
         if text(full)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
             self.supply(&local, n, true, out)?;
-            self.gas
-                .module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(&hash(TRANSFER.to_vec())[..20], &receiver, &local, n, out)?;
         } else {
             self.move_token(&escrow(p.b(3)), &receiver, &local, n, out)
@@ -3189,6 +3213,14 @@ impl Keeper<'_> {
         }
         Ok(())
     }
+    fn callback_error(&mut self, callback: &str, error: &'static str) -> &'static str {
+        if let Some((code, _, reason)) = &mut self.failure {
+            if *code != 111222 {
+                *reason = format!("{callback} callback failed: {reason}");
+            }
+        }
+        error
+    }
     fn refund_forward(
         &mut self,
         p: &Msg,
@@ -3198,6 +3230,10 @@ impl Keeper<'_> {
         raw_amount: &[u8],
         out: &mut Results,
     ) -> Res<()> {
+        let trace = self
+            .full_denom(full)
+            .map_err(|e| self.callback_error(callback, e))?;
+        let full = trace.as_bytes();
         let (local, amount) = self.refund_coin(full, raw_amount, callback, Some("refund"))?;
         let n = amount.as_str();
 
@@ -3206,8 +3242,6 @@ impl Keeper<'_> {
         let dst = escrow(incoming.b(5));
         if text(full)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
             self.supply(&local, n, true, out)?;
-            self.gas
-                .module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(module, &dst, &local, n, out)?;
             self.total_escrow(&local, n, true)?;
         } else if text(full)?.starts_with(&format!("transfer/{}/", text(incoming.b(5))?)) {
@@ -3767,7 +3801,8 @@ impl Keeper<'_> {
                 let original = restore_packet(&stored)?;
                 let incoming = Msg::parse(&original)?;
                 let path = channel_path(incoming.b(4), incoming.b(5))?;
-                self.owns(format!("capabilities/{path}").as_bytes(), false, false)?;
+                self.packet_capability(&path)
+                    .map_err(|e| self.callback_error(callback, e))?;
                 let mut ack = m.b(2).to_vec();
                 if matches!(acknowledgement, Ack::Nil) {
                     ack = br#"{"result":""}"#.to_vec();

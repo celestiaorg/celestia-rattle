@@ -968,7 +968,9 @@ outgoing channel rolls back token changes and produces an error acknowledgement.
 Forwarding includes retries, refunds, ordered next-hop JSON and selected
 metadata error acknowledgements. `tests/forward_retry.py` compares timeout
 and timeout-on-close callbacks for malformed memos, insufficient escrow,
-refund amounts and recovery after a failed transfer. Arbitrary memo escapes and full
+refund amounts and recovery after a failed transfer. `tests/forward_refund.py`
+checks final refunds, recovery addresses, channel capabilities and voucher
+traces for error acknowledgements and timeouts. Arbitrary memo escapes and full
 error handling are incomplete. This runtime is experimental.
 
 
