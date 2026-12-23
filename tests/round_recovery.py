@@ -43,6 +43,28 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
             assert (15 in response) == error, response.get(15)
             return response
 
+        def check_valid(i, expected_lock, expected_valid):
+            def inspect(addr):
+                state = json.loads(rpc(addr, None, "/dump_consensus_state"))["result"][
+                    "round_state"
+                ]
+                short = json.loads(rpc(addr, None, "/consensus_state"))["result"][
+                    "round_state"
+                ]
+                assert state["locked_round"] == expected_lock
+                assert state["valid_round"] == expected_valid
+                assert state["valid_block"] and short["valid_block_hash"]
+                assert bool(short["locked_block_hash"]) == (expected_lock >= 0)
+                return state["valid_block"], short["valid_block_hash"]
+
+            previous = inspect(urls[i])
+            group[i].kill()
+            group[i].wait(timeout=5)
+            home, log = keys[order[i]]
+            with node(log, init, f"--validator={home}") as (proc, url):
+                receive(proc)
+                assert inspect(url) == previous
+
         committee = step(0, 0)[2]
         if transition == "relock":
             # Give one more validator the block prevote quorum each round.
@@ -74,6 +96,7 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
                     "result"
                 ]["round_state"]
                 assert state["locked_round"] == 3 and state["proposal"] is None
+                check_valid(1, 3, 1)
         elif locked:
             # One validator receives all three prevotes before timing out.
             holder = (
@@ -167,6 +190,7 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
                 "result"
             ]["round_state"]
             assert state["locked_round"] == -1
+            check_valid(holder, -1, 0)
         else:
             # Only the next proposer persists the transition.
             step(1, 6, commits)
