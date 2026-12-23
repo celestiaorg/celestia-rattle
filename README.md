@@ -16,7 +16,7 @@ rotate past absent proposers and repropose locked blocks with verified
 prevote certificates. Validators can rejoin a running relay and
 synchronize missed decisions. Peer exchange supports pinned loopback seeds.
 The consensus network still uses a single relay with synchronized phases.
-Automatic consensus peer selection, general lock changes and some SDK
+General lock changes and some SDK
 message routes remain incomplete.
 
 ## Build
@@ -1561,7 +1561,7 @@ The relay ends each batch of prevotes and precommits with a round step marker.
 Use the same protocol version on every participant. Each signer checks
 the collected votes against the full committee. By default, losing quorum stops
 the group. Invalid messages still stop the exchange. The schedule is
-synchronous and peer selection is manual.
+synchronous. Peer selection can use a pinned address or a trusted seed.
 
 For a restartable relay, give it a fixed port and `--home=DIR`. On each
 spoke use `--round-reconnect-ms=10000` with the pinned `--round-peer`
@@ -2052,6 +2052,16 @@ CAT and round peers, replace a direct address with
 `DESTINATION_ID@pex:SEED_ID@127.0.0.1:PORT` to look up a specific identity.
 The client authenticates both nodes and checks the chain on both connections.
 It never selects an alternative ID if the requested peer is absent.
+
+For consensus, `--round-peer=pex:SEED_ID@127.0.0.1:PORT` lets the
+authenticated seed supply relay identities. Use a trusted seed with the
+same small relay list for every validator. Each signer sorts by node ID,
+tries up to eight loopback candidates and chooses the first authenticated
+peer on this chain advertising all four round and sync channels. With
+`--round-reconnect-ms=N`, signers repeat discovery after disconnection.
+Different seed answers or partial connectivity can split the group and
+halt progress. Run `python tests/round_selection.py` for failover from
+one nonvoting relay to another starting at genesis.
 
 For block sync and following, use `pex:SEED_ID@127.0.0.1:PORT` to let
 a trusted seed supply candidate IDs. The client authenticates up to eight
