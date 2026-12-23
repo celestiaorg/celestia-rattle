@@ -145,7 +145,9 @@ def observer(tmp, chain, pinned, dest, source, request, target, stores, four, se
     broken = Path(tmp) / "broken"
     for invalid in (frame(msg(15, b"other")) + saved, saved[:-1], saved + saved):
         broken.write_bytes(invalid)
-        fail = run([*export[:-1], broken], input=request, capture_output=True, timeout=15)
+        fail = run(
+            [*export[:-1], broken], input=request, capture_output=True, timeout=15
+        )
         assert fail.returncode == 2 and not fail.stdout, fail.stderr
     followed = Path(tmp) / "followed"
     with seed([exe, "sync-listen", source, "0"], b"") as addr:
@@ -299,6 +301,14 @@ def go_checkpoint(net, chain, pinned, expected):
 
         def do_GET(self):
             raw = cases[self.path.encode()]
+            if (
+                getattr(self.server, "change_priority", False)
+                and self.path == "/signed_block?height=2"
+            ):
+                body = json.loads(raw)
+                member = body["result"]["validator_set"]["validators"][0]
+                member["proposer_priority"] = str(int(member["proposer_priority"]) + 1)
+                raw = json.dumps(body).encode()
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
@@ -331,6 +341,33 @@ def go_checkpoint(net, chain, pinned, expected):
                 check_output([exe, "snapshot-state", chain, pinned], input=data)
                 == expected
             )
+            with HTTPServer(("127.0.0.1", 0), Fixture) as witness:
+                worker2 = Thread(target=witness.serve_forever, args=(0.05,))
+                worker2.start()
+                try:
+                    other = f"127.0.0.1:{witness.server_port}"
+                    cmd = [
+                        exe,
+                        "snapshot-request",
+                        chain,
+                        pinned,
+                        f"{addr},{other}",
+                        "1",
+                        "3600000000000",
+                        "30000000000",
+                        stamp,
+                    ]
+                    assert check_output(cmd, timeout=10) == data
+                    witness.change_priority = True
+                    failure = run(cmd, capture_output=True, timeout=10)
+                    assert failure.returncode == 2 and not failure.stdout
+                    assert b"providers disagree" in failure.stderr, failure.stderr
+                    cmd[4] = f"{addr},{addr}"
+                    failure = run(cmd, capture_output=True, timeout=10)
+                    assert failure.returncode == 2 and b"distinct" in failure.stderr
+                finally:
+                    witness.shutdown()
+                    worker2.join()
         finally:
             server.shutdown()
             worker.join()

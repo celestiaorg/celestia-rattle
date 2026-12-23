@@ -1201,6 +1201,15 @@ or a local tunnel for this plaintext endpoint. The validator priorities
 come from the server. Obtain the pinned header hash independently.
 Refresh the request when starting the observer to recheck expiration.
 
+For an independent cross-check, supply two distinct RPC addresses separated
+by a comma in either `snapshot-request` or `--checkpoint-rpc`, for example
+`127.0.0.1:26657,127.0.0.1:36657`. Both providers must answer and pass
+verification against the pin and the same clock reading. All three headers
+and the reconstructed state, including validator priorities, must agree.
+The two commits can contain different valid signature subsets. Choose
+independently operated sources. Different addresses alone do not ensure
+independence.
+
 Supply a trusted block header hash at snapshot height H. The state and bootstrap commands
 read one varint-framed protobuf request from stdin.
 
