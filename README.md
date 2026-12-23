@@ -2036,7 +2036,11 @@ and simple or weighted votes. Administrative cases compare the gas and
 acknowledgements for unauthorized SDK, Celestia and IBC changes, including
 invalid parameters and rollback of a preceding transfer. Other cases cover
 legacy governance content, duplicate evidence and blob payment declarations
-without attached blob data. Grant cases compare timezone offsets,
+without attached blob data. Run `python tests/ica_relay.py` to compare IBC
+client creation, connection and channel opens, acknowledgement pruning and
+nested receives across both packet encodings. An outer packet failure rolls
+back nested state, including receipts. The host supports up to eight nested
+receives. Grant cases compare timezone offsets,
 fractional timestamps, null coins and invalid dates. Proposal cases cover submission, cancellation,
 legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration
 also checks all multisend input signers before execution. Celestia cases cover
