@@ -19,7 +19,7 @@ from signed_rewards import operator
 from undelegate_gas import unbond
 
 
-def run(path, enable, adding):
+def run(path, enable, adding, remove_relay=False):
     def transaction(key, sender, chain):
         nonlocal new_key, new_addr
         if adding:
@@ -51,12 +51,15 @@ def run(path, enable, adding):
         init = msg(5, encode(obj))
     departing = next(iter(nodes))
     keys = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
-    relay_key = next(k for k in keys[1:] if k != departing)
+    relay_key = (
+        departing if remove_relay else next(k for k in keys[1:] if k != departing)
+    )
     order = [relay_key] + [k for k in keys if k != relay_key]
     if adding:
         nodes[new_key] = (path / "new", path / "new-log")
         order.append(new_key)
     with ExitStack() as stack:
+        relay = http = None
         processes = []
         for k in order:
             home, log = nodes[k]
@@ -78,9 +81,11 @@ def run(path, enable, adding):
                 relay = proc.stderr.readline().decode().strip()
             if len(processes) == 3:
                 wait(http, 1)
-                body = dict(
-                    id=1, method="broadcast_tx_sync", params=[b64encode(tx).decode()]
-                )
+                body = {
+                    "id": 1,
+                    "method": "broadcast_tx_sync",
+                    "params": [b64encode(tx).decode()],
+                }
                 reply = json.loads(rpc(http, json.dumps(body).encode()))
                 assert reply["result"]["code"] == 0, reply
             processes.append(proc)
@@ -112,9 +117,15 @@ def run(path, enable, adding):
         if h == 10:
             assert signatures == [2] * len(members)
         records.append(frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2])))
-    assert active and active <= 6, active
+    assert active and active <= 7, active
+    if not adding:
+        state = dict(fields((nodes[departing][0] / "state").read_bytes()))
+        last = dict(fields(state[3]))
+        assert last[1] == 2 and last[2] == active - 1
     for k, (_, log) in nodes.items():
-        end = active if not adding and k == departing else len(rows)
+        end = (
+            active if not adding and not remove_relay and k == departing else len(rows)
+        )
         assert log.read_bytes() == b"".join(map(frame, rows[:end]))
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
     expected = oracle(
@@ -124,7 +135,7 @@ def run(path, enable, adding):
     result = check_output([exe, "observe-chain"], input=b"".join(map(frame, rows)))
     assert list(frames(result)) == [r for _, r, _ in expected]
     print(
-        "Added" if adding else "Removed",
+        "Added" if adding else "Retired relay" if remove_relay else "Removed",
         "validator at",
         active,
         "extensions",
@@ -134,6 +145,9 @@ def run(path, enable, adding):
 
 
 if __name__ == "__main__":
+    for enable in (0, 2):
+        with TemporaryDirectory() as tmp:
+            run(Path(tmp), enable, False, remove_relay=True)
     for adding in (False, True):
         for enable in (0, 2):
             with TemporaryDirectory() as tmp:

@@ -1544,7 +1544,11 @@ The network follows committed staking updates. Without an explicit
 `--round-size`, the number of available signer slots follows the active
 validator set. Start the added validator with the same genesis and relay
 address when its membership takes effect, two heights after the staking
-transaction. A removed validator stops before signing at the new height.
+transaction. A removed validator stops signing at the new height. A departing spoke
+exits, while a departing relay continues forwarding proposals and votes
+and verifying decisions. A relay can also start with a validator-init key
+outside the committee. In that case the relay waits for all configured
+signers, without counting itself toward `--round-size`.
 Run `python tests/round_membership.py` to compare both transitions against
 the Rust nodestore and application.
 Run `python tests/round_disconnect.py` for proposer loss, live rejoining

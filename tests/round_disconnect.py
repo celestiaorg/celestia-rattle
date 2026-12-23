@@ -21,6 +21,7 @@ def run(path, enable, departures):
 
     def launch(rejoin):
         with ExitStack() as stack:
+            relay = None
             procs = []
             for i in order:
                 home, log = nodes[keys[i]]
@@ -66,6 +67,7 @@ def live(path, enable):
     nodes, init, _, _ = setup(path, 4, enable)
     keys = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
     with ExitStack() as stack:
+        relay = http = None
         processes = []
         for i in [0, 2, 1, 3, 2]:
             returning = len(processes) == 4
@@ -94,7 +96,42 @@ def live(path, enable):
     verify(nodes, keys, init, enable, None)
 
 
-def verify(nodes, keys, init, enable, missing_until):
+def nonvoting(path, enable):
+    nodes, init, _, _ = setup(path, 4, enable)
+    keys = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
+    chain = dict(fields(next(fields(init))[1]))[2]
+    home = path / "relay"
+    key = check_output([exe, "validator-init", home, chain])
+    initial = (home / "state").read_bytes()
+    nodes.pop(keys[2])
+    nodes[key] = (home, path / "relay-log")
+    with ExitStack() as stack:
+        processes = []
+        relay = None
+        for k in (key, keys[0], keys[1], keys[3]):
+            home, log = nodes[k]
+            endpoint = "--round-port=0" if k == key else f"--round-peer={relay}"
+            proc, _ = stack.enter_context(
+                node(
+                    log,
+                    init,
+                    f"--validator={home}",
+                    "--block-ms=100",
+                    "--round-size=3",
+                    "--stop-height=8",
+                    endpoint,
+                )
+            )
+            if k == key:
+                relay = proc.stderr.readline().decode().strip()
+            processes.append(proc)
+        for proc in processes:
+            assert proc.wait(timeout=20) == 0, proc.stderr.read()
+    assert (nodes[key][0] / "state").read_bytes() == initial
+    verify(nodes, keys, init, enable, 8, missing_from=1)
+
+
+def verify(nodes, keys, init, enable, missing_until, missing_from=3):
     history = nodes[keys[0]][1].read_bytes()
     assert all(log.read_bytes() == history for _, log in nodes.values())
     members = [
@@ -120,7 +157,7 @@ def verify(nodes, keys, init, enable, missing_until):
     if missing_until is None:
         assert 4 <= absent[-1] < 8
         missing_until = absent[-1]
-    assert absent == list(range(3, missing_until + 1)), absent
+    assert absent == list(range(missing_from, missing_until + 1)), absent
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(blocks)))
     expected = oracle(
         frame(init)
@@ -134,6 +171,8 @@ def verify(nodes, keys, init, enable, missing_until):
 
 if __name__ == "__main__":
     for enable in (0, 2):
+        with TemporaryDirectory() as tmp:
+            nonvoting(Path(tmp), enable)
         with TemporaryDirectory() as tmp:
             live(Path(tmp), enable)
         for count in (1, 2):
