@@ -963,8 +963,9 @@ acknowledgements, forwarding and timeouts.
 
 The two standard IBC networks exercise unordered ICS-20 channel creation,
 native token escrow, voucher mint and burn, proof verification, acknowledgements,
-timeouts, and single-hop packet forwarding. A callback failure on a missing
-outgoing channel rolls back token changes and produces an error acknowledgement.
+timeouts, and single-hop packet forwarding. `tests/forward_failures.py` checks
+rollback and error acknowledgements for missing or closed channels, missing
+capabilities, sequences and connections, and disabled transfers.
 Forwarding includes retries, refunds, ordered next-hop JSON and selected
 metadata error acknowledgements. `tests/forward_retry.py` compares timeout
 and timeout-on-close callbacks for malformed memos, insufficient escrow,
