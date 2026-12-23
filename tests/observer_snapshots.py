@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from follow_peer import node
 from observer_stream import exchange, receive
-from protocol import fields, frames, msg
+from protocol import fields, frame, frames, msg
 from snapshots import serve
 from solo import check, exe
 
@@ -19,6 +19,19 @@ def test(path, disk):
         args.append(f"--home={path}")
     log = path / "serving"
     hashes = {}
+    args += ["--sync-port=0", "--cat-port=0"]
+    previous = None
+
+    def listeners(proc):
+        nonlocal previous
+        addresses = [proc.stderr.readline().strip().decode() for _ in range(3)]
+        assert all("@127.0.0.1:" in addr for addr in addresses), addresses
+        ids = [addr.split("@")[0] for addr in addresses]
+        assert len(set(ids)) == 3
+        if previous:
+            assert all((a == b) == disk for a, b in zip(ids, previous))
+        previous = ids
+        return addresses[1]
 
     def fetch(peer, h, label):
         journal = path / label
@@ -32,7 +45,7 @@ def test(path, disk):
 
     for start, end in ((0, 4), (4, 6), (6, 6)):
         with node(log, genesis, *args) as (proc, _):
-            peer = proc.stderr.readline().strip().decode()
+            peer = listeners(proc)
             assert "@127.0.0.1:" in peer, peer
             receive(proc)
             if start:
@@ -52,10 +65,29 @@ def test(path, disk):
     if disk:
         args[2] = "--snapshot-keep-recent=1"
         with node(log, genesis, *args) as (proc, _):
-            peer = proc.stderr.readline().strip().decode()
+            peer = listeners(proc)
             receive(proc)
             fetch(peer, 6, "reduced")
             assert not (base / "4" / "3" / "metadata").exists()
+        keys = path / "config" / "peers"
+        for role in ("blocks", "snapshots", "cat"):
+            key = keys / role
+            assert key.stat().st_mode & 0o777 == 0o600
+            assert key.stat().st_size == 64
+        key = keys / "blocks"
+        original = key.read_bytes()
+        for invalid in (original[:-1], original[:32] + bytes(32)):
+            key.write_bytes(invalid)
+            failure = run(
+                [exe, "observe-http", "0", log, *args],
+                input=frame(genesis),
+                capture_output=True,
+                timeout=10,
+            )
+            assert failure.returncode == 2 and b"peer key" in failure.stderr, (
+                failure.stderr
+            )
+            assert key.read_bytes() == invalid
     print("Observer snapshots matched at 2, 4, 6 through restart, disk", disk)
 
 

@@ -2474,6 +2474,14 @@ exports, `python tests/export_imports.py` for six imported states and
 
 ## Loopback transaction gossip
 
+On `observe-http`, use `--home=DIR` to retain the identities advertised by
+`--sync-port`, `--snapshot-port` and `--cat-port`. Each enabled listener
+stores a separate 64-byte Ed25519 key in `DIR/config/peers` with mode
+0600. Keep that directory private. Reuse the same ports to keep the
+complete pinned addresses stable. Without a home directory the listeners
+generate fresh identities at startup. Outbound connections still use
+temporary identities.
+
 On `observe-http`, add `--cat-port=0` to print a temporary authenticated
 address on stderr after the other listeners. Connect a second observer
 with `--cat-peer=ID@127.0.0.1:PORT` using that address. A node can use
