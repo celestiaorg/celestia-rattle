@@ -721,7 +721,7 @@ Proposals support up to eight nested MsgExec levels, each with its own
 grant checks. Privileged actions still require the module authority.
 V9 accepts MsgExec inside new governance proposals. V10 restricts new
 submissions in ante, but can execute previously imported actions.
-Run `python tests/gov_payouts.py --delegated` for 36 signed v9 histories,
+Run `python tests/gov_payouts.py --delegated` for 37 signed v9 histories,
 including signed IBC handshakes, ICA packet delivery, blob declarations and
 evidence errors. Deeper proposals and unsupported routes can halt execution.
 Run `python tests/gov_payouts.py` and `python tests/gov_actions.py` for
@@ -956,7 +956,9 @@ solo-machine proofs. They check duplicate receipts, voucher metadata,
 invalid transfer payloads, blocked recipients and insufficient escrow.
 `tests/settlement_proofs.py` tests rollback after either proof fails on a
 closed channel. `tests/transfer_ack.py` checks binary result events and
-refunds. `tests/settlement_gas.py` walks successive gas limits through
+refunds. `tests/settlement_data.py` compares escaped transfer data, invalid
+JSON, refund validation and recovered CheckTx panics across acknowledgements,
+timeouts and timeouts on close. `tests/settlement_gas.py` walks successive gas limits through
 acknowledgements, forwarding and timeouts.
 
 The two standard IBC networks exercise unordered ICS-20 channel creation,

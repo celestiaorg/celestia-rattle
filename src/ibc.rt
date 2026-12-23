@@ -3122,13 +3122,15 @@ impl Keeper<'_> {
         p: &Msg,
         incoming: &Msg,
         sender: &[u8],
+        full: &[u8],
+        raw_amount: &[u8],
         out: &mut Results,
     ) -> Res<()> {
-        let receiver = packet_field(incoming.b(6), b"receiver")
-            .and_then(bank::account)
+        let receiver = transfer_fields(incoming.b(6))
+            .map_err(|_| "invalid original packet")
+            .and_then(|f| bank::account(&f[1]))
             .or_else(|_| address::decode(sender))?;
-        let full = packet_field(p.b(6), b"denom")?;
-        let amount = packet_amount(packet_field(p.b(6), b"amount")?)?;
+        let amount = packet_amount(raw_amount)?;
         let n = amount.as_str();
         let local = if full.starts_with(b"transfer/channel-") {
             voucher(full)
@@ -3146,9 +3148,15 @@ impl Keeper<'_> {
         }
         Ok(())
     }
-    fn refund_forward(&mut self, p: &Msg, incoming: &Msg, out: &mut Results) -> Res<()> {
-        let full = packet_field(p.b(6), b"denom")?;
-        let amount = packet_amount(packet_field(p.b(6), b"amount")?)?;
+    fn refund_forward(
+        &mut self,
+        p: &Msg,
+        incoming: &Msg,
+        full: &[u8],
+        raw_amount: &[u8],
+        out: &mut Results,
+    ) -> Res<()> {
+        let amount = packet_amount(raw_amount)?;
         let n = amount.as_str();
         let local = if full.starts_with(b"transfer/channel-") {
             voucher(full)
@@ -3686,6 +3694,19 @@ impl Keeper<'_> {
             self.failure=Some((6,b"sdk",format!("acknowledge packet callback failed: cannot unmarshal ICS-20 transfer packet acknowledgement: {reason}: unknown request")));
             "invalid ICS20 acknowledgement"
         })?;
+        let callback = match url {
+            TIMEOUT_CLOSE => "timeout on close",
+            TIMEOUT => "timeout packet",
+            _ => "acknowledge packet",
+        };
+        // A malformed packet bypasses the forwarding store. The transfer
+        // callback returns its decode error before any refund or retry.
+        let packet = transfer_fields(p.b(6)).map_err(|why| {
+            let reason = format!("{callback} callback failed: cannot unmarshal ICS-20 transfer packet data: {why}: unknown request");
+            self.failure = Some((4, b"ibc", reason));
+            "invalid ICS20 packet"
+        })?;
+        let [sender, receiver, d, n, memo] = packet.each_ref().map(|v| v.as_slice());
         self.gas.charge(gas::HAS, "Has")?;
         let fkey = format!("{}/{}/{}", text(p.b(3))?, text(p.b(2))?, seq).into_bytes();
         let mut retry = None;
@@ -3726,7 +3747,7 @@ impl Keeper<'_> {
                         }
                     };
                     if record.n(12) != 0 {
-                        self.recover_forward(&p, &incoming, record.b(1), out)?;
+                        self.recover_forward(&p, &incoming, record.b(1), d, n, out)?;
                         let data = [
                             b"packet forward failed after point of no return: ".as_slice(),
                             &error,
@@ -3738,7 +3759,7 @@ impl Keeper<'_> {
                         )
                         .into_bytes();
                     } else {
-                        self.refund_forward(&p, &incoming, out)?;
+                        self.refund_forward(&p, &incoming, d, n, out)?;
                     }
                 }
                 self.write_ack(&incoming, &ack, out)?;
@@ -3746,13 +3767,6 @@ impl Keeper<'_> {
                 return Ok(());
             }
         }
-        let data = p.b(6);
-        let sender = packet_field(data, b"sender")?;
-        let receiver = packet_field(data, b"receiver")?;
-        let d = packet_field(data, b"denom")?;
-        let n = packet_field(data, b"amount")?;
-        let decoded = decode_memo(data)?;
-        let memo = decoded.as_slice();
         if matches!(acknowledgement, Ack::Nil) {
             let upper =
                 |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02X}")).collect() };
@@ -3768,27 +3782,41 @@ impl Keeper<'_> {
             return Err("nil ICS20 result");
         }
         if timeout || matches!(acknowledgement, Ack::Error(_)) {
-            let to = bank::account(sender)?;
-            let parsed = packet_amount(n)?;
-            let count = parsed.as_str();
-            if text(d)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
-                let v = voucher(d);
-                self.supply(&v, count, true, out)?;
-                self.move_token(&hash(TRANSFER.to_vec())[..20], &to, &v, count, out)?;
+            let parsed = crate::txdecode::canonical_number(n, false).map_err(|_| {
+                let raw = String::from_utf8_lossy(n);
+                let reason = format!("{callback} callback failed: unable to parse transfer amount ({raw}) into math.Int: invalid token amount");
+                self.failure = Some((5, b"transfer", reason));
+                "invalid refund amount"
+            })?;
+            let count = text(&parsed)?;
+            let local = if split_trace(text(d)?).0.is_empty() {
+                d.to_vec()
             } else {
-                let local = if d.starts_with(b"transfer/channel-") {
-                    voucher(d)
-                } else {
-                    d.to_vec()
-                };
+                voucher(d)
+            };
+            if count.starts_with('-') || bank::denom(&local).is_err() {
+                self.failure = Some((
+                    111222,
+                    b"undefined",
+                    format!("invalid coin {count}{}", text(&local)?),
+                ));
+                return Err("invalid refund coin");
+            }
+            let to = address::multi_account(sender).map_err(|why| {
+                self.failure = Some((
+                    1,
+                    b"undefined",
+                    format!("{callback} callback failed: {why}"),
+                ));
+                "invalid refund sender"
+            })?;
+            if text(d)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
+                self.supply(&local, count, true, out)?;
+                self.move_token(&hash(TRANSFER.to_vec())[..20], &to, &local, count, out)?;
+            } else {
                 if let Err(error) = self.move_token(&escrow(p.b(3)), &to, &local, count, out) {
                     if error == "insufficient funds" {
                         let reason = self.gas.failure.take().ok_or(error)?.reason;
-                        let callback = if url == TIMEOUT_CLOSE {
-                            "timeout on close".to_string()
-                        } else {
-                            format!("{action} packet")
-                        };
                         self.failure = Some((
                             5,
                             b"sdk",
@@ -3906,31 +3934,38 @@ impl Keeper<'_> {
 }
 
 pub const RECV: &[u8] = b"/ibc.core.channel.v1.MsgRecvPacket";
-fn transfer_fields(data: &[u8]) -> Res<[Vec<u8>; 5]> {
+fn transfer_fields(data: &[u8]) -> Result<[Vec<u8>; 5], String> {
     use crate::json::{first_value, go_unescape, raw_entries};
-    let raw = first_value(data)?;
-    let mut fields: [&[u8]; 5] = [b"null"; 5];
+    let raw = first_value(data).map_err(|_| match crate::json_compact::scan(data) {
+        Err(e) if e != "unexpected end of JSON input" => e,
+        _ => "unexpected EOF".into(),
+    })?;
     if raw == b"null" {
         return Ok(Default::default());
     }
     if raw.first() != Some(&123) {
-        return Err("not a transfer packet");
+        return Err("cannot unmarshal into message".into());
     }
+    // The SDK decodes the first JSON value to a map before type checks.
+    // Escaped and repeated keys therefore select the last value.
+    let mut fields = std::collections::BTreeMap::new();
     for (k, v) in raw_entries(raw)? {
-        let i = match go_unescape(k)?.as_slice() {
+        fields.insert(go_unescape(k)?, v);
+    }
+    let mut values: [Vec<u8>; 5] = Default::default();
+    for (key, value) in fields {
+        let name = String::from_utf8_lossy(&key);
+        let i = match key.as_slice() {
             b"sender" => 0,
             b"receiver" => 1,
             b"denom" => 2,
             b"amount" => 3,
             b"memo" => 4,
-            _ => return Err("unknown packet field"),
+            _ => return Err(format!("unknown field {name:?}")),
         };
-        fields[i] = v;
-    }
-    let mut values: [Vec<u8>; 5] = Default::default();
-    for (i, raw) in fields.iter().enumerate() {
-        if *raw != b"null" {
-            values[i] = go_unescape(raw)?;
+        if value != b"null" {
+            values[i] = go_unescape(value)
+                .map_err(|_| format!("cannot unmarshal into string field {name}"))?;
         }
     }
     Ok(values)
@@ -4470,12 +4505,6 @@ fn ordered(doc: &crate::json_compact::Document) -> Res<String> {
         }
     }
     Ok(out)
-}
-fn decode_memo(data: &[u8]) -> Res<Vec<u8>> {
-    let Ok(raw) = crate::json::get(data, b"memo") else {
-        return Ok(vec![]);
-    };
-    unescape(raw)
 }
 fn forward_error(reason: &str) -> Vec<u8> {
     let message = format!("packet-forward-middleware error: {reason}");
