@@ -2032,7 +2032,9 @@ and edits, unjailing, validator commission withdrawals, reward pool deposits,
 continuous and delayed vesting, grant pruning, basic, periodic and
 message-restricted fee allowances, grant and revoke
 operations, delegated MsgExec batches (up to eight nested levels), community pool contributions, transfers, governance deposits
-and simple or weighted votes. Grant cases compare timezone offsets,
+and simple or weighted votes. Administrative cases compare the gas and
+acknowledgements for unauthorized SDK, Celestia and IBC changes, including
+invalid parameters and rollback of a preceding transfer. Grant cases compare timezone offsets,
 fractional timestamps, null coins and invalid dates. Proposal cases cover submission, cancellation,
 legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration
 also checks all multisend input signers before execution. Celestia cases cover

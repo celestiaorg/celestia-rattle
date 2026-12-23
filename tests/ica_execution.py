@@ -33,7 +33,33 @@ def as_json(any_raw):
         r = dict(fields(raw))
         return {"address": r[1].decode(), "coins": [amount(r[2])]}
 
-    if name == "MsgAuthorizeCircuitBreaker":
+    if name in (
+        "MsgSoftwareUpgrade",
+        "MsgCancelUpgrade",
+        "MsgSetSendEnabled",
+        "MsgUpdateParams",
+        "MsgUpdateBlobParams",
+        "MsgUpdateMinfeeParams",
+        "MsgUpdateFibreParams",
+        "MsgCommunityPoolSpend",
+    ):
+        attr = (
+            "signer"
+            if url.startswith("/ibc.") and ".channel." not in url
+            else "authority"
+        )
+        obj[attr] = values[1].decode()
+        if name == "MsgCommunityPoolSpend":
+            obj.update(recipient=values[2].decode(), amount=[amount(values[3])])
+    elif name == "MsgRecoverClient":
+        obj.update(
+            subjectClientId=values[1].decode(),
+            substituteClientId=values[2].decode(),
+            signer=values[3].decode(),
+        )
+    elif name in ("MsgChannelUpgradeInit", "MsgIBCSoftwareUpgrade"):
+        obj["signer"] = values[4 if name == "MsgChannelUpgradeInit" else 3].decode()
+    elif name == "MsgAuthorizeCircuitBreaker":
         permission = dict(fields(values[3]))
         obj.update(
             granter=values[1].decode(),
@@ -357,6 +383,8 @@ def run(net, mode, as_text=False):
                 )
             ]
         if mode in (
+            "authority",
+            "ibc_admin",
             "circuit",
             "promise",
             "wildcard",
@@ -458,6 +486,64 @@ def run(net, mode, as_text=False):
                 packet(reset, over),
                 packet(pay),
                 packet(reset, pay),
+                packet(pay),
+            ]
+        if mode == "authority":
+            urls = [
+                "cosmos.upgrade.v1beta1.MsgSoftwareUpgrade",
+                "cosmos.upgrade.v1beta1.MsgCancelUpgrade",
+                "cosmos.gov.v1.MsgUpdateParams",
+                "cosmos.staking.v1beta1.MsgUpdateParams",
+                "cosmos.consensus.v1.MsgUpdateParams",
+                "cosmos.bank.v1beta1.MsgSetSendEnabled",
+                "cosmos.bank.v1beta1.MsgUpdateParams",
+                "cosmos.auth.v1beta1.MsgUpdateParams",
+                "cosmos.distribution.v1beta1.MsgUpdateParams",
+                "cosmos.slashing.v1beta1.MsgUpdateParams",
+                "celestia.minfee.v1.MsgUpdateMinfeeParams",
+                "celestia.blob.v1.MsgUpdateBlobParams",
+            ]
+            if not legacy:
+                urls.append("celestia.fibre.v1.MsgUpdateFibreParams")
+            privileged = [any_msg(b"/" + u.encode(), msg(1, b)) for u in urls]
+            spend = any_msg(
+                b"/cosmos.distribution.v1beta1.MsgCommunityPoolSpend",
+                msg(1, b) + msg(2, a) + msg(3, coin(500)),
+            )
+            packets = [packet(p) for p in privileged] + [
+                packet(pay, spend),
+                packet(spend),
+                packet(pay),
+            ]
+        if mode == "ibc_admin":
+            namespaces = [
+                "core.client",
+                "core.channel",
+                "core.connection",
+                "applications.transfer",
+                "applications.interchain_accounts.host",
+            ]
+            privileged = [
+                any_msg(b"/ibc." + n.encode() + b".v1.MsgUpdateParams", msg(1, b))
+                for n in namespaces
+            ]
+
+            def recover(other):
+                return any_msg(
+                    b"/ibc.core.client.v1.MsgRecoverClient",
+                    msg(1, b"07-tendermint-0") + msg(2, other) + msg(3, b),
+                )
+
+            privileged.extend(
+                [
+                    recover(b"07-tendermint-0"),
+                    recover(b"07-tendermint-1"),
+                    any_msg(b"/ibc.core.channel.v1.MsgChannelUpgradeInit", msg(4, b)),
+                    any_msg(b"/ibc.core.client.v1.MsgIBCSoftwareUpgrade", msg(3, b)),
+                ]
+            )
+            packets = [packet(p) for p in privileged] + [
+                packet(pay, privileged[2]),
                 packet(pay),
             ]
         if mode == "utf8":
@@ -1034,6 +1120,8 @@ def run(net, mode, as_text=False):
 
     records = compare(net, scenario, configure)
     successes = {
+        "authority": [15 if net == "empty" else 14],
+        "ibc_admin": [10],
         "promise": [6, 9],
         "circuit": [2, 5, 6, 11, 12],
         "celestia": [2, 4, 5] + ([7, 10, 12, 14] if net == "empty" else []),
@@ -1074,6 +1162,8 @@ if __name__ == "__main__":
         run(net, "expiration", True)
         for mode in (
             "normal",
+            "authority",
+            "ibc_admin",
             "circuit",
             "batch",
             "wildcard",
