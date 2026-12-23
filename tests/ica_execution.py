@@ -708,6 +708,20 @@ def run(net, mode, as_text=False):
                     transfer(bad),
                     request(bad, (route, b"")),
                     request(b, (bad, b"")),
+                    any_msg(
+                        b"/ibc.applications.interchain_accounts.controller.v1.MsgRegisterInterchainAccount",
+                        msg(1, b) + msg(2, bad),
+                    ),
+                    any_msg(
+                        b"/ibc.core.channel.v1.MsgChannelOpenInit",
+                        msg(1, b"transfer") + msg(2, msg(3, msg(1, bad))) + msg(3, b),
+                    ),
+                    any_msg(
+                        b"/ibc.core.client.v1.MsgRecoverClient", msg(1, bad) + msg(3, b)
+                    ),
+                    any_msg(b"/celestia.signal.v1.MsgTryUpgrade", msg(1, bad)),
+                    any_msg(b"/cosmos.gov.v1beta1.MsgVote", num(1, 1) + msg(2, bad)),
+                    any_msg(b"/hyperlane.warp.v1.MsgRemoteTransfer", msg(1, bad)),
                     request(b, (route, b""), (bad, b"")),
                 ]
             )

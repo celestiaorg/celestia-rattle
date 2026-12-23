@@ -288,6 +288,12 @@ def run(net, kind, delegated=False):
                 two = deliver(2, create, over)
                 three = deliver(3, create, enroll, process(b, mailbox, raw))
             actions = [[one, missing], [one], [two], [three, missing], [three]]
+            if kind == "ica-delivery":
+                # The packet is routable as a message, but no module owns
+                # this destination. Fail only the proposal and retry.
+                unbound = two.replace(msg(4, b"icahost"), msg(4, b"unbound"), 1)
+                assert unbound != two
+                actions.insert(2, [unbound])
             if kind == "ica-panic":
                 from submit_evidence import EQUIV, SUBMIT, record
 
@@ -807,7 +813,7 @@ def run(net, kind, delegated=False):
             "close": [False, False, True, True],
             "transfer": [False, True, False, False, True],
             "ica-panic": [False, True, True, False, True],
-            "ica-delivery": [False, True, True, False, True],
+            "ica-delivery": [False, True, False, True, False, True],
             "ica-warp": [False, True, True, False, True],
             "ica-escrow": [False, True, True, False, True],
             "ica-open": [False, True, False, True, True],
