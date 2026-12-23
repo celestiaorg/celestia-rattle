@@ -13,6 +13,17 @@ fn emit(data: &[u8]) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--exchanges") {
+        let mut input = vec![];
+        std::io::stdin().read_to_end(&mut input).unwrap();
+        let records = record::parse(&input).unwrap();
+        for pair in record::exchanges(&records).unwrap() {
+            emit(&pair.conn.to_le_bytes());
+            emit(&pair.request.encode_to_vec());
+            emit(&pair.response.encode_to_vec());
+        }
+        return;
+    }
     let response_wire = std::env::args().nth(1).as_deref() == Some("--abci-response");
     if response_wire || std::env::args().nth(1).as_deref() == Some("--abci-wire") {
         let mut input = vec![];

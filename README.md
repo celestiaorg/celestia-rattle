@@ -596,6 +596,37 @@ Rust database on v9 and v10. Until the next Commit, CheckTx and simulation
 use an empty header. Latest status and spendable balances reflect that
 reset while committed height and application hash remain available via Info.
 
+### Record and inspect signed ABCI sessions
+
+Add `--record=PATH` to a signed stdio or TCP application, including the
+snapshot servers. Use a new path for each run. The recorder creates a
+private file with mode 0600 and writes each completed request and reply
+in application order before sending the reply to the caller. TCP
+connection IDs start at zero in accept order. Stdio uses ID zero.
+The file contains raw requests, transactions and replies. Protect it as
+you would a full copy of the application data. Keep the journal for
+recovery. Recordings omit incomplete requests and are never replayed at
+startup.
+
+Each record uses a four-byte little-endian connection ID, a direction
+byte (0 request, 1 response), a four-byte little-endian length and the
+protobuf payload. This matches the `celestia-rs` ABCI recorder.
+
+```sh
+target/celestia-signed abci-signed-tcp 0 app.wal --record=session.rec
+./celestia abci-exchanges < session.rec > pairs.bin
+```
+
+The offline reader emits three varint-framed fields per pair in global
+request order. They contain the four-byte connection ID, decoded and
+re-encoded request and decoded and re-encoded response. It pairs each
+connection in FIFO order, skips requests without replies, and rejects
+orphan responses and truncated records. On response decode failure it
+retries with lossy UTF-8 conversion confined to exception messages and
+CheckTx and FinalizeBlock transaction logs and info. Run
+`python tests/abci_record.py` to compare pairing and live capture with
+the Rust recorder and app.
+
 `./celestia abci-sim-tcp 0 [JOURNAL]` starts the **unauthenticated
 simulator** on 127.0.0.1 and prints its bound address. Substitute a port
 number for 0 to choose a fixed port. Use it only on an isolated computer

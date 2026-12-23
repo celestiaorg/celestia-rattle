@@ -5000,6 +5000,7 @@ pub fn receive(input: &mut impl Read) -> Res<Option<Vec<u8>>> {
 
 #[derive(Default, Clone)]
 pub struct NodeOptions {
+    recording: Option<String>,
     pub checkpoint: Option<String>,
     pub checkpoint_rpc: Option<String>,
     pub snapshot_from: Option<String>,
@@ -5058,6 +5059,22 @@ impl NodeOptions {
             }
             let flag = args.remove(i);
             let (name, value) = flag.split_once('=').ok_or("expected --option=value")?;
+            if name == "--record" {
+                if !matches!(
+                    args[1].as_str(),
+                    "abci-signed"
+                        | "abci-signed-tcp"
+                        | "abci-signed-latest"
+                        | "abci-signed-snapshots"
+                        | "abci-signed-snapshots-tcp"
+                        | "abci-signed-ibc-fixture"
+                ) || value.is_empty()
+                    || node.recording.replace(value.to_owned()).is_some()
+                {
+                    return Err("expected one recording path for signed ABCI");
+                }
+                continue;
+            }
             if name == "--snapshot-chain"
                 && matches!(
                     args[1].as_str(),
@@ -5326,6 +5343,7 @@ fn write_upgrade_info(home: &str, info: &[u8]) -> std::io::Result<()> {
 }
 
 struct Session {
+    capture: Option<std::fs::File>,
     node: NodeOptions,
 
     sync: Option<crate::snapshot::Sync>,
@@ -5367,12 +5385,46 @@ impl Session {
         if let (Some(sync), Some(home), Some(_)) = (&mut sync, &node.home, node.snapshot_interval) {
             sync.open_directory(home, &app)?;
         }
+        use std::os::unix::fs::OpenOptionsExt;
+        let capture = node
+            .recording
+            .as_ref()
+            .map(|name| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(name)
+                    .map_err(|_| "cannot create ABCI recording")
+            })
+            .transpose()?;
         Ok(Self {
+            capture,
             app,
             journal,
             sync,
             node,
         })
+    }
+
+    // Serialize completed exchanges under the same lock as ABCI dispatch.
+    // Preserve original wire bytes even when the decoder normalized them.
+    fn record(&mut self, conn: u32, raw: &[u8], reply: &[u8]) -> Res<()> {
+        let Some(out) = &mut self.capture else {
+            return Ok(());
+        };
+        let body = Reader { rest: reply }.bytes()?;
+        for (direction, data) in [(0u8, raw), (1, body)] {
+            let mut header = [0u8; 9];
+            header[..4].copy_from_slice(&conn.to_le_bytes());
+            header[4] = direction;
+            let n = u32::try_from(data.len()).map_err(|_| "ABCI record too large")?;
+            header[5..].copy_from_slice(&n.to_le_bytes());
+            out.write_all(&header)
+                .and_then(|_| out.write_all(data))
+                .map_err(|_| "cannot write ABCI recording")?;
+        }
+        Ok(())
     }
 
     fn exchange(&mut self, raw: &[u8], extra: Option<&[u8]>) -> Res<Vec<u8>> {
@@ -5501,6 +5553,7 @@ pub fn stdio(
             None
         };
         let frame = session.exchange(&raw, extra.as_deref())?;
+        session.record(0, &raw, &frame)?;
         output.write_all(&frame).map_err(|_| "write error")?;
         output.flush().map_err(|_| "flush error")?;
     }
@@ -5563,20 +5616,28 @@ pub fn local_with_peer(
     std::io::stdout()
         .flush()
         .map_err(|_| "cannot report bound address")?;
+    let mut next = 0u32;
     loop {
         let (mut sock, _) = server.accept().map_err(|_| "accept failed")?;
+        let conn = next;
+        next = next
+            .checked_add(1)
+            .ok_or("ABCI connection index exhausted")?;
         let state = session.clone();
         std::thread::spawn(move || {
             let _ = sock.set_nodelay(true);
             while let Ok(Some(raw)) = receive(&mut sock) {
                 // A request decode error terminates this connection before
                 // taking the application lock or writing the journal.
-                let Ok(raw) = crate::abci_wire::request(&raw) else {
+                let Ok(decoded) = crate::abci_wire::request(&raw) else {
                     break;
                 };
                 let frame = {
                     let mut guard = state.lock().unwrap();
-                    match guard.exchange(&raw, None) {
+                    match guard.exchange(&decoded, None).and_then(|reply| {
+                        guard.record(conn, &raw, &reply)?;
+                        Ok(reply)
+                    }) {
                         Ok(reply) => reply,
                         // Stop before any other connection can observe state
                         // that failed to reach the journal.
