@@ -3107,12 +3107,64 @@ fn voucher(full: &[u8]) -> Vec<u8> {
     d
 }
 impl Keeper<'_> {
+    // sdk.NewCoin panics on a negative value or invalid local denom.
+    // The transfer app and packet-forward middleware wrap parse errors
+    // differently, but both use the normalized coin for bank operations.
+    fn refund_coin(
+        &mut self,
+        full: &[u8],
+        raw: &[u8],
+        callback: &str,
+        forward: Option<&str>,
+    ) -> Res<(Vec<u8>, String)> {
+        let amount = crate::txdecode::canonical_number(raw, false).map_err(|_| {
+            let raw = String::from_utf8_lossy(raw);
+            self.failure = Some(match forward {
+                Some(action) => (1, b"undefined".as_slice(),format!("{callback} callback failed: failed to parse amount from packet data for forward {action}: {raw}")),
+                None => (5, b"transfer".as_slice(),format!("{callback} callback failed: unable to parse transfer amount ({raw}) into math.Int: invalid token amount")),
+            });
+            "invalid refund amount"
+        })?;
+        let count = text(&amount)?;
+        let local = if split_trace(text(full)?).0.is_empty() {
+            full.to_vec()
+        } else {
+            voucher(full)
+        };
+        if count.starts_with('-') || bank::denom(&local).is_err() {
+            self.failure = Some((
+                111222,
+                b"undefined",
+                format!("invalid coin {count}{}", text(&local)?),
+            ));
+            return Err("invalid refund coin");
+        }
+        Ok((local, count.to_string()))
+    }
+    fn forward_bank_error(
+        &mut self,
+        callback: &str,
+        destination: &str,
+        error: &'static str,
+    ) -> &'static str {
+        if error == "insufficient funds" {
+            if let Some(failure) = self.gas.failure.take() {
+                let reason = format!(
+                    "{callback} callback failed: failed to send coins from escrow {destination}: {}",
+                    failure.reason
+                );
+                self.failure = Some((1, b"undefined", reason));
+            }
+        }
+        error
+    }
     fn recover_forward(
         &mut self,
         p: &Msg,
         incoming: &Msg,
         sender: &[u8],
         full: &[u8],
+        callback: &str,
         raw_amount: &[u8],
         out: &mut Results,
     ) -> Res<()> {
@@ -3120,20 +3172,19 @@ impl Keeper<'_> {
             .map_err(|_| "invalid original packet")
             .and_then(|f| bank::account(&f[1]))
             .or_else(|_| address::decode(sender))?;
-        let amount = packet_amount(raw_amount)?;
+        let (local, amount) = self.refund_coin(full, raw_amount, callback, Some("recovery"))?;
         let n = amount.as_str();
-        let local = if full.starts_with(b"transfer/channel-") {
-            voucher(full)
-        } else {
-            full.to_vec()
-        };
+
         if text(full)?.starts_with(&format!("transfer/{}/", text(p.b(3))?)) {
             self.supply(&local, n, true, out)?;
             self.gas
                 .module_account(self.auth, self.accounts, TRANSFER)?;
             self.move_token(&hash(TRANSFER.to_vec())[..20], &receiver, &local, n, out)?;
         } else {
-            self.move_token(&escrow(p.b(3)), &receiver, &local, n, out)?;
+            self.move_token(&escrow(p.b(3)), &receiver, &local, n, out)
+                .map_err(|e| {
+                    self.forward_bank_error(callback, "account to user recoverable account", e)
+                })?;
             self.total_escrow(&local, n, false)?;
         }
         Ok(())
@@ -3143,16 +3194,13 @@ impl Keeper<'_> {
         p: &Msg,
         incoming: &Msg,
         full: &[u8],
+        callback: &str,
         raw_amount: &[u8],
         out: &mut Results,
     ) -> Res<()> {
-        let amount = packet_amount(raw_amount)?;
+        let (local, amount) = self.refund_coin(full, raw_amount, callback, Some("refund"))?;
         let n = amount.as_str();
-        let local = if full.starts_with(b"transfer/channel-") {
-            voucher(full)
-        } else {
-            full.to_vec()
-        };
+
         let module = &hash(TRANSFER.to_vec())[..20];
         let src = escrow(p.b(3));
         let dst = escrow(incoming.b(5));
@@ -3165,11 +3213,14 @@ impl Keeper<'_> {
         } else if text(full)?.starts_with(&format!("transfer/{}/", text(incoming.b(5))?)) {
             self.gas
                 .module_account(self.auth, self.accounts, TRANSFER)?;
-            self.move_token(&src, module, &local, n, out)?;
+            self.move_token(&src, module, &local, n, out)
+                .map_err(|e| self.forward_bank_error(callback, "to module account for burn", e))?;
             self.supply(&local, n, false, out)?;
             self.total_escrow(&local, n, false)?;
         } else {
-            self.move_token(&src, &dst, &local, n, out)?;
+            self.move_token(&src, &dst, &local, n, out).map_err(|e| {
+                self.forward_bank_error(callback, "account to refund escrow account", e)
+            })?;
         }
         Ok(())
     }
@@ -3737,7 +3788,7 @@ impl Keeper<'_> {
                         }
                     };
                     if record.n(12) != 0 {
-                        self.recover_forward(&p, &incoming, record.b(1), d, n, out)?;
+                        self.recover_forward(&p, &incoming, record.b(1), d, callback, n, out)?;
                         let data = [
                             b"packet forward failed after point of no return: ".as_slice(),
                             &error,
@@ -3749,7 +3800,7 @@ impl Keeper<'_> {
                         )
                         .into_bytes();
                     } else {
-                        self.refund_forward(&p, &incoming, d, n, out)?;
+                        self.refund_forward(&p, &incoming, d, callback, n, out)?;
                     }
                 }
                 self.write_ack(&incoming, &ack, out)?;
@@ -3772,26 +3823,8 @@ impl Keeper<'_> {
             return Err("nil ICS20 result");
         }
         if timeout || matches!(acknowledgement, Ack::Error(_)) {
-            let parsed = crate::txdecode::canonical_number(n, false).map_err(|_| {
-                let raw = String::from_utf8_lossy(n);
-                let reason = format!("{callback} callback failed: unable to parse transfer amount ({raw}) into math.Int: invalid token amount");
-                self.failure = Some((5, b"transfer", reason));
-                "invalid refund amount"
-            })?;
-            let count = text(&parsed)?;
-            let local = if split_trace(text(d)?).0.is_empty() {
-                d.to_vec()
-            } else {
-                voucher(d)
-            };
-            if count.starts_with('-') || bank::denom(&local).is_err() {
-                self.failure = Some((
-                    111222,
-                    b"undefined",
-                    format!("invalid coin {count}{}", text(&local)?),
-                ));
-                return Err("invalid refund coin");
-            }
+            let (local, parsed) = self.refund_coin(d, n, callback, None)?;
+            let count = parsed.as_str();
             let to = address::multi_account(sender).map_err(|why| {
                 self.failure = Some((
                     1,
@@ -3863,13 +3896,9 @@ impl Keeper<'_> {
         }
         if let Some(raw) = retry {
             let stored = Msg::parse(&raw)?;
-            let local = if d.starts_with(b"transfer/channel-") {
-                voucher(d)
-            } else {
-                d.to_vec()
-            };
+            let (local, parsed) = self.refund_coin(d, n, callback, None)?;
             let mut coin = message(1, &local);
-            bytes(&mut coin, 2, n);
+            bytes(&mut coin, 2, parsed.as_bytes());
             let mut transfer = message(1, p.b(2));
             bytes(&mut transfer, 2, p.b(3));
             bytes(&mut transfer, 3, &coin);
@@ -3882,23 +3911,31 @@ impl Keeper<'_> {
                 self.timestamp().wrapping_add(stored.n(11)),
             );
             if !memo.is_empty() {
-                bytes(
-                    &mut transfer,
-                    8,
-                    next_memo(memo)
-                        .map_err(|_| "invalid retry memo")?
-                        .as_bytes(),
-                );
+                let doc = crate::json_compact::scan(memo).map_err(|why| {
+                    let reason =
+                        format!("{callback} callback failed: error unmarshaling memo json: {why}");
+                    self.failure = Some((1, b"undefined", reason));
+                    "invalid retry memo"
+                })?;
+                let next = next_memo(doc.raw(0)).map_err(|why| {
+                    self.failure = Some((16, b"sdk", format!("{callback} callback failed: {why}")));
+                    "invalid serialized retry memo"
+                })?;
+                bytes(&mut transfer, 8, next.as_bytes());
             }
             let mut events = Results::default();
             let seq = match self.send_packet(&Msg::parse(&transfer)?, &mut events) {
                 Ok(seq) => seq,
                 Err(e) => {
-                    if let Some((_, _, why)) = self.failure.take() {
+                    if let Some((code, space, why)) = self.failure.take() {
+                        if code == 111222 {
+                            self.failure = Some((code, space, why));
+                            return Err(e);
+                        }
                         self.failure = Some((
                             5,
                             b"sdk",
-                            format!("timeout packet callback failed: {why}: insufficient funds"),
+                            format!("{callback} callback failed: {why}: insufficient funds"),
                         ));
                     }
                     return Err(e);

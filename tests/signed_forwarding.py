@@ -23,7 +23,7 @@ def data(sender, receiver, amount=17000):
     ).encode()
 
 
-def setup(g, a, b, pub, now, amount=17000):
+def setup(g, a, b, pub, now, amount=17000, payload=data):
     channels(g, a, b)
     ibc = g["ibc"]
     client = "06-solomachine-0"
@@ -51,7 +51,7 @@ def setup(g, a, b, pub, now, amount=17000):
         sha256(
             (1700000000000000000).to_bytes(8)
             + bytes(16)
-            + sha256(data(a, b, amount)).digest()
+            + sha256(payload(a, b, amount)).digest()
         ).digest()
     )
     owners = []
@@ -81,6 +81,7 @@ def settlement(
     signer=None,
     ordered=False,
     next_recv=1,
+    payload=data,
 ):
     if signer is None:
         signer = a
@@ -90,7 +91,7 @@ def settlement(
         + msg(3, b"channel-0")
         + msg(4, b"transfer")
         + msg(5, b"channel-8")
-        + msg(6, data(a, b, amount))
+        + msg(6, payload(a, b, amount))
         + msg(7)
         + num(8, 1700000000000000000)
     )
@@ -147,8 +148,8 @@ def settlement(
     return any_msg(b"/ibc.core.channel.v1.Msg" + name, msg(1, packet) + body)
 
 
-def escrow(g, a, b, pub, now, amount=17000):
-    setup(g, a, b, pub, now, amount)
+def escrow(g, a, b, pub, now, amount=17000, payload=data):
+    setup(g, a, b, pub, now, amount, payload)
     deposit = amount + 33000
     bank = g["bank"]
     escrow = bech32(sha256(b"ics20-1\0transfer/channel-0").digest()[:20])
@@ -172,13 +173,15 @@ def run(
     sweep=False,
     on_close=False,
     alter=None,
+    payload=data,
+    customize=None,
 ):
     now = 1800000000000000000 if expired else 1750000000000000000
     key = Ed25519PrivateKey.generate()
     pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
     def configure(g, a, b):
-        escrow(g, a, b, pub, now, amount)
+        escrow(g, a, b, pub, now, amount, payload)
         if direct_ack is not None:
             return
         original = data(a, b"not-local" if fallback else b, amount)
@@ -196,6 +199,8 @@ def run(
             timeout="5000000000",
             nonrefundable=nonrefundable,
         )
+        if customize:
+            customize(g, record, a, b)
         g["packetfowardmiddleware"] = dict(
             in_flight_packets={"channel-0/transfer/7": record}
         )
@@ -204,7 +209,18 @@ def run(
 
     def scenario(a, b, keys, tx, legacy):
         nonlocal make
-        item = settlement(a, b, key, now, timeout, amount, direct_ack, on_close, alter)
+        item = settlement(
+            a,
+            b,
+            key,
+            now,
+            timeout,
+            amount,
+            direct_ack,
+            on_close,
+            alter,
+            payload=payload,
+        )
 
         if sweep:
 
@@ -249,7 +265,7 @@ def run(
             make,
             limit=64000,
         )
-    if direct_ack is not None or alter:
+    if direct_ack is not None or alter or customize or payload is not data:
         return records
     values = [
         dict(fields(next(fields(r))[1]))[7]

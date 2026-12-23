@@ -966,7 +966,9 @@ native token escrow, voucher mint and burn, proof verification, acknowledgements
 timeouts, and single-hop packet forwarding. A callback failure on a missing
 outgoing channel rolls back token changes and produces an error acknowledgement.
 Forwarding includes retries, refunds, ordered next-hop JSON and selected
-metadata error acknowledgements. Arbitrary memo escapes and full
+metadata error acknowledgements. `tests/forward_retry.py` compares timeout
+and timeout-on-close callbacks for malformed memos, insufficient escrow,
+refund amounts and recovery after a failed transfer. Arbitrary memo escapes and full
 error handling are incomplete. This runtime is experimental.
 
 

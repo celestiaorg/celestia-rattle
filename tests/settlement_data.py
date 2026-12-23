@@ -1,7 +1,6 @@
 """Settle a committed ICS-20 packet with noncanonical JSON string encodings."""
 
 import json
-from unittest.mock import patch
 
 from signed_forwarding import data, run
 
@@ -46,15 +45,15 @@ def check(net, mode, timeout=False, close=False, code=0):
             )
         return json.dumps(fields, ensure_ascii=False).encode()
 
-    with patch("signed_forwarding.data", payload):
-        run(
-            net,
-            timeout,
-            False,
-            direct_ack=b'{"error":"failed"}',
-            expected=code,
-            on_close=close,
-        )
+    run(
+        net,
+        timeout,
+        False,
+        payload=payload,
+        direct_ack=b'{"error":"failed"}',
+        expected=code,
+        on_close=close,
+    )
 
 
 if __name__ == "__main__":
