@@ -23,6 +23,7 @@ def run(net, kind, delegated=False):
         "connection-ack",
         "connection-confirm",
         "ica-delivery",
+        "ica-panic",
         "ica-warp",
         "ica-escrow",
         "ica-open",
@@ -68,11 +69,11 @@ def run(net, kind, delegated=False):
                 from ica_upgrade import host
 
                 host(g, b)
-                if kind in ("ica-escrow", "ica-warp"):
+                if kind in ("ica-escrow", "ica-warp", "ica-panic"):
                     g["interchainaccounts"]["host_genesis_state"]["params"][
                         "allow_messages"
                     ] = ["*"]
-                if kind in ("ica-delivery", "ica-escrow", "ica-warp"):
+                if kind in ("ica-delivery", "ica-escrow", "ica-warp", "ica-panic"):
                     g["interchainaccounts"]["host_genesis_state"][
                         "interchain_accounts"
                     ] = [
@@ -239,7 +240,7 @@ def run(net, kind, delegated=False):
                     [commission],
                     [reward, commission],
                 ]
-        elif kind in ("ica-delivery", "ica-escrow", "ica-warp"):
+        elif kind in ("ica-delivery", "ica-escrow", "ica-warp", "ica-panic"):
             from base64 import b64encode
             from ica_packets import receive
             from signed_transfer_errors import send as transfer
@@ -287,6 +288,13 @@ def run(net, kind, delegated=False):
                 two = deliver(2, create, over)
                 three = deliver(3, create, enroll, process(b, mailbox, raw))
             actions = [[one, missing], [one], [two], [three, missing], [three]]
+            if kind == "ica-panic":
+                from submit_evidence import EQUIV, SUBMIT, record
+
+                evidence = any_msg(
+                    SUBMIT, msg(1, b) + msg(2, any_msg(EQUIV, record(height=2)))
+                )
+                actions[0] = [deliver(1, pay, evidence)]
         elif kind.startswith("ica-"):
             from ica_upgrade import actions as upgrade_actions
             from signed_transfer_errors import send as transfer
@@ -798,6 +806,7 @@ def run(net, kind, delegated=False):
             "timeout": [False, False, True, True],
             "close": [False, False, True, True],
             "transfer": [False, True, False, False, True],
+            "ica-panic": [False, True, True, False, True],
             "ica-delivery": [False, True, True, False, True],
             "ica-warp": [False, True, True, False, True],
             "ica-escrow": [False, True, True, False, True],
@@ -849,6 +858,7 @@ KINDS = (
     "clients",
     "client-upgrade",
     "ica-delivery",
+    "ica-panic",
     "ica-warp",
     "ica-open",
     "ica-ack",

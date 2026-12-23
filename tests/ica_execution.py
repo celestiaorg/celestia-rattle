@@ -579,7 +579,11 @@ def run(net, mode, as_text=False):
                     record(cons=b""),
                     record(),
                 )
-            ] + [packet(pay, evidence(None)), packet(pay)]
+            ] + [
+                packet(pay, evidence(None)),
+                packet(pay),
+                packet(pay, evidence(record(height=2))),
+            ]
         if mode == "authority":
             urls = [
                 "cosmos.upgrade.v1beta1.MsgSoftwareUpgrade",
@@ -1092,15 +1096,23 @@ def run(net, mode, as_text=False):
                     packet(deposit(), over),
                     packet(weighted((3, b"1.000000000000000000"))),
                 ]
+        cases = [start] + [
+            [tx(0, i + len(start), receive(key, a, 8 + i, 1 + i, p))]
+            for i, p in enumerate(packets)
+        ]
+        codes = [0] * (len(packets) + len(start))
+        if mode == "evidence":
+            # A recovered panic consumes the relayer nonce, but neither
+            # the packet sequence nor the solo-machine proof sequence.
+            codes[-1] = 111222
+            i = len(packets) - 1
+            cases.append(
+                [tx(0, len(codes), receive(key, a, 8 + i, 1 + i, packet(pay)))]
+            )
+            codes.append(0)
         return (
-            [
-                start,
-                *[
-                    [tx(0, i + len(start), receive(key, a, 8 + i, 1 + i, p))]
-                    for i, p in enumerate(packets)
-                ],
-            ],
-            [0] * (len(packets) + len(start)),
+            cases,
+            codes,
             lambda h: (
                 [
                     msg(6, msg(1, HOST) + msg(2, b"/ibc.core.channel.v1.Query/" + name))
@@ -1214,7 +1226,7 @@ def run(net, mode, as_text=False):
     successes = {
         "blob": [0, 1, 2, 8, 9],
         "legacy": [14],
-        "evidence": [7],
+        "evidence": [7, 8],
         "authority": [15 if net == "empty" else 14],
         "ibc_admin": [10],
         "promise": [6, 9],
