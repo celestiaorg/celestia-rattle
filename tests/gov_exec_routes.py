@@ -28,7 +28,30 @@ def run(net, mode):
         def action(url, **body):
             return {"@type": "/" + url, **body}
 
-        if mode == "validator":
+        if mode == "authority":
+            from test_bank import send
+
+            sender = a.decode()
+            pay = as_json(send(a, b, 42))
+            spend = action(
+                "cosmos.distribution.v1beta1.MsgCommunityPoolSpend",
+                authority=sender,
+                recipient=b.decode(),
+                amount=[dict(denom="utia", amount="12")],
+            )
+            bank = action(
+                "cosmos.bank.v1beta1.MsgSetSendEnabled",
+                authority=sender,
+                send_enabled=[dict(denom="utia", enabled=False)],
+            )
+            update = action(
+                "ibc.applications.transfer.v1.MsgUpdateParams",
+                signer=sender,
+                params=dict(send_enabled=False, receive_enabled=True),
+            )
+            auth = action("cosmos.auth.v1beta1.MsgUpdateParams", authority=sender)
+            batches = [[spend], [pay, bank], [pay], [pay, update], [pay], [auth]]
+        elif mode == "validator":
             pub = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
             create = as_json(register(a, pub, amount=b"10000"))
             create["commission"] = dict(
@@ -270,5 +293,5 @@ def run(net, mode):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for mode in ("validator", "voting", "warp", "ibc", "circuit"):
+        for mode in ("validator", "voting", "warp", "ibc", "circuit", "authority"):
             run(net, mode)

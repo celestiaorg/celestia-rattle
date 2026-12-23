@@ -1,5 +1,6 @@
 """Compare historical evidence imports and signed MsgSubmitEvidence failures."""
 
+from functools import partial
 from hashlib import sha256
 from protocol import msg, num
 from signed_scenario import compare
@@ -28,7 +29,7 @@ def configure(g, a, b):
     ]
 
 
-def scenario(a, b, keys, tx, legacy):
+def scenario(a, b, keys, tx, legacy, delegated=False):
     items = [
         None,
         record(time=b""),
@@ -43,7 +44,12 @@ def scenario(a, b, keys, tx, legacy):
         body = msg(1, a)
         if e is not None:
             body += msg(2, any_msg(EQUIV, e))
-        cases.append([tx(0, i, any_msg(SUBMIT, body))])
+        action = any_msg(SUBMIT, body)
+        if delegated:
+            action = any_msg(
+                b"/cosmos.authz.v1beta1.MsgExec", msg(1, a) + msg(2, action)
+            )
+        cases.append([tx(0, i, action)])
     return (
         cases,
         [3, 3, 3, 3, 3, 111222, 5],
@@ -67,3 +73,4 @@ def scenario(a, b, keys, tx, legacy):
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         compare(net, scenario, configure)
+        compare(net, partial(scenario, delegated=True), configure)

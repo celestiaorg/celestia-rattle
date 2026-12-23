@@ -704,6 +704,10 @@ fn authority(any: &Msg) -> Res<usize> {
     let url = any.b(1);
     match url {
         SUBMIT | LEGACY => Ok(3),
+        crate::authz::EXEC
+        | crate::payment::URL
+        | crate::promise::PAY
+        | crate::promise::TIMEOUT => Ok(1),
         params::BLOB
         | params::SCHEDULE
         | params::CANCEL
@@ -1712,6 +1716,7 @@ fn execute(
     allowances: &mut Cache,
     time: &[u8],
     depth: usize,
+    panicked: &mut bool,
     updates: &mut Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
 ) -> Res<Option<(usize, Vec<u8>)>> {
     use crate::events::{END, block};
@@ -1746,6 +1751,18 @@ fn execute(
                 }
                 events.end_block(&mut emitted)?;
                 continue;
+            }
+        }
+        // A delegated action must still name the module authority even
+        // after its MsgExec grant has been checked.
+        if depth > 0 && crate::abci::requires_governance(url) {
+            let field = crate::ibc::authority_field(url).unwrap_or(1);
+            let expected = address::encode(&crate::sha256::hash(b"gov".to_vec())[..20]);
+            if m.b(field) != expected {
+                return Ok(Some((
+                    index,
+                    crate::abci::authority_error(url, &m).2.into_bytes(),
+                )));
             }
         }
         if url == crate::authz::EXEC {
@@ -1788,40 +1805,6 @@ fn execute(
                     return Ok(Some((index, why)));
                 }
                 events.keeper_events(&mut emitted, 0)?;
-                // Only use direct keeper dispatch for ordinary signer routes.
-                // Every nested MsgExec checks its own grants. Module authority
-                // routes must not bypass their separate signer checks.
-                let inner = action.b(1);
-                if !(matches!(
-                    inner,
-                    bank::SEND
-                        | bank::MULTI
-                        | crate::distribution::FUND
-                        | crate::distribution::CLAIM
-                        | crate::distribution::COMMISSION
-                        | crate::distribution::SET
-                        | crate::distribution::DEPOSIT
-                        | crate::fibre::DEPOSIT
-                        | crate::fibre::WITHDRAW
-                        | crate::authz::EXEC
-                        | VOTE
-                        | OLD_VOTE
-                        | WEIGHTED
-                        | OLD_WEIGHTED
-                        | DEPOSIT
-                        | OLD_DEPOSIT
-                        | CANCEL
-                ) || validator_message(inner)
-                    || crate::circuit::supports(inner)
-                    || crate::promise::supports(inner)
-                    || crate::hyperlane::supports(inner)
-                    || matches!(inner, crate::ibc::SEND | crate::ibc::SAFE_QUERY)
-                    || crate::staking::delegation_message(inner)
-                    || crate::vesting::supports(inner)
-                    || crate::authz::mutation(inner))
-                {
-                    return Err("unsupported delegated proposal action");
-                }
                 let mut nested = vec![];
                 let mut staged = updates.clone();
                 staged.extend_from_slice(&pending);
@@ -1849,15 +1832,18 @@ fn execute(
                     allowances,
                     time,
                     depth + 1,
+                    panicked,
                     &mut staged,
                 )?;
                 if let Some((_, reason)) = failure {
+                    if *panicked {
+                        return Ok(Some((index, reason)));
+                    }
                     let mut why = b"failed to execute message; message ".to_vec();
-                    why.extend_from_slice(&crate::compact::render(
-                        inner,
-                        action.b(2),
+                    why.extend_from_slice(&crate::authz::action_text(
+                        &action,
                         store(stores, b"fibre").is_err(),
-                    ));
+                    )?);
                     why.extend_from_slice(b": ");
                     why.extend_from_slice(&reason);
                     return Ok(Some((index, why)));
@@ -2168,18 +2154,18 @@ fn execute(
             events.end_block(&mut emitted)?;
             continue;
         }
+        if url == crate::payment::URL {
+            let payment = crate::payment::for_message(&any, index)?;
+            let mut events = crate::events::Results::default();
+            events.blob_event(m.b(1), &payment.event);
+            events.end_block(&mut emitted)?;
+            continue;
+        }
         if url == crate::slashing::SUBMIT {
             let (code, _, reason) =
                 crate::slashing::submit(store(stores, b"evidence")?, &m, &mut 0)?;
-            // The SDK recovers a missing evidence router as a failed
-            // proposal and includes the compact message in its reason.
-            if code == 111222 {
-                let mut log = b"handling x/gov proposal msg [".to_vec();
-                log.extend_from_slice(&crate::compact::render(url, any.b(2), false));
-                log.extend_from_slice(b"] PANICKED: ");
-                log.extend_from_slice(reason.as_bytes());
-                return Ok(Some((index, log)));
-            }
+            // Only the outer governance handler recovers an SDK panic.
+            *panicked = code == 111222;
             return Ok(Some((index, reason.into_bytes())));
         }
         if validator_message(url) {
@@ -2802,6 +2788,7 @@ pub fn finish(
                 let circuit_mark = circuit.mark();
                 let grant_marks = (grants.mark(), allowances.mark());
                 let gov_mark = cache.mark();
+                let mut panicked = false;
                 let reason = execute(
                     cache,
                     circuit,
@@ -2825,6 +2812,7 @@ pub fn finish(
                     allowances,
                     time,
                     0,
+                    &mut panicked,
                     &mut updates,
                 )?;
                 let reason = if let Some((index, why)) = reason {
@@ -2844,7 +2832,21 @@ pub fn finish(
                     bank.revert(marks.0);
                     auth.revert(marks.1);
                     rewards.revert(marks.2);
-                    let url = Msg::parse(p.many(2)[index])?.b(1);
+                    let outer = Msg::parse(p.many(2)[index])?;
+                    let url = outer.b(1);
+                    let why = if panicked {
+                        let mut text = b"handling x/gov proposal msg [".to_vec();
+                        text.extend_from_slice(&crate::compact::render(
+                            url,
+                            outer.b(2),
+                            store(stores, b"fibre").is_err(),
+                        ));
+                        text.extend_from_slice(b"] PANICKED: ");
+                        text.extend_from_slice(&why);
+                        text
+                    } else {
+                        why
+                    };
                     let mut log = format!("passed, but msg {index} (").into_bytes();
                     log.extend_from_slice(url);
                     log.extend_from_slice(b") failed on execution: ");

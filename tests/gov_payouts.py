@@ -8,7 +8,7 @@ from signed_scenario import compare
 from signed_spend import any_msg, coin
 
 
-def run(net, kind):
+def run(net, kind, delegated=False):
     n = 2**196 + 77
     validator = None
     solo_client = kind in (
@@ -141,7 +141,16 @@ def run(net, kind):
             msg(1, gov) + msg(2, b) + msg(3, coin(n // 4)),
         )
         cases = [[tx(0, 0, delegate), tx(0, 1, fund)]]
-        if kind == "bank":
+        if kind == "blob":
+            from genesis_blobs import cases as declarations
+
+            payments = {
+                k: batch[0][-1][1]
+                for k, batch, _ in declarations(gov, b, None)
+                if k in ("pay", "v1", "zero")
+            }
+            actions = [[payments["pay"]], [payments["v1"], payments["zero"]]]
+        elif kind == "bank":
             actions = [[spend(gov, coin(n)), multi(2 * (n // 8))], [send], [multi(n)]]
         elif kind == "queries":
             from safe_queries import request
@@ -635,12 +644,19 @@ def run(net, kind):
             ]
         gas = (
             1000000
-            if kind.startswith("ica-")
+            if delegated or kind.startswith("ica-")
             else 600000
             if kind in ("localhost", "client-upgrade", "validator")
             else 300000
         )
         for i, items in enumerate(actions, 1):
+            if delegated:
+                items = [
+                    any_msg(
+                        b"/cosmos.authz.v1beta1.MsgExec",
+                        msg(1, gov) + b"".join(msg(2, item) for item in items),
+                    )
+                ]
             proposal = tx(0, i + 1, propose(n, *items), vote(i), gas=gas)
             cases.extend([[proposal], [], []])
         probes = [
@@ -793,6 +809,7 @@ def run(net, kind):
             "client-upgrade": [False, False, False, True, False],
             "clients": [False, True, True, False],
             "channels": [False, True, False, True],
+            "blob": [True, True],
             "bank": [True, True, False],
             "commission": [False, True, False, True, False, True],
             "queries": [False, True, True, False, False, True],
@@ -810,44 +827,54 @@ def run(net, kind):
     return records
 
 
+KINDS = (
+    "bank",
+    "validator",
+    "evidence",
+    "queries",
+    "commission",
+    "transfer",
+    "localhost",
+    "open-ack",
+    "open-confirm",
+    "connection-ack",
+    "connection-confirm",
+    "channel-close",
+    "rotate",
+    "freeze",
+    "update",
+    "ack",
+    "timeout",
+    "close",
+    "clients",
+    "client-upgrade",
+    "ica-delivery",
+    "ica-warp",
+    "ica-open",
+    "ica-ack",
+    "ica-cancel",
+    "ica-receipt",
+    "ica-timeout",
+    "channels",
+    "community",
+    "funding",
+    "vesting",
+    "hyperlane",
+    "withdraw",
+    "staking",
+    "redelegate",
+)
+
 if __name__ == "__main__":
-    run("empty", "ica-escrow")
-    for net in ("empty", "v9-empty"):
-        for kind in (
-            "bank",
-            "validator",
-            "evidence",
-            "queries",
-            "commission",
-            "transfer",
-            "localhost",
-            "open-ack",
-            "open-confirm",
-            "connection-ack",
-            "connection-confirm",
-            "channel-close",
-            "rotate",
-            "freeze",
-            "update",
-            "ack",
-            "timeout",
-            "close",
-            "clients",
-            "client-upgrade",
-            "ica-delivery",
-            "ica-warp",
-            "ica-open",
-            "ica-ack",
-            "ica-cancel",
-            "ica-receipt",
-            "ica-timeout",
-            "channels",
-            "community",
-            "funding",
-            "vesting",
-            "hyperlane",
-            "withdraw",
-            "staking",
-            "redelegate",
-        ):
-            run(net, kind)
+    import sys
+
+    if sys.argv[1:] == ["--delegated"]:
+        for kind in ("blob", *KINDS):
+            print(kind, flush=True)
+            run("v9-empty", kind, True)
+    else:
+        run("empty", "ica-escrow")
+        run("v9-empty", "blob")
+        for net in ("empty", "v9-empty"):
+            for kind in KINDS:
+                run(net, kind)
