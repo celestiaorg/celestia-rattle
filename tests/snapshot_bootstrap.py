@@ -119,7 +119,7 @@ def compare_archive(tmp, chain, raw, stores, new, h, target):
         assert read(partial) == read(full)
 
 
-def observer(tmp, chain, pinned, dest, source, request, target, stores):
+def observer(tmp, chain, pinned, dest, source, request, target, stores, four, seven):
     from http.client import HTTPConnection
     from subprocess import PIPE, Popen
 
@@ -157,7 +157,18 @@ def observer(tmp, chain, pinned, dest, source, request, target, stores):
         )
     assert followed.read_bytes() == saved
     with Popen(
-        [exe, "observe-http", "0", log, flag],
+        [
+            exe,
+            "observe-http",
+            "0",
+            log,
+            flag,
+            "--sync-port=0",
+            "--snapshot-port=0",
+            "--snapshot-interval=2",
+            "--snapshot-keep-recent=3",
+            f"--home={tmp}",
+        ],
         stdin=PIPE,
         stdout=PIPE,
         stderr=PIPE,
@@ -175,6 +186,55 @@ def observer(tmp, chain, pinned, dest, source, request, target, stores):
                     assert int(data["result"]["block"]["header"]["height"]) == height
             finally:
                 client.close()
+            blocks = proc.stderr.readline().strip().decode()
+            snapshots = proc.stderr.readline().strip().decode()
+            assert "@127.0.0.1:" in blocks and "@127.0.0.1:" in snapshots, (
+                blocks,
+                snapshots,
+            )
+            assert sorted(
+                p.name for p in (Path(tmp) / "data" / "snapshots").iterdir()
+            ) == ["4", "6", "8"]
+            client = HTTPConnection(addr, timeout=5)
+            client.request("GET", "/header?height=6")
+            stamp = json.loads(client.getresponse().read())["result"]["header"]["time"]
+            client.close()
+            # Pin the header from the independent recording, then use only
+            # this observer's public interfaces to restore a second node.
+            seed_request = check_output(
+                [
+                    exe,
+                    "snapshot-request",
+                    chain,
+                    four,
+                    addr,
+                    "4",
+                    "3600000000000",
+                    "30000000000",
+                    stamp,
+                ],
+                timeout=10,
+            )
+            journal = Path(tmp) / "replica-app"
+            check_output(
+                [exe, "snapshot-bootstrap", chain, four, snapshots, journal],
+                input=seed_request,
+                timeout=15,
+            )
+            replica = Path(tmp) / "replica-log"
+            sync = [
+                exe,
+                "observe-stream",
+                replica,
+                f"--checkpoint={chain}/{four}/{journal}",
+                f"--sync-from={blocks}/7",
+            ]
+            response = check_output(
+                sync, input=seed_request + frame(msg(1, msg(3))), timeout=30
+            )
+            first, last = frames(response)
+            assert field(field(first, 4), 4) == 4
+            assert field(field(last, 4), 4) == 7 and field(field(last, 4), 5) == seven
             assert exchange(proc, msg(1, msg(3))) == [tip]
         finally:
             proc.terminate()
@@ -413,7 +473,18 @@ def check(net):
                             malformed, timeout=10, check=False, capture_output=True
                         )
                         assert failure.returncode == 2 and not failure.stdout
-                observer(tmp, chain, pinned, dest, source, request(), target, stores)
+                observer(
+                    tmp,
+                    chain,
+                    pinned,
+                    dest,
+                    source,
+                    request(),
+                    target,
+                    stores,
+                    field(field(pairs[3][1], 3), 1).hex(),
+                    field(states[7], 13),
+                )
                 cursor = 3 * target + 1
                 assert serve(chain, calls[cursor:], new) == results[cursor:]
                 assert serve(chain, calls[start:], dest) == results[start:]

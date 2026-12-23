@@ -1241,6 +1241,22 @@ as STATE where required. The application has a root at H, while block
 queries and searches begin at H+1. Run `python tests/snapshot_bootstrap.py --grpc`
 with grpcio installed to compare the recovered archive to a full replay.
 
+### Serve snapshots from an observer
+
+Use `observe-http PORT LOG --sync-port=0 --snapshot-port=0` to expose
+block and snapshot peers alongside RPC. With these flags the observer
+prints the RPC address, block peer ID and address, then snapshot peer ID
+and address to stderr. The defaults serve the latest ten application
+heights. Set `--snapshot-interval=N --snapshot-keep-recent=K` to change
+the schedule. A light checkpoint at H also needs blocks H+1 and H+2.
+
+Add `--home=DIR` for persistent chunks in `DIR/data/snapshots`. The
+observer checks saved images against its replayed roots, backfills
+missing retained heights, and publishes new images at commit. In-memory
+images are generated on demand. Snapshot generation holds the app lock
+and can delay RPC and block processing. Use `python tests/observer_snapshots.py`
+to test both modes through restart and a retention change.
+
 ### Resume a live observer
 
 Pass `--checkpoint=CHAIN_ID/HEADER_HASH_HEX/SOURCE_JOURNAL` to
