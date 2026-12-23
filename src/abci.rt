@@ -10,6 +10,13 @@ use crate::{
 };
 use std::io::{Read, Write};
 
+pub const MISSING_FIBRE: &str = "unknown store fibre: Internal IO error";
+const DUPLICATE_INDEX: &str = "SetIndex requires index to not be set: internal logic error";
+const UNMOUNT_COMMITTED: &str = "store: multistore: corrupted state: cannot unmount store fibre with committed versions: internal logic error";
+pub fn repeated_init_error(err: &str) -> bool {
+    matches!(err, "genesis error" | DUPLICATE_INDEX | UNMOUNT_COMMITTED)
+}
+
 const ZERO_TIME_SECONDS: i64 = -62135596800;
 
 const SUBSPACES: &[&str] = &[
@@ -162,6 +169,16 @@ impl BlockModules {
     }
 }
 
+// A repeated InitChain can change the mounted stores before the first
+// cache flush. Keep the resulting failure state separate from normal blocks.
+#[derive(Clone, Copy, PartialEq)]
+enum GenesisFlush {
+    Open,
+    Unmounted,
+    Partial,
+    Consumed,
+}
+
 pub struct App {
     latest_proofs: bool,
     restarted_check: bool,
@@ -179,6 +196,7 @@ pub struct App {
     bank: crate::bank::Bank,
     initialized: bool,
     missing_minter: bool,
+    genesis_flush: GenesisFlush,
     exception_detail: String,
     exception_bytes: Vec<u8>,
     genesis: Vec<u8>,
@@ -227,6 +245,7 @@ impl App {
             bank: crate::bank::Bank::new(),
             initialized: false,
             missing_minter: false,
+            genesis_flush: GenesisFlush::Open,
             exception_detail: String::new(),
             exception_bytes: Vec::new(),
             genesis: Vec::new(),
@@ -4018,6 +4037,34 @@ impl App {
             }
             set.history(&mut stake, tree, &self.chain, &self.committed, req, &[])?;
         }
+        // A second InitChain can request v10 on a v9 multistore.
+        // Fibre runs after the earlier BeginBlock writes. A direct Commit
+        // can still consume the header installed at genesis.
+        if crate::verifier().is_some()
+            && self.stores.iter().any(|s| s.name == b"capability")
+            && !self.stores.iter().any(|s| s.name == b"fibre")
+            && !(1..10).contains(&Msg::parse(Msg::parse(&params)?.b(4))?.n(1))
+        {
+            if first {
+                for store in &mut self.stores {
+                    let tree = &mut store.tree;
+                    match store.name.as_slice() {
+                        b"bank" => self.bank.flush(tree, v)?,
+                        b"acc" => self.auth.flush(tree, v)?,
+                        b"staking" => stake.flush(tree, v)?,
+                        b"distribution" => rewards.flush(tree, v)?,
+                        b"slashing" => {
+                            if let Some(set) = &self.validators {
+                                set.signing.flush(tree, v)?;
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                self.genesis_flush = GenesisFlush::Partial;
+            }
+            return Err(MISSING_FIBRE);
+        }
         if let Some(store) = self.stores.iter().find(|s| s.name == b"fibre") {
             modules
                 .fibre
@@ -4177,7 +4224,19 @@ impl App {
         }
         // Encode all BeginBlock and EndBlock events ahead of tx and validator results.
         out.extend_from_slice(&responses);
-        self.bank.flush(&mut self.stores[0].tree, v)
+        self.bank.flush(&mut self.stores[0].tree, v)?;
+        if first && self.genesis_flush == GenesisFlush::Unmounted {
+            // Flush consumes the sorted write set and stops at the first
+            // unmounted store. Later stores receive no genesis writes.
+            for store in &mut self.stores {
+                if store.name.as_slice() > b"fibre".as_slice() {
+                    store.tree.root = 0;
+                }
+            }
+            self.genesis_flush = GenesisFlush::Partial;
+            return Err(MISSING_FIBRE);
+        }
+        Ok(())
     }
 
     // InitChain installs a height-one header. A Commit can consume it
@@ -4191,8 +4250,19 @@ impl App {
         {
             return Err("commit without finalized block: internal logic error");
         }
+        if self.genesis_flush == GenesisFlush::Consumed {
+            return Err("commit without finalized block: internal logic error");
+        }
+        if self.genesis_flush == GenesisFlush::Unmounted {
+            self.genesis_flush = GenesisFlush::Consumed;
+            return Err(MISSING_FIBRE);
+        }
         for store in &mut self.stores {
             let tree = &mut store.tree;
+            if self.genesis_flush == GenesisFlush::Partial {
+                tree.genesis_flushed = true;
+                continue;
+            }
             match store.name.as_slice() {
                 b"bank" => self.bank.flush(tree, 1)?,
                 b"acc" => self.auth.flush(tree, 1)?,
@@ -4272,6 +4342,12 @@ impl App {
                 .map(|_| ())
         };
         if let Err(err) = result {
+            if err == MISSING_FIBRE
+                && self.genesis_flush == GenesisFlush::Partial
+                && self.height == 0
+            {
+                return Err(err);
+            }
             self.bank.revert(mark);
             self.auth.revert(auth_mark);
             self.circuit.revert(circuit_mark);
@@ -4326,6 +4402,47 @@ impl App {
         Ok(out)
     }
 
+    // The SDK writes consensus parameters before parsing the application
+    // JSON. The module version map follows parsing but precedes capability
+    // initialization, which rejects the second SetIndex.
+    fn repeat_init(&mut self, req: &Msg) -> Res<Vec<u8>> {
+        let version = Msg::parse(Msg::parse(req.b(3))?.b(4))?.n(1);
+        self.chain = req.b(2).to_vec();
+        let legacy = (1..10).contains(&version);
+        if legacy && self.stores.iter().any(|s| s.name == b"fibre") {
+            if self.height > 0 {
+                return Err(UNMOUNT_COMMITTED);
+            }
+            self.stores
+                .retain(|s| !matches!(s.name.as_slice(), b"fibre" | b"valaddr"));
+            if self.pending.is_empty() {
+                self.genesis_flush = GenesisFlush::Unmounted;
+            }
+        }
+        if !req.many(3).is_empty() {
+            let store = self
+                .stores
+                .iter_mut()
+                .find(|s| s.name == b"consensus")
+                .ok_or("missing consensus store")?;
+            store
+                .tree
+                .write(b"Consensus", Some(req.b(3)), self.height + 1)?;
+        }
+        crate::genesis_json::parse(req.b(5)).map_err(|why| {
+            self.exception_detail = format!("{why}: failed to unmarshal JSON bytes");
+            "genesis error"
+        })?;
+        let store = self
+            .stores
+            .iter_mut()
+            .find(|s| s.name == b"upgrade")
+            .ok_or("missing upgrade store")?;
+        crate::genesis::module_versions(if legacy { 9 } else { 10 })
+            .flush(&mut store.tree, self.height + 1)?;
+        Err(DUPLICATE_INDEX)
+    }
+
     pub fn handle(&mut self, raw: &[u8], effects: Option<&[u8]>) -> Res<Vec<u8>> {
         let (id, body) = Msg::parse(raw)?.variant()?;
         let mut req = Msg::parse(body)?;
@@ -4360,7 +4477,13 @@ impl App {
                     if crate::verifier().is_some()
                         && self.stores.iter().any(|s| s.name == b"capability")
                     {
-                        return Err("SetIndex requires index to not be set: internal logic error");
+                        let result = self.repeat_init(&req);
+                        // A previous FinalizeBlock returned the working hash
+                        // before these writes. Commit consumes the new roots.
+                        if !self.pending.is_empty() {
+                            self.pending = app_hash(&mut self.stores);
+                        }
+                        return result;
                     }
                     return Err("chain already initialized");
                 }
@@ -5226,7 +5349,20 @@ impl Session {
                     ))?,
                 }
             }
-            Err(err) => self.app.exception(err)?,
+            Err(err) => {
+                if ((kind == 5 && repeated_init_error(err))
+                    || (kind == 20
+                        && err == MISSING_FIBRE
+                        && self.app.genesis_flush == GenesisFlush::Partial
+                        && self.app.height == 0))
+                    && self.app.initialized
+                    && crate::verifier().is_some()
+                    && let Some(journal) = &mut self.journal
+                {
+                    journal.stage(raw)?;
+                }
+                self.app.exception(err)?
+            }
         };
         let mut frame = Vec::new();
         wire::frame(&mut frame, &reply);

@@ -3178,9 +3178,15 @@ in one checksummed record at Commit. Restarting before Commit discards
 the entire group. The existing record format still applies to a single
 FinalizeBlock. Older readers cannot open journals containing grouped
 records. The 128 MiB record limit applies to the whole group.
-A repeated InitChain returns an error and leaves the running application
-unchanged. The Rust reference can retain partial changes after this
-invalid request, so later replies can differ.
+A repeated InitChain can write consensus parameters and the module version
+map before the capability keeper rejects it. The signed server records
+these requests with the working block at Commit. Replaying such a batch
+requires a reader that understands rejected initialization requests.
+Run `python tests/repeat_init.py` for 56 v9 and v10 histories that place
+the repeated request before or after FinalizeBlock on either side of the
+first commit. The tests compare exception replies, app hashes, consensus
+queries and journal restarts. Changing SDK versions this way can leave a
+partially initialized store. Use the upgrade handler for migrations.
 
 `python tests/gov_payouts.py` exercises voting, execution and rollback
 for distribution withdrawals, delegations, unbonding, cancellation,
