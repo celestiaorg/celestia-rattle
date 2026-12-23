@@ -8,12 +8,12 @@ from subprocess import check_output
 from tempfile import TemporaryDirectory
 
 from apply_chain import encode
-from commit_vectors import exe
+from live_votes import verify_history
 from broadcast_commit import rpc
 from follow_peer import node
 from observer_stream import receive, exchange
 from participants import setup
-from protocol import fields, frame, frames, msg, num, oracle
+from protocol import fields, frame, frames, msg, num
 
 
 def run(
@@ -80,7 +80,7 @@ def run(
             result = step(holder, 5, prevotes)
             assert result[1] == commits[holder] and result[5] == 1
             assert 6 not in step(holder, 0)
-        elif transition == "relock":
+        elif transition in ("relock", "lock-majority"):
             # Give one more validator the block prevote quorum each round.
             # The other three see a split and precommit nil. The fourth
             # validator misses every proposal, then goes offline as proposer.
@@ -99,7 +99,10 @@ def run(
                     step(i, 6, commits, r=r)
             assert all(6 in step(i, 0) for i in range(3))
             assert 6 not in step(3, 0)
-            if leader:
+            if transition == "lock-majority":
+                other = step(3, 32, r=3)
+                assert other[2] != offer[2]
+            elif leader:
                 # Restart after the renewal is durable on one signer.
                 votes = [step(i, 4, r=3)[1] for i in range(3)]
                 step(1, 5, votes[:2], r=3, error=True)
@@ -155,9 +158,16 @@ def run(
             # Reconnect before requesting the proposal. The proposer must
             # recover the certificate even though nobody is locked.
             offer = first
-        elif transition == "relock":
+        elif transition in ("relock", "lock-majority"):
             final_round = 3
-            order.pop()
+            if transition == "relock":
+                order.pop()
+        elif transition == "lock-minority":
+            for i in range(4):
+                step(i, 6, commits)
+            offer = step(1, 32, r=1)
+            assert offer[2] != first[2]
+            final_round = 1
         elif transition == "gap":
             # Three signers advance while the fourth still has its local
             # precommit and prevote certificate from round zero.
@@ -289,7 +299,7 @@ def run(
             assert step(1, 0)[4] == 1 and 4 not in step(0, 0)
 
     if leader:
-        relay_index = holder if transition == "gap" else 1
+        relay_index = holder if transition in ("gap", "lock-minority") else 1
         order[0], order[relay_index] = order[relay_index], order[0]
     with ExitStack() as stack:
         peers = []
@@ -314,21 +324,17 @@ def run(
             assert p.wait(timeout=15) == 0, p.stderr.read()
     logs = [keys[k][1].read_bytes() for k in order]
     assert logs.count(logs[0]) == len(order)
-    records = []
-    for h, raw in enumerate(list(frames(logs[0]))[1:], 1):
-        d = dict(fields(dict(fields(raw))[7]))
-        if h == 1:
-            assert d[1] == offer[2] and dict(fields(d[2]))[2] == final_round
-        records.append(frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2])))
-    assert len(records) == 2
-    calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
-    answers = oracle(
-        frame(init)
-        + b"".join(frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls))
-    )
-    assert list(frames(check_output([exe, "observe-chain"], input=logs[0]))) == [
-        r for _, r, _ in answers
-    ]
+    rows = list(frames(logs[0]))[1:]
+    assert len(rows) == 2
+    first_decision = dict(fields(dict(fields(rows[0]))[7]))
+    assert first_decision[1] == offer[2]
+    assert dict(fields(first_decision[2]))[2] == final_round
+    if transition in ("lock-minority", "lock-majority"):
+        flags = [dict(fields(v))[1] for k, v in fields(first_decision[2]) if k == 4]
+        assert flags == ([2, 2, 2, 3] if transition == "lock-majority" else [2] * 4), (
+            flags
+        )
+    verify_history(init, rows, [committee] * 2, enable)
     print(
         "Recovered round",
         final_round,
@@ -370,3 +376,9 @@ if __name__ == "__main__":
         for enable in (0, 1):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), leader, True, enable, transition="relock")
+
+    for transition in ("lock-majority", "lock-minority"):
+        for leader in (False, True):
+            for enable in (0, 1):
+                with TemporaryDirectory() as tmp:
+                    run(Path(tmp), leader, True, enable, transition=transition)

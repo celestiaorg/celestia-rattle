@@ -16,8 +16,7 @@ rotate past absent proposers and repropose locked blocks with verified
 prevote certificates. Validators can rejoin a running relay and
 synchronize missed decisions. Peer exchange supports pinned loopback seeds.
 The consensus network still uses a single relay with synchronized phases.
-General lock changes and some SDK
-message routes remain incomplete.
+Asynchronous consensus gossip and some SDK message routes remain incomplete.
 
 ## Build
 
@@ -1521,11 +1520,15 @@ If the elected proposal is missing, each validator prevotes its locked block
 or nil when unlocked. A split or a nil majority permits a nil precommit.
 After the precommit timeout, a quorum can advance to the next round
 with a nil majority or a split vote. A majority for a block requires a
-decision. Validators retain their local locks across the transition. If elected, it
-reproposes that block and sends the prior prevotes after the block parts.
+decision. Validators retain their local locks across the transition.
+A locked proposer can repropose its block and send the prior prevotes
+after the block parts.
 Every recipient verifies the earlier round, signatures, voting power and
-block ID. A different proposal requires a verified prevote majority from
-a later round than the lock and earlier than the current round. A newer
+block ID. To switch its prevote to a different proposal, a locked signer
+requires a verified prevote majority from a later round than the lock and
+earlier than the current round. Otherwise it prevotes the lock. A current
+prevote majority can then renew the lock or authorize a precommit for
+the different proposal after validation. A newer
 nil prevote majority also releases the lock, even if the validator already
 precommitted nil on a split. A late prevote majority for an accepted
 proposal updates the valid block while preserving the signed nil precommit.
