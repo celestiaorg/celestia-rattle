@@ -1180,6 +1180,39 @@ against celestia-rs transport and protobufs on 32 devnets. The test also
 compares post-restore ABCI replies with the Rust application.
 `python tests/live_snapshots.py` covers pending blocks, retention and restart.
 
+### State-sync consensus checkpoint
+
+```sh
+target/celestia-signed snapshot-state CHAIN_ID HEADER_HASH_HEX
+target/celestia-signed snapshot-bootstrap CHAIN_ID HEADER_HASH_HEX PEER DEST_JOURNAL
+```
+
+Supply a trusted block header hash at snapshot height H. Both commands
+read one varint-framed protobuf request from stdin.
+
+| Field | Value |
+|---|---|
+| 1, 2, 3 | Tendermint LightBlock at H, H+1 and H+2 respectively |
+| 4 | ConsensusParams for H+1 |
+| 5 | Trusting period in nanoseconds |
+| 6 | Current time as a protobuf Timestamp |
+| 7 | Maximum clock drift in nanoseconds |
+
+The verifier checks the trust window, chain, signatures, validator roots,
+parent links and consensus hash. It uses the app hash and last results
+from H+1. The output contains three frames in order, the consensus State,
+its state-store export, and the block-store export containing the seen
+commit. This assumes initial height one. Supply trusted validator priority
+metadata and time inputs. The validator hash covers public keys and power.
+
+The offline command checks the block limits covered by ConsensusHash.
+The network command also fetches the application snapshot and compares
+all five consensus parameter groups to the restored keeper before
+publishing the journal. The exports do not include historical block bodies.
+Run `python tests/snapshot_bootstrap.py` to compare the serialized state
+and both database exports to the Rust node stores, then replay later blocks
+on the restored app.
+
 ## Consensus write-ahead log tools
 
 These offline commands use the CometBFT consensus WAL format, separate

@@ -35,6 +35,10 @@ fn main() {
     let mut input = vec![];
     std::io::stdin().read_to_end(&mut input).unwrap();
     let mut data = &input[..];
+    if std::env::args().nth(1).as_deref() == Some("--snapshot-state") {
+        snapshot_state(data);
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--ticker") {
         ticker::run(data);
         return;
@@ -313,5 +317,66 @@ fn export(db: &dyn kvdb::KvBackend, output: &mut impl Write) {
             output.write_all(&prefix).unwrap();
             output.write_all(&b).unwrap();
         }
+    }
+}
+
+// Use the same three signed heights as LightClientStateProvider::state,
+// then exercise the real node stores' bootstrap methods.
+fn snapshot_state(mut data: &[u8]) {
+    use ctypes::{Commit, ConsensusParams, Header};
+    use nodestore::state::{State, TM_CORE_SEM_VER};
+    use std::sync::Arc;
+    let mut read = || {
+        let r = Record::decode_length_delimited(&mut data).unwrap();
+        (
+            Header::from_proto(r.block.header.as_ref().unwrap()).unwrap(),
+            ValidatorSet::from_proto(&r.vals).unwrap(),
+            Commit::from_proto(r.commit.as_ref().unwrap()).unwrap(),
+        )
+    };
+    let (last, last_validators, commit) = read();
+    let (current, validators, _) = read();
+    let (next, next_validators, _) = read();
+    let params = types::ConsensusParams::decode_length_delimited(&mut data).unwrap();
+    let consensus_params = ConsensusParams::from_proto(&params).unwrap();
+    consensus_params.validate_basic().unwrap();
+    assert_eq!(current.consensus_hash, consensus_params.hash());
+    let state = State {
+        version: current.version,
+        software: TM_CORE_SEM_VER.into(),
+        chain_id: last.chain_id,
+        initial_height: 1,
+        last_block_height: last.height,
+        last_block_id: commit.block_id.clone(),
+        last_block_time: last.time,
+        next_validators,
+        validators,
+        last_validators,
+        last_height_validators_changed: next.height,
+        consensus_params,
+        last_height_consensus_params_changed: current.height,
+        last_results_hash: current.last_results_hash,
+        app_hash: current.app_hash,
+        timeouts: Default::default(),
+    };
+    let states = Arc::new(kvdb::MemBackend::new());
+    let blocks = Arc::new(kvdb::MemBackend::new());
+    nodestore::StateStore::new(states.clone())
+        .bootstrap(&state)
+        .unwrap();
+    nodestore::BlockStore::new(blocks.clone())
+        .unwrap()
+        .save_seen_commit(last.height, &commit)
+        .unwrap();
+    let mut out = std::io::stdout().lock();
+    out.write_all(&state.to_proto().unwrap().encode_length_delimited_to_vec())
+        .unwrap();
+    for db in [states, blocks] {
+        let mut data = vec![];
+        export(db.as_ref(), &mut data);
+        let mut prefix = vec![];
+        prost::encode_length_delimiter(data.len(), &mut prefix).unwrap();
+        out.write_all(&prefix).unwrap();
+        out.write_all(&data).unwrap();
     }
 }
