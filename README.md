@@ -1556,8 +1556,9 @@ and compare voting power and majority IDs with Rust's HeightVoteSet.
 A group can still stall on conflicting checkpoints or missing block data.
 After startup the relay reads votes, proposals and round proofs concurrently
 in groups of up to 32 connections. It drops connections on socket read
-or write failure. To bound the wait for a stalled validator, set
-`--round-timeout-ms=N` on the relay. This positive per-socket idle timeout
+or write failure. Set `--round-timeout-ms=N` on the relay to bound the
+wait for a stalled validator, or on each spoke to bound the wait for a
+stalled relay. This positive per-socket idle timeout
 applies after initial synchronization. Allow time for block production,
 proposal validation and signing. It is independent of the block interval.
 The relay ends each batch of prevotes and precommits with a round step marker.
@@ -2066,9 +2067,12 @@ same small relay list for every validator. Each signer sorts by node ID,
 tries up to eight loopback candidates and chooses the first authenticated
 peer on this chain advertising all four round and sync channels. With
 `--round-reconnect-ms=N`, signers repeat discovery after disconnection.
+After a socket failure or timeout, the last relay moves to the end of
+the candidate list. A pinned destination always retains its original ID.
 Different seed answers or partial connectivity can split the group and
 halt progress. Run `python tests/round_selection.py` for failover from
-one nonvoting relay to another starting at genesis.
+one nonvoting relay to another starting at genesis, both when the first
+relay exits and when it stops responding with open sockets.
 
 For block sync and following, use `pex:SEED_ID@127.0.0.1:PORT` to let
 a trusted seed supply candidate IDs. The client authenticates up to eight

@@ -1,5 +1,6 @@
 """Replace the active relay with a cold standby from a pinned PEX seed."""
 
+import signal
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
@@ -15,7 +16,7 @@ from peer_exchange import seed
 from protocol import fields, frames, msg, num
 
 
-def run(path, enable):
+def run(path, enable, paused):
     nodes, init, _, _ = setup(path, 4, enable)
     chain = dict(fields(next(fields(init))[1]))[2]
     with ExitStack() as stack:
@@ -57,6 +58,7 @@ def run(path, enable):
                     f"--validator={home}",
                     f"--round-peer=pex:{addr}",
                     "--round-reconnect-ms=10000",
+                    "--round-timeout-ms=2200",
                     "--block-ms=400",
                     "--stop-height=6",
                 )
@@ -65,11 +67,16 @@ def run(path, enable):
         wait(first[2], 2)
         for _, http in voters:
             wait(http, 2)
-        first[1].kill()
-        first[1].wait(timeout=5)
+        if paused:
+            first[1].send_signal(signal.SIGSTOP)
+        else:
+            first[1].kill()
+            first[1].wait(timeout=5)
         assert second[1].wait(timeout=20) == 0, second[1].stderr.read()
         for proc, _ in voters:
             assert proc.wait(timeout=10) == 0, proc.stderr.read()
+        if paused:
+            assert first[1].poll() is None
 
     data = second[3].read_bytes()
     assert data.startswith(first[3].read_bytes())
@@ -85,11 +92,15 @@ def run(path, enable):
     committee = b"".join(msg(1, v) for v in vals) + msg(2, vals[0])
     verify_history(init, rows, [committee] * 6, enable)
     print(
-        "PEX switched to an empty relay, six decisions matched Rust, extensions", enable
+        "PEX switched to an empty relay, six decisions matched Rust, extensions",
+        enable,
+        "paused",
+        paused,
     )
 
 
 if __name__ == "__main__":
     for enable in (0, 2):
-        with TemporaryDirectory() as tmp:
-            run(Path(tmp), enable)
+        for paused in (False, True):
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), enable, paused)
