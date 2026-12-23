@@ -1,6 +1,7 @@
 """Compare a verified state-sync checkpoint and both Celestia node stores."""
 
 import sys
+import json
 from pathlib import Path
 from subprocess import check_output, run
 from tempfile import TemporaryDirectory
@@ -15,6 +16,105 @@ ORACLE = "target/nodestore_oracle"
 
 def field(raw, k):
     return dict(fields(raw))[k]
+
+
+def compare_archive(tmp, chain, raw, stores, new, h, target):
+    partial = [
+        new,
+        Path(tmp) / "partial-blocks",
+        Path(tmp) / "partial-state",
+        f"--snapshot-chain={chain}",
+    ]
+    partial[1].write_bytes(stores[2])
+    partial[2].write_bytes(stores[1])
+    full = [Path(tmp) / name for name in ("full-app", "full-blocks", "full-state")]
+    blocks, state, journal = frames(check_output([exe, "import-blocks"], input=raw))
+    for p, data in zip(full, (journal, blocks, state), strict=True):
+        p.write_bytes(data)
+    requests = [b"/abci_info"]
+    for i in range(h + 1, target + 1):
+        for method in (
+            "block",
+            "block_results",
+            "validators",
+            "consensus_params",
+            "commit",
+            "signed_block",
+        ):
+            requests.append(f"/{method}?height={i}".encode())
+        requests.append(
+            json.dumps(
+                dict(
+                    jsonrpc="2.0",
+                    id=i,
+                    method="abci_query",
+                    params=dict(
+                        path="/cosmos.bank.v1beta1.Query/Params",
+                        height=str(i),
+                        data="",
+                        prove=False,
+                    ),
+                )
+            ).encode()
+        )
+
+    def query(args, reqs):
+        return list(
+            frames(check_output([exe, "rpc", *args], input=b"".join(map(frame, reqs))))
+        )
+
+    for req, a, b in zip(
+        requests, query(partial, requests), query(full, requests), strict=True
+    ):
+        assert a == b and "result" in json.loads(a), (req, a[:120], b[:120])
+    missing, search = query(
+        partial,
+        [f"/block?height={h}".encode(), b"/block_search?query=%22block.height%3E0%22"],
+    )
+    assert "error" in json.loads(missing), missing[:120]
+    assert int(json.loads(search)["result"]["total_count"]) == target - h
+    bad = run(
+        [exe, "rpc", new, "--snapshot-chain=wrong"], input=b"", capture_output=True
+    )
+    assert bad.returncode == 2
+    from rest import request
+
+    body = b"".join(
+        frame(request("/cosmos/bank/v1beta1/params", height=i))
+        for i in range(h, target + 1)
+    )
+    recovered = check_output([exe, "rest", new, partial[-1]], input=body)
+    assert recovered == check_output([exe, "rest", full[0]], input=body)
+    assert all(field(reply, 1) == 200 for reply in frames(recovered))
+    if "--grpc" in sys.argv:
+        import grpc
+        from subprocess import PIPE, Popen
+
+        def read(args):
+            with Popen([exe, "grpc", *args[:3], "0", *args[3:]], stdout=PIPE) as proc:
+                try:
+                    addr = proc.stdout.readline().decode().strip()
+                    assert addr.startswith("127.0.0.1:")
+                    with grpc.insecure_channel(addr) as conn:
+                        bank = conn.unary_unary("/cosmos.bank.v1beta1.Query/Params")
+                        block = conn.unary_unary(
+                            "/tendermint.rpc.grpc.BlockAPI/Commit"
+                        )
+                        return [
+                            (
+                                bank(
+                                    b"",
+                                    metadata=(("x-cosmos-block-height", str(i)),),
+                                    timeout=5,
+                                ),
+                                block(num(1, i), timeout=5),
+                            )
+                            for i in range(h + 1, target + 1)
+                        ]
+                finally:
+                    proc.terminate()
+
+        assert read(partial) == read(full)
 
 
 def check(net):
@@ -137,6 +237,15 @@ def check(net):
                 ]
                 new = Path(tmp) / "continued"
                 new.write_bytes(journal)
+                compare_archive(
+                    tmp,
+                    chain,
+                    init + b"".join(frame(b) + frame(c) for b, c in pairs[:target]),
+                    stores,
+                    new,
+                    h,
+                    target,
+                )
                 cursor = 3 * target + 1
                 assert serve(chain, calls[cursor:], new) == results[cursor:]
                 assert serve(chain, calls[start:], dest) == results[start:]

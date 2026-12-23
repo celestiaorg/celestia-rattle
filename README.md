@@ -1221,6 +1221,12 @@ in order — updated consensus State, state-store export, block-store export
 and a new snapshot journal. The block store starts at H+1. Verification
 fails if evidence requires unavailable history before the checkpoint.
 
+Use `--snapshot-chain=CHAIN_ID` on archive RPC, REST and gRPC commands
+when opening the new journal. Pass frame three as BLOCKS and frame two
+as STATE where required. The application has a root at H, while block
+queries and searches begin at H+1. Run `python tests/snapshot_bootstrap.py --grpc`
+with grpcio installed to compare the recovered archive to a full replay.
+
 ## Consensus write-ahead log tools
 
 These offline commands use the CometBFT consensus WAL format, separate
