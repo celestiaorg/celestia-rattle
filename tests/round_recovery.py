@@ -67,7 +67,24 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
             prevotes = [step(i, 4)[1] for i in range(4)]
             commits = [step(i, 5, prevotes)[1] for i in range(4)]
         final_round = 2 if transition else 1
-        if transition:
+        if transition == "gap":
+            # Three signers advance while the fourth still has its local
+            # precommit and prevote certificate from round zero.
+            final_round = 3
+            peers = [i for i in range(4) if i != holder]
+            for r in range(final_round):
+                for i in peers:
+                    step(i, 6, commits, r=r)
+                if r + 1 < final_round:
+                    votes = [step(i, 4, r=r + 1)[1] for i in peers]
+                    commits = [step(i, 5, votes, r=r + 1)[1] for i in peers]
+            step(holder, 6, commits, r=1, error=True)
+            step(holder, 6, commits[:2], r=2, error=True)
+            step(holder, 6, commits + [commits[0]], r=2, error=True)
+            step(holder, 6, votes, r=2, error=True)
+            assert 4 not in step(holder, 0)
+            offer = first
+        elif transition:
             for i in range(4):
                 step(i, 6, commits)
             peers = [i for i in range(4) if i != holder]
@@ -158,7 +175,8 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
             assert step(1, 0)[4] == 1 and 4 not in step(0, 0)
 
     if leader:
-        order[0], order[1] = order[1], order[0]
+        relay_index = holder if transition == "gap" else 1
+        order[0], order[relay_index] = order[relay_index], order[0]
     with ExitStack() as stack:
         peers = []
         for i, key in enumerate(order):
@@ -225,3 +243,7 @@ if __name__ == "__main__":
         for enable in (0, 1):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), False, True, enable, transition=transition)
+    for leader in (False, True):
+        for enable in (0, 1):
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), leader, True, enable, transition="gap")

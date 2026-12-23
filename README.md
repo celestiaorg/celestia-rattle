@@ -1274,10 +1274,11 @@ power. Start the relay from the most advanced decision log. A returning
 validator fetches missing blocks on channel 0x40 before signing. It verifies
 the extended commit when active and otherwise reconstructs the commit from
 signed precommits. Each accepted decision goes through the usual ABCI and
-log append path. A signer one round behind can recover from the saved
-nil precommits of a participant in the next round. The process checks
-the signatures and full committee quorum before advancing. Larger round
-gaps are unsupported. Participants must stay connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
+log append path. A signer several rounds behind can recover from the latest saved
+nil precommits at the same height. It checks the certificate round,
+signatures and full committee quorum before rotating the proposer across
+the gap (up to one million steps). The original round of a local lock
+is preserved. Participants must stay connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
 precommits on channels 0x20 through 0x22. Each validator checks the parts,
 committee, signed votes, parent and ProcessProposal before advancing.
 If the elected proposal is missing, each validator prevotes its locked block
@@ -1314,6 +1315,8 @@ spoke, a different validator sharing its lock with the new proposer,
 Rust verification of the reproposal and its prevote certificate,
 and ABCI comparisons after restart. Two-round cases exercise lock release
 by a nil majority and by a newer block certificate at the proposer or a peer.
+A three-round gap tests a lagging relay or spoke that supplies the locked
+block after catching up, with and without vote extensions.
 
 ### Coordinated stdin
 
@@ -1336,7 +1339,7 @@ An error in a step returns text in field 15.
 | 3 | Supply the block and precommits. Return the decision with block (1), commit (2) and extended commit (3) when active. |
 | 4 | When a proposal is missing, prevote the carried block or nil if unlocked. |
 | 5 | After the prevote timeout, supply more than two thirds prevote power split without a majority or voting for nil. Requires a local prevote. Return a nil precommit (1) and flag a newly released lock (4). |
-| 6 | Require nil precommits exceeding two thirds of voting power. Persist the next round and return its rotated ValidatorSet (2). |
+| 6 | Require nil precommits exceeding two thirds of voting power in the specified current or later round. Persist the next round and return its rotated ValidatorSet (2). |
 
 A block prevote can be followed by a nil precommit after a split. A carried
 lock contains the block (1), prior round (2) and repeated prevotes (3).
