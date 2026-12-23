@@ -1302,7 +1302,11 @@ Every recipient verifies the earlier round, signatures, voting power and
 block ID. A different proposal requires a verified prevote majority from
 a later round than the lock and earlier than the current round. A newer
 nil prevote majority also releases the lock, even if the validator already
-precommitted nil on a split.
+precommitted nil on a split. A late prevote majority for an accepted
+proposal updates the valid block while preserving the signed nil precommit.
+An unlocked proposer can reuse that block after restart by presenting the
+saved prevotes. A display-only checkpoint from an older build lacks this
+proof and cannot authorize a reproposal.
 Before the next proposal, participants share their locked blocks over the
 block sync channel and the associated signed prevotes on the vote channel.
 The relay forwards the highest reported proof round. The proposer
@@ -1352,7 +1356,7 @@ An error in a step returns text in field 15.
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
 | 3 | Supply the block and precommits. Return the decision with block (1), commit (2) and extended commit (3) when active. |
 | 4 | When a proposal is missing, prevote the carried block or nil if unlocked. |
-| 5 | After a local prevote and timeout, supply more than two thirds of prevote power. Without a proposal, a majority for the locked block renews the lock. Return the signed precommit (1) and flag a newly released lock (4). |
+| 5 | After a local prevote and timeout, supply more than two thirds of prevote power. Without a proposal, a majority for the locked block renews the lock. Return the signed precommit (1) and flag a newly released lock (4) or a late valid block (5). |
 | 6 | On timeout, require precommits exceeding two thirds of voting power in the specified current or later round, with no block majority. Persist the next round and return its rotated ValidatorSet (2). |
 
 A block prevote can be followed by a nil precommit after a split.
