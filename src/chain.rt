@@ -1236,42 +1236,62 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         .as_ref()
         .map(|path| std::fs::read(path).map_err(|_| "cannot read genesis file"))
         .transpose()?;
-    let first = if let Some(doc) = document.as_ref() {
-        let framed = crate::genesis_doc::request(doc, &[])?;
-        Reader { rest: &framed }.bytes()?.to_vec()
-    } else {
-        receive(&mut input)?.ok_or("expected InitChain")?
-    };
-    let envelope = Msg::parse(&first)?;
-    envelope.check_tags(&[42], &[])?;
-    let (tag, body) = envelope.variant()?;
-    let init = Msg::parse(body)?;
-    if tag != 5 || init.n(6) > 1 {
-        return Err("expected initial height one");
-    }
-    let mut app = App::sync_node();
-    let response = app.handle(&first, None)?;
-    let reply = Msg::parse(&response)?;
-    if reply.variant()?.0 != 6 {
-        return Err("initialization failed");
-    }
-    let mut chain = Chain::init(&init, &Msg::parse(reply.b(6))?)?;
+    let (first, response, app, mut chain, mut ctx, checkpoint) =
+        if let Some(spec) = node.checkpoint.as_deref() {
+            if document.is_some() {
+                return Err("checkpoint conflicts with genesis");
+            }
+            let mut parts = spec.splitn(3, '/');
+            let name = parts.next().ok_or("missing chain")?;
+            let pin = parts.next().ok_or("missing trusted header")?;
+            let journal = parts.next().ok_or("missing snapshot journal")?;
+            let raw = receive(&mut input)?.ok_or("missing checkpoint")?;
+            let (state, commit) = crate::bootstrap::checkpoint(name, pin, &raw)?;
+            let (mut app, chain, ctx) = resume(&state, journal)?;
+            let info = app.handle(&message(3, &[]), None)?;
+            // Bind the log to the verified state. A fresh clock reading may be
+            // supplied on each restart without invalidating the log.
+            let first = message(15, &state);
+            (first, info, app, chain, ctx, Some((state, commit)))
+        } else {
+            let first = if let Some(doc) = document.as_ref() {
+                let framed = crate::genesis_doc::request(doc, &[])?;
+                Reader { rest: &framed }.bytes()?.to_vec()
+            } else {
+                receive(&mut input)?.ok_or("expected InitChain")?
+            };
+            let envelope = Msg::parse(&first)?;
+            envelope.check_tags(&[42], &[])?;
+            let (tag, body) = envelope.variant()?;
+            let init = Msg::parse(body)?;
+            if tag != 5 || init.n(6) > 1 {
+                return Err("expected initial height one");
+            }
+            let mut app = App::sync_node();
+            let response = app.handle(&first, None)?;
+            let reply = Msg::parse(&response)?;
+            if reply.variant()?.0 != 6 {
+                return Err("initialization failed");
+            }
+            let chain = Chain::init(&init, &Msg::parse(reply.b(6))?)?;
+            (first, response, app, chain, Observed::new(), None)
+        };
     let networked = node.round_port.is_some() || node.round_peer.is_some();
     if node.block_ms.is_some() && !networked && (node.solo.is_none() || node.participant) {
         return Err("automatic blocks require --solo");
     }
+    let signer_chain = chain.chain.clone();
     let mut signer = if let Some(dir) = node.solo.as_ref() {
         if path.is_none() {
             return Err("local validator requires an observer log");
         }
         Some(crate::privval::Signer::open(
             std::path::Path::new(dir),
-            init.b(2),
+            &signer_chain,
         )?)
     } else {
         None
     };
-    let mut ctx = Observed::new();
     let pool = crate::mempool::Pool::new(&[])?;
     let genesis = if port.is_some() {
         chain.state(&ctx.prior_id)?
@@ -1286,6 +1306,11 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         signer.as_ref().map(|s| s.public()),
         &chain.current.encode(),
     )?;
+    if let Some((state, commit)) = &checkpoint {
+        if port.is_some() {
+            local.restore_checkpoint(state, commit)?;
+        }
+    }
     drop(document);
     let mut replay = |chain: &mut Chain, height: &[u8]| -> Res<()> {
         let step = chain.advance(&mut local.app, &mut ctx, &Msg::parse(height)?)?;
@@ -1312,7 +1337,11 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         file.try_lock().map_err(|_| "observer log locked")?;
         if let Some(saved) = receive(&mut file)? {
             if saved != first {
-                return Err("observer genesis mismatch");
+                return Err(if checkpoint.is_some() {
+                    "observer checkpoint mismatch"
+                } else {
+                    "observer genesis mismatch"
+                });
             }
             while let Some(height) = receive(&mut file)? {
                 replay(&mut chain, &height)?;
@@ -1353,6 +1382,22 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         .as_ref()
         .map(|peer| crate::peer_link::Follower::open(peer, &chain.chain, chain.height))
         .transpose()?;
+    if let (Some(peer), Some((state, _))) = (&mut follower, &checkpoint) {
+        if chain.height == Msg::parse(state)?.n(3) + 1 {
+            let (previous, next) = peer.pair()?;
+            let raw = chain.sync_decision(&previous, next)?;
+            replay(&mut chain, &raw)?;
+            if let Some(file) = &mut log {
+                append(file, &raw)?;
+            }
+            if node.stop_height.is_some_and(|h| chain.height > h) {
+                return Ok(());
+            }
+        }
+    }
+    if checkpoint.is_some() && ctx.history.is_empty() && (port.is_some() || signer.is_some()) {
+        return Err("sync at least one block past checkpoint before serving or signing");
+    }
     if port.is_some() && node.participant {
         let saved = signer.as_ref().ok_or("missing validator")?.load_round()?;
         local
@@ -1533,6 +1578,9 @@ impl Chain {
         request: &Msg,
     ) -> Res<Vec<u8>> {
         request.check_tags(&[10, 26], &[])?;
+        if self.height > 1 && ctx.history.is_empty() {
+            return Err("missing parent decision for proposal");
+        }
         let set = self.current.encode();
         let elected = Msg::parse(Msg::parse(&set)?.b(2))?;
         let proposer = if request.b(1).is_empty() {
@@ -1606,6 +1654,9 @@ impl Chain {
         signer: &mut crate::privval::Signer,
         stamp: &[u8],
     ) -> Res<Vec<u8>> {
+        if self.height > 1 && ctx.history.is_empty() {
+            return Err("missing parent decision for proposal");
+        }
         let set = self.current.encode();
         let elected = Msg::parse(Msg::parse(&set)?.b(2))?;
         if self.current.len() != 1 || Msg::parse(elected.b(2))?.b(1) != signer.public() {
@@ -2286,7 +2337,7 @@ impl Chain {
 
 // Resume from an independently verified state-sync checkpoint. Keep
 // the input journal immutable, and publish all outputs only on success.
-pub fn catch_up(state: &[u8], seen: &[u8], path: &str, peer: &str, target: usize) -> Res<Vec<u8>> {
+fn resume(state: &[u8], path: &str) -> Res<(App, Chain, Observed)> {
     let s = Msg::parse(state)?;
     let h = s.n(3);
     let name = std::str::from_utf8(s.b(2)).map_err(|_| "invalid chain")?;
@@ -2300,7 +2351,7 @@ pub fn catch_up(state: &[u8], seen: &[u8], path: &str, peer: &str, target: usize
     {
         return Err("journal does not match verified snapshot state");
     }
-    let mut chain = Chain {
+    let chain = Chain {
         height: h + 1,
         chain: s.b(2).to_vec(),
         app: s.b(13).to_vec(),
@@ -2318,6 +2369,13 @@ pub fn catch_up(state: &[u8], seen: &[u8], path: &str, peer: &str, target: usize
     let mut ctx = Observed::new();
     ctx.prior_id = s.b(4).to_vec();
     ctx.parent = s.b(8).to_vec();
+    Ok((app, chain, ctx))
+}
+
+pub fn catch_up(state: &[u8], seen: &[u8], path: &str, peer: &str, target: usize) -> Res<Vec<u8>> {
+    let (mut app, mut chain, mut ctx) = resume(state, path)?;
+    let h = chain.height - 1;
+    let name = std::str::from_utf8(&chain.chain).map_err(|_| "invalid chain")?;
     let mut states = crate::state_store::Store::default();
     states.save(state, None, true)?;
     let mut blocks = crate::block_store::Store::bootstrap(h, seen)?;

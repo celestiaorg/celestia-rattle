@@ -1,7 +1,7 @@
 """Compare a verified state-sync checkpoint and both Celestia node stores."""
 
-import sys
 import json
+import sys
 from pathlib import Path
 from subprocess import check_output, run
 from tempfile import TemporaryDirectory
@@ -44,17 +44,17 @@ def compare_archive(tmp, chain, raw, stores, new, h, target):
             requests.append(f"/{method}?height={i}".encode())
         requests.append(
             json.dumps(
-                dict(
-                    jsonrpc="2.0",
-                    id=i,
-                    method="abci_query",
-                    params=dict(
-                        path="/cosmos.bank.v1beta1.Query/Params",
-                        height=str(i),
-                        data="",
-                        prove=False,
-                    ),
-                )
+                {
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "abci_query",
+                    "params": {
+                        "path": "/cosmos.bank.v1beta1.Query/Params",
+                        "height": str(i),
+                        "data": "",
+                        "prove": False,
+                    },
+                }
             ).encode()
         )
 
@@ -74,7 +74,10 @@ def compare_archive(tmp, chain, raw, stores, new, h, target):
     assert "error" in json.loads(missing), missing[:120]
     assert int(json.loads(search)["result"]["total_count"]) == target - h
     bad = run(
-        [exe, "rpc", new, "--snapshot-chain=wrong"], input=b"", capture_output=True
+        [exe, "rpc", new, "--snapshot-chain=wrong"],
+        check=False,
+        input=b"",
+        capture_output=True,
     )
     assert bad.returncode == 2
     from rest import request
@@ -87,8 +90,9 @@ def compare_archive(tmp, chain, raw, stores, new, h, target):
     assert recovered == check_output([exe, "rest", full[0]], input=body)
     assert all(field(reply, 1) == 200 for reply in frames(recovered))
     if "--grpc" in sys.argv:
-        import grpc
         from subprocess import PIPE, Popen
+
+        import grpc
 
         def read(args):
             with Popen([exe, "grpc", *args[:3], "0", *args[3:]], stdout=PIPE) as proc:
@@ -97,9 +101,7 @@ def compare_archive(tmp, chain, raw, stores, new, h, target):
                     assert addr.startswith("127.0.0.1:")
                     with grpc.insecure_channel(addr) as conn:
                         bank = conn.unary_unary("/cosmos.bank.v1beta1.Query/Params")
-                        block = conn.unary_unary(
-                            "/tendermint.rpc.grpc.BlockAPI/Commit"
-                        )
+                        block = conn.unary_unary("/tendermint.rpc.grpc.BlockAPI/Commit")
                         return [
                             (
                                 bank(
@@ -115,6 +117,68 @@ def compare_archive(tmp, chain, raw, stores, new, h, target):
                     proc.terminate()
 
         assert read(partial) == read(full)
+
+
+def observer(tmp, chain, pinned, dest, source, request, target, stores):
+    from http.client import HTTPConnection
+    from subprocess import PIPE, Popen
+
+    from observer_stream import exchange
+
+    log = Path(tmp) / "observer"
+    flag = f"--checkpoint={chain}/{pinned}/{dest}"
+    cmd = [exe, "observe-stream", log, flag]
+    with seed([exe, "sync-listen", source, "0"], b"") as addr:
+        result = check_output(
+            [*cmd, f"--sync-from={addr}/{target}"],
+            input=request + frame(msg(1, msg(3))),
+            timeout=30,
+        )
+    initial, tip = frames(result)
+    assert field(field(initial, 4), 4) == 3
+    assert field(field(tip, 4), 4) == target
+    assert field(field(tip, 4), 5) == field(stores[0], 13)
+    saved = log.read_bytes()
+    followed = Path(tmp) / "followed"
+    with seed([exe, "sync-listen", source, "0"], b"") as addr:
+        check_output(
+            [
+                exe,
+                "observe-http",
+                "0",
+                followed,
+                flag,
+                f"--follow={addr}",
+                f"--stop-height={target}",
+            ],
+            input=request,
+            stderr=PIPE,
+            timeout=30,
+        )
+    assert followed.read_bytes() == saved
+    with Popen(
+        [exe, "observe-http", "0", log, flag],
+        stdin=PIPE,
+        stdout=PIPE,
+        stderr=PIPE,
+        bufsize=0,
+    ) as proc:
+        try:
+            assert exchange(proc, next(frames(request))) == [initial]
+            addr = proc.stderr.readline().strip().decode()
+            assert addr.startswith("127.0.0.1:"), addr
+            client = HTTPConnection(addr, timeout=5)
+            try:
+                for height in (4, target):
+                    client.request("GET", f"/block?height={height}")
+                    data = json.loads(client.getresponse().read())
+                    assert int(data["result"]["block"]["header"]["height"]) == height
+            finally:
+                client.close()
+            assert exchange(proc, msg(1, msg(3))) == [tip]
+        finally:
+            proc.terminate()
+    assert log.read_bytes() == saved
 
 
 def check(net):
@@ -246,6 +310,7 @@ def check(net):
                     h,
                     target,
                 )
+                observer(tmp, chain, pinned, dest, source, request(), target, stores)
                 cursor = 3 * target + 1
                 assert serve(chain, calls[cursor:], new) == results[cursor:]
                 assert serve(chain, calls[start:], dest) == results[start:]

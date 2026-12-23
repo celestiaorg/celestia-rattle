@@ -1227,6 +1227,22 @@ as STATE where required. The application has a root at H, while block
 queries and searches begin at H+1. Run `python tests/snapshot_bootstrap.py --grpc`
 with grpcio installed to compare the recovered archive to a full replay.
 
+### Resume a live observer
+
+Pass `--checkpoint=CHAIN_ID/HEADER_HASH_HEX/SOURCE_JOURNAL` to
+`observe-stream LOG` or `observe-http PORT LOG` with the original
+snapshot journal at H. Supply the same framed light-block request as
+`snapshot-state` on each startup. The initial reply is ABCI Info at H.
+The observer verifies the checkpoint, replays its separate log, and then
+applies new decisions. A changed checkpoint requires a separate log.
+Use a current trusted clock reading on restart.
+
+Before serving HTTP or signing, the observer needs at least one
+post-checkpoint decision from the log, `--sync-from=PEER/TARGET_HEIGHT`
+or `--follow=PEER`. Continuous following waits for the first block
+and its child before serving. Keep the original journal for restart.
+A checkpoint log cannot be replayed by the genesis-only `observe-store`.
+
 ## Consensus write-ahead log tools
 
 These offline commands use the CometBFT consensus WAL format, separate
