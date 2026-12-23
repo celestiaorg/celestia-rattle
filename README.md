@@ -1546,8 +1546,18 @@ proposal validation and signing. It is independent of the block interval.
 The relay ends each batch of prevotes and precommits with a round step marker.
 Use the same protocol version on every participant. Each signer checks
 the collected votes against the full committee. Losing quorum stops the
-group. Invalid messages still stop the exchange. Relay failure requires
-a restart. The schedule is synchronous and peer selection is manual.
+group. Invalid messages still stop the exchange. The schedule is
+synchronous and peer selection is manual.
+
+For a restartable relay, give it a fixed port and `--home=DIR`. On each
+spoke use `--round-reconnect-ms=10000` with the pinned `--round-peer`
+address. This optional retry window covers initial dialing and redialing
+after a transport failure. Each connection attempt has its own socket
+timeouts. The relay must restart with its original home, signer and log
+at least as far ahead as every reconnecting validator. Each spoke checks
+the pinned identity and synchronizes again before voting. Run
+`python tests/round_reconnect.py` for two relay restarts during one run.
+
 If the other validators retain quorum, restart a disconnected signer
 with its original key, log and relay address. The relay checks for
 replacements between heights, up to the configured group size. It sends
@@ -2577,7 +2587,7 @@ exports, `python tests/export_imports.py` for six imported states and
 ## Loopback transaction gossip
 
 On `observe-http`, use `--home=DIR` to retain the identities advertised by
-`--sync-port`, `--snapshot-port` and `--cat-port`. Each enabled listener
+`--sync-port`, `--snapshot-port`, `--round-port` and `--cat-port`. Each enabled listener
 stores a separate 64-byte Ed25519 key in `DIR/config/peers` with mode
 0600. Keep that directory private. Reuse the same ports to keep the
 complete pinned addresses stable. Without a home directory the listeners
