@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 
 from commit_vectors import exe
 from follow_peer import node, wait
-from live_votes import verify_commits
+from live_votes import verify_history
 from participants import setup
-from protocol import fields, frame, frames, msg, num, oracle
+from protocol import fields, frame, frames, msg, num
 
 
 def run(path, enable, departures, stalled=False):
@@ -152,9 +152,9 @@ def verify(nodes, keys, init, enable, missing_until, missing_from=3):
         msg(1, sha256(k).digest()[:20]) + msg(2, msg(1, k)) + num(3, 2) for k in keys
     ]
     committee = b"".join(msg(1, v) for v in members) + msg(2, members[0])
-    blocks = []
+    rows = list(frames(history))[1:]
     absent = []
-    for h, row in enumerate(list(frames(history))[1:], 1):
+    for h, row in enumerate(rows, 1):
         decision = dict(fields(dict(fields(row))[7]))
         signatures = [dict(fields(v))[1] for k, v in fields(decision[2]) if k == 4]
         if signatures == [2, 2, 1, 2]:
@@ -164,23 +164,12 @@ def verify(nodes, keys, init, enable, missing_until, missing_from=3):
         assert (3 in decision) == bool(enable and h >= enable)
         if h == 3:
             assert dict(fields(decision[2]))[2] == 1
-        blocks.append(
-            frame(msg(1, decision[1]) + msg(2, committee) + msg(3, decision[2]))
-        )
-    assert len(blocks) == 8
+    assert len(rows) == 8
     if missing_until is None:
         assert 4 <= absent[-1] < 8
         missing_until = absent[-1]
     assert absent == list(range(missing_from, missing_until + 1)), absent
-    verify_commits(list(frames(history))[1:], [committee] * len(blocks), enable)
-    calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(blocks)))
-    expected = oracle(
-        frame(init)
-        + b"".join(frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls))
-    )
-    assert list(frames(check_output([exe, "observe-chain"], input=history))) == [
-        r for _, r, _ in expected
-    ]
+    verify_history(init, rows, [committee] * 8, enable)
     print("Disconnect, nil round and restart matched Rust", enable)
 
 

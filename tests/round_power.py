@@ -10,9 +10,9 @@ from tempfile import TemporaryDirectory
 from apply_chain import encode
 from commit_vectors import exe
 from follow_peer import node
-from live_votes import verify_commits
+from live_votes import verify_history
 from participants import setup
-from protocol import fields, frame, frames, msg, num, oracle
+from protocol import fields, frame, frames, msg, num
 
 
 def run(path, power, include_large, enable):
@@ -69,21 +69,7 @@ def run(path, power, include_large, enable):
     if quorum:
         rows = list(frames(logs[0]))[1:]
         assert len(rows) == 4
-        verify_commits(rows, [committee] * 4, enable)
-        batch = b""
-        for row in rows:
-            d = dict(fields(dict(fields(row))[7]))
-            batch += frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2]))
-        calls = frames(check_output(["target/nodestore_oracle"], input=batch))
-        expected = oracle(
-            frame(init)
-            + b"".join(
-                frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls)
-            )
-        )
-        assert list(frames(check_output([exe, "observe-chain"], input=logs[0]))) == [
-            r for _, r, _ in expected
-        ]
+        verify_history(init, rows, [committee] * 4, enable)
     else:
         assert logs[0] == frame(init)
         root = check_output([exe, "consensus", "validator_set"], input=committee)

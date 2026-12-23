@@ -3,15 +3,13 @@
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
-from subprocess import check_output
 from tempfile import TemporaryDirectory
 from time import sleep
 
-from commit_vectors import exe
 from follow_peer import node
-from live_votes import verify_commits
+from live_votes import verify_history
 from participants import setup
-from protocol import fields, frame, frames, msg, num, oracle
+from protocol import frames, msg, num
 
 
 def run(path, enable):
@@ -69,19 +67,7 @@ def run(path, enable):
     committee = b"".join(msg(1, v) for v in vals) + msg(2, vals[0])
     rows = list(frames(data))[1:]
     assert len(rows) == 7
-    verify_commits(rows, [committee] * 7, enable)
-    batch = b""
-    for row in rows:
-        d = dict(fields(dict(fields(row))[7]))
-        batch += frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2]))
-    calls = frames(check_output(["target/nodestore_oracle"], input=batch))
-    answers = oracle(
-        frame(init)
-        + b"".join(frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls))
-    )
-    assert list(frames(check_output([exe, "observe-chain"], input=data))) == [
-        r for _, r, _ in answers
-    ]
+    verify_history(init, rows, [committee] * 7, enable)
     print("Two relay restarts, seven commits matched Rust, extensions", enable)
 
 

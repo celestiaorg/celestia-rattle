@@ -3,16 +3,14 @@
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
-from subprocess import check_output
 from tempfile import TemporaryDirectory
 
 from apply_chain import encode
-from commit_vectors import exe
 from follow_peer import node
-from live_votes import verify_commits
+from live_votes import verify_history
 from observer_stream import exchange, receive
 from participants import setup
-from protocol import fields, frame, frames, msg, num, oracle
+from protocol import fields, frames, msg, num
 
 
 def run(path, enable, case):
@@ -76,21 +74,11 @@ def run(path, enable, case):
     assert logs.count(logs[0]) == 4
     rows = list(frames(logs[0]))[1:]
     assert len(rows) == 2
-    verify_commits(rows, [committee] * 2, enable)
-    batch = b""
+    verify_history(init, rows, [committee] * 2, enable)
     for i, row in enumerate(rows):
         d = dict(fields(dict(fields(row))[7]))
         expected = 1 if i == 0 and case != "late" else 0
         assert dict(fields(d[2])).get(2, 0) == expected
-        batch += frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2]))
-    calls = frames(check_output(["target/nodestore_oracle"], input=batch))
-    answers = oracle(
-        frame(init)
-        + b"".join(frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls))
-    )
-    assert list(frames(check_output([exe, "observe-chain"], input=logs[0]))) == [
-        r for _, r, _ in answers
-    ]
     print(case, enable, "resumed votes and decisions matched Rust")
 
 

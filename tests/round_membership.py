@@ -12,9 +12,9 @@ from apply_chain import address, ec, encode, sign
 from broadcast_commit import rpc
 from commit_vectors import exe
 from follow_peer import node, wait
-from live_votes import verify_commits
+from live_votes import verify_history
 from participants import setup
-from protocol import fields, frame, frames, msg, num, oracle
+from protocol import fields, frame, frames, msg, num
 from signed_registration import register
 from signed_rewards import operator
 from undelegate_gas import unbond
@@ -95,7 +95,6 @@ def run(path, enable, adding, remove_relay=False):
     rows = list(frames(nodes[relay_key][1].read_bytes()))
     assert len(rows) == 11
     active = None
-    records = []
     committees = []
     for h, raw in enumerate(rows[1:], 1):
         d = dict(fields(dict(fields(raw))[7]))
@@ -119,7 +118,6 @@ def run(path, enable, adding, remove_relay=False):
         assert len(signatures) == len(members), (h, signatures, active)
         if h == 10:
             assert signatures == [2] * len(members)
-        records.append(frame(msg(1, d[1]) + msg(2, committee) + msg(3, d[2])))
     assert active and active <= 7, active
     if not adding:
         state = dict(fields((nodes[departing][0] / "state").read_bytes()))
@@ -130,14 +128,7 @@ def run(path, enable, adding, remove_relay=False):
             active if not adding and not remove_relay and k == departing else len(rows)
         )
         assert log.read_bytes() == b"".join(map(frame, rows[:end]))
-    verify_commits(rows[1:], committees, enable)
-    calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
-    expected = oracle(
-        frame(init)
-        + b"".join(frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls))
-    )
-    result = check_output([exe, "observe-chain"], input=b"".join(map(frame, rows)))
-    assert list(frames(result)) == [r for _, r, _ in expected]
+    verify_history(init, rows[1:], committees, enable)
     print(
         "Added" if adding else "Retired relay" if remove_relay else "Removed",
         "validator at",

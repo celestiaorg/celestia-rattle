@@ -3,14 +3,18 @@
 from subprocess import check_output
 
 from commit_vectors import exe
-from protocol import fields, frame, frames, msg, num
+from protocol import fields, frame, frames, msg, num, oracle
 
 
-def verify_commits(rows, committees, enable):
+def verify_history(init, rows, committees, enable):
+    blocks = []
     requests = []
     targets = []
     for raw, committee in zip(rows, committees, strict=True):
         decision = dict(fields(dict(fields(raw))[7]))
+        blocks.append(
+            frame(msg(1, decision[1]) + msg(2, committee) + msg(3, decision[2]))
+        )
         header = dict(fields(dict(fields(decision[1]))[1]))
         data = list(fields(decision.get(3, decision[2])))
         commit = dict(data)
@@ -43,3 +47,17 @@ def verify_commits(rows, committees, enable):
         steps = [dict(fields(step)) for k, step in fields(raw) if k == 1]
         assert all(s.get(2, 0) in (0, 1) for s in steps)
         assert steps[-1][6] == weight and steps[-1][9] == block
+
+    calls = list(
+        frames(check_output(["target/nodestore_oracle"], input=b"".join(blocks)))
+    )
+    assert len(calls) == 2 * len(rows)
+    raw = frame(init) + b"".join(
+        frame(p) + frame(f) + frame(msg(11))
+        for p, f in zip(calls[::2], calls[1::2], strict=True)
+    )
+    expected = oracle(raw)
+    assert len(expected) == 1 + 3 * len(rows)
+    history = frame(init) + b"".join(map(frame, rows))
+    actual = check_output([exe, "observe-chain"], input=history)
+    assert list(frames(actual)) == [r for _, r, _ in expected]
