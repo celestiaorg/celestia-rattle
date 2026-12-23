@@ -2050,7 +2050,11 @@ and simple or weighted votes. Administrative cases compare the gas and
 acknowledgements for unauthorized SDK, Celestia and IBC changes, including
 invalid parameters and rollback of a preceding transfer. Other cases cover
 legacy governance content, duplicate evidence and blob payment declarations
-without attached blob data. Run `python tests/ica_relay.py` to compare IBC
+without attached blob data. Registered controller messages without a handler
+return an invalid route acknowledgement after signer checks and validation.
+An SDK panic instead aborts the receive, allowing the same packet and proof
+sequence to be retried. The suite verifies both paths against celestia-rs.
+Run `python tests/ica_relay.py` to compare IBC
 client creation, connection and channel opens, acknowledgement pruning and
 nested receives across both packet encodings. An outer packet failure rolls
 back nested state, including receipts. The host supports up to eight nested

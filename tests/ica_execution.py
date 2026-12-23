@@ -392,6 +392,7 @@ def run(net, mode, as_text=False):
             "blob",
             "authority",
             "ibc_admin",
+            "controller",
             "circuit",
             "promise",
             "wildcard",
@@ -583,6 +584,43 @@ def run(net, mode, as_text=False):
                 packet(pay, evidence(None)),
                 packet(pay),
                 packet(pay, evidence(record(height=2))),
+            ]
+        if mode == "controller":
+            base = b"/ibc.applications.interchain_accounts.controller.v1.Msg"
+
+            def controller(name, who=b, connection=b"connection-0"):
+                url = base + name
+                fields_json = {"@type": url.decode()}
+                body = msg(1, who)
+                if name == b"UpdateParams":
+                    fields_json["signer"] = who.decode()
+                else:
+                    fields_json.update(
+                        owner=who.decode(), connection_id=connection.decode()
+                    )
+                    body += msg(2, connection)
+                if name == b"SendTx":
+                    body += msg(3, num(1, 1) + msg(2, b"test")) + num(4, 5)
+                    fields_json.update(
+                        packet_data={"type": "TYPE_EXECUTE_TX", "data": "dGVzdA=="},
+                        relative_timeout="5",
+                    )
+                action = any_msg(url, body)
+                json_items[action] = fields_json
+                return action
+
+            register = b"RegisterInterchainAccount"
+            warp_url = b"/hyperlane.warp.v1.MsgSetTokenResponse"
+            warp = any_msg(warp_url, b"")
+            json_items[warp] = {"@type": warp_url.decode()}
+            packets = [
+                packet(controller(register, connection=b"bad")),
+                packet(controller(register, who=a)),
+                packet(pay, controller(register)),
+                packet(controller(b"SendTx")),
+                packet(controller(b"UpdateParams")),
+                packet(warp),
+                packet(pay),
             ]
         if mode == "authority":
             urls = [
@@ -1227,6 +1265,7 @@ def run(net, mode, as_text=False):
         "blob": [0, 1, 2, 8, 9],
         "legacy": [14],
         "evidence": [7, 8],
+        "controller": [6],
         "authority": [15 if net == "empty" else 14],
         "ibc_admin": [10],
         "promise": [6, 9],
@@ -1274,6 +1313,7 @@ if __name__ == "__main__":
             "blob",
             "authority",
             "ibc_admin",
+            "controller",
             "circuit",
             "batch",
             "wildcard",
