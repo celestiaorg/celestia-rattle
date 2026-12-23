@@ -21,6 +21,13 @@ def check(net):
         (b'{"error":true}', 6),
         (b'{"response":{}}', 6),
         (b"x", 6),
+        (b"  ", 6),
+        (b"{", 6),
+        (b'{"result":[1,]}', 6),
+        (rb'{"error":"bad\q"}', 6),
+        (rb'{"result":"bad\u123x"}', 6),
+        (b'{"result":"AQ=="} trailing', 16),
+        (b'{"result":"AQ==","result":"Ag=="}', 16),
         (b'{"result":[1]}', 16),
     ]:
         records = run(net, False, False, direct_ack=ack, expected=code)
