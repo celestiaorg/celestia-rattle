@@ -1,5 +1,6 @@
 """A spoke leaves after height two. Only the full committee can authorize commits."""
 
+import signal
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
@@ -13,7 +14,7 @@ from participants import setup
 from protocol import fields, frame, frames, msg, num, oracle
 
 
-def run(path, enable, departures):
+def run(path, enable, departures, stalled=False):
     nodes, init, _, _ = setup(path, 4, enable)
     keys = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
     # The next proposer leaves, forcing a nil round before the next block.
@@ -27,21 +28,33 @@ def run(path, enable, departures):
             for i in order:
                 home, log = nodes[keys[i]]
                 endpoint = "--round-port=0" if i == 0 else f"--round-peer={relay}"
-                stop = 8 if rejoin else 2 if i in absent else 6
-                proc, _ = stack.enter_context(
+                stop = 8 if rejoin else 2 if i in absent and not stalled else 6
+                extra = ["--round-timeout-ms=1800"] if i == 0 and stalled else []
+                proc, addr = stack.enter_context(
                     node(
                         log,
                         init,
                         f"--validator={home}",
-                        "--block-ms=150",
+                        "--block-ms=400" if stalled else "--block-ms=150",
+                        *extra,
                         f"--stop-height={stop}",
                         endpoint,
                     )
                 )
                 if i == 0:
                     relay = proc.stderr.readline().decode().strip()
-                procs.append((i, proc))
-            for i, proc in procs:
+                procs.append((i, proc, addr))
+            if stalled and not rejoin:
+                # The relay may finish its own commit before a spoke.
+                # Pause each signer only after its log reached height two.
+                for i, proc, addr in procs:
+                    if i in absent:
+                        wait(addr, 2)
+                        proc.send_signal(signal.SIGSTOP)
+            for i, proc, _ in procs:
+                if stalled and not rejoin and i in absent:
+                    assert proc.poll() is None
+                    continue
                 failed = not rejoin and departures == 2 and i not in absent
                 code = proc.wait(timeout=20)
                 error = proc.stderr.read()
@@ -173,6 +186,9 @@ def verify(nodes, keys, init, enable, missing_until, missing_from=3):
 
 if __name__ == "__main__":
     for enable in (0, 2):
+        for count in (1, 2):
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), enable, count, stalled=True)
         with TemporaryDirectory() as tmp:
             nonvoting(Path(tmp), enable)
         with TemporaryDirectory() as tmp:

@@ -1537,8 +1537,13 @@ the disconnect and membership tests reconstruct the signed precommits
 and compare voting power and majority IDs with Rust's HeightVoteSet.
 
 A group can still stall on conflicting checkpoints or missing block data.
-After startup the relay drops connections on socket read or write failure.
-It ends each batch of prevotes and precommits with a round step marker.
+After startup the relay reads votes, proposals and round proofs concurrently
+in groups of up to 32 connections. It drops connections on socket read
+or write failure. To bound the wait for a stalled validator, set
+`--round-timeout-ms=N` on the relay. This positive per-socket idle timeout
+applies after initial synchronization. Allow time for block production,
+proposal validation and signing. It is independent of the block interval.
+The relay ends each batch of prevotes and precommits with a round step marker.
 Use the same protocol version on every participant. Each signer checks
 the collected votes against the full committee. Losing quorum stops the
 group. Invalid messages still stop the exchange. Relay failure requires
@@ -1560,7 +1565,9 @@ signers, without counting itself toward `--round-size`.
 Run `python tests/round_membership.py` to compare both transitions against
 the Rust nodestore and application.
 Run `python tests/round_disconnect.py` for proposer loss, live rejoining
-and quorum loss with and without vote extensions.
+and quorum loss with and without vote extensions. This includes paused processes that keep
+their sockets open. Run `python tests/round_power.py` to check unequal
+power, including the exact two-thirds boundary, against Rust.
 
 Use `--block-ms=1000` for the default delay and `--stop-height=HEIGHT`
 for an inclusive stop after commit. Start every validator again with its

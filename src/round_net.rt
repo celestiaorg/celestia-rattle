@@ -21,6 +21,7 @@ pub struct Network {
     resumed: bool,
     size: usize,
     limit: Option<usize>,
+    timeout: Option<u32>,
     committee: usize,
 }
 struct Offer {
@@ -127,6 +128,7 @@ impl Network {
         address: Option<&str>,
         committee: usize,
         participants: Option<usize>,
+        timeout: Option<u32>,
         voting: bool,
     ) -> Res<Self> {
         let size = participants.unwrap_or(committee);
@@ -153,23 +155,55 @@ impl Network {
             committee,
             size,
             limit: participants,
+            timeout,
         })
     }
-    // Ignore only socket failures on the relay. Never treat invalid
-    // messages or signatures as a smaller committee. The surviving links
-    // keep their relative order, including when a read fails mid-offer.
-    fn relay(&mut self, mut op: impl FnMut(usize, &mut Link) -> Res<()>) -> Res<()> {
-        let mut i = 0;
-        while i < self.peers.len() {
-            match op(i, &mut self.peers[i]) {
-                Ok(()) => i += 1,
-                Err("peer read" | "peer write") => {
-                    self.peers.remove(i);
+    // Read from different spokes concurrently. Keep input order stable
+    // when folding replies so scheduling cannot change the selected proof
+    // or the association between peer indexes and returned votes.
+    fn gather<T: Send>(&mut self, read: impl Fn(&mut Link) -> Res<T> + Sync) -> Res<Vec<T>> {
+        let mut results = vec![];
+        for batch in self.peers.chunks_mut(32) {
+            std::thread::scope(|scope| {
+                let mut readers = vec![];
+                for peer in batch {
+                    let read = &read;
+                    readers.push(scope.spawn(move || read(peer)));
                 }
-                Err(e) => return Err(e),
-            }
+                for reader in readers {
+                    results.push(reader.join().unwrap_or(Err("round reader failed")));
+                }
+            });
         }
-        Ok(())
+        let mut results = results.into_iter();
+        let mut replies = vec![];
+        self.relay(|_, _| {
+            replies.push(results.next().ok_or("missing round reply")??);
+            Ok(())
+        })?;
+        Ok(replies)
+    }
+    // Only transport errors remove links. Malformed messages and failed
+    // signature checks never change the voting-power threshold.
+    fn relay(&mut self, mut op: impl FnMut(usize, &mut Link) -> Res<()>) -> Res<()> {
+        let mut result = Ok(());
+        let mut index = 0;
+        self.peers.retain_mut(|peer| {
+            let i = index;
+            index += 1;
+            if result.is_err() {
+                return true;
+            }
+            match op(i, peer) {
+                Ok(()) => true,
+                Err("peer read" | "peer write") => false,
+                Err(e) => {
+                    result = Err(e);
+                    true
+                }
+            }
+        });
+        result
     }
     fn exchange(
         &mut self,
@@ -183,19 +217,13 @@ impl Network {
         // count. The step is framing only and carries no voting power.
         let end = step(h, round, if phase == 1 { 5 } else { 7 });
         if self.hub {
-            self.relay(|_, peer| {
-                votes.push(vote(peer)?);
-                Ok(())
-            })?;
+            votes = self.gather(vote)?;
             // The relay may itself have left the validator set. Forward
             // exactly the signed votes, indexed in surviving peer order.
             if let Some(v) = own {
                 votes.push(v.to_vec());
             }
-            let mut sender = 0;
-            self.relay(|_, peer| {
-                let skip = sender;
-                sender += 1;
+            self.relay(|skip, peer| {
                 for (j, raw) in votes.iter().enumerate() {
                     if j != skip {
                         send_vote(peer, raw)?;
@@ -280,16 +308,24 @@ impl Network {
             }
         }
         if self.hub {
-            self.relay(|i, peer| {
+            let offers = self.gather(|peer| {
                 let (ch, raw) = peer.read_channel(4096)?;
-                if ch == DATA && offer.is_none() {
-                    offer = Some(Offer::read(peer, h, round, &raw, size)?);
-                    source = Some(i);
-                } else if ch != STATE || raw != step(h, round, 3) {
+                if ch == DATA {
+                    return Ok(Some(Offer::read(peer, h, round, &raw, size)?));
+                }
+                if ch != STATE || raw != step(h, round, 3) {
                     return Err("unexpected round step");
                 }
-                Ok(())
+                Ok(None)
             })?;
+            for (i, candidate) in offers.into_iter().enumerate() {
+                if let Some(block) = candidate {
+                    if offer.replace(block).is_some() {
+                        return Err("multiple round proposals");
+                    }
+                    source = Some(i);
+                }
+            }
         } else {
             let peer = &mut self.peers[0];
             if let Some(local) = &offer {
@@ -374,11 +410,8 @@ impl Network {
                 };
             if self.hub && phase == 1 {
                 if let Some(block) = &offer {
-                    let mut sender = 0;
-                    self.relay(|_, peer| {
-                        let skip = Some(sender) == source;
-                        sender += 1;
-                        if !skip {
+                    self.relay(|sender, peer| {
+                        if Some(sender) != source {
                             block.send(peer, h, round)?;
                         }
                         Ok(())
@@ -522,6 +555,7 @@ impl Network {
                             eprintln!("round sync rejected: {reason}");
                             continue;
                         }
+                        peer.round_timeout(self.timeout)?;
                         self.peers.push(peer);
                     }
                 }
@@ -531,7 +565,10 @@ impl Network {
             return Ok(None);
         }
         if self.hub {
-            self.relay(|_, peer| serve_history(peer, h, history))?;
+            self.gather(|peer| serve_history(peer, h, history))?;
+            for peer in &self.peers {
+                peer.round_timeout(self.timeout)?;
+            }
         } else {
             let peer = &mut self.peers[0];
             peer.channel(SYNC, &request(h))?;
@@ -606,13 +643,11 @@ impl Network {
         };
         if self.hub {
             let committee = self.committee;
-            self.relay(|_, peer| {
-                let other = Transition::receive(peer, h, committee)?;
+            for other in self.gather(|peer| Transition::receive(peer, h, committee))? {
                 if other.round > best.round {
                     best = other;
                 }
-                Ok(())
-            })?;
+            }
         } else {
             let peer = &mut self.peers[0];
             best.send(peer, h)?;
@@ -714,14 +749,15 @@ impl Network {
         };
         if self.hub {
             let committee = self.committee;
-            self.relay(|_, peer| {
-                if let Some(other) = Certified::receive(peer, h, round, committee)? {
-                    if best.as_ref().is_none_or(|b| b.round < other.round) {
-                        best = Some(other);
-                    }
+            for other in self
+                .gather(|peer| Certified::receive(peer, h, round, committee))?
+                .into_iter()
+                .flatten()
+            {
+                if best.as_ref().is_none_or(|b| b.round < other.round) {
+                    best = Some(other);
                 }
-                Ok(())
-            })?;
+            }
             self.relay(|_, peer| Certified::send(peer, h, round, best.as_ref()))?;
             Ok(best)
         } else {
