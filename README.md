@@ -2125,6 +2125,9 @@ and MsgUpdateClient with signed solo-machine evidence. Basic validation
 precedes the transaction meter. Signature failures leave the client active,
 while valid conflicting messages freeze it and prevent subsequent updates.
 
+`python tests/client_status.py` compares signed updates, misbehaviour reports
+and upgrades after governance changes the client allowlist, with frozen
+clients, missing consensus states and foreign message types.
 `python tests/signed_client_upgrade.py` compares 66 signed v9 and v10
 client upgrade transactions. Rattle builds IAVL and multistore proofs and
 both apps verify them against the trusted consensus root. The signed build
