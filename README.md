@@ -977,6 +977,10 @@ and committed roots against celestia-rs on v9 and v10.
 The edge and upgrade IBC fixtures default to app version 10 when consensus
 parameters omit it. The runtime only schedules IBC software upgrades via
 governance. Direct transactions of that type are rejected during ante.
+Imported proposals run message validation before the circuit breaker and
+check module authority on direct and delegated actions. `tests/gov_upgrades.py`
+covers software upgrade scheduling and rollback, channel capabilities,
+connection checks and the ICA host's rejection of local initiation.
 
 ### Proof retention and query simulation
 

@@ -28,7 +28,7 @@ def run(net, mode):
         def action(url, **body):
             return {"@type": "/" + url, **body}
 
-        if mode == "authority":
+        if mode in ("authority", "direct"):
             from test_bank import send
 
             sender = a.decode()
@@ -237,6 +237,8 @@ def run(net, mode):
             [action("cosmos.authz.v1beta1.MsgExec", grantee=gov.decode(), msgs=batch)]
             for batch in batches
         ]
+        if mode == "direct":
+            actions = batches
         proposals(g, a, gov, start, actions, "delegated " + mode)
 
     def scenario(a, b, keys, tx, legacy):
@@ -293,5 +295,13 @@ def run(net, mode):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for mode in ("validator", "voting", "warp", "ibc", "circuit", "authority"):
+        for mode in (
+            "validator",
+            "voting",
+            "warp",
+            "ibc",
+            "circuit",
+            "authority",
+            "direct",
+        ):
             run(net, mode)
