@@ -11,10 +11,13 @@ including genesis, transaction execution, versioned commits and state sync.
 It also provides offline consensus, evidence, block propagation and light
 client checks. The smaller executable includes data availability tools and
 an unsigned simulator. Loopback peers support authenticated block sync and
-CAT transaction gossip. A fixed group can rotate past an absent proposer
-using signed nil rounds on loopback. An elected validator can repropose
-its locked block with a verified prevote certificate. Peer exchange supports pinned loopback seeds. Automatic consensus peer selection,
-general lock changes and some SDK message routes remain incomplete.
+CAT transaction gossip. Networked validators follow staking changes,
+rotate past absent proposers and repropose locked blocks with verified
+prevote certificates. Validators can rejoin a running relay and
+synchronize missed decisions. Peer exchange supports pinned loopback seeds.
+The consensus network still uses a single relay with synchronized phases.
+Automatic consensus peer selection, general lock changes and some SDK
+message routes remain incomplete.
 
 ## Build
 
@@ -1495,6 +1498,10 @@ target/celestia-signed observe-http 26658 second.log --genesis=genesis.json --va
 The relay waits for one connection from each other participant. By default
 every validator participates. To run three of four validators, pass
 `--round-size=3` to all three nodes. The group size includes the relay.
+Alternatively set `--round-start-ms=N` only on the relay to begin the
+first round after a positive discovery window, or sooner if every signer
+connects. This bounds waiting for new connections. An in-progress handshake
+has its own timeout. Unfilled slots stay available for late signers.
 Quorum still requires more than two thirds of the full committee's voting
 power. Start the relay from the most advanced decision log. A returning
 validator fetches missing blocks on channel 0x40 before signing. It verifies

@@ -77,19 +77,22 @@ def run(path, enable, departures, stalled=False):
     verify(nodes, keys, init, enable, 6)
 
 
-def live(path, enable):
+def live(path, enable, delayed=False):
     nodes, init, _, _ = setup(path, 4, enable)
     keys = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
     with ExitStack() as stack:
         relay = http = None
         processes = []
-        for i in [0, 2, 1, 3, 2]:
-            returning = len(processes) == 4
+        order = [0, 1, 3, 2] if delayed else [0, 2, 1, 3, 2]
+        for i in order:
+            returning = len(processes) == len(order) - 1
             if returning:
-                assert processes[1].wait(timeout=12) == 0
+                if not delayed:
+                    assert processes[1].wait(timeout=12) == 0
                 wait(http, 4)
             home, log = nodes[keys[i]]
             endpoint = "--round-port=0" if i == 0 else f"--round-peer={relay}"
+            extra = ["--round-start-ms=1200"] if i == 0 and delayed else []
             stop = 2 if i == 2 and not returning else 8
             proc, addr = stack.enter_context(
                 node(
@@ -97,6 +100,7 @@ def live(path, enable):
                     init,
                     f"--validator={home}",
                     "--block-ms=300",
+                    *extra,
                     f"--stop-height={stop}",
                     endpoint,
                 )
@@ -107,7 +111,7 @@ def live(path, enable):
             processes.append(proc)
         for proc in processes:
             assert proc.wait(timeout=20) == 0, proc.stderr.read()
-    verify(nodes, keys, init, enable, None)
+    verify(nodes, keys, init, enable, None, missing_from=1 if delayed else 3)
 
 
 def nonvoting(path, enable):
@@ -182,6 +186,8 @@ if __name__ == "__main__":
             nonvoting(Path(tmp), enable)
         with TemporaryDirectory() as tmp:
             live(Path(tmp), enable)
+        with TemporaryDirectory() as tmp:
+            live(Path(tmp), enable, delayed=True)
         for count in (1, 2):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), enable, count)

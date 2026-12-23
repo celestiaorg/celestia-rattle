@@ -15,7 +15,7 @@ from participants import setup
 from protocol import fields, frame, frames, msg, num
 
 
-def run(path, power, include_large, enable):
+def run(path, power, include_large, enable, timed=False):
     nodes, init, _, _ = setup(path, 4, enable)
     large = next(iter(nodes))
     rest = sorted(set(nodes) - {large}, key=lambda k: sha256(k).digest()[:20])
@@ -46,13 +46,16 @@ def run(path, power, include_large, enable):
         for key in active:
             home, log = nodes[key]
             endpoint = "--round-port=0" if relay is None else f"--round-peer={relay}"
+            options = [f"--round-size={len(active)}"]
+            if timed:
+                options = ["--round-start-ms=1200"] if relay is None else []
             proc, _ = stack.enter_context(
                 node(
                     log,
                     init,
                     f"--validator={home}",
                     endpoint,
-                    f"--round-size={len(active)}",
+                    *options,
                     "--block-ms=100",
                     "--stop-height=4",
                 )
@@ -102,5 +105,6 @@ def run(path, power, include_large, enable):
 if __name__ == "__main__":
     for enable in (0, 2):
         for power, include in ((6, True), (7, True), (7, False)):
-            with TemporaryDirectory() as tmp:
-                run(Path(tmp), power, include, enable)
+            for timed in (False, True):
+                with TemporaryDirectory() as tmp:
+                    run(Path(tmp), power, include, enable, timed)
