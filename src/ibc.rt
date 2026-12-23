@@ -296,7 +296,7 @@ pub fn signer(url: &[u8]) -> usize {
 fn text(v: &[u8]) -> Res<&str> {
     std::str::from_utf8(v).map_err(|_| "invalid IBC text")
 }
-fn utc(ns: i128) -> Res<String> {
+pub fn utc(ns: i128) -> Res<String> {
     let mut t = crate::unbond::sortable_time(
         ns.div_euclid(1000000000),
         ns.rem_euclid(1000000000) as usize,
@@ -909,19 +909,95 @@ fn encode_tm(c: &Msg, chain: &[u8], trust: &[u8], frozen: &[u8], height: &[u8]) 
 }
 
 impl Keeper<'_> {
-    fn adjacent_time(&mut self, id: &str, index: Option<&Vec<u8>>) -> Res<Option<i128>> {
-        let Some(k) = index else {
+    fn adjacent_time(
+        &mut self,
+        id: &str,
+        keys: &[Vec<u8>],
+        skip: Option<&[u8]>,
+    ) -> Res<Option<i128>> {
+        let Some(k) = keys.first() else {
             self.gas.charge(30, "IterNextFlat")?;
             return Ok(None);
         };
-        let name = self
+        let mut name = self
             .cache
             .read(self.tree, k)
             .ok_or("invalid consensus index")?;
         self.gas.iterator(k.len(), name.len())?;
-        let path = format!("clients/{id}/{}", text(name)?);
-        let v = self.get(path.as_bytes())?;
-        Ok(Some(duration(Msg::parse(Msg::parse(&v)?.b(2))?.b(1))?))
+        if Some(name) == skip {
+            // Iterator.Next charges the current entry again before advancing.
+            self.gas.iterator(k.len(), name.len())?;
+            let Some(next) = keys.get(1) else {
+                return Ok(None);
+            };
+            name = self
+                .cache
+                .read(self.tree, next)
+                .ok_or("invalid consensus index")?;
+        }
+        let mut path = format!("clients/{id}/").into_bytes();
+        path.extend_from_slice(name);
+        let Some(raw) = self.read(&path) else {
+            return Ok(None);
+        };
+        let Ok(any) = Msg::parse(&raw) else {
+            return Ok(None);
+        };
+        if any.b(1) != TM_CONS {
+            return Ok(None);
+        }
+        Ok(Some(duration(Msg::parse(any.b(2))?.b(1))?))
+    }
+
+    fn prune_consensus(&mut self, id: &str, oldest: Option<&Vec<u8>>, period: i128) -> Res<()> {
+        let Some(k) = oldest else {
+            return self.gas.charge(30, "IterNextFlat");
+        };
+        let value = self
+            .cache
+            .read(self.tree, k)
+            .ok_or("invalid consensus index")?;
+        self.gas.iterator(k.len(), value.len())?;
+        // Pruning derives the height from the key, unlike neighbor lookups.
+        let prefix = format!("clients/{id}/iterateConsensusStates");
+        let h = k
+            .get(prefix.len()..prefix.len() + 16)
+            .ok_or("invalid consensus height")?;
+        let rev = usize::from_be_bytes(h[..8].try_into().unwrap());
+        let height = usize::from_be_bytes(h[8..].try_into().unwrap());
+        let base = format!("clients/{id}/consensusStates/{rev}-{height}");
+        let Some(v) = self.read(base.as_bytes()) else {
+            self.failure = Some((
+                111222,
+                b"undefined",
+                "failed to retrieve consensus state while pruning".into(),
+            ));
+            return Err("missing consensus state");
+        };
+        if duration(Msg::parse(Msg::parse(&v)?.b(2))?.b(1))? + period <= self.now {
+            for suffix in ["", "/processedHeight", "/processedTime"] {
+                self.cache.set(format!("{base}{suffix}").into_bytes(), None);
+            }
+            self.cache.set(k.clone(), None);
+            self.gas.deletes(4)?;
+        }
+        Ok(())
+    }
+    fn trusted_state(&mut self, id: &str, th: &Msg, index: Option<usize>) -> Res<Vec<u8>> {
+        let height = format!("{}-{}", th.n(1), th.n(2));
+        let path = format!("clients/{id}/consensusStates/{height}");
+        let prior = if self.mode == Mode::Recheck {
+            self.cache
+                .read(self.tree, path.as_bytes())
+                .map(|p| p.to_vec())
+        } else {
+            self.read(path.as_bytes())
+        };
+        prior.ok_or_else(||{
+            let label=match index{Some(i)=>format!("Header{i}"),None=>format!("Header at TrustedHeight: {height}")};
+            self.failure=Some((7,b"client",format!("could not get trusted consensus state from clientStore for {label}: consensus state not found")));
+            "missing trusted state"
+        })
     }
     fn evidence(
         &mut self,
@@ -931,18 +1007,31 @@ impl Keeper<'_> {
         raw: &[u8],
         out: &mut Results,
     ) -> Res<()> {
-        let mut headers = vec![];
+        let mut pairs = vec![];
         for tag in [2, 3] {
             let update = Msg::parse(proof.b(tag))?;
             let th = Msg::parse(update.b(3))?;
-            let key = format!("clients/{id}/consensusStates/{}-{}", th.n(1), th.n(2));
-            let prior = self.get(key.as_bytes())?;
-            let state = Msg::parse(Msg::parse(&prior)?.b(2))?;
-            crate::light::verify(c, &state, &update, self.now)?;
+            pairs.push((update, self.trusted_state(id, &th, Some(tag - 1))?));
+        }
+        let mut headers = vec![];
+        for (i, (update, prior)) in pairs.iter().enumerate() {
+            let state = Msg::parse(Msg::parse(prior)?.b(2))?;
+            if let Err((code, space, why)) = crate::light::verify(c, &state, update, self.now, true)
+            {
+                self.failure = Some((
+                    code,
+                    space,
+                    format!("verifying Header{} in Misbehaviour failed: {why}", i + 1),
+                ));
+                return Err("invalid misbehaviour header");
+            }
             let signed = Msg::parse(update.b(1))?;
             let h = Msg::parse(signed.b(1))?;
             let bid = Msg::parse(Msg::parse(signed.b(2))?.b(3))?;
             headers.push((h.n(3), duration(h.b(4))?, bid.b(1)));
+        }
+        if self.mode != Mode::Deliver {
+            return Ok(());
         }
         let (a, b) = (headers[0], headers[1]);
         if a.0 < b.0 {
@@ -1178,55 +1267,26 @@ impl Keeper<'_> {
             return Err("foreign tendermint client message");
         }
         let update = Msg::parse(msg.b(2))?;
-        if msg.b(1) == crate::light::EVIDENCE {
-            return self.evidence(id, &c, &update, m.b(2), out);
-        }
-        if msg.b(1) != crate::light::HEADER {
+        let evidence = msg.b(1) == crate::light::EVIDENCE;
+        if !evidence && msg.b(1) != crate::light::HEADER {
             return Err("invalid client update");
         }
+        // Nested keeper dispatch and standalone Recheck may not have
+        // passed through the top-level ante handler.
+        if let Err(failure) = crate::light_basic::validate(&update, evidence) {
+            self.failure = Some(failure);
+            return Err("invalid client message");
+        }
+        if evidence {
+            return self.evidence(id, &c, &update, m.b(2), out);
+        }
         let th = Msg::parse(update.b(3))?;
-        let trusted = format!("clients/{id}/consensusStates/{}-{}", th.n(1), th.n(2));
-        // Recheck charges no verification reads. Authenticate the header
-        // even when a caller submits Recheck without a prior CheckTx.
-        let prior = if self.mode == Mode::Recheck {
-            self.cache
-                .read(self.tree, trusted.as_bytes())
-                .ok_or("missing trusted state")?
-                .to_vec()
-        } else {
-            self.get(trusted.as_bytes())?
-        };
+        let prior = self.trusted_state(id, &th, None)?;
         let cons = Msg::parse(Msg::parse(&prior)?.b(2))?;
         let h = Msg::parse(Msg::parse(update.b(1))?.b(1))?;
-        let now = self.now;
-        let proposed = duration(h.b(4))?;
-        let drift = duration(c.b(5))?;
-        if proposed >= now + drift && drift % 1000000000 == 0 {
-            self.failure = Some((
-                1,
-                b"undefined",
-                format!(
-                    "failed to verify header: invalid header: new header has a time from the future {} (now: {}; max clock drift: {}s)",
-                    utc(proposed)?,
-                    utc(now)?,
-                    drift / 1000000000
-                ),
-            ));
-            return Err("future header");
-        }
-        if let Err(e) = crate::light::verify(&c, &cons, &update, now) {
-            if e == "unexpected validator change" {
-                let old = text(&crate::hyperlane::hex(cons.b(3))[2..])?.to_ascii_uppercase();
-                let new = text(&crate::hyperlane::hex(h.b(8))[2..])?.to_ascii_uppercase();
-                self.failure = Some((
-                    1,
-                    b"undefined",
-                    format!(
-                        "failed to verify header: expected old header next validators ({old}) to match those from new header ({new})"
-                    ),
-                ));
-            }
-            return Err(e);
+        if let Err(failure) = crate::light::verify(&c, &cons, &update, self.now, false) {
+            self.failure = Some(failure);
+            return Err("invalid Tendermint header");
         }
         let mut next = message(1, h.b(4));
         bytes(&mut next, 2, &message(1, h.b(11)));
@@ -1249,8 +1309,12 @@ impl Keeper<'_> {
         } else {
             let n = keys.partition_point(|k| k < &current);
             let time = duration(h.b(4))?;
-            let prev = self.adjacent_time(id, keys.get(n.wrapping_sub(1)))?;
-            let after = self.adjacent_time(id, keys.get(n))?;
+            let prev = self.adjacent_time(id, &keys[n.saturating_sub(1)..n], None)?;
+            let after = self.adjacent_time(
+                id,
+                &keys[n..],
+                Some(format!("consensusStates/{label}").as_bytes()),
+            )?;
             prev.is_some_and(|t| t >= time) || after.is_some_and(|t| t <= time)
         };
         if conflict {
@@ -1261,27 +1325,11 @@ impl Keeper<'_> {
             );
         } else {
             if self.mode == Mode::Deliver {
-                if let Some(oldest) = keys.first() {
-                    if self
-                        .adjacent_time(id, Some(oldest))?
-                        .ok_or("missing consensus state")?
-                        + duration(c.b(3))?
-                        <= self.now
-                    {
-                        let base = format!(
-                            "clients/{id}/{}",
-                            text(self.cache.read(self.tree, oldest).ok_or("missing index")?)?
-                        );
-                        for suffix in ["", "/processedHeight", "/processedTime"] {
-                            self.cache.set(format!("{base}{suffix}").into_bytes(), None);
-                        }
-                        self.cache.set(oldest.clone(), None);
-                        self.gas.deletes(4)?;
-                    }
-                }
+                self.prune_consensus(id, keys.first(), duration(c.b(3))?)?;
             }
             if self.read(path.as_bytes()).is_none() {
-                let latest = if h.n(3) > Msg::parse(c.b(7))?.n(2) {
+                let previous = Msg::parse(c.b(7))?;
+                let latest = if (th.n(1), h.n(3)) > (previous.n(1), previous.n(2)) {
                     &height[..]
                 } else {
                     c.b(7)

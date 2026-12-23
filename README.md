@@ -2128,6 +2128,12 @@ while valid conflicting messages freeze it and prevent subsequent updates.
 `python tests/client_headers.py` compares 58 Tendermint header and evidence
 cases on both SDK versions before keeper lookup. Use `--corpus` to run
 720 light verifier inputs through CheckTx and both simulation endpoints.
+`python tests/client_trust.py` compares signed CheckTx and delivery across
+28 v9 and v10 histories. These cover validator rotation, voting power
+thresholds, trusted state lookup order, client freezes, expiry, duplicate
+updates and pruning after genesis import. A standalone Recheck request
+still authenticates the header in Rattle. The reference assumes prior
+admission and skips this verification.
 `python tests/client_status.py` compares signed updates, misbehaviour reports
 and upgrades after governance changes the client allowlist, with frozen
 clients, missing consensus states and foreign message types.
