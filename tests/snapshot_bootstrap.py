@@ -181,6 +181,63 @@ def observer(tmp, chain, pinned, dest, source, request, target, stores):
     assert log.read_bytes() == saved
 
 
+def go_checkpoint(net, chain, pinned, expected):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    from rpc import http_cases
+
+    cases = {
+        path: body
+        for path, body, status, _ in http_cases(
+            net, {"signed_block", "consensus_params"}
+        )
+        if status == 200
+    }
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            raw = cases[self.path.encode()]
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for i in range(0, len(raw), 311):
+                part = raw[i : i + 311]
+                self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+
+    stamp = json.loads(cases[b"/signed_block?height=3"])["result"]["header"]["time"]
+    with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+        worker = Thread(target=server.serve_forever, args=(0.05,))
+        worker.start()
+        try:
+            addr = f"127.0.0.1:{server.server_port}"
+            data = check_output(
+                [
+                    exe,
+                    "snapshot-request",
+                    chain,
+                    pinned,
+                    addr,
+                    "1",
+                    "3600000000000",
+                    "30000000000",
+                    stamp,
+                ],
+                timeout=10,
+            )
+            assert (
+                check_output([exe, "snapshot-state", chain, pinned], input=data)
+                == expected
+            )
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def check(net):
     init, blocks = fixture(net)
     initial = next(frames(init))
@@ -238,6 +295,8 @@ def check(net):
         ]:
             bad = run(args, input=data, capture_output=True, check=False)
             assert bad.returncode == 2 and not bad.stdout
+        if h == 1 and "--offline" not in sys.argv:
+            go_checkpoint(net, chain, pinned, expected)
         if h == 3 and "--offline" not in sys.argv:
             with TemporaryDirectory() as tmp:
                 src = Path(tmp) / "source"
@@ -310,6 +369,50 @@ def check(net):
                     h,
                     target,
                 )
+                with seed(
+                    [
+                        exe,
+                        "rpc-http",
+                        Path(tmp) / "full-app",
+                        "0",
+                        Path(tmp) / "full-blocks",
+                        Path(tmp) / "full-state",
+                    ],
+                    b"",
+                ) as rpc:
+                    from http.client import HTTPConnection
+
+                    client = HTTPConnection(rpc, timeout=5)
+                    client.request("GET", f"/header?height={h + 2}")
+                    stamp = json.loads(client.getresponse().read())["result"]["header"][
+                        "time"
+                    ]
+                    client.close()
+                    get = [
+                        exe,
+                        "snapshot-request",
+                        chain,
+                        pinned,
+                        rpc,
+                        str(h),
+                        "3600000000000",
+                        "30000000000",
+                        stamp,
+                    ]
+                    fetched = check_output(get, timeout=10)
+                    assert (
+                        check_output(
+                            [exe, "snapshot-state", chain, pinned], input=fetched
+                        )
+                        == expected
+                    )
+                    for idx, wrong in [(3, "00" * 32), (-1, "2099-01-01T00:00:00Z")]:
+                        malformed = get.copy()
+                        malformed[idx] = wrong
+                        failure = run(
+                            malformed, timeout=10, check=False, capture_output=True
+                        )
+                        assert failure.returncode == 2 and not failure.stdout
                 observer(tmp, chain, pinned, dest, source, request(), target, stores)
                 cursor = 3 * target + 1
                 assert serve(chain, calls[cursor:], new) == results[cursor:]

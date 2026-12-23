@@ -1,0 +1,158 @@
+// Decode Celestia signed_block replies. The proposer and its priority
+// must come from a trusted RPC source, as they are outside ValidatorsHash.
+use crate::{
+    Res,
+    auth::unbase64,
+    genesis_doc::{int, params},
+    json::{self, get},
+    proto::{bytes, integer, message},
+    wire,
+};
+use std::{io::Write, time::SystemTime};
+
+fn hex(obj: &[u8], name: &[u8]) -> Res<Vec<u8>> {
+    let raw = json::unescape(get(obj, name)?)?;
+    wire::hex(std::str::from_utf8(&raw).map_err(|_| "expected hex")?)
+}
+fn id(raw: &[u8]) -> Res<Vec<u8>> {
+    let parts = get(raw, b"parts")?;
+    let mut header = vec![];
+    integer(&mut header, 1, int(parts, b"total")? as usize);
+    wire::field(&mut header, 18, &hex(parts, b"hash")?);
+    let mut out = vec![];
+    wire::field(&mut out, 10, &hex(raw, b"hash")?);
+    bytes(&mut out, 2, &header);
+    Ok(out)
+}
+fn header(raw: &[u8]) -> Res<Vec<u8>> {
+    let ver = get(raw, b"version")?;
+    let mut version = vec![];
+    integer(&mut version, 1, int(ver, b"block")? as usize);
+    integer(&mut version, 2, int(ver, b"app")? as usize);
+    let mut out = message(1, &version);
+    bytes(&mut out, 2, &json::unescape(get(raw, b"chain_id")?)?);
+    integer(&mut out, 3, int(raw, b"height")? as usize);
+    bytes(&mut out, 4, &json::utc(get(raw, b"time")?)?);
+    bytes(&mut out, 5, &id(get(raw, b"last_block_id")?)?);
+    for (i, name) in [
+        "last_commit_hash",
+        "data_hash",
+        "validators_hash",
+        "next_validators_hash",
+        "consensus_hash",
+        "app_hash",
+        "last_results_hash",
+        "evidence_hash",
+        "proposer_address",
+    ]
+    .iter()
+    .enumerate()
+    {
+        wire::field(
+            &mut out,
+            ((i + 6) * 8 + 2) as u8,
+            &hex(raw, name.as_bytes())?,
+        );
+    }
+    Ok(out)
+}
+fn commit(raw: &[u8]) -> Res<Vec<u8>> {
+    let mut out = vec![];
+    integer(&mut out, 1, int(raw, b"height")? as usize);
+    integer(&mut out, 2, int(raw, b"round")? as usize);
+    bytes(&mut out, 3, &id(get(raw, b"block_id")?)?);
+    for sig in json::array(get(raw, b"signatures")?)? {
+        let mut row = vec![];
+        integer(&mut row, 1, int(sig, b"block_id_flag")? as usize);
+        wire::field(&mut row, 18, &hex(sig, b"validator_address")?);
+        bytes(&mut row, 3, &json::utc(get(sig, b"timestamp")?)?);
+        let value = get(sig, b"signature")?;
+        if value != b"null" {
+            wire::field(&mut row, 34, &unbase64(&json::unescape(value)?)?);
+        }
+        bytes(&mut out, 4, &row);
+    }
+    Ok(out)
+}
+fn validator(raw: &[u8]) -> Res<Vec<u8>> {
+    let mut out = message(1, &hex(raw, b"address")?);
+    let pk = get(raw, b"pub_key")?;
+    let kind = match json::unescape(get(pk, b"type")?)?.as_slice() {
+        b"tendermint/PubKeyEd25519" => 1,
+        b"tendermint/PubKeySecp256k1" => 2,
+        _ => return Err("unsupported validator key"),
+    };
+    bytes(
+        &mut out,
+        2,
+        &message(kind, &unbase64(&json::unescape(get(pk, b"value")?)?)?),
+    );
+    integer(&mut out, 3, int(raw, b"voting_power")? as usize);
+    integer(&mut out, 4, int(raw, b"proposer_priority")? as usize);
+    Ok(out)
+}
+fn light(raw: &[u8], height: usize) -> Res<Vec<u8>> {
+    let result = get(json::parse(raw)?, b"result")?;
+    let h = get(result, b"header")?;
+    if int(h, b"height")? as usize != height {
+        return Err("wrong signed block height");
+    }
+    let mut signed = message(1, &header(h)?);
+    bytes(&mut signed, 2, &commit(get(result, b"commit")?)?);
+    let set = get(result, b"validator_set")?;
+    let mut vals = vec![];
+    for item in json::array(get(set, b"validators")?)? {
+        bytes(&mut vals, 1, &validator(item)?);
+    }
+    bytes(&mut vals, 2, &validator(get(set, b"proposer")?)?);
+    let mut block = message(1, &signed);
+    bytes(&mut block, 2, &vals);
+    Ok(block)
+}
+pub fn request(args: &[String]) -> Res<()> {
+    let addr = args[2]
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| "expected RPC IP:PORT")?;
+    let n = |index: usize| {
+        args[index]
+            .parse::<usize>()
+            .map_err(|_| "invalid checkpoint number")
+    };
+    let h = n(3)?;
+    let period = n(4)?;
+    let drift = n(5)?;
+    if h == 0 || h > i64::MAX as usize - 2 || period == 0 {
+        return Err("invalid checkpoint height or period");
+    }
+    let mut q = vec![];
+    for i in 0..3 {
+        let raw = crate::http::checkpoint_get(addr, "signed_block", h + i)?;
+        bytes(&mut q, i + 1, &light(&raw, h + i)?);
+    }
+    let raw = crate::http::checkpoint_get(addr, "consensus_params", h + 1)?;
+    let result = get(json::parse(&raw)?, b"result")?;
+    if int(result, b"block_height")? as usize != h + 1 {
+        return Err("wrong parameter height");
+    }
+    bytes(&mut q, 4, &params(get(result, b"consensus_params")?)?);
+    integer(&mut q, 5, period);
+    let now = if let Some(stamp) = args.get(6) {
+        json::utc(crate::amino::quote(stamp.as_bytes()).as_bytes())?
+    } else {
+        let t = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "invalid clock")?;
+        let mut now = vec![];
+        integer(&mut now, 1, t.as_secs() as usize);
+        integer(&mut now, 2, t.subsec_nanos() as usize);
+        now
+    };
+    bytes(&mut q, 6, &now);
+    integer(&mut q, 7, drift);
+    crate::bootstrap::checkpoint(&args[0], &args[1], &q)?;
+    let mut out = vec![];
+    wire::frame(&mut out, &q);
+    std::io::stdout()
+        .write_all(&out)
+        .map_err(|_| "checkpoint output")
+}

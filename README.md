@@ -1187,7 +1187,21 @@ target/celestia-signed snapshot-state CHAIN_ID HEADER_HASH_HEX
 target/celestia-signed snapshot-bootstrap CHAIN_ID HEADER_HASH_HEX PEER DEST_JOURNAL
 ```
 
-Supply a trusted block header hash at snapshot height H. Both commands
+To build the request from a trusted Celestia HTTP RPC server, run
+
+```sh
+target/celestia-signed snapshot-request CHAIN_ID HEADER_HASH_HEX IP:PORT H TRUST_NS DRIFT_NS > checkpoint.bin
+```
+
+This reads `signed_block` at H through H+2 and `consensus_params` at
+H+1, then verifies the checkpoint before emitting its framed request.
+It uses the system clock by default. For historical tests only, append
+a UTC timestamp such as `2025-01-01T00:00:00Z`. Use a trusted network
+or a local tunnel for this plaintext endpoint. The validator priorities
+come from the server. Obtain the pinned header hash independently.
+Refresh the request when starting the observer to recheck expiration.
+
+Supply a trusted block header hash at snapshot height H. The state and bootstrap commands
 read one varint-framed protobuf request from stdin.
 
 | Field | Value |
