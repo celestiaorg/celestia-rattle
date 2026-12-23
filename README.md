@@ -1926,7 +1926,9 @@ loopback candidates, checks their block ranges, and picks the highest tip
 that covers the required heights. On connection loss it tries the other
 eligible candidates, resuming at the first unread height. A disconnected
 candidate is dropped for this run. Invalid consensus decisions still
-stop execution. A responsive peer with a stale tip can delay following.
+stop execution. While waiting for another block, a follower probes one
+alternate peer every two seconds. If that peer has the next unread block,
+the follower switches and keeps the previous source as a fallback.
 Run `python tests/peer_selection.py` to exercise a live peer switch with
 and without vote extensions.
 

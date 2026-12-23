@@ -14,7 +14,7 @@ from protocol import fields, frame, frames
 from solo import check, exe
 
 
-def test(path):
+def test(path, disconnect):
     genesis, *rows = frames((path / "log").read_bytes())
     chain = dict(fields(next(fields(genesis))[1]))[2]
     log = path / "replica"
@@ -55,24 +55,34 @@ def test(path):
                     ]
 
                 assert connected(ahead)
-                first.kill()
-                deadline = monotonic() + 10
-                while not connected(behind):
-                    assert monotonic() < deadline
-                    sleep(0.1)
-                for r in rows[2:]:
-                    exchange(second, r, 3)
+                if disconnect:
+                    first.kill()
+                    deadline = monotonic() + 10
+                    while not connected(behind):
+                        assert monotonic() < deadline
+                        sleep(0.1)
+                    for r in rows[2:]:
+                        exchange(second, r, 3)
+                else:
+                    for r in rows[2:5]:
+                        exchange(second, r, 3)
+                    wait(peer, 4)
+                    assert connected(behind)
+                    for r in rows[4:]:
+                        exchange(first, r, 3)
                 wait(peer, 5)
+                assert connected(behind if disconnect else ahead)
     expected = b"".join(map(frame, [genesis] + rows[:-1]))
     assert check_output([exe, "observe-store"], input=log.read_bytes()) == check_output(
         [exe, "observe-store"], input=expected
     )
-    print("Selected higher peer, resumed on a lagging peer and matched all stores")
+    print("Switched block peers and matched all stores, disconnect", disconnect)
 
 
 if __name__ == "__main__":
     for activation in (0, 2):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp)
-            check(path, activation)
-            test(path)
+        for disconnect in (True, False):
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                check(path, activation)
+                test(path, disconnect)
