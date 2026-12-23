@@ -1556,19 +1556,28 @@ applies after initial synchronization. Allow time for block production,
 proposal validation and signing. It is independent of the block interval.
 The relay ends each batch of prevotes and precommits with a round step marker.
 Use the same protocol version on every participant. Each signer checks
-the collected votes against the full committee. Losing quorum stops the
-group. Invalid messages still stop the exchange. The schedule is
+the collected votes against the full committee. By default, losing quorum stops
+the group. Invalid messages still stop the exchange. The schedule is
 synchronous and peer selection is manual.
 
 For a restartable relay, give it a fixed port and `--home=DIR`. On each
 spoke use `--round-reconnect-ms=10000` with the pinned `--round-peer`
 address. This optional retry window covers initial dialing and redialing
-after a transport failure. Each connection attempt has its own socket
+after a transport failure or insufficient voting power. Each connection attempt has its own socket
 timeouts. Restart the relay with its original home, signer and log.
 Run `python tests/round_net.py` for both sync directions, including
 a relay six blocks behind and a signed blob transaction. Each spoke checks
 the pinned identity and synchronizes again before voting. Run
 `python tests/round_reconnect.py` for two relay restarts during one run.
+
+To recover from quorum loss in place, set `--round-reconnect-ms=N` on
+the relay and all spokes. The relay drops incomplete exchanges, keeps
+its listening endpoint and waits up to N milliseconds per attempt for
+the group to reform. Attempts repeat while power is insufficient. Signers
+replay their saved votes and verify all decisions against the full set.
+Run `python tests/round_regroup.py` to take half the committee offline,
+check that the chain stops and restore the same validators with and
+without the elected proposer among the returning signers.
 
 If the other validators retain quorum, restart a disconnected signer
 with its original key, log and relay address. The relay checks for
