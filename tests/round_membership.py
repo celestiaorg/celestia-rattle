@@ -12,6 +12,7 @@ from apply_chain import address, ec, encode, sign
 from broadcast_commit import rpc
 from commit_vectors import exe
 from follow_peer import node, wait
+from live_votes import verify_commits
 from participants import setup
 from protocol import fields, frame, frames, msg, num, oracle
 from signed_registration import register
@@ -95,6 +96,7 @@ def run(path, enable, adding, remove_relay=False):
     assert len(rows) == 11
     active = None
     records = []
+    committees = []
     for h, raw in enumerate(rows[1:], 1):
         d = dict(fields(dict(fields(raw))[7]))
         block = dict(fields(d[1]))
@@ -112,6 +114,7 @@ def run(path, enable, adding, remove_relay=False):
             for k, p in members
         ]
         committee = b"".join(msg(1, v) for v in vals) + msg(2, vals[0])
+        committees.append(committee)
         signatures = [dict(fields(v))[1] for k, v in fields(d[2]) if k == 4]
         assert len(signatures) == len(members), (h, signatures, active)
         if h == 10:
@@ -127,6 +130,7 @@ def run(path, enable, adding, remove_relay=False):
             active if not adding and not remove_relay and k == departing else len(rows)
         )
         assert log.read_bytes() == b"".join(map(frame, rows[:end]))
+    verify_commits(rows[1:], committees, enable)
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(records)))
     expected = oracle(
         frame(init)

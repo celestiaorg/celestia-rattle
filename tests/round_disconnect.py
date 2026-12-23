@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from commit_vectors import exe
 from follow_peer import node, wait
+from live_votes import verify_commits
 from participants import setup
 from protocol import fields, frame, frames, msg, num, oracle
 
@@ -158,6 +159,7 @@ def verify(nodes, keys, init, enable, missing_until, missing_from=3):
         assert 4 <= absent[-1] < 8
         missing_until = absent[-1]
     assert absent == list(range(missing_from, missing_until + 1)), absent
+    verify_commits(list(frames(history))[1:], [committee] * len(blocks), enable)
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(blocks)))
     expected = oracle(
         frame(init)

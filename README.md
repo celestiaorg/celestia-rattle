@@ -1528,6 +1528,14 @@ The relay forwards the highest reported proof round. The proposer
 validates this candidate before signing. Without a proposer, a validator
 renews its lock if the current prevotes certify that same block. A fresh
 precommit majority can then decide the block supplied over the sync channel.
+If a restart finds a saved nil vote, the signer replays that vote and
+checks any late proposal against the current prevote majority. Split votes
+with quorum permit a nil precommit or a round transition. Run
+`python tests/round_split.py` to check these paths with a late proposal,
+a timed-out proposer and split prevotes or precommits. These tests and
+the disconnect and membership tests reconstruct the signed precommits
+and compare voting power and majority IDs with Rust's HeightVoteSet.
+
 A group can still stall on conflicting checkpoints or missing block data.
 After startup the relay drops connections on socket read or write failure.
 It ends each batch of prevotes and precommits with a round step marker.
