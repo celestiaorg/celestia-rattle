@@ -315,7 +315,7 @@ def run(net, mode, as_text=False):
 
     validators = []
     promises = {}
-    promise_json = {}
+    json_items = {}
     owners = []
 
     def configure(g, a, b):
@@ -337,6 +337,10 @@ def run(net, mode, as_text=False):
                 "account_address": b.decode(),
             }
         ]
+        if mode == "evidence":
+            from submit_evidence import configure as evidence_store
+
+            evidence_store(g, a, b)
         if mode == "circuit":
             g["circuit"]["account_permissions"] = [
                 dict(address=b.decode(), permissions=dict(level="LEVEL_SUPER_ADMIN"))
@@ -368,7 +372,7 @@ def run(net, mode, as_text=False):
                 ):
                     item, raw = txs[0][-1]
                     promises[name] = raw
-                    promise_json[raw] = item
+                    json_items[raw] = item
         if mode in ("vote", "weighted", "proposal"):
             g["gov"]["params"]["min_deposit"][0]["amount"] = "10000"
         if mode in ("exec", "nested"):
@@ -383,6 +387,9 @@ def run(net, mode, as_text=False):
                 )
             ]
         if mode in (
+            "legacy",
+            "evidence",
+            "blob",
             "authority",
             "ibc_admin",
             "circuit",
@@ -411,9 +418,7 @@ def run(net, mode, as_text=False):
                 raw = json.dumps(
                     {
                         "messages": [
-                            promise_json[item]
-                            if item in promise_json
-                            else as_json(item)
+                            json_items[item] if item in json_items else as_json(item)
                             for item in items
                         ]
                     }
@@ -488,6 +493,93 @@ def run(net, mode, as_text=False):
                 packet(reset, pay),
                 packet(pay),
             ]
+        if mode == "blob":
+            from genesis_blobs import cases
+
+            def payment(case):
+                item, raw = case
+                json_items[raw] = item
+                return raw
+
+            opts = {
+                k: payment(data[0][-1])
+                for k, data, _ in cases(b, a, None)
+                if k in ("pay", "zero", "v1", "v2", "reserved", "short")
+            }
+            packets = [packet(p) for p in opts.values()] + [
+                packet(pay, opts["short"]),
+                packet(opts["pay"], over),
+                packet(opts["pay"], opts["v1"]),
+                packet(pay),
+            ]
+        if mode == "legacy":
+            from signed_legacy import CONTENTS
+
+            def legacy_item(kind, direct=False, title=b"Title"):
+                content = any_msg(b"/" + kind, msg(1, title) + msg(2, b"Summary"))
+                if direct:
+                    url = b"/cosmos.gov.v1.MsgExecLegacyContent"
+                    body = msg(1, content) + msg(2, b)
+                    data = dict(authority=b.decode())
+                else:
+                    url = b"/cosmos.gov.v1beta1.MsgSubmitProposal"
+                    body = msg(1, content) + msg(2, coin(10000)) + msg(3, b)
+                    data = dict(
+                        proposer=b.decode(),
+                        initial_deposit=[dict(denom="utia", amount="10000")],
+                    )
+                raw = any_msg(url, body)
+                data["@type"] = url.decode()
+                data["content"] = {
+                    "@type": "/" + kind.decode(),
+                    "title": title.decode(),
+                    "description": "Summary",
+                }
+                json_items[raw] = data
+                return raw
+
+            packets = [
+                packet(legacy_item(k, direct))
+                for direct in (False, True)
+                for k in CONTENTS
+            ] + [
+                packet(legacy_item(CONTENTS[0], title=b" ")),
+                packet(pay, legacy_item(CONTENTS[0])),
+                packet(pay),
+            ]
+        if mode == "evidence":
+            from submit_evidence import EQUIV, SUBMIT, record
+
+            def evidence(data):
+                body = msg(1, b)
+                item = {"@type": SUBMIT.decode(), "submitter": b.decode()}
+                if data is not None:
+                    body += msg(2, any_msg(EQUIV, data))
+                    f = dict(fields(data))
+                    item["evidence"] = {
+                        "@type": EQUIV.decode(),
+                        "height": str(f[1]),
+                        "time": "2024-02-29T00:00:00.123456789Z"
+                        if f[2]
+                        else "1970-01-01T00:00:00Z",
+                        "power": str(f[3]),
+                        "consensus_address": f[4].decode(),
+                    }
+                raw = any_msg(SUBMIT, body)
+                json_items[raw] = item
+                return raw
+
+            packets = [
+                packet(evidence(e))
+                for e in (
+                    None,
+                    record(time=b""),
+                    record(height=0),
+                    record(power=0),
+                    record(cons=b""),
+                    record(),
+                )
+            ] + [packet(pay, evidence(None)), packet(pay)]
         if mode == "authority":
             urls = [
                 "cosmos.upgrade.v1beta1.MsgSoftwareUpgrade",
@@ -1120,6 +1212,9 @@ def run(net, mode, as_text=False):
 
     records = compare(net, scenario, configure)
     successes = {
+        "blob": [0, 1, 2, 8, 9],
+        "legacy": [14],
+        "evidence": [7],
         "authority": [15 if net == "empty" else 14],
         "ibc_admin": [10],
         "promise": [6, 9],
@@ -1162,6 +1257,9 @@ if __name__ == "__main__":
         run(net, "expiration", True)
         for mode in (
             "normal",
+            "legacy",
+            "evidence",
+            "blob",
             "authority",
             "ibc_admin",
             "circuit",
