@@ -152,6 +152,28 @@ def run(
             step(holder, 6, votes, r=2, error=True)
             assert 4 not in step(holder, 0)
             offer = first
+        elif transition == "late":
+            for i in range(4):
+                step(i, 6, commits)
+            # Holder prevotes its lock. Only then does the new proposal
+            # arrive with three current-round prevotes from the peers.
+            second = step(1, 32, r=1)
+            assert second[2] != first[2]
+            carried = step(holder, 4, r=1)[1]
+            votes = [step(i, 1, r=1, proposal=second)[1] for i in (0, 1, 3)]
+            split = votes[:2] + [carried]
+            step(holder, 2, split, r=1, proposal=second, error=True)
+            step(holder, 2, votes, r=1, proposal=first, error=True)
+            assert step(holder, 4, r=1)[1] == carried
+            signed = step(holder, 2, votes, r=1, proposal=second)[1]
+            assert dict(fields(signed))[4] == dict(fields(second[1]))[5]
+            assert step(holder, 2, votes, r=1, proposal=second)[1] == signed
+            commits = [step(i, 5, split, r=1)[1] for i in (0, 1, 3)]
+            for i in range(4):
+                step(i, 6, commits, r=1)
+            offer = step(holder, 32, r=2)
+            assert offer[2] == second[2] and offer[3] == votes
+            check_valid(holder, 1, 1)
         elif transition:
             for i in range(4):
                 step(i, 6, commits)
@@ -313,7 +335,7 @@ if __name__ == "__main__":
                 run(Path(tmp), leader, True, enable, True)
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), leader, True, enable, divided=True)
-    for transition in ("nil", "proposer", "peer"):
+    for transition in ("nil", "proposer", "peer", "late"):
         for enable in (0, 1):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), False, True, enable, transition=transition)

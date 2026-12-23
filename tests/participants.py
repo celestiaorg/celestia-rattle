@@ -174,7 +174,12 @@ def check(path, enable, rotate=False):
             assert (tx in block) == (h == 2)
             offer = msg(4, block) + msg(5, proposal[1])
             step(other, 1, offer[:-1] + bytes([offer[-1] ^ 1]), True)
-            votes = {k: step(k, 1, offer)[1] for k in keys}
+            late = h == 5
+            votes = {k: step(k, 1, offer)[1] for k in keys if not late or k != other}
+            if late:
+                absent = step(other, 4)[1]
+                assert dict(fields(absent))[4] == msg(2)
+                step(other, 1, offer, True)
             if h == 2:
                 nodes[other].kill()
                 nodes[other].wait()
@@ -185,7 +190,22 @@ def check(path, enable, rotate=False):
             step(other, 2, short, True)
             step(other, 2, short + prevotes[0], True)
             enough = offer + b"".join(prevotes[:3])
+            if late:
+                step(other, 2, short + msg(6, absent), True)
+                step(
+                    other,
+                    2,
+                    offer[:-1] + bytes([offer[-1] ^ 1]) + b"".join(prevotes),
+                    True,
+                )
+                assert step(other, 4)[1] == absent
             commits = [step(k, 2, enough)[1] for k in keys]
+            if late:
+                nodes[other].kill()
+                nodes[other].wait()
+                start(other)
+                assert step(other, 2, enough)[1] == commits[list(keys).index(other)]
+                step(other, 5, b"".join(prevotes[:2]) + msg(6, absent), True)
             if h == 4:
                 nodes[proposer].kill()
                 nodes[proposer].wait()

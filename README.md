@@ -1322,7 +1322,7 @@ nodestore and application oracles to check full and partial groups, missing
 proposers, minority refusal, restart and a returning validator. Run
 `python tests/round_recovery.py` to interrupt a nil round after only one
 participant has persisted the next proposal and then reconnect the group.
-The test includes split prevotes, a locked proposer acting as relay or
+The test includes split prevotes and precommits, a locked proposer acting as relay or
 spoke, a different validator sharing its lock with the new proposer,
 Rust verification of the reproposal and its prevote certificate,
 and ABCI comparisons after restart. Two-round cases exercise lock release
@@ -1355,7 +1355,11 @@ An error in a step returns text in field 15.
 | 5 | After a local prevote and timeout, supply more than two thirds of prevote power. Without a proposal, a majority for the locked block renews the lock. Return the signed precommit (1) and flag a newly released lock (4). |
 | 6 | On timeout, require precommits exceeding two thirds of voting power in the specified current or later round, with no block majority. Persist the next round and return its rotated ValidatorSet (2). |
 
-A block prevote can be followed by a nil precommit after a split. A carried
+A block prevote can be followed by a nil precommit after a split.
+A proposal received after stage 4 can still reach stage 2 if the current
+round has a verified prevote majority for that block and the validator
+has yet to precommit. This preserves the original local prevote and
+rechecks the proposal signature, block, and ProcessProposal. A carried
 lock contains the block (1), prior round (2) and repeated prevotes (3).
 A proposer can use stage 32 with this block in field 4 and its
 prevotes in field 8. If a
