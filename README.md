@@ -1504,7 +1504,7 @@ log append path. A signer several rounds behind can recover from the latest save
 precommit timeout at the same height. It checks the certificate round,
 signatures and full committee quorum before rotating the proposer across
 the gap (up to one million steps). The original round of a local lock
-is preserved. Participants must stay connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
+is preserved. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
 precommits on channels 0x20 through 0x22. Each validator checks the parts,
 committee, signed votes, parent and ProcessProposal before advancing.
 If the elected proposal is missing, each validator prevotes its locked block
@@ -1529,9 +1529,14 @@ validates this candidate before signing. Without a proposer, a validator
 renews its lock if the current prevotes certify that same block. A fresh
 precommit majority can then decide the block supplied over the sync channel.
 A group can still stall on conflicting checkpoints or missing block data.
-The relay waits for all configured participants and stops on exchange
-errors. This does not handle arbitrary disconnects, automatic peer selection or the
-asynchronous schedule of a CometBFT node.
+After startup the relay drops connections on socket read or write failure.
+It ends each batch of prevotes and precommits with a round step marker.
+Use the same protocol version on every participant. Each signer checks
+the collected votes against the full committee. Losing quorum stops the
+group. Invalid messages still stop the exchange. Relay failure requires
+a restart. The schedule is synchronous and peer selection is manual.
+Run `python tests/round_disconnect.py` for proposer loss and quorum loss
+with and without vote extensions.
 
 Use `--block-ms=1000` for the default delay and `--stop-height=HEIGHT`
 for an inclusive stop after commit. Start every validator again with its
