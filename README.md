@@ -1529,7 +1529,8 @@ proposal updates the valid block while preserving the signed nil precommit.
 An unlocked proposer can reuse that block after restart by presenting the
 saved prevotes. A display-only checkpoint from an older build lacks this
 proof and cannot authorize a reproposal.
-Before the next proposal, participants share their locked blocks over the
+Before the next proposal, participants share their locked blocks or newer
+valid blocks, including certificates held by unlocked voters, over the
 block sync channel and the associated signed prevotes on the vote channel.
 The relay forwards the highest reported proof round. The proposer
 validates this candidate before signing. Without a proposer, a validator
@@ -1618,7 +1619,7 @@ An error in a step returns text in field 15.
 
 | Stage | Input and result |
 | --- | --- |
-| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4), saved precommit quorum (5) and a carried lock (6) when present. |
+| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4), saved precommit quorum (5) a carried lock (6) and a newer valid block certificate (7) when present. |
 | 32 | Elected proposer prepares a block at this height. Returns signed proposal (1), block (2) and prior prevotes (3) for reproposals. |
 | 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |

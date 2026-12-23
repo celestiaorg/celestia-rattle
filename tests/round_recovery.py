@@ -68,17 +68,18 @@ def run(
                 assert inspect(url) == previous
 
         committee = step(0, 0)[2]
-        if transition == "valid":
+        if transition in ("valid", "valid-peer"):
             first = step(0, 32)
             prevotes = [step(i, 1, proposal=first)[1] for i in (0, 1, 2)]
             absent = step(3, 4)[1]
             split = prevotes[:2] + [absent]
             commits = [step(i, 5, split)[1] for i in range(4)]
             # All validators precommitted nil before the third block
-            # prevote reached the next proposer.
-            result = step(1, 5, prevotes)
-            assert result[1] == commits[1] and result[5] == 1
-            assert 6 not in step(1, 0)
+            # prevote reached the only holder of a valid block.
+            holder = 1 if transition == "valid" else 2
+            result = step(holder, 5, prevotes)
+            assert result[1] == commits[holder] and result[5] == 1
+            assert 6 not in step(holder, 0)
         elif transition == "relock":
             # Give one more validator the block prevote quorum each round.
             # The other three see a split and precommit nil. The fourth
@@ -143,10 +144,14 @@ def run(
             prevotes = [step(i, 4)[1] for i in range(4)]
             commits = [step(i, 5, prevotes)[1] for i in range(4)]
         final_round = 2 if transition else 1
-        if transition == "valid":
+        if transition in ("valid", "valid-peer"):
             final_round = 1
-            step(1, 6, commits)
-            check_valid(1, -1, 0)
+            step(holder, 6, commits)
+            status = step(holder, 0)
+            check_valid(holder, -1, 0)
+            assert 6 not in status and dict(fields(status[7]))[1] == first[2]
+            if holder != 1:
+                assert 7 not in step(1, 0)
             # Reconnect before requesting the proposal. The proposer must
             # recover the certificate even though nobody is locked.
             offer = first
@@ -353,7 +358,7 @@ if __name__ == "__main__":
                 run(Path(tmp), leader, True, enable, True)
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), leader, True, enable, divided=True)
-    for transition in ("nil", "proposer", "peer", "late", "valid"):
+    for transition in ("nil", "proposer", "peer", "late", "valid", "valid-peer"):
         for enable in (0, 1):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), False, True, enable, transition=transition)
