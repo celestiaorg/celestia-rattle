@@ -717,13 +717,15 @@ Run `python tests/gov_exec_routes.py` for delegated validator, voting, Hyperlane
 Warp, ICS-20, safe query and circuit breaker cases. Run
 `python tests/gov_promises.py` for direct and grant-authorized Fibre payments
 and timeout claims.
-Proposals support up to eight nested MsgExec levels, each with its own
-grant checks. Privileged actions still require the module authority.
+Proposal execution uses an explicit stack for nested MsgExec actions.
+The tests cover ten levels with grant checks, event indexing and rollback.
+`tests/nested_signers.py` checks invalid UTF-8 during signer extraction in
+delegated actions and proposal submissions. Privileged actions still require the module authority.
 V9 accepts MsgExec inside new governance proposals. V10 restricts new
 submissions in ante, but can execute previously imported actions.
 Run `python tests/gov_payouts.py --delegated` for 37 signed v9 histories,
 including signed IBC handshakes, ICA packet delivery, blob declarations and
-evidence errors. Deeper proposals and unsupported routes can halt execution.
+evidence errors.
 Run `python tests/gov_payouts.py` and `python tests/gov_actions.py` for
 v9 and v10 comparisons. Unsupported passed messages can halt
 the application. Block-level events and arbitrary SDK routing remain incomplete.

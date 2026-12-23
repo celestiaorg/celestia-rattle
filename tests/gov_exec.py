@@ -157,3 +157,4 @@ if __name__ == "__main__":
         run(name, True)
         run(name, depth=1)
         run(name, True, depth=2)
+        run(name, True, depth=9)

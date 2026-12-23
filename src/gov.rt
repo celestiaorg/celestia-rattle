@@ -912,7 +912,7 @@ pub fn submit<'a>(
             return Err("invalid proposal signer count");
         } else {
             let mut addresses = vec![];
-            crate::auth::collect_signers(&any, &mut addresses)
+            crate::auth::dynamic_signers(&any, &mut addresses)
                 .and_then(|_| addresses.pop().ok_or((1, "missing signer".to_string())))
         };
         let signer = signer.map_err(|(code, reason)| {
@@ -1634,9 +1634,39 @@ fn consensus_at<'a>(
         .ok_or("missing consensus params")
 }
 
+// Keep MsgExec continuations on the heap. Child messages borrow their
+// original wire bytes and share the proposal's staged parameter writes.
+enum ProposalStep<'a> {
+    Action {
+        index: usize,
+        raw: &'a [u8],
+        grant: Option<(usize, &'a [u8])>,
+    },
+    Finish {
+        raw: &'a [u8],
+        action: usize,
+        start: usize,
+    },
+}
+
+fn delegated_reason(steps: &[ProposalStep], reason: Vec<u8>, legacy: bool) -> Res<Vec<u8>> {
+    // Only active parent calls wrap an error. A failed grant check occurs
+    // before the corresponding Finish step has been pushed.
+    let mut why = vec![];
+    for step in steps {
+        if let ProposalStep::Finish { raw, .. } = step {
+            why.extend_from_slice(b"failed to execute message; message ");
+            why.extend_from_slice(&crate::authz::action_text(&Msg::parse(raw)?, legacy)?);
+            why.extend_from_slice(b": ");
+        }
+    }
+    why.extend(reason);
+    Ok(why)
+}
+
 // Stage each proposal's writes separately so a later message failure
 // discards its earlier changes while leaving the vote outcome committed.
-fn execute(
+fn execute<'a>(
     gov: &mut Cache,
     circuit: &mut Cache,
     signals: &mut Cache,
@@ -1647,7 +1677,7 @@ fn execute(
     chain: &[u8],
     app_hash: &[u8],
     out: &mut Vec<u8>,
-    p: &Msg,
+    p: &Msg<'a>,
     height: usize,
     stores: &[crate::state::Store],
     bank: &mut Cache,
@@ -1658,7 +1688,7 @@ fn execute(
     grants: &mut Cache,
     allowances: &mut Cache,
     time: &[u8],
-    depth: usize,
+    steps: &mut Vec<ProposalStep<'a>>,
     panicked: &mut bool,
     updates: &mut Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
 ) -> Res<Option<(usize, Vec<u8>)>> {
@@ -1667,8 +1697,48 @@ fn execute(
     let mut emitted = vec![];
 
     let mut pending: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
-    for (index, item) in p.many(2).into_iter().enumerate() {
+    for (index, raw) in p.many(2).into_iter().enumerate().rev() {
+        steps.push(ProposalStep::Action {
+            index,
+            raw,
+            grant: None,
+        });
+    }
+    while let Some(step) = steps.pop() {
+        let (index, item, grant) = match step {
+            ProposalStep::Finish { action, start, .. } => {
+                let nested = emitted.split_off(start);
+                crate::events::delegated(&mut emitted, &nested, action)?;
+                continue;
+            }
+            ProposalStep::Action { index, raw, grant } => (index, raw, grant),
+        };
         let any = Msg::parse(item)?;
+        if let Some((action, grantee)) = grant {
+            let mut events = crate::events::Results::default();
+            let mut meter = gas::Meter {
+                used: 0,
+                limit: usize::MAX,
+                failure: &mut None,
+            };
+            if let Some((_, _, why)) = crate::authz::authorize(
+                grants,
+                store(stores, b"authz")?,
+                grantee,
+                &any,
+                time,
+                &mut meter,
+                &mut events,
+            )? {
+                return Ok(Some((index, why)));
+            }
+            events.keeper_events(&mut emitted, 0)?;
+            steps.push(ProposalStep::Finish {
+                raw: item,
+                action,
+                start: emitted.len(),
+            });
+        }
         let url = any.b(1);
         let m = Msg::parse(any.b(2))?;
         if crate::ante::missing_handler(url) {
@@ -1724,9 +1794,6 @@ fn execute(
         if url == crate::authz::EXEC {
             // Such proposals can be present at genesis even when the
             // transaction ante handler rejects new nested submissions.
-            if depth >= 8 {
-                return Err("delegated proposal nesting limit");
-            }
             let actions = m.many(2);
             if actions.is_empty() {
                 return Ok(Some((
@@ -1741,71 +1808,12 @@ fn execute(
                     return Ok(Some((index, format!("msg {i}: {reason}").into_bytes())));
                 }
             }
-            for (i, raw) in actions.into_iter().enumerate() {
-                let action = Msg::parse(raw)?;
-                let mut events = crate::events::Results::default();
-                let mut meter = gas::Meter {
-                    used: 0,
-                    limit: usize::MAX,
-                    failure: &mut None,
-                };
-                if let Some((_, _, why)) = crate::authz::authorize(
-                    grants,
-                    store(stores, b"authz")?,
-                    m.b(1),
-                    &action,
-                    time,
-                    &mut meter,
-                    &mut events,
-                )? {
-                    return Ok(Some((index, why)));
-                }
-                events.keeper_events(&mut emitted, 0)?;
-                let mut nested = vec![];
-                let mut staged = updates.clone();
-                staged.extend_from_slice(&pending);
-                let before = staged.len();
-                let failure = execute(
-                    gov,
-                    circuit,
-                    signals,
-                    providers,
-                    fibre,
-                    hyper,
-                    ibc,
-                    chain,
-                    app_hash,
-                    &mut nested,
-                    &Msg::parse(&crate::proto::message(2, raw))?,
-                    height,
-                    stores,
-                    bank,
-                    auth,
-                    rewards,
-                    stake,
-                    validators,
-                    grants,
-                    allowances,
-                    time,
-                    depth + 1,
-                    panicked,
-                    &mut staged,
-                )?;
-                if let Some((_, reason)) = failure {
-                    if *panicked {
-                        return Ok(Some((index, reason)));
-                    }
-                    let mut why = b"failed to execute message; message ".to_vec();
-                    why.extend_from_slice(&crate::authz::action_text(
-                        &action,
-                        store(stores, b"fibre").is_err(),
-                    )?);
-                    why.extend_from_slice(b": ");
-                    why.extend_from_slice(&reason);
-                    return Ok(Some((index, why)));
-                }
-                pending.extend(staged.drain(before..));
-                crate::events::delegated(&mut emitted, &nested, i)?;
+            for (i, raw) in actions.into_iter().enumerate().rev() {
+                steps.push(ProposalStep::Action {
+                    index,
+                    raw,
+                    grant: Some((i, m.b(1))),
+                });
             }
             continue;
         }
@@ -2706,6 +2714,7 @@ pub fn finish(
                 let grant_marks = (grants.mark(), allowances.mark());
                 let gov_mark = cache.mark();
                 let mut panicked = false;
+                let mut steps = vec![];
                 let reason = execute(
                     cache,
                     circuit,
@@ -2728,7 +2737,7 @@ pub fn finish(
                     grants,
                     allowances,
                     time,
-                    0,
+                    &mut steps,
                     &mut panicked,
                     &mut updates,
                 )?;
@@ -2762,7 +2771,7 @@ pub fn finish(
                         text.extend_from_slice(&why);
                         text
                     } else {
-                        why
+                        delegated_reason(&steps, why, store(stores, b"fibre").is_err())?
                     };
                     let mut log = format!("passed, but msg {index} (").into_bytes();
                     log.extend_from_slice(url);
