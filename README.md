@@ -968,6 +968,12 @@ metadata error acknowledgements. Arbitrary memo escapes and full
 error handling are incomplete. This runtime is experimental.
 
 
+Governance can recover frozen or expired Tendermint clients using a higher
+active substitute. Recovery copies the new consensus state, processed time
+and height, and iteration index. Solo-machine recovery requires a new key.
+`tests/gov_recovery.py` compares proposal outcomes, rollback, client queries
+and committed roots against celestia-rs on v9 and v10.
+
 The edge and upgrade IBC fixtures default to app version 10 when consensus
 parameters omit it. The runtime only schedules IBC software upgrades via
 governance. Direct transactions of that type are rejected during ante.

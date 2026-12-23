@@ -745,12 +745,152 @@ fn wrapped(url: &[u8], raw: &[u8]) -> Vec<u8> {
     bytes(&mut v, 2, raw);
     v
 }
-fn encode_client(c: &Msg, height: &[u8], freeze: bool) -> Vec<u8> {
-    let mut raw = vec![];
-    for i in 1..=5 {
-        bytes(&mut raw, i, c.b(i));
+// RecoverClient runs in the proposal cache. Check all prerequisites before
+// copying any state, so a later action can observe the complete recovery.
+pub fn recover(
+    cache: &mut Cache,
+    tree: &Tree,
+    m: &Msg,
+    now: i128,
+) -> Res<Result<&'static [u8], String>> {
+    let subject = text(m.b(1))?;
+    let substitute = text(m.b(2))?;
+    let fail = |why: String| Ok(Err(format!("client recovery failed: {why}")));
+    let invalid = |why: &str| fail(format!("failed to validate substitute client: {why}"));
+    let subject_path = client_path(subject);
+    let read = |key: &[u8]| cache.read(tree, key).map(|b| b.to_vec());
+    let Some(raw) = read(&subject_path) else {
+        return fail(format!(
+            "subject client with ID {subject}: light client not found"
+        ));
+    };
+    if client_status(subject, &raw, now, read)? == b"Active" {
+        return fail("cannot recover Active subject client: invalid recovery client".to_string());
     }
-    bytes(&mut raw, 6, if freeze { &[16, 1] } else { c.b(6) });
+    let Some(other) = read(&client_path(substitute)) else {
+        return fail(format!(
+            "substitute client with ID {substitute}: light client not found"
+        ));
+    };
+    let a = Msg::parse(&raw)?;
+    let b = Msg::parse(&other)?;
+    let old = Msg::parse(a.b(2))?;
+    let new = Msg::parse(b.b(2))?;
+    let height = |kind: &[u8], c: &Msg| -> Res<(usize, usize)> {
+        if kind == SOLO_STATE {
+            return Ok((0, c.n(1)));
+        }
+        let h = Msg::parse(c.b(if kind == TM_STATE { 7 } else { 1 }))?;
+        Ok((h.n(1), h.n(2)))
+    };
+    let next = height(b.b(1), &new)?;
+    if height(a.b(1), &old)? >= next {
+        return fail("subject client state latest height is greater or equal to substitute client state latest height: invalid height".to_string());
+    }
+    let status = client_status(substitute, &other, now, read)?;
+    if status != b"Active" {
+        return fail(format!(
+            "substitute client is not Active, status is {}: client state is not active",
+            text(status)?
+        ));
+    }
+    if a.b(1) == SOLO_STATE {
+        if b.b(1) != SOLO_STATE {
+            let kind = if b.b(1) == TM_STATE {
+                "tendermint"
+            } else {
+                "localhost"
+            };
+            return invalid(&format!(
+                "substitute client state type *{kind}.ClientState, expected  *solomachine.ClientState: invalid client type"
+            ));
+        }
+        if Msg::parse(old.b(3))?.b(1) == Msg::parse(new.b(3))?.b(1) {
+            return invalid(
+                "subject and substitute have the same public key: invalid client header",
+            );
+        }
+        cache.set(subject_path, Some(other));
+        return Ok(Ok(SOLO.as_bytes()));
+    }
+    if a.b(1) != TM_STATE {
+        return invalid(
+            "cannot update localhost client with a proposal: unable to update light client",
+        );
+    }
+    if b.b(1) != TM_STATE {
+        return invalid("expected type *types.ClientState: light client is invalid");
+    }
+    // The substitute may change chain ID, trusting period and height.
+    // Retain the subject's proof, trust, upgrade and timing constraints.
+    if [2, 4, 5].iter().any(|&tag| old.b(tag) != new.b(tag))
+        || old.many(8) != new.many(8)
+        || old.many(9) != new.many(9)
+    {
+        return invalid(
+            "subject client state does not match substitute client state: invalid client state substitute",
+        );
+    }
+    let path = format!("consensusStates/{}-{}", next.0, next.1);
+    let from = format!("clients/{substitute}/{path}");
+    let to = format!("clients/{subject}/{path}");
+    let Some(cons) = read(from.as_bytes()) else {
+        return invalid(
+            "unable to retrieve latest consensus state for substitute client: consensus state not found",
+        );
+    };
+    let ph = read(format!("{from}/processedHeight").as_bytes()).unwrap_or_default();
+    let parsed = std::str::from_utf8(&ph)
+        .ok()
+        .and_then(|s| s.split_once('-'))
+        .and_then(|(r, h)| Some((r.parse::<usize>().ok()?, h.parse::<usize>().ok()?)));
+    let Some((r, h)) = parsed else {
+        return invalid(
+            "unable to retrieve processed height for substitute client latest height: unable to update light client",
+        );
+    };
+    let pt = read(format!("{from}/processedTime").as_bytes()).unwrap_or_default();
+    if pt.is_empty() {
+        return invalid(
+            "unable to retrieve processed time for substitute client latest height: unable to update light client",
+        );
+    }
+    let processed = usize::from_be_bytes(pt.as_slice().try_into().unwrap_or_default());
+    let updated = encode_tm(&old, new.b(1), new.b(3), &[], new.b(7));
+    let mut index = format!("clients/{subject}/iterateConsensusStates").into_bytes();
+    index.extend_from_slice(&next.0.to_be_bytes());
+    index.extend_from_slice(&next.1.to_be_bytes());
+    cache.set(to.as_bytes().to_vec(), Some(cons));
+    cache.set(
+        format!("{to}/processedHeight").into_bytes(),
+        Some(format!("{r}-{h}").into_bytes()),
+    );
+    cache.set(
+        format!("{to}/processedTime").into_bytes(),
+        Some(processed.to_be_bytes().to_vec()),
+    );
+    cache.set(index, Some(path.into_bytes()));
+    cache.set(subject_path, Some(updated));
+    Ok(Ok(TM.as_bytes()))
+}
+
+fn encode_client(c: &Msg, height: &[u8], freeze: bool) -> Vec<u8> {
+    encode_tm(
+        c,
+        c.b(1),
+        c.b(3),
+        if freeze { &[16, 1] } else { c.b(6) },
+        height,
+    )
+}
+
+fn encode_tm(c: &Msg, chain: &[u8], trust: &[u8], frozen: &[u8], height: &[u8]) -> Vec<u8> {
+    let mut raw = message(1, chain);
+    bytes(&mut raw, 2, c.b(2));
+    bytes(&mut raw, 3, trust);
+    bytes(&mut raw, 4, c.b(4));
+    bytes(&mut raw, 5, c.b(5));
+    bytes(&mut raw, 6, frozen);
     bytes(&mut raw, 7, height);
     for i in [8, 9] {
         for v in c.many(i) {
