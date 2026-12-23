@@ -7,7 +7,7 @@ from subprocess import check_output
 from tempfile import TemporaryDirectory
 
 from commit_vectors import exe
-from follow_peer import node
+from follow_peer import node, wait
 from participants import setup
 from protocol import fields, frame, frames, msg, num, oracle
 
@@ -53,20 +53,58 @@ def run(path, enable, departures):
         print("No decision with half the power after disconnect", enable)
         return
     launch(True)
+    verify(nodes, keys, init, enable, 6)
+
+
+def live(path, enable):
+    nodes, init, _, _ = setup(path, 4, enable)
+    keys = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
+    with ExitStack() as stack:
+        processes = []
+        for i in [0, 2, 1, 3, 2]:
+            returning = len(processes) == 4
+            if returning:
+                assert processes[1].wait(timeout=12) == 0
+                wait(http, 4)
+            home, log = nodes[keys[i]]
+            endpoint = "--round-port=0" if i == 0 else f"--round-peer={relay}"
+            stop = 2 if i == 2 and not returning else 8
+            proc, addr = stack.enter_context(
+                node(log, init, f"--validator={home}", "--block-ms=300",
+                     f"--stop-height={stop}", endpoint)
+            )
+            if i == 0:
+                http = addr
+                relay = proc.stderr.readline().decode().strip()
+            processes.append(proc)
+        for proc in processes:
+            assert proc.wait(timeout=20) == 0, proc.stderr.read()
+    verify(nodes, keys, init, enable, None)
+
+
+def verify(nodes, keys, init, enable, missing_until):
     history = nodes[keys[0]][1].read_bytes()
     assert all(log.read_bytes() == history for _, log in nodes.values())
     members = [msg(1, sha256(k).digest()[:20]) + msg(2, msg(1, k)) + num(3, 2) for k in keys]
     committee = b"".join(msg(1, v) for v in members) + msg(2, members[0])
     blocks = []
+    absent = []
     for h, row in enumerate(list(frames(history))[1:], 1):
         decision = dict(fields(dict(fields(row))[7]))
         signatures = [dict(fields(v))[1] for k, v in fields(decision[2]) if k == 4]
-        assert signatures == ([2, 2, 1, 2] if 3 <= h <= 6 else [2]*4)
+        if signatures == [2, 2, 1, 2]:
+            absent.append(h)
+        else:
+            assert signatures == [2]*4, signatures
         assert (3 in decision) == bool(enable and h >= enable)
         if h == 3:
             assert dict(fields(decision[2]))[2] == 1
         blocks.append(frame(msg(1, decision[1])+msg(2, committee)+msg(3, decision[2])))
     assert len(blocks) == 8
+    if missing_until is None:
+        assert 4 <= absent[-1] < 8
+        missing_until = absent[-1]
+    assert absent == list(range(3, missing_until+1)), absent
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(blocks)))
     expected = oracle(frame(init) + b"".join(
         frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls)))
@@ -78,6 +116,8 @@ def run(path, enable, departures):
 
 if __name__ == "__main__":
     for enable in (0, 2):
+        with TemporaryDirectory() as tmp:
+            live(Path(tmp), enable)
         for count in (1, 2):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), enable, count)

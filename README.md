@@ -1535,8 +1535,13 @@ Use the same protocol version on every participant. Each signer checks
 the collected votes against the full committee. Losing quorum stops the
 group. Invalid messages still stop the exchange. Relay failure requires
 a restart. The schedule is synchronous and peer selection is manual.
-Run `python tests/round_disconnect.py` for proposer loss and quorum loss
-with and without vote extensions.
+If the other validators retain quorum, restart a disconnected signer
+with its original key, log and relay address. The relay checks for
+replacements between heights, up to the configured group size. It sends
+missing decisions before the group exchanges round certificates. This
+catch-up is synchronous, so a returning peer can delay the next proposal.
+Run `python tests/round_disconnect.py` for proposer loss, live rejoining
+and quorum loss with and without vote extensions.
 
 Use `--block-ms=1000` for the default delay and `--stop-height=HEIGHT`
 for an inclusive stop after commit. Start every validator again with its
