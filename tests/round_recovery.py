@@ -1,4 +1,4 @@
-"""Restart a validator group with one signer ahead after a nil quorum."""
+"""Restart a validator group with one signer ahead after a precommit timeout."""
 
 import json
 from contextlib import ExitStack
@@ -16,7 +16,9 @@ from participants import setup
 from protocol import fields, frame, frames, msg, num, oracle
 
 
-def run(path, leader, locked=False, enable=1, shared=False, transition=None):
+def run(
+    path, leader, locked=False, enable=1, shared=False, transition=None, divided=False
+):
     keys, init, time, _ = setup(path, 4, enable)
     order = sorted(keys, key=lambda key: sha256(key).digest()[:20])
     time[1] += 1
@@ -113,7 +115,17 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
             signed = step(holder, 2, prevotes, proposal=first)[1]
             assert dict(fields(signed))[4] == dict(fields(first[1]))[5]
             step(holder, 5, split, error=True)
-            commits = [step(i, 5, split)[1] for i in range(4) if i != holder]
+            if divided:
+                # Two signers saw the prevote majority. The other two timed
+                # out with split prevotes. No block or nil decision exists.
+                second = 2 if holder == 1 else 1
+                commits = [signed, step(second, 2, prevotes, proposal=first)[1]]
+                commits += [step(i, 5, split)[1] for i in (0, 3)]
+                step(holder, 6, commits[:2] + [signed], error=True)
+                step(holder, 6, commits[:2] + [absent], error=True)
+                step(holder, 3, commits, proposal=first, error=True)
+            else:
+                commits = [step(i, 5, split)[1] for i in range(4) if i != holder]
             step(0, 2, prevotes, proposal=first, error=True)
             step(holder, 6, commits[:2], error=True)
         else:
@@ -284,6 +296,8 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
         shared,
         "extensions",
         enable,
+        "split precommits",
+        divided,
         "and matched Rust through height two",
     )
 
@@ -297,6 +311,8 @@ if __name__ == "__main__":
                 run(Path(tmp), leader, True, enable)
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), leader, True, enable, True)
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), leader, True, enable, divided=True)
     for transition in ("nil", "proposer", "peer"):
         for enable in (0, 1):
             with TemporaryDirectory() as tmp:

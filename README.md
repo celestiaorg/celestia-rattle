@@ -1286,7 +1286,7 @@ validator fetches missing blocks on channel 0x40 before signing. It verifies
 the extended commit when active and otherwise reconstructs the commit from
 signed precommits. Each accepted decision goes through the usual ABCI and
 log append path. A signer several rounds behind can recover from the latest saved
-nil precommits at the same height. It checks the certificate round,
+precommit timeout at the same height. It checks the certificate round,
 signatures and full committee quorum before rotating the proposer across
 the gap (up to one million steps). The original round of a local lock
 is preserved. Participants must stay connected. Only use trusted local peers. The relay forwards CometBFT proposals, 64 KiB parts, prevotes and
@@ -1294,9 +1294,9 @@ precommits on channels 0x20 through 0x22. Each validator checks the parts,
 committee, signed votes, parent and ProcessProposal before advancing.
 If the elected proposal is missing, each validator prevotes its locked block
 or nil when unlocked. A split or a nil majority permits a nil precommit.
-Each node verifies the votes and checkpoints the next round on a nil
-precommit majority. A validator that precommitted
-a block retains its lock across a nil precommit majority. If elected, it
+After the precommit timeout, a quorum can advance to the next round
+with a nil majority or a split vote. A majority for a block requires a
+decision. Validators retain their local locks across the transition. If elected, it
 reproposes that block and sends the prior prevotes after the block parts.
 Every recipient verifies the earlier round, signatures, voting power and
 block ID. A different proposal requires a verified prevote majority from
@@ -1346,14 +1346,14 @@ An error in a step returns text in field 15.
 
 | Stage | Input and result |
 | --- | --- |
-| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4), saved nil precommits (5) and a carried lock (6) when present. |
+| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4), saved precommit quorum (5) and a carried lock (6) when present. |
 | 32 | Elected proposer prepares a block at this height. Returns signed proposal (1), block (2) and prior prevotes (3) for reproposals. |
 | 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
 | 3 | Supply the block and precommits. Return the decision with block (1), commit (2) and extended commit (3) when active. |
 | 4 | When a proposal is missing, prevote the carried block or nil if unlocked. |
 | 5 | After a local prevote and timeout, supply more than two thirds of prevote power. Without a proposal, a majority for the locked block renews the lock. Return the signed precommit (1) and flag a newly released lock (4). |
-| 6 | Require nil precommits exceeding two thirds of voting power in the specified current or later round. Persist the next round and return its rotated ValidatorSet (2). |
+| 6 | On timeout, require precommits exceeding two thirds of voting power in the specified current or later round, with no block majority. Persist the next round and return its rotated ValidatorSet (2). |
 
 A block prevote can be followed by a nil precommit after a split. A carried
 lock contains the block (1), prior round (2) and repeated prevotes (3).
@@ -2895,7 +2895,7 @@ before the first commit. The view retains up to 64 rounds per height.
 The last valid proposal survives a lock release. Renewing a lock without
 a proposal only advances the locked round. Restart restores both views,
 the current signed checkpoint, its prevote certificate
-when available and the preceding nil precommits. Other observed votes are
+when available and the preceding precommit quorum. Other observed votes are
 transient. Start times use the archive clock. Run `python tests/participant_rpc.py`
 to compare vote strings and power totals with the Rust height vote set
 through a proposer change and restart. Run `tests/nodestore_oracle.sh`

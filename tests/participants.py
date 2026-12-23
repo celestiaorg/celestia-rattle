@@ -195,6 +195,8 @@ def check(path, enable, rotate=False):
                     step(proposer, 2, enough)[1] == commits[list(keys).index(proposer)]
                 )
             final = msg(4, block)
+            # A timeout must never rotate past a verified decision.
+            step(other, 6, b"".join(msg(6, v) for v in commits[:3]), True)
             step(other, 3, final + b"".join(msg(6, v) for v in commits[:2]), True)
             use = commits[:3] if h == 3 else commits
             decisions = [
