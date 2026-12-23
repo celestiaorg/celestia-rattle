@@ -1539,6 +1539,9 @@ The relay forwards the highest reported proof round. The proposer
 validates this candidate before signing. Without a proposer, a validator
 renews its lock if the current prevotes certify that same block. A fresh
 precommit majority can then decide the block supplied over the sync channel.
+If the proposer disconnects, any recipient with the signed proposal,
+block and required proof can retransmit them on restart in the same round.
+The relay accepts identical copies and stops on conflicting proposals.
 If a restart finds a saved nil vote, the signer replays that vote and
 checks any late proposal against the current prevote majority. Split votes
 with quorum permit a nil precommit or a round transition. Run
@@ -1632,7 +1635,7 @@ An error in a step returns text in field 15.
 
 | Stage | Input and result |
 | --- | --- |
-| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4), saved precommit quorum (5) a carried lock (6) and a newer valid block certificate (7) when present. |
+| 0 | Return current height (1), ValidatorSet including proposer (2), local public key (3), round (4), saved precommit quorum (5), a carried lock (6), a newer valid block certificate (7) and a received signed proposal with its block and proof (8) when present. |
 | 32 | Elected proposer prepares a block at this height. Returns signed proposal (1), block (2) and prior prevotes (3) for reproposals. |
 | 1 | Check the signed proposal, block, parent commit and ProcessProposal. Return prevote (1). |
 | 2 | Verify the proposal again and require prevotes for this block exceeding two thirds of voting power. Return precommit (1). |
