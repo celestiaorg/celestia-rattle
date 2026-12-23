@@ -2220,6 +2220,11 @@ channels and immutable account and connection IDs.
 sequences, signed counterparty timestamps before and after the deadline,
 proof failures, retries and restoration of the original channel.
 
+`python tests/ica_weight.py` compares CheckTx, PrepareProposal and
+ProcessProposal at the 600-message boundary. It covers protobuf tags up
+to MaxInt32, JSON key folding, duplicate fields, malformed escapes and
+Go's 10,000-level JSON nesting limit.
+
 `python tests/ica_packets.py` delivers ordered packets with signed commitments
 and compares receive sequences and acknowledgements. The cases include
 malformed JSON, duplicate fields, base64 and byte arrays, disabled hosts
