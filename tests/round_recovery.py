@@ -44,7 +44,37 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
             return response
 
         committee = step(0, 0)[2]
-        if locked:
+        if transition == "relock":
+            # Give one more validator the block prevote quorum each round.
+            # The other three see a split and precommit nil. The fourth
+            # validator misses every proposal, then goes offline as proposer.
+            offer = step(0, 32)
+            for r in range(3):
+                if r:
+                    offer = step(r, 32, r=r, proposal=offer, proof=prevotes)
+                prevotes = [
+                    step(i, 1, r=r, proposal=offer, proof=offer[3])[1] for i in range(3)
+                ]
+                absent = step(3, 4, r=r)[1]
+                split = prevotes[:2] + [absent]
+                step(r, 2, prevotes, r=r, proposal=offer, proof=offer[3])
+                commits = [step(i, 5, split, r=r)[1] for i in range(4) if i != r]
+                for i in range(4):
+                    step(i, 6, commits, r=r)
+            assert all(6 in step(i, 0) for i in range(3))
+            assert 6 not in step(3, 0)
+            if leader:
+                # Restart after the renewal is durable on one signer.
+                votes = [step(i, 4, r=3)[1] for i in range(3)]
+                step(1, 5, votes[:2], r=3, error=True)
+                signed = step(1, 5, votes, r=3)[1]
+                assert dict(fields(signed))[4] == dict(fields(offer[1]))[5]
+                assert step(1, 5, votes, r=3)[1] == signed
+                state = json.loads(rpc(urls[1], None, "/dump_consensus_state"))[
+                    "result"
+                ]["round_state"]
+                assert state["locked_round"] == 3 and state["proposal"] is None
+        elif locked:
             # One validator receives all three prevotes before timing out.
             holder = (
                 (3 if transition == "peer" else 2)
@@ -67,7 +97,10 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
             prevotes = [step(i, 4)[1] for i in range(4)]
             commits = [step(i, 5, prevotes)[1] for i in range(4)]
         final_round = 2 if transition else 1
-        if transition == "gap":
+        if transition == "relock":
+            final_round = 3
+            order.pop()
+        elif transition == "gap":
             # Three signers advance while the fourth still has its local
             # precommit and prevote certificate from round zero.
             final_round = 3
@@ -188,6 +221,7 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
                     init,
                     f"--validator={home}",
                     endpoint,
+                    f"--round-size={len(order)}",
                     "--block-ms=150",
                     "--stop-height=2",
                 )
@@ -197,8 +231,8 @@ def run(path, leader, locked=False, enable=1, shared=False, transition=None):
             peers.append(proc)
         for p in peers:
             assert p.wait(timeout=15) == 0, p.stderr.read()
-    logs = [log.read_bytes() for _, log in keys.values()]
-    assert logs.count(logs[0]) == 4
+    logs = [keys[k][1].read_bytes() for k in order]
+    assert logs.count(logs[0]) == len(order)
     records = []
     for h, raw in enumerate(list(frames(logs[0]))[1:], 1):
         d = dict(fields(dict(fields(raw))[7]))
@@ -247,3 +281,7 @@ if __name__ == "__main__":
         for enable in (0, 1):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), leader, True, enable, transition="gap")
+    for leader in (False, True):
+        for enable in (0, 1):
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), leader, True, enable, transition="relock")
