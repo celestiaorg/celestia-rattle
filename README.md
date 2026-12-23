@@ -1622,7 +1622,11 @@ by a nil majority and by a newer block certificate at the proposer or a peer.
 A three-round gap tests a lagging relay or spoke that supplies the locked
 block after catching up, with and without vote extensions. Another case
 accumulates three locks on the same block over three rounds and commits it
-after the fourth validator goes offline as proposer.
+after the fourth validator goes offline as proposer. Additional cases
+restart with a competing proposal and either one or three locked voters.
+A recipient can also recover a signed reproposal and its proof when the
+proposer goes offline. Both consensus RPC views retain the supporting
+prevotes at their original round after restart.
 
 ### Coordinated stdin
 

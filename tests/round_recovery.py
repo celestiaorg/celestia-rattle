@@ -57,6 +57,14 @@ def run(
                 assert state["valid_round"] == expected_valid
                 assert state["valid_block"] and short["valid_block_hash"]
                 assert bool(short["locked_block_hash"]) == (expected_lock >= 0)
+                if transition in ("proposer", "peer", "peer-offline"):
+                    previous = next(v for v in state["votes"] if v["round"] == 1)
+                    assert previous in short["height_vote_set"]
+                    assert all(
+                        previous["prevotes"][j] != "nil-Vote"
+                        for j in range(4)
+                        if j != i
+                    )
                 return state["valid_block"], short["valid_block_hash"]
 
             previous = inspect(urls[i])
@@ -117,7 +125,7 @@ def run(
         elif locked:
             # One validator receives all three prevotes before timing out.
             holder = (
-                (3 if transition == "peer" else 2)
+                (3 if transition in ("peer", "peer-offline") else 2)
                 if transition
                 else (2 if shared else 1)
             )
@@ -258,6 +266,10 @@ def run(
             ]["round_state"]
             assert state["locked_round"] == -1
             check_valid(holder, -1, 0)
+            if transition == "peer-offline":
+                # Only the recipient can retransmit the signed round-two
+                # proposal, including its proof from round one.
+                order.pop(2)
         else:
             # Only the next proposer persists the transition.
             step(1, 6, commits)
@@ -364,7 +376,15 @@ if __name__ == "__main__":
                 run(Path(tmp), leader, True, enable, True)
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), leader, True, enable, divided=True)
-    for transition in ("nil", "proposer", "peer", "late", "valid", "valid-peer"):
+    for transition in (
+        "nil",
+        "proposer",
+        "peer",
+        "peer-offline",
+        "late",
+        "valid",
+        "valid-peer",
+    ):
         for enable in (0, 1):
             with TemporaryDirectory() as tmp:
                 run(Path(tmp), False, True, enable, transition=transition)
