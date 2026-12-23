@@ -10,6 +10,18 @@ def run(net, mode):
     def configure(g):
         ch = g["ibc"]["channel_genesis"]
         outgoing = ch["channels"][1]
+        if mode in ("host", "custom"):
+            port = "icahost" if mode == "host" else "custom"
+            outgoing["port_id"] = port
+            for sequence in ("send_sequences", "ack_sequences", "recv_sequences"):
+                ch[sequence][1]["port_id"] = port
+            owners = g["capability"]["owners"][1]["index_owners"]["owners"]
+            for owner in owners:
+                owner["name"] = owner["name"].replace("transfer", port)
+            if mode == "host":
+                owners[1]["module"] = port
+        if mode == "detached":
+            g["capability"]["owners"][1]["index_owners"]["owners"].pop(0)
         if mode == "closed":
             outgoing["state"] = "STATE_CLOSED"
         if mode == "connection":
@@ -30,6 +42,12 @@ def run(net, mode):
             return json.dumps(payload).encode()
 
         packets = [packet(), data(a, b)]
+        if mode in ("host", "custom"):
+            packets[0] = packet(port="icahost" if mode == "host" else "custom")
+        if mode == "nil":
+            payload = json.loads(data(a, b))
+            payload["memo"] = '{"forward":{},"Forward":null}'
+            return [json.dumps(payload).encode()]
         if mode == "mixed":
             packets = [
                 packet(channel="channel-22"),
@@ -42,12 +60,21 @@ def run(net, mode):
             ]
         return packets
 
-    receive(net, variants=variants, customize=configure)
+    receive(
+        net,
+        variants=variants,
+        customize=configure,
+        codes=[111222] if mode == "nil" else None,
+    )
 
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         for mode in (
+            "nil",
+            "host",
+            "custom",
+            "detached",
             "closed",
             "connection",
             "sequence",

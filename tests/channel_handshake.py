@@ -22,6 +22,7 @@ def handshake(
     confirm_version=b"ics20-1",
     confirm_seq=2,
     try_seq=1,
+    upgrade_sequence=0,
 ):
     local = b"channel-2"
     peer = b"channel-12"
@@ -38,6 +39,11 @@ def handshake(
             + msg(3, cp)
             + msg(4, connection)
             + msg(5, confirm_version if state == 3 else version)
+            + (
+                num(6, upgrade_sequence)
+                if upgrade_sequence and connection == hop
+                else b""
+            )
         )
 
     def proof(seq, state):

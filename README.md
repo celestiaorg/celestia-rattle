@@ -855,7 +855,8 @@ Run `python tests/channel_versions.py` for ordering and version negotiation.
 OpenTry verifies the proposed remote version and returns the local ICS-20
 version. OpenAck rejects an incompatible version after proof verification.
 Run `python tests/channel_conditions.py` for connection features and states,
-client availability, remote port names and the channel sequence limit.
+client availability, remote port names, ignored upgrade sequences in open
+requests and the channel sequence limit.
 `tests/send_conditions.py` checks outgoing packet construction and escrow
 rollback across imported channel states, missing sequences and uint64 wrap.
 `tests/receive_conditions.py` covers ordered and unordered receives,
@@ -965,7 +966,8 @@ The two standard IBC networks exercise unordered ICS-20 channel creation,
 native token escrow, voucher mint and burn, proof verification, acknowledgements,
 timeouts, and single-hop packet forwarding. `tests/forward_failures.py` checks
 rollback and error acknowledgements for missing or closed channels, missing
-capabilities, sequences and connections, and disabled transfers.
+capabilities, sequences and connections, and disabled transfers. It also
+checks transfer capability ownership on custom ports and the ICA host port.
 Forwarding includes retries, refunds, ordered next-hop JSON and selected
 metadata error acknowledgements. `tests/forward_retry.py` compares timeout
 and timeout-on-close callbacks for malformed memos, insufficient escrow,

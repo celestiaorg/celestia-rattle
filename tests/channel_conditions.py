@@ -28,8 +28,13 @@ def run(net, kind):
     def scenario(a, b, keys, tx, legacy):
         hop = b"connection-8" if kind == "missing" else b"connection-0"
         peer = b"other-port" if kind.startswith("peer") else b"transfer"
-        init, ack = handshake(key, a, False, hop=hop, peer_port=peer)
-        attempt, confirm = handshake(key, a, True, hop=hop, peer_port=peer)
+        upgrade = 35 if kind.startswith("upgrade") else 0
+        init, ack = handshake(
+            key, a, False, hop=hop, peer_port=peer, upgrade_sequence=upgrade
+        )
+        attempt, confirm = handshake(
+            key, a, True, hop=hop, peer_port=peer, upgrade_sequence=upgrade
+        )
         if kind == "missing":
             items = [init, attempt]
             codes = [3, 3]
@@ -39,8 +44,8 @@ def run(net, kind):
         elif kind == "frozen":
             items = [init]
             codes = [29]
-        elif kind.startswith("peer"):
-            items = [init, ack] if kind == "peer" else [attempt, confirm]
+        elif kind.startswith(("peer", "upgrade")):
+            items = [init, ack] if not kind.endswith("-try") else [attempt, confirm]
             codes = [0, 0]
         else:
             items = [init, attempt]
@@ -66,5 +71,7 @@ if __name__ == "__main__":
             "limit",
             "peer",
             "peer-try",
+            "upgrade",
+            "upgrade-try",
         ):
             run(net, kind)
