@@ -27,8 +27,14 @@ def run(path, enable, departures):
                 endpoint = "--round-port=0" if i == 0 else f"--round-peer={relay}"
                 stop = 8 if rejoin else 2 if i in absent else 6
                 proc, _ = stack.enter_context(
-                    node(log, init, f"--validator={home}", "--block-ms=150",
-                         f"--stop-height={stop}", endpoint)
+                    node(
+                        log,
+                        init,
+                        f"--validator={home}",
+                        "--block-ms=150",
+                        f"--stop-height={stop}",
+                        endpoint,
+                    )
                 )
                 if i == 0:
                     relay = proc.stderr.readline().decode().strip()
@@ -48,7 +54,7 @@ def run(path, enable, departures):
     assert len(rows) == tip + 1
     for i, key in enumerate(keys):
         limit = 2 if i in absent else tip
-        assert nodes[key][1].read_bytes() == b"".join(map(frame, rows[:limit+1]))
+        assert nodes[key][1].read_bytes() == b"".join(map(frame, rows[: limit + 1]))
     if departures == 2:
         print("No decision with half the power after disconnect", enable)
         return
@@ -70,8 +76,14 @@ def live(path, enable):
             endpoint = "--round-port=0" if i == 0 else f"--round-peer={relay}"
             stop = 2 if i == 2 and not returning else 8
             proc, addr = stack.enter_context(
-                node(log, init, f"--validator={home}", "--block-ms=300",
-                     f"--stop-height={stop}", endpoint)
+                node(
+                    log,
+                    init,
+                    f"--validator={home}",
+                    "--block-ms=300",
+                    f"--stop-height={stop}",
+                    endpoint,
+                )
             )
             if i == 0:
                 http = addr
@@ -85,7 +97,9 @@ def live(path, enable):
 def verify(nodes, keys, init, enable, missing_until):
     history = nodes[keys[0]][1].read_bytes()
     assert all(log.read_bytes() == history for _, log in nodes.values())
-    members = [msg(1, sha256(k).digest()[:20]) + msg(2, msg(1, k)) + num(3, 2) for k in keys]
+    members = [
+        msg(1, sha256(k).digest()[:20]) + msg(2, msg(1, k)) + num(3, 2) for k in keys
+    ]
     committee = b"".join(msg(1, v) for v in members) + msg(2, members[0])
     blocks = []
     absent = []
@@ -95,19 +109,23 @@ def verify(nodes, keys, init, enable, missing_until):
         if signatures == [2, 2, 1, 2]:
             absent.append(h)
         else:
-            assert signatures == [2]*4, signatures
+            assert signatures == [2] * 4, signatures
         assert (3 in decision) == bool(enable and h >= enable)
         if h == 3:
             assert dict(fields(decision[2]))[2] == 1
-        blocks.append(frame(msg(1, decision[1])+msg(2, committee)+msg(3, decision[2])))
+        blocks.append(
+            frame(msg(1, decision[1]) + msg(2, committee) + msg(3, decision[2]))
+        )
     assert len(blocks) == 8
     if missing_until is None:
         assert 4 <= absent[-1] < 8
         missing_until = absent[-1]
-    assert absent == list(range(3, missing_until+1)), absent
+    assert absent == list(range(3, missing_until + 1)), absent
     calls = frames(check_output(["target/nodestore_oracle"], input=b"".join(blocks)))
-    expected = oracle(frame(init) + b"".join(
-        frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls)))
+    expected = oracle(
+        frame(init)
+        + b"".join(frame(p) + frame(f) + frame(msg(11)) for p, f in zip(calls, calls))
+    )
     assert list(frames(check_output([exe, "observe-chain"], input=history))) == [
         r for _, r, _ in expected
     ]

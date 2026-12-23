@@ -1540,6 +1540,13 @@ with its original key, log and relay address. The relay checks for
 replacements between heights, up to the configured group size. It sends
 missing decisions before the group exchanges round certificates. This
 catch-up is synchronous, so a returning peer can delay the next proposal.
+The network follows committed staking updates. Without an explicit
+`--round-size`, the number of available signer slots follows the active
+validator set. Start the added validator with the same genesis and relay
+address when its membership takes effect, two heights after the staking
+transaction. A removed validator stops before signing at the new height.
+Run `python tests/round_membership.py` to compare both transitions against
+the Rust nodestore and application.
 Run `python tests/round_disconnect.py` for proposer loss, live rejoining
 and quorum loss with and without vote extensions.
 
