@@ -1,6 +1,7 @@
 """Registered ICA controller messages undergo validation before routing fails."""
 
 from protocol import msg, num
+from signed_gov import configure
 from signed_scenario import compare
 from signed_spend import any_msg
 from test_bank import send
@@ -40,6 +41,58 @@ def scenario(a, b, keys, tx, legacy):
     )
 
 
+def routed(a, b, keys, tx, legacy):
+    from hashlib import sha256
+
+    from signed_check import bech32
+    from signed_spend import coin
+    from simulate_devnets import queries
+
+    gov = bech32(sha256(b"gov").digest()[:20])
+
+    def register(owner, conn=b"connection-0"):
+        return any_msg(
+            PREFIX + b"RegisterInterchainAccount", msg(1, owner) + msg(2, conn)
+        )
+
+    def execute(*items):
+        return any_msg(
+            b"/cosmos.authz.v1beta1.MsgExec",
+            msg(1, a) + b"".join(msg(2, item) for item in items),
+        )
+
+    def propose(item):
+        return any_msg(
+            b"/cosmos.gov.v1.MsgSubmitProposal",
+            msg(1, item)
+            + msg(2, coin(10000))
+            + msg(3, a)
+            + msg(5, b"proposal")
+            + msg(6, b"test"),
+        )
+
+    warp = any_msg(b"/hyperlane.warp.v1.MsgSetTokenResponse", b"")
+    actions = [
+        execute(register(b)),
+        execute(send(a, b, 30), register(a)),
+        execute(warp),
+        execute(register(a, b"bad")),
+        propose(register(gov)),
+        propose(register(a)),
+        propose(warp),
+        propose(register(gov, b"bad")),
+        send(a, b, 1),
+    ]
+    raw = [tx(0, i, m) for i, m in enumerate(actions)]
+    return (
+        [[], raw],
+        [2, 6, 1, 2, 10, 13, 1, 12, 0],
+        lambda h: [q for t in raw for q in queries(t)] if h == 1 else [],
+    )
+
+
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         compare(net, scenario)
+
+        compare(net, routed, configure)

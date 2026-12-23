@@ -48,7 +48,31 @@ def run(net, mode):
                 ),
             }
 
-        if mode == "channel":
+        if mode == "controller":
+            base = "/ibc.applications.interchain_accounts.controller.v1.Msg"
+            register = {
+                "@type": base + "RegisterInterchainAccount",
+                "owner": gov,
+                "connection_id": "connection-0",
+            }
+            warp = {"@type": "/hyperlane.warp.v1.MsgSetTokenResponse"}
+
+            def execute(action):
+                return {
+                    "@type": "/cosmos.authz.v1beta1.MsgExec",
+                    "grantee": gov,
+                    "msgs": [action],
+                }
+
+            actions = [
+                [register],
+                [dict(register, connection_id="bad")],
+                [warp],
+                [execute(register)],
+                [execute(warp)],
+                [software(tm), register],
+            ]
+        elif mode == "channel":
             ch = ibc["channel_genesis"]["channels"][1]
             ch["port_id"] = "icahost"
             cap = g["capability"]
@@ -110,5 +134,5 @@ def run(net, mode):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for mode in ("software", "channel", "disabled"):
+        for mode in ("software", "channel", "disabled", "controller"):
             run(net, mode)

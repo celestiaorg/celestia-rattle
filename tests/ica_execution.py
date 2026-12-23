@@ -613,6 +613,17 @@ def run(net, mode, as_text=False):
             warp_url = b"/hyperlane.warp.v1.MsgSetTokenResponse"
             warp = any_msg(warp_url, b"")
             json_items[warp] = {"@type": warp_url.decode()}
+
+            def execute(action):
+                url = b"/cosmos.authz.v1beta1.MsgExec"
+                raw = any_msg(url, msg(1, b) + msg(2, action))
+                json_items[raw] = {
+                    "@type": url.decode(),
+                    "grantee": b.decode(),
+                    "msgs": [json_items[action]],
+                }
+                return raw
+
             packets = [
                 packet(controller(register, connection=b"bad")),
                 packet(controller(register, who=a)),
@@ -620,6 +631,9 @@ def run(net, mode, as_text=False):
                 packet(controller(b"SendTx")),
                 packet(controller(b"UpdateParams")),
                 packet(warp),
+                packet(pay, execute(controller(register))),
+                packet(execute(controller(register, who=a))),
+                packet(execute(warp)),
                 packet(pay),
             ]
         if mode == "authority":
@@ -1265,7 +1279,7 @@ def run(net, mode, as_text=False):
         "blob": [0, 1, 2, 8, 9],
         "legacy": [14],
         "evidence": [7, 8],
-        "controller": [6],
+        "controller": [9],
         "authority": [15 if net == "empty" else 14],
         "ibc_admin": [10],
         "promise": [6, 9],
