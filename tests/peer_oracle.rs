@@ -9,7 +9,10 @@ use std::{io::Write, time::Duration};
 async fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     let cat = args.get(3);
-    let channels = if cat.is_some() {
+    let pex = cat.is_some_and(|m| m == "pex");
+    let channels = if pex {
+        vec![p2p::pex::PEX_CHANNEL]
+    } else if cat.is_some() {
         vec![49, 50]
     } else {
         vec![64]
@@ -56,6 +59,38 @@ async fn main() {
     let mut data = vec![];
     std::io::stdin().read_to_end(&mut data).unwrap();
     let mut input = data.as_slice();
+    if pex {
+        use celestia_core_proto::tendermint::p2p as pb;
+        use prost::Message as _;
+        let request = pb::Message {
+            sum: Some(pb::message::Sum::PexRequest(pb::PexRequest {})),
+        }
+        .encode_to_vec();
+        let peers = std::str::from_utf8(input)
+            .unwrap()
+            .lines()
+            .map(|s| NetAddress::parse(s).unwrap())
+            .collect::<Vec<_>>();
+        let response = p2p::pex::reactor::cap_addresses(&peers).encode_to_vec();
+        if !serve {
+            assert!(link.send(0, request.clone()).await);
+        }
+        let (ch, data) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ch, 0);
+        if serve {
+            assert_eq!(data, request);
+            assert!(link.send(0, response).await);
+            link.flush_stop();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        } else {
+            assert_eq!(data, response);
+            std::io::stdout().write_all(&data).unwrap();
+        }
+        return;
+    }
     if let Some(mode) = cat {
         use celestia_core_proto::tendermint::mempool::{Message, Txs, WantTx, message::Sum};
         use prost::Message as _;

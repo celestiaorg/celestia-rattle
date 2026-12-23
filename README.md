@@ -13,7 +13,7 @@ client checks. The smaller executable includes data availability tools and
 an unsigned simulator. Loopback peers support authenticated block sync and
 CAT transaction gossip. A fixed group can rotate past an absent proposer
 using signed nil rounds on loopback. An elected validator can repropose
-its locked block with a verified prevote certificate. Peer discovery,
+its locked block with a verified prevote certificate. Peer exchange supports pinned loopback seeds. Automatic peer selection,
 general lock changes and some SDK message routes remain incomplete.
 
 ## Build
@@ -1315,7 +1315,7 @@ renews its lock if the current prevotes certify that same block. A fresh
 precommit majority can then decide the block supplied over the sync channel.
 A group can still stall on conflicting checkpoints or missing block data.
 The relay waits for all configured participants and stops on exchange
-errors. This does not handle arbitrary disconnects, peer discovery or the
+errors. This does not handle arbitrary disconnects, automatic peer selection or the
 asynchronous schedule of a CometBFT node.
 
 Use `--block-ms=1000` for the default delay and `--stop-height=HEIGHT`
@@ -1738,6 +1738,27 @@ store needs a snapshot. The command does not reconcile a live app or
 repair a database in place. The signed chain tests compare journal bytes
 with normal ABCI execution, reopen the journal and check rejection of
 corrupted data and incompatible heights.
+
+### Loopback peer exchange
+
+`target/celestia-signed peer-seed CHAIN_ID PORT` reads up to 250 numeric
+loopback peers from stdin, one `ID@IP:PORT` per line, until EOF. It prints
+its own temporary address, then answers one CometBFT PEX request per
+connection on channel 0. Use port 0 for an automatically assigned port.
+The list is fixed for the lifetime of the seed.
+
+`target/celestia-signed peer-discover CHAIN_ID SEED_ADDRESS` pins the seed
+identity and prints unique loopback candidates. For block sync, follow,
+CAT and round peers, replace a direct address with
+`DESTINATION_ID@pex:SEED_ID@127.0.0.1:PORT` to look up a specific identity.
+The client authenticates both nodes and checks the chain on both connections.
+It never selects an alternative ID if the requested peer is absent.
+
+For offline encoding, `./celestia peer pex` accepts framed requests.
+Set field 1 to 1 for PexRequest or supply addresses in repeated field 2
+for PexAddrs. Run `tests/peer_oracle.sh` followed by
+`python tests/peer_exchange.py` and `python tests/peer_link.py` to compare
+wire bytes and exchange messages with celestia-rs.
 
 ### Loopback block-sync peer
 

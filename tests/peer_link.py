@@ -5,6 +5,7 @@ from subprocess import PIPE, Popen, check_output, run
 from tempfile import TemporaryDirectory, TemporaryFile
 from contextlib import contextmanager
 from rpc_chain import fixture, exe
+from peer_exchange import seed
 from protocol import fields, frame, frames, msg, num
 
 
@@ -55,6 +56,20 @@ def check(net, path):
             fetch(b"0" * 40 + b"@" + addr.split(b"@")[1], valid=False)
             fetch(addr, n, False)
             fetch(addr)
+            if net == "staking":
+                identity, endpoint = addr.split(b"@")
+                fake = b"0" * 40
+                with seed(
+                    [exe, "peer-seed", chain, "0"],
+                    fake + b"@" + endpoint + b"\n" + addr + b"\n",
+                ) as relay:
+
+                    def resolve(key):
+                        return key + b"@pex:" + relay.encode()
+
+                    fetch(resolve(b"1" * 40), valid=False)
+                    fetch(resolve(fake), valid=False)
+                    fetch(resolve(identity))
             print(net, target, "authenticated Rattle blocks replayed")
         finally:
             server.kill()
