@@ -139,6 +139,14 @@ def observer(tmp, chain, pinned, dest, source, request, target, stores, four, se
     assert field(field(tip, 4), 4) == target
     assert field(field(tip, 4), 5) == field(stores[0], 13)
     saved = log.read_bytes()
+    export = [exe, "checkpoint-store", chain, pinned, dest, log]
+    archive = check_output(export, input=request, timeout=30)
+    assert list(frames(archive)) == [*stores, (Path(tmp) / "continued").read_bytes()]
+    broken = Path(tmp) / "broken"
+    for invalid in (frame(msg(15, b"other")) + saved, saved[:-1], saved + saved):
+        broken.write_bytes(invalid)
+        fail = run([*export[:-1], broken], input=request, capture_output=True, timeout=15)
+        assert fail.returncode == 2 and not fail.stdout, fail.stderr
     followed = Path(tmp) / "followed"
     with seed([exe, "sync-listen", source, "0"], b"") as addr:
         check_output(

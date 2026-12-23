@@ -1288,7 +1288,14 @@ Before serving HTTP or signing, the observer needs at least one
 post-checkpoint decision from the log, `--sync-from=PEER/TARGET_HEIGHT`
 or `--follow=PEER`. Continuous following waits for the first block
 and its child before serving. Keep the original journal for restart.
-A checkpoint log cannot be replayed by the genesis-only `observe-store`.
+
+For a stopped observer, run
+`checkpoint-store CHAIN_ID HEADER_HASH_HEX SOURCE_JOURNAL LOG` with
+the framed checkpoint request on stdin. It checks that the log starts
+with the verified state, replays the decisions and emits the same four
+frames as `snapshot-catchup` (consensus state, state database, block
+database and updated journal). Both source files remain unchanged.
+Genesis logs use `observe-store` instead.
 
 ## Consensus write-ahead log tools
 
