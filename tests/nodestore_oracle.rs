@@ -341,7 +341,7 @@ fn snapshot_state(mut data: &[u8]) {
     let consensus_params = ConsensusParams::from_proto(&params).unwrap();
     consensus_params.validate_basic().unwrap();
     assert_eq!(current.consensus_hash, consensus_params.hash());
-    let state = State {
+    let mut state = State {
         version: current.version,
         software: TM_CORE_SEM_VER.into(),
         chain_id: last.chain_id,
@@ -361,13 +361,28 @@ fn snapshot_state(mut data: &[u8]) {
     };
     let states = Arc::new(kvdb::MemBackend::new());
     let blocks = Arc::new(kvdb::MemBackend::new());
-    nodestore::StateStore::new(states.clone())
-        .bootstrap(&state)
-        .unwrap();
-    nodestore::BlockStore::new(blocks.clone())
-        .unwrap()
-        .save_seen_commit(last.height, &commit)
-        .unwrap();
+    let store = nodestore::StateStore::new(states.clone());
+    let archive = nodestore::BlockStore::new(blocks.clone()).unwrap();
+    store.bootstrap(&state).unwrap();
+    archive.save_seen_commit(last.height, &commit).unwrap();
+    while !data.is_empty() {
+        let r = Record::decode_length_delimited(&mut data).unwrap();
+        let mut b = Block::from_proto(&r.block).unwrap();
+        let parts = b.make_part_set(ctypes::BLOCK_PART_SIZE_BYTES).unwrap();
+        let signed = Commit::from_proto(&r.commit.unwrap()).unwrap();
+        archive.save_block(&mut b, &parts, &signed).unwrap();
+        let res = r.result.unwrap();
+        archive.save_tx_info(&b, &res.tx_results).unwrap();
+        let updates =
+            nodestore::state::validator_updates_from_abci(&res.validator_updates).unwrap();
+        state = nodestore::state::update_state(&state, signed.block_id, &b.header, &res, &updates)
+            .unwrap();
+        store
+            .save_finalize_block_response(b.header.height, &res)
+            .unwrap();
+        state.app_hash = res.app_hash;
+        store.save(&state).unwrap();
+    }
     let mut out = std::io::stdout().lock();
     out.write_all(&state.to_proto().unwrap().encode_length_delimited_to_vec())
         .unwrap();

@@ -99,6 +99,46 @@ def check(net):
                         bad.stderr
                     )
                     assert check_output(remote, input=request(), timeout=30) == expected
+                source = Path(tmp) / "blocks"
+                source.write_bytes(
+                    next(frames(check_output([exe, "import-blocks"], input=raw)))
+                )
+                target = 8
+                checkpoint = dest.read_bytes()
+                with seed([exe, "sync-listen", source, "0"], b"") as addr:
+                    cmd = [
+                        exe,
+                        "snapshot-catchup",
+                        chain,
+                        pinned,
+                        addr,
+                        dest,
+                        str(target),
+                    ]
+                    updated = check_output(cmd, input=request(), timeout=30)
+                assert dest.read_bytes() == checkpoint
+                continued = ref
+                for i in range(h, target):
+                    block = pairs[i][0]
+                    commit = field(pairs[i + 1][0], 4)
+                    result = field(results[3 * i + 2], 21)
+                    continued += frame(
+                        msg(1, block)
+                        + msg(2, field(states[i], 7))
+                        + msg(3, commit)
+                        + msg(8, result)
+                    )
+                expected_after = check_output(
+                    [ORACLE, "--snapshot-state"], input=continued
+                )
+                *stores, journal = frames(updated)
+                assert b"".join(map(frame, stores)) == expected_after, [
+                    (len(a), len(b)) for a, b in zip(stores, frames(expected_after))
+                ]
+                new = Path(tmp) / "continued"
+                new.write_bytes(journal)
+                cursor = 3 * target + 1
+                assert serve(chain, calls[cursor:], new) == results[cursor:]
                 assert serve(chain, calls[start:], dest) == results[start:]
     print(
         net, "trusted heights 1, 3, 6 matched state, validator indexes and seen commit"

@@ -1213,6 +1213,14 @@ Run `python tests/snapshot_bootstrap.py` to compare the serialized state
 and both database exports to the Rust node stores, then replay later blocks
 on the restored app.
 
+Run `snapshot-catchup CHAIN_ID HEADER_HASH_HEX BLOCK_PEER SOURCE_JOURNAL TARGET_HEIGHT`
+with the same request and the journal restored at H. The peer must also
+have the child of the target block to verify its commit. The command
+leaves the source journal unchanged and emits four varint-framed records
+in order — updated consensus State, state-store export, block-store export
+and a new snapshot journal. The block store starts at H+1. Verification
+fails if evidence requires unavailable history before the checkpoint.
+
 ## Consensus write-ahead log tools
 
 These offline commands use the CometBFT consensus WAL format, separate
