@@ -627,6 +627,29 @@ CheckTx and FinalizeBlock transaction logs and info. Run
 `python tests/abci_record.py` to compare pairing and live capture with
 the Rust recorder and app.
 
+Run `target/celestia-signed check-recording < session.rec` to replay
+complete exchanges from a fresh app using the latest-height proof policy.
+Use `check-recording-archive` for the default signed stdio proof policy.
+Both commands expect a self-contained session with default node options.
+They do not load an existing journal or run the snapshot server. The
+checker rejects missing replies, compares normalized protobuf responses
+and reports the first mismatch by exchange number, connection, request
+tag, committed height and byte offset. Recorded responses never enter
+the state machine.
+
+Run `python tests/recorded_devnets.py` to compare Rattle directly to all
+32 recorded Go sessions. The four IBC histories use
+`check-recording-ibc-fixture` for historical proofs and the fixture's
+10,000-part limit. Normal node operation retains the 2,049-part limit.
+Strict checking matches 25,500 of 25,504 decoded responses. On
+`ibc-upgrades`, the test also runs with the explicit `--go-text` option
+and checks the four reported exceptions against the fixture. This follows
+the diagnostic allowances in the Rust devnet conformance tests. It
+normalizes a nonbreaking space after `proto:` in an ICA callback error
+and strips the Go stack trace wrapper from three recovered panic logs.
+It still compares the panic value, every other event attribute, transaction
+data, gas values and application hashes. No live response is altered.
+
 `./celestia abci-sim-tcp 0 [JOURNAL]` starts the **unauthenticated
 simulator** on 127.0.0.1 and prints its bound address. Substitute a port
 number for 0 to choose a fixed port. Use it only on an isolated computer

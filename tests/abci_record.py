@@ -26,8 +26,24 @@ def pairing():
     data += record(2, 0, msg(3))
     compare(data)
     for invalid in (data[:-1], data + b"x", record(2, 2, b""), record(3, 1, msg(4))):
-        bad = run(["./celestia", "abci-exchanges"], input=invalid, capture_output=True)
+        bad = run(
+            ["./celestia", "abci-exchanges"],
+            input=invalid,
+            capture_output=True,
+            check=False,
+        )
         assert bad.returncode and not bad.stdout
+    req = record(42, 0, msg(1, msg(1, b"hello")))
+    good = record(42, 1, msg(2, msg(1, b"hello")))
+    other = record(42, 1, msg(2, msg(1, b"world")))
+    for mode in ("check-recording", "check-recording-archive"):
+        cmd = [exe, mode]
+        assert check_output(cmd, input=req + good).startswith(b"1 exchanges matched")
+        for invalid in (b"", req, req + good + req, req + good + req + other):
+            failed = run(cmd, input=invalid, capture_output=True, check=False)
+            assert failed.returncode == 2 and not failed.stdout
+            if invalid.endswith(other):
+                assert b"exchange 2 connection 42 request 1" in failed.stderr
     for net in NETWORKS:
         compare((ROOT / net / "abci.rec").read_bytes())
         print(net, "paired records matched")
@@ -60,9 +76,13 @@ def check(net, tcp):
         assert path.read_bytes() == expected
         assert path.stat().st_mode & 0o777 == 0o600
         compare(bytes(expected))
+        matched = check_output([exe, "check-recording"], input=expected)
+        assert matched.startswith(f"{len(records)} exchanges matched".encode())
         replay = oracle(bytes(expected), True)
         assert replay == records
-        failed = run([exe, "abci-signed", flag], input=b"", capture_output=True)
+        failed = run(
+            [exe, "abci-signed", flag], input=b"", capture_output=True, check=False
+        )
         assert failed.returncode == 2 and path.read_bytes() == expected
         print(
             net, len(records), "exchanges on", len(connections), "connections matched"
