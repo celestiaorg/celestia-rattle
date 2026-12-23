@@ -1267,6 +1267,23 @@ The observer verifies the checkpoint, replays its separate log, and then
 applies new decisions. A changed checkpoint requires a separate log.
 Use a current trusted clock reading on restart.
 
+For automatic startup, use a trusted loopback RPC provider and an
+independently pinned header. The observer uses the system clock and
+fetches the checkpoint on each start, leaving stdin available for commands.
+
+```sh
+target/celestia-signed observe-http 26657 observer.log \
+  --checkpoint="$CHAIN/$PIN/app.journal" \
+  --checkpoint-rpc="$RPC_ADDR/$HEIGHT/$TRUST_NS/$DRIFT_NS" \
+  --snapshot-from="$SNAPSHOT_PEER" --follow="$BLOCK_PEER"
+```
+
+Use an IP and port for RPC_ADDR and nanoseconds for the trust period
+and maximum clock drift. With `--snapshot-from`, the observer downloads
+the snapshot only if the journal path is absent. It verifies the restored
+app hash and consensus parameters against the checkpoint. Existing journals
+must already match. Either option can be used independently with `--checkpoint`.
+
 Before serving HTTP or signing, the observer needs at least one
 post-checkpoint decision from the log, `--sync-from=PEER/TARGET_HEIGHT`
 or `--follow=PEER`. Continuous following waits for the first block

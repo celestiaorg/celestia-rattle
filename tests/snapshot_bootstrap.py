@@ -232,6 +232,36 @@ def observer(tmp, chain, pinned, dest, source, request, target, stores, four, se
             response = check_output(
                 sync, input=seed_request + frame(msg(1, msg(3))), timeout=30
             )
+            auto_app = Path(tmp) / "auto-app"
+            auto_log = Path(tmp) / "auto-log"
+            cmd = [
+                exe,
+                "observe-stream",
+                auto_log,
+                f"--checkpoint={chain}/{four}/{auto_app}",
+                # Recorded fixtures require a long test-only trust period.
+                f"--checkpoint-rpc={addr}/4/315360000000000000/30000000000",
+                f"--snapshot-from={snapshots}",
+                f"--sync-from={blocks}/7",
+            ]
+            expired = cmd.copy()
+            expired[4] = f"--checkpoint-rpc={addr}/4/1/30000000000"
+            failure = run(expired, input=b"", capture_output=True, timeout=10)
+            assert failure.returncode == 2, failure.stderr
+            assert not auto_app.exists() and not auto_log.exists()
+            info = frame(msg(1, msg(3)))
+            assert check_output(cmd, input=info, timeout=30) == response
+            before = auto_log.read_bytes(), auto_app.read_bytes()
+            assert (
+                check_output(
+                    cmd[:5] + ["--snapshot-from=unused"], input=info, timeout=15
+                )
+                == response
+            )
+            assert (
+                check_output(cmd[:4], input=seed_request + info, timeout=15) == response
+            )
+            assert before == (auto_log.read_bytes(), auto_app.read_bytes())
             first, last = frames(response)
             assert field(field(first, 4), 4) == 4
             assert field(field(last, 4), 4) == 7 and field(field(last, 4), 5) == seven
