@@ -2314,12 +2314,13 @@ sequence to be retried. The suite verifies both paths against celestia-rs.
 Run `python tests/ica_envelopes.py` to compare FinalizeBlock with packets
 above the admission limit, the ten-level and 100-call interface unpacking
 budgets per top-level message, and a retry after a recovered SDK panic.
-Nested receive callbacks still have a separate limit of eight.
 Run `python tests/ica_relay.py` to compare IBC
 client creation, connection and channel opens, acknowledgement pruning and
 nested receives across both packet encodings. An outer packet failure rolls
-back nested state, including receipts. The host supports up to eight nested
-receives. Grant cases compare timezone offsets,
+back nested state, including receipts. The test retries the signed packets
+after rollback through eleven protobuf or ten JSON receives. Long chains
+run in synchronously joined stack segments, preserving execution order
+and the transaction gas meter. Grant cases compare timezone offsets,
 fractional timestamps, null coins and invalid dates. Proposal cases cover submission, cancellation,
 legacy deposits and votes, and rollback of proposal IDs. The wildcard configuration
 also checks all multisend input signers before execution. Celestia cases cover

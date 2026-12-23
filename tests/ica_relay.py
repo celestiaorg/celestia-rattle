@@ -22,7 +22,7 @@ def enc(raw):
     return b64encode(raw).decode()
 
 
-def run(net, text, nested):
+def run(net, text, nested, depth=0):
     key = Ed25519PrivateKey.generate()
 
     def configure(g, a, b):
@@ -88,7 +88,14 @@ def run(net, text, nested):
 
         pay = send(b, a, 100)
         over = send(b, a, 2000000)
-        if nested:
+        if depth:
+            item = pay
+            for seq in range(depth, 2, -1):
+                item = inner(seq, item)
+            # Roll back the inner transfer and all nested receipts, then
+            # retry the same signed packets starting at sequence two.
+            batches = [(1, [inner(2, item), over]), (2, [item])]
+        elif nested:
             batches = [
                 (1, [inner(2, pay), over]),
                 (2, [inner(3, pay)]),
@@ -188,10 +195,11 @@ def run(net, text, nested):
                     ),
                 ]
             )
+        gas = 7000000 if depth else 600000
         return (
             [[]]
             + [
-                [tx(0, i, receive(key, a, seq + 7, seq, packet(*items)), gas=600000)]
+                [tx(0, i, receive(key, a, seq + 7, seq, packet(*items)), gas=gas)]
                 for i, (seq, items) in enumerate(batches)
             ],
             [0] * len(batches),
@@ -210,6 +218,10 @@ def run(net, text, nested):
         for field, attr in fields(event)
         if field == 2 and dict(fields(attr))[1] == b"packet_ack"
     ]
+    if depth:
+        assert len(acks) == depth and "error" in acks[0]
+        assert all("result" in ack for ack in acks[1:])
+        return
     expected = [1, 2, 4, 5, 6, 7, 8] if nested else [1, 3, 5, 8, 9]
     assert len(acks) == (9 if nested else 10)
     assert [i for i, ack in enumerate(acks) if "result" in ack] == expected, acks
@@ -217,6 +229,8 @@ def run(net, text, nested):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
+        run(net, False, True, depth=11)
+        run(net, True, True, depth=10)
         for text in (False, True):
             for nested in (False, True):
                 run(net, text, nested)
