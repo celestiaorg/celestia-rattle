@@ -1,0 +1,544 @@
+// Known peer addresses, kept in CometBFT's addrbook.json. An address starts
+// in up to four "new" buckets and moves to an "old" one when the peer proves
+// useful. The bucket depends on the network groups of the address and of the
+// peer that sent it, so one source can fill only a small part of the book.
+use crate::{Res, json, netaddr::NetAddr, node_key::random, proto::Msg};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hash::{BuildHasher, Hasher, RandomState},
+    net::IpAddr,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const NEW: usize = 256;
+const OLD: usize = 64;
+const BUCKET: usize = 64;
+const NEW_PER_GROUP: u64 = 32;
+const OLD_PER_GROUP: u64 = 4;
+const NEW_PER_ADDRESS: usize = 4;
+const NEED: usize = 1000;
+const FILE_MAX: u64 = 64 << 20;
+const BANNED_MAX: usize = 10_000;
+
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
+// Go's zero time, in milliseconds since 1970.
+const NEVER: i64 = -62_135_596_800_000;
+
+pub fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
+}
+
+#[derive(Clone)]
+struct Known {
+    addr: NetAddr,
+    src: NetAddr,
+    old: bool,
+    buckets: Vec<usize>,
+    attempts: usize,
+    last_attempt: i64,
+    last_success: i64,
+    banned_until: i64,
+}
+impl Known {
+    // A new address that was not tried in the last minute is worthless when
+    // it is a week old or when dialing it keeps failing.
+    fn is_bad(&self, now: i64) -> bool {
+        !self.old
+            && self.last_attempt <= now - MINUTE
+            && (self.last_attempt < now - 7 * DAY
+                || self.last_success == NEVER && self.attempts >= 3
+                || self.last_success < now - 7 * DAY && self.attempts >= 10)
+    }
+}
+
+pub struct Book {
+    strict: bool,
+    key: String,
+    hasher: RandomState,
+    known: BTreeMap<String, Known>,
+    banned: BTreeMap<String, Known>,
+    new: Vec<BTreeSet<String>>,
+    old: Vec<BTreeSet<String>>,
+    own: BTreeSet<NetAddr>,
+    own_id: String,
+    private: BTreeSet<String>,
+}
+
+fn text(raw: &[u8]) -> Res<&str> {
+    std::str::from_utf8(json::text(raw)?).map_err(|_| "invalid address book text")
+}
+fn address(raw: &[u8]) -> Res<NetAddr> {
+    let ip = text(json::get(raw, b"ip")?)?
+        .parse::<IpAddr>()
+        .map_err(|_| "invalid address book IP")?;
+    let port = u16::try_from(json::unsigned(json::get(raw, b"port")?)?)
+        .map_err(|_| "invalid address book port")?;
+    NetAddr::new(text(json::get(raw, b"id")?)?, ip, port)
+}
+// Go writes local time with an offset, such as 2026-01-02T03:04:05.6+01:00.
+fn parse_time(raw: &[u8]) -> Res<i64> {
+    let bad = "invalid address book time";
+    let s = text(raw)?;
+    let (date, offset) = match s.strip_suffix('Z') {
+        Some(date) => (date, 0),
+        None => {
+            let at = s.len().checked_sub(6).ok_or(bad)?;
+            let (date, zone) = s.split_at_checked(at).ok_or(bad)?;
+            let digits = |part: Option<&str>| {
+                part.and_then(|p| p.parse::<u8>().ok())
+                    .map(i64::from)
+                    .ok_or(bad)
+            };
+            let minutes = digits(zone.get(1..3))? * 60 + digits(zone.get(4..6))?;
+            match (zone.get(..1), zone.get(3..4)) {
+                (Some("+"), Some(":")) => (date, minutes),
+                (Some("-"), Some(":")) => (date, -minutes),
+                _ => return Err(bad),
+            }
+        }
+    };
+    let stamp = json::utc(format!("\"{date}Z\"").as_bytes())?;
+    let stamp = Msg::parse(&stamp)?;
+    Ok((stamp.n(1) as i64) * 1000 + (stamp.n(2) / 1_000_000) as i64 - offset * MINUTE)
+}
+fn show_time(ms: i64) -> Res<String> {
+    let seconds = ms.div_euclid(1000) as i128;
+    let date = crate::unbond::sortable_time(seconds, ms.rem_euclid(1000) as usize * 1_000_000)?;
+    let date = String::from_utf8(date).map_err(|_| "timestamp")?;
+    Ok(format!(
+        "{}Z",
+        date.trim_end_matches('0').trim_end_matches('.')
+    ))
+}
+
+impl Book {
+    pub fn new(strict: bool, own_id: &str, private: &[String]) -> Res<Self> {
+        Ok(Self {
+            strict,
+            key: crate::block::hex(&random()?[..12]).to_lowercase(),
+            hasher: RandomState::new(),
+            known: BTreeMap::new(),
+            banned: BTreeMap::new(),
+            new: vec![BTreeSet::new(); NEW],
+            old: vec![BTreeSet::new(); OLD],
+            own: BTreeSet::new(),
+            own_id: own_id.into(),
+            private: private.iter().map(|id| id.to_ascii_lowercase()).collect(),
+        })
+    }
+    // Read the file if there is one.
+    pub fn load(&mut self, path: &Path) -> Res<()> {
+        let size = match path.metadata() {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("cannot read address book"),
+        };
+        if size > FILE_MAX {
+            return Err("address book is too large");
+        }
+        let raw = std::fs::read(path).map_err(|_| "cannot read address book")?;
+        self.decode(&raw)
+    }
+    fn decode(&mut self, raw: &[u8]) -> Res<()> {
+        let book = json::parse(raw)?;
+        self.key = text(json::get(book, b"key")?)?.into();
+        if !self.key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("invalid address book key");
+        }
+        for entry in json::array(json::get(book, b"addrs")?)? {
+            let old = json::unsigned(json::get(entry, b"bucket_type")?)? == 2;
+            let (count, most) = if old {
+                (OLD, 1)
+            } else {
+                (NEW, NEW_PER_ADDRESS)
+            };
+            let mut buckets = vec![];
+            for index in json::array(json::get(entry, b"buckets")?)? {
+                let index = json::unsigned(index)?;
+                if index < count && buckets.len() < most && !buckets.contains(&index) {
+                    buckets.push(index);
+                }
+            }
+            let known = Known {
+                addr: address(json::get(entry, b"addr")?)?,
+                src: address(json::get(entry, b"src")?)?,
+                old,
+                buckets: vec![],
+                attempts: json::unsigned(json::get(entry, b"attempts")?)?,
+                last_attempt: parse_time(json::get(entry, b"last_attempt")?)?,
+                last_success: parse_time(json::get(entry, b"last_success")?)?,
+                banned_until: parse_time(json::get(entry, b"last_ban_time")?)?,
+            };
+            if known.addr.id == self.own_id || self.known.contains_key(&known.addr.id) {
+                continue;
+            }
+            for index in buckets {
+                self.put(known.clone(), index);
+            }
+        }
+        Ok(())
+    }
+    pub fn encode(&self) -> Res<String> {
+        let show = |a: &NetAddr| {
+            let (ip, port) = (a.socket.ip(), a.socket.port());
+            format!(r#"{{"id":"{}","ip":"{ip}","port":{port}}}"#, a.id)
+        };
+        let mut rows = vec![];
+        for k in self.known.values() {
+            let buckets = k.buckets.iter().map(usize::to_string).collect::<Vec<_>>();
+            rows.push(format!(
+                "\t\t{{\"addr\":{},\"src\":{},\"buckets\":[{}],\"attempts\":{},\"bucket_type\":{},\"last_attempt\":\"{}\",\"last_success\":\"{}\",\"last_ban_time\":\"{}\"}}",
+                show(&k.addr),
+                show(&k.src),
+                buckets.join(","),
+                k.attempts,
+                k.old as u8 + 1,
+                show_time(k.last_attempt)?,
+                show_time(k.last_success)?,
+                show_time(k.banned_until)?,
+            ));
+        }
+        let (key, rows) = (&self.key, rows.join(",\n"));
+        Ok(format!(
+            "{{\n\t\"key\":\"{key}\",\n\t\"addrs\":[\n{rows}\n\t]\n}}\n"
+        ))
+    }
+
+    pub fn len(&self) -> usize {
+        self.known.len()
+    }
+    pub fn needs_more(&self) -> bool {
+        self.len() < NEED
+    }
+    pub fn contains(&self, id: &str) -> bool {
+        self.known.contains_key(id)
+    }
+    // An address that turned out to be this node. Never dial it again.
+    pub fn add_own(&mut self, addr: &NetAddr) {
+        self.remove(&addr.id);
+        self.own.insert(addr.clone());
+    }
+
+    fn hash(&self, parts: &[&[u8]]) -> u64 {
+        let mut hasher = self.hasher.build_hasher();
+        for part in parts {
+            hasher.write(part);
+            hasher.write_u8(0xff);
+        }
+        hasher.finish()
+    }
+    fn new_bucket(&self, addr: &NetAddr, src: &NetAddr) -> usize {
+        let (group, src) = (addr.group(self.strict), src.group(self.strict));
+        let slot = self.hash(&[b"new", group.as_bytes(), src.as_bytes()]) % NEW_PER_GROUP;
+        (self.hash(&[src.as_bytes(), &slot.to_be_bytes()]) % NEW as u64) as usize
+    }
+    fn old_bucket(&self, addr: &NetAddr) -> usize {
+        let group = addr.group(self.strict);
+        let slot = self.hash(&[b"old", addr.to_string().as_bytes()]) % OLD_PER_GROUP;
+        (self.hash(&[group.as_bytes(), &slot.to_be_bytes()]) % OLD as u64) as usize
+    }
+    fn bucket(&mut self, old: bool, index: usize) -> &mut BTreeSet<String> {
+        if old {
+            &mut self.old[index]
+        } else {
+            &mut self.new[index]
+        }
+    }
+
+    // Put an address into a bucket. The caller has made room.
+    fn put(&mut self, known: Known, index: usize) {
+        let id = known.addr.id.clone();
+        self.bucket(known.old, index).insert(id.clone());
+        let known = self.known.entry(id).or_insert(known);
+        if !known.buckets.contains(&index) {
+            known.buckets.push(index);
+        }
+    }
+    fn take(&mut self, id: &str) -> Option<Known> {
+        let mut known = self.known.remove(id)?;
+        for index in std::mem::take(&mut known.buckets) {
+            self.bucket(known.old, index).remove(id);
+        }
+        Some(known)
+    }
+    pub fn remove(&mut self, id: &str) {
+        self.take(id);
+    }
+    fn oldest(&self, bucket: &BTreeSet<String>) -> Option<String> {
+        let known = bucket.iter().filter_map(|id| self.known.get(id));
+        known
+            .min_by_key(|k| k.last_attempt)
+            .map(|k| k.addr.id.clone())
+    }
+    fn add_new(&mut self, known: Known, index: usize) {
+        if self.new[index].contains(&known.addr.id) {
+            return;
+        }
+        if self.new[index].len() > BUCKET {
+            let now = now();
+            let bucket = &self.new[index];
+            let bad = bucket
+                .iter()
+                .find(|id| self.known.get(*id).is_some_and(|k| k.is_bad(now)))
+                .cloned();
+            if let Some(id) = bad.or_else(|| self.oldest(&self.new[index])) {
+                self.new[index].remove(&id);
+                let left = self.known.get_mut(&id).map(|k| {
+                    k.buckets.retain(|b| *b != index);
+                    k.buckets.len()
+                });
+                if left == Some(0) {
+                    self.known.remove(&id);
+                }
+            }
+        }
+        self.put(known, index);
+    }
+
+    pub fn add(&mut self, addr: &NetAddr, src: &NetAddr) -> Res<()> {
+        if !addr.class().valid || addr.socket.port() == 0 {
+            return Err("invalid address");
+        }
+        if self.banned.contains_key(&addr.id) {
+            return Err("banned address");
+        }
+        if self.private.contains(&addr.id) || self.private.contains(&src.id) {
+            return Err("private address");
+        }
+        if addr.id == self.own_id || self.own.contains(addr) {
+            return Err("own address");
+        }
+        if self.strict && !addr.class().routable {
+            return Err("address is not routable");
+        }
+        let known = match self.known.get(&addr.id) {
+            Some(k) if k.old || k.buckets.len() >= NEW_PER_ADDRESS => return Ok(()),
+            // Each further bucket is half as likely as the one before.
+            Some(k) if self.chance(2 * k.buckets.len() as u64)? => k.clone(),
+            Some(_) => return Ok(()),
+            None => Known {
+                addr: addr.clone(),
+                src: src.clone(),
+                old: false,
+                buckets: vec![],
+                attempts: 0,
+                last_attempt: now(),
+                last_success: NEVER,
+                banned_until: NEVER,
+            },
+        };
+        let index = self.new_bucket(addr, src);
+        self.add_new(known, index);
+        Ok(())
+    }
+    fn chance(&self, one_in: u64) -> Res<bool> {
+        let mut word = [0; 8];
+        word.copy_from_slice(&random()?[..8]);
+        Ok(u64::from_le_bytes(word) % one_in.max(1) == 0)
+    }
+
+    pub fn mark_attempt(&mut self, id: &str) {
+        if let Some(k) = self.known.get_mut(id) {
+            k.last_attempt = now();
+            k.attempts = k.attempts.saturating_add(1);
+        }
+    }
+    // The peer was useful. Keep its address in an old bucket.
+    pub fn mark_good(&mut self, id: &str) {
+        let Some(k) = self.known.get_mut(id) else {
+            return;
+        };
+        k.last_attempt = now();
+        k.last_success = k.last_attempt;
+        k.attempts = 0;
+        if k.old {
+            return;
+        }
+        let Some(mut known) = self.take(id) else {
+            return;
+        };
+        known.old = true;
+        let index = self.old_bucket(&known.addr);
+        if self.old[index].len() > BUCKET {
+            let oldest = self.oldest(&self.old[index]);
+            if let Some(mut evicted) = oldest.and_then(|id| self.take(&id)) {
+                evicted.old = false;
+                let index = self.new_bucket(&evicted.addr, &evicted.src);
+                self.add_new(evicted, index);
+            }
+        }
+        self.put(known, index);
+    }
+    pub fn ban(&mut self, id: &str, ms: i64) {
+        let Some(mut known) = self.take(id) else {
+            return;
+        };
+        known.old = false;
+        known.banned_until = now() + ms;
+        if self.banned.len() >= BANNED_MAX {
+            self.banned.pop_first();
+        }
+        self.banned.insert(id.into(), known);
+    }
+    pub fn reinstate(&mut self) {
+        let now = now();
+        let over = |k: &Known| k.banned_until <= now;
+        let ids = self.banned.iter().filter(|(_, k)| over(k));
+        for id in ids.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            if let Some(known) = self.banned.remove(&id) {
+                let index = self.new_bucket(&known.addr, &known.src);
+                self.add_new(known, index);
+            }
+        }
+    }
+    // Every address, in random order.
+    pub fn selection(&self) -> Vec<NetAddr> {
+        let order = RandomState::new();
+        let mut all = self
+            .known
+            .values()
+            .map(|k| (order.hash_one(&k.addr.id), &k.addr))
+            .collect::<Vec<_>>();
+        all.sort_unstable();
+        all.into_iter().map(|(_, addr)| addr.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(n: usize) -> NetAddr {
+        let ip = IpAddr::from([20 + (n >> 16) as u8, (n >> 8) as u8, n as u8, 9]);
+        NetAddr::new(&format!("{n:040x}"), ip, 26656).unwrap()
+    }
+    fn book() -> Book {
+        Book::new(true, &"f".repeat(40), &[]).unwrap()
+    }
+    fn consistent(book: &Book) {
+        let mut refs = 0;
+        for (id, k) in &book.known {
+            assert!(!k.buckets.is_empty() && k.buckets.len() <= NEW_PER_ADDRESS);
+            for b in &k.buckets {
+                let bucket = if k.old { &book.old[*b] } else { &book.new[*b] };
+                assert!(bucket.contains(id));
+                refs += 1;
+            }
+        }
+        let buckets = book.new.iter().chain(&book.old);
+        assert_eq!(buckets.map(BTreeSet::len).sum::<usize>(), refs);
+    }
+
+    #[test]
+    fn one_source_cannot_fill_the_book() {
+        let mut b = book();
+        for n in 1..30_000 {
+            b.add(&addr(n), &addr(1)).unwrap();
+        }
+        consistent(&b);
+        assert!(
+            b.len() <= NEW_PER_GROUP as usize * (BUCKET + 1),
+            "{}",
+            b.len()
+        );
+        assert!(b.len() > 500);
+        for n in 1..30_000 {
+            b.add(&addr(n), &addr(n * 7)).unwrap();
+        }
+        consistent(&b);
+        assert!(b.len() > 3000 && !b.needs_more());
+        for id in b.known.keys().cloned().collect::<Vec<_>>() {
+            b.mark_good(&id);
+        }
+        consistent(&b);
+        assert!(b.old.iter().all(|x| x.len() <= BUCKET + 1));
+        assert!(b.known.values().filter(|k| k.old).count() > 1000);
+        assert_eq!(b.selection().len(), b.len());
+    }
+
+    #[test]
+    fn unwanted_addresses_are_refused() {
+        let mut b = Book::new(true, &addr(1).id, &[addr(2).id]).unwrap();
+        let parse = |s: &str| NetAddr::parse(&format!("{}@{s}", addr(5).id)).unwrap();
+        for bad in [
+            addr(1),
+            addr(2),
+            parse("127.0.0.1:5"),
+            parse("10.0.0.1:5"),
+            parse("8.8.8.8:0"),
+        ] {
+            assert!(b.add(&bad, &addr(3)).is_err(), "{bad}");
+        }
+        assert!(b.add(&addr(4), &addr(2)).is_err());
+        b.add(&addr(4), &addr(4)).unwrap();
+        b.add_own(&addr(4));
+        assert!(b.add(&addr(4), &addr(4)).is_err() && b.len() == 0);
+        let mut loose = Book::new(false, &addr(1).id, &[]).unwrap();
+        loose.add(&parse("127.0.0.1:5"), &addr(3)).unwrap();
+    }
+
+    #[test]
+    fn bans_end_and_failures_expire() {
+        let mut b = book();
+        b.add(&addr(4), &addr(4)).unwrap();
+        b.ban(&addr(4).id, 60_000);
+        assert!(b.len() == 0 && b.add(&addr(4), &addr(4)).is_err());
+        b.reinstate();
+        assert_eq!(b.len(), 0);
+        b.banned.get_mut(&addr(4).id).unwrap().banned_until = now();
+        b.reinstate();
+        assert_eq!(b.len(), 1);
+        for _ in 0..3 {
+            b.mark_attempt(&addr(4).id);
+        }
+        let k = &b.known[&addr(4).id];
+        assert!(!k.is_bad(now()) && k.is_bad(now() + 2 * MINUTE));
+        b.mark_good(&addr(4).id);
+        assert!(!b.known[&addr(4).id].is_bad(now() + 30 * DAY));
+        consistent(&b);
+    }
+
+    #[test]
+    fn go_file_round_trips() {
+        let go = include_str!("../../../tests/fixtures/addrbook.json");
+        let mut b = book();
+        b.decode(go.as_bytes()).unwrap();
+        consistent(&b);
+        assert_eq!(b.len(), 2);
+        let encoded = b.encode().unwrap();
+        let mut again = book();
+        again.decode(encoded.as_bytes()).unwrap();
+        assert_eq!(again.encode().unwrap(), encoded);
+        assert!(encoded.contains(r#""last_ban_time":"0001-01-01T00:00:00Z""#));
+    }
+
+    #[test]
+    fn times_and_malformed_books() {
+        let time = |s: &str| parse_time(format!("\"{s}\"").as_bytes());
+        assert_eq!(time("1970-01-01T01:00:00.5+01:00"), Ok(500));
+        assert_eq!(time("1969-12-31T23:00:01-01:00"), Ok(1000));
+        assert_eq!(time("0001-01-01T00:00:00Z"), Ok(NEVER));
+        for bad in [
+            "",
+            "+01:00",
+            "1970-01-01T00:00:00",
+            "1970-01-01T00:00:00+0é:0",
+            "é+01:00",
+        ] {
+            assert!(time(bad).is_err(), "{bad}");
+        }
+        let go = include_str!("../../../tests/fixtures/addrbook.json").as_bytes();
+        for cut in 0..go.len() - 1 {
+            let _ = book().decode(&go[..cut]);
+            let mut changed = go.to_vec();
+            changed[cut] = b'9';
+            let mut b = book();
+            if b.decode(&changed).is_ok() {
+                consistent(&b);
+            }
+        }
+    }
+}
