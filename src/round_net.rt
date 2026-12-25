@@ -6,6 +6,7 @@ use crate::{
     peer_link::{self, Link},
     propagation,
     proto::{Msg, bytes, integer, message},
+    vote_set::Round,
 };
 const STATE: usize = 32;
 const DATA: usize = 33;
@@ -43,6 +44,30 @@ impl Offer {
             proposal: r.b(1).to_vec(),
             block: r.b(2).to_vec(),
         })
+    }
+    // Authenticate the candidate and its prior majority before forwarding.
+    // The application runs ProcessProposal separately before signing.
+    fn authenticate(&self, context: &Msg, round: usize, proposer: &Msg) -> Res<()> {
+        let id = crate::block::candidate(&self.block, context.b(1), context.b(6), context.n(2))?;
+        crate::vote_set::proposal_signature(context, round, &id, &self.proposal, proposer.b(2))?;
+        let pol = Msg::parse(&self.proposal)?.n(4);
+        if pol == usize::MAX {
+            let header = Msg::parse(Msg::parse(&self.block)?.b(1))?;
+            if header.b(14) != proposer.b(1) || !self.proof.is_empty() {
+                return Err("unexpected proposer or prevote proof");
+            }
+        } else {
+            if pol >= round {
+                return Err("invalid proof round");
+            }
+            crate::vote_set::prevote_proof(
+                context,
+                pol,
+                &id,
+                self.proof.iter().map(Vec::as_slice),
+            )?;
+        }
+        Ok(())
     }
     fn send(&self, peer: &mut Link, h: usize, round: usize) -> Res<()> {
         peer.channel(DATA, &message(3, &message(1, &self.proposal)))?;
@@ -320,9 +345,9 @@ impl Network {
         h: usize,
         r: usize,
         kind: usize,
-        votes: Vec<Vec<u8>>,
+        votes: &mut Round<'_>,
         end: &[u8],
-    ) -> Res<Vec<Vec<u8>>> {
+    ) -> Res<()> {
         use std::collections::{BTreeMap, BTreeSet};
         let size = self.committee;
         let index = |raw: &[u8]| {
@@ -332,12 +357,11 @@ impl Network {
             }
             Ok(v.n(7))
         };
-        let mut known = BTreeMap::new();
+        let known = votes.slots();
         let mut announcements = vec![];
-        for v in votes {
-            let i = index(&v)?;
-            if known.insert(i, v).is_some() {
-                return Err("duplicate mesh vote");
+        for (i, v) in known.iter().enumerate() {
+            if v.is_empty() {
+                continue;
             }
             let mut has = vec![];
             integer(&mut has, 1, h);
@@ -385,8 +409,8 @@ impl Network {
             .to_owned();
         let batches = self.gather_indexed(|i, peer| {
             let send = |peer: &mut Link| {
-                for (slot, v) in &known {
-                    if !inventories[i].contains(slot) {
+                for (slot, v) in known.iter().enumerate() {
+                    if !v.is_empty() && !inventories[i].contains(&slot) {
                         send_vote(peer, v)?;
                     }
                 }
@@ -407,7 +431,7 @@ impl Network {
                 }
                 let v = vote_payload(&raw)?;
                 let slot = index(v)?;
-                if known.contains_key(&slot)
+                if !known[slot].is_empty()
                     || !inventories[i].contains(&slot)
                     || received.insert(slot, v.to_vec()).is_some()
                 {
@@ -421,16 +445,15 @@ impl Network {
         })?;
         for batch in batches {
             for (slot, v) in batch {
-                if let Some(previous) = known.get(&slot) {
-                    if previous != &v {
-                        return Err("conflicting forwarded vote");
-                    }
-                } else {
-                    known.insert(slot, v);
+                let prior = &votes.slots()[slot];
+                if prior.is_empty() {
+                    votes.observe_unique(&v)?;
+                } else if prior != &v {
+                    return Err("conflicting forwarded vote");
                 }
             }
         }
-        Ok(known.into_values().collect())
+        Ok(())
     }
 
     // Tell neighbors whether we received the signed proposal. A recipient
@@ -477,10 +500,11 @@ impl Network {
     fn exchange(
         &mut self,
         own: Option<&[u8]>,
-        h: usize,
+        context: &Msg,
         round: usize,
         phase: usize,
     ) -> Res<Vec<Vec<u8>>> {
+        let h = context.n(2);
         let mut votes = vec![];
         // A step marks the end of a batch, independent of the connected
         // count. The step is framing only and carries no voting power.
@@ -506,10 +530,16 @@ impl Network {
             if let Some(v) = own {
                 votes.push(v.to_vec());
             }
-            for _ in 1..self.hops {
-                votes = self.gossip_votes(h, round, phase, votes, &end)?;
+            // Only announce votes authenticated against this height's
+            // committed set. The application checks the final batch again.
+            let mut checked = Round::at(context, round, phase)?;
+            for raw in votes {
+                checked.observe_unique(&raw)?;
             }
-            return Ok(votes);
+            for _ in 1..self.hops {
+                self.gossip_votes(h, round, phase, &mut checked, &end)?;
+            }
+            return Ok(checked.into_votes());
         }
         if self.hub {
             votes = self.gather(vote)?;
@@ -517,6 +547,10 @@ impl Network {
             // exactly the signed votes, indexed in surviving peer order.
             if let Some(v) = own {
                 votes.push(v.to_vec());
+            }
+            let mut checked = Round::at(context, round, phase)?;
+            for raw in &votes {
+                checked.observe_unique(raw)?;
             }
             self.relay(|skip, peer| {
                 for (j, raw) in votes.iter().enumerate() {
@@ -546,16 +580,17 @@ impl Network {
     }
     pub fn decide(
         &mut self,
-        h: usize,
-        size: usize,
+        context: &Msg,
         stamp: &[u8],
         mut act: impl FnMut(&[u8]) -> Res<Vec<u8>>,
     ) -> Res<Option<Vec<u8>>> {
+        let h = context.n(2);
+        let size = Msg::parse(context.b(5))?.many(1).len();
         if self.committee != size {
             return Err("round group size changed");
         }
         if !self.resumed {
-            self.resume(h, &mut act)?;
+            self.resume(context, &mut act)?;
         }
         // Membership controls only the exchange count. The application
         // validates voting power against the entire committed committee.
@@ -580,7 +615,7 @@ impl Network {
             } else {
                 state.b(7)
             };
-            self.certified(h, round, certificate)?
+            self.certified(context, round, certificate)?
         } else {
             None
         };
@@ -652,8 +687,17 @@ impl Network {
                 }
             }
         }
+        if let Some(candidate) = &offer {
+            candidate.authenticate(context, round, &proposer)?;
+        }
         for _ in 1..self.hops {
+            let missing = offer.is_none();
             self.gossip_offer(h, round, &mut offer)?;
+            if missing {
+                if let Some(candidate) = &offer {
+                    candidate.authenticate(context, round, &proposer)?;
+                }
+            }
         }
         if self.hub && self.mesh.is_none() && offer.is_none() {
             self.relay(|_, peer| peer.channel(STATE, &step(h, round, 4)))?;
@@ -742,7 +786,7 @@ impl Network {
                 }
             }
             let local = result.as_deref().map(Msg::parse).transpose()?;
-            previous = self.exchange(local.as_ref().map(|r| r.b(1)), h, round, phase)?;
+            previous = self.exchange(local.as_ref().map(|r| r.b(1)), context, round, phase)?;
         }
         Err("round incomplete")
     }
@@ -1142,7 +1186,8 @@ impl Transition {
 }
 
 impl Network {
-    fn resume(&mut self, h: usize, act: &mut impl FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+    fn resume(&mut self, context: &Msg, act: &mut impl FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+        let h = context.n(2);
         let raw = act(&[])?;
         let status = Msg::parse(&raw)?;
         let round = status.n(4);
@@ -1161,6 +1206,17 @@ impl Network {
                 };
                 for other in transitions {
                     if other.round > best.round {
+                        let mut checked = Round::at(context, other.round - 1, 2)?;
+                        for v in &other.proof {
+                            checked.observe_unique(v)?;
+                        }
+                        if !checked.quorum()
+                            || checked
+                                .majority_id()
+                                .is_some_and(|id| id != message(2, &[]))
+                        {
+                            return Err("invalid round transition proof");
+                        }
                         best = other;
                     }
                 }
@@ -1253,7 +1309,8 @@ impl Certified {
     }
 }
 impl Network {
-    fn certified(&mut self, h: usize, round: usize, local: &[u8]) -> Res<Option<Certified>> {
+    fn certified(&mut self, context: &Msg, round: usize, local: &[u8]) -> Res<Option<Certified>> {
+        let h = context.n(2);
         let mut best = if local.is_empty() {
             None
         } else {
@@ -1278,6 +1335,14 @@ impl Network {
                 };
                 for other in certificates.into_iter().flatten() {
                     if best.as_ref().is_none_or(|b| b.round < other.round) {
+                        let id =
+                            crate::block::candidate(&other.block, context.b(1), context.b(6), h)?;
+                        crate::vote_set::prevote_proof(
+                            context,
+                            other.round,
+                            &id,
+                            other.proof.iter().map(Vec::as_slice),
+                        )?;
                         best = Some(other);
                     }
                 }

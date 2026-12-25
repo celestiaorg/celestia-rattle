@@ -1530,7 +1530,9 @@ delivery. The announcements never add addresses or confer voting power.
 A newly caught-up neighbor can serve the history to another peer. Each decision goes through the same
 signature checks and ABCI execution as relay catch-up. The mesh exchanges
 round proofs, proposals, block parts and signed votes concurrently across
-links. After direct delivery, peers announce the validator indexes they
+links. Before forwarding, validators verify signatures against the current
+committee, check active vote extensions and require a signed quorum for
+prior-round proofs. After direct delivery, peers announce the validator indexes they
 have seen using Comet HasVote messages and send missing votes to each
 other. Peers with a proposal also forward its signed header, parts and
 proof to neighbors that missed it. A four-node ring test exercises both
