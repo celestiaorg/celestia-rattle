@@ -10,7 +10,7 @@ from signed_check import address, bech32, execute, sign
 from signed_redelegation import history, values
 
 
-def fixture(configure=None):
+def fixture(configure=None, chain=None):
     req = history("fibre")[:54]
     block = next(fields(req.pop()))[1]
     h = dict(fields(block))
@@ -20,11 +20,46 @@ def fixture(configure=None):
     owner = dict(fields(dict(fields(item))[2]))[1]
     init = dict(fields(next(fields(req[0]))[1]))
     app = json.loads(init[5])
+    if chain is not None:
+        import base64
+        from genesis_signatures import fixture as genesis
+        from signed_registration import register
+
+        # Re-sign the validator registration for the new chain domain.
+        init[2] = chain
+        _, _, app, sk, sender, _, _ = genesis("fibre")
+        gentx = app["genutil"]["gen_txs"][0]
+        validator = gentx["body"]["messages"][0]
+        create = register(
+            sender,
+            base64.b64decode(validator["pubkey"]["key"]),
+            amount=validator["value"]["amount"].encode(),
+            minimum=validator["min_self_delegation"].encode(),
+            commission=(10, 20, 1),
+        )
+        signed = sign(
+            sk,
+            sender,
+            seq=1,
+            account=0,
+            chain=chain,
+            timeout=2,
+            memo=b"validator",
+            messages=[create],
+            fee_amount=500000,
+        )
+        gentx["signatures"] = [base64.b64encode(dict(fields(signed))[3]).decode()]
     key = ec.generate_private_key(ec.SECP256K1())
     who = address(key)
     accounts = app["auth"]["accounts"]
     accounts.append(
-        dict(accounts[0], address=who.decode(), account_number="2", pub_key=None)
+        dict(
+            accounts[0],
+            address=who.decode(),
+            account_number="2",
+            sequence="0",
+            pub_key=None,
+        )
     )
     app["bank"]["balances"].append(
         {"address": who.decode(), "coins": [{"amount": "1000000", "denom": "utia"}]}
@@ -33,6 +68,12 @@ def fixture(configure=None):
     supply["amount"] = str(int(supply["amount"]) + 1000000)
     inner_promise = dict(fields(dict(fields(item))[2]))[2]
     promise = dict(fields(inner_promise))
+    if chain is not None:
+        changed = inner_promise.replace(msg(1, promise[1]), msg(1, chain))
+        outer = dict(fields(item))
+        content = outer[2].replace(msg(2, inner_promise), msg(2, changed))
+        item = msg(1, outer[1]) + msg(2, content)
+        inner_promise = changed
     pubkey = dict(fields(promise[8]))[1]
     signer = bech32(new("ripemd160", sha256(pubkey).digest()).digest())
     amount = {"amount": "100000000", "denom": "utia"}
