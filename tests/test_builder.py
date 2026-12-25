@@ -71,7 +71,7 @@ class Builder(unittest.TestCase):
     def test_reject_malformed(self):
         for bad in [b"\x80", b"\xff"*10, b"\x00", payment(blob(300, b""))]:
             cli("build", 4, 64, data=bad, invalid=True)
-        for width in (0, 3, 256):
+        for width in (0, 3, 1024):
             cli("build", width, 64, invalid=True)
         valid = cli("construct", 4, 64, data=payment(blob(400, b"A"), blob(500, b"B")))
         for corrupt in [valid[:-1], valid[:-512], valid[:-1]+b"X",
