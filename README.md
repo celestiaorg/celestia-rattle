@@ -1508,8 +1508,9 @@ target/celestia-signed observe-http 26658 second.log --genesis=genesis.json --va
 Each pair establishes one authenticated connection. The higher ID dials
 the lower ID. Startup waits for every listed peer, by default for 30 seconds
 plus any handshake already in progress. Set `--round-start-ms=N` to change
-the wait. A node behind the group fetches missing decisions from the lowest
-ID at the greatest advertised height. Each decision goes through the same
+the wait. A node behind its neighbors fetches missing decisions from the lowest
+ID at the greatest advertised height. Two passes allow a newly caught-up
+neighbor to serve the history to another peer. Each decision goes through the same
 signature checks and ABCI execution as relay catch-up. The mesh exchanges
 round proofs, proposals, block parts and signed votes concurrently across
 links. After direct delivery, peers announce the validator indexes they
@@ -1517,11 +1518,16 @@ have seen using Comet HasVote messages and send missing votes to each
 other. Peers with a proposal also forward its signed header, parts and
 proof to neighbors that missed it. A four-node ring test exercises both
 paths by omitting the link between each pair of opposite validators.
+Round transitions and prevote certificates also travel up to two hops.
+For sparse tests each roster must include its own node and its direct
+neighbors, with reciprocal links and a maximum distance of two hops.
 Each node checks voting power against the on-chain committee,
 including validators omitted from the roster.
 
 Use `--round-timeout-ms=N` to bound socket idle time after synchronization.
 Restart the group with an updated roster to add peers or restore links.
+A connected observer can start voting at the height a staking update
+takes effect. A retired voter continues following without signing.
 Mesh mode uses fixed membership for connections and cannot be combined
 with `--round-peer`, `--round-size` or `--round-reconnect-ms`. Run
 `python tests/round_mesh.py` for restart, missed proposers, weighted

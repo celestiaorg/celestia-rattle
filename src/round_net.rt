@@ -11,12 +11,15 @@ const STATE: usize = 32;
 const DATA: usize = 33;
 const VOTE: usize = 34;
 const SIZE: usize = 65536;
+// Direct exchange plus one forwarding pass, matching proposal and vote gossip.
+const MESH_HOPS: usize = 2;
 
 pub struct Network {
     peers: Vec<Link>,
     hub: bool,
     mesh: Option<String>,
     syncing: Option<(usize, usize)>,
+    sync_pass: usize,
     voting: bool,
     joined_height: Option<usize>,
     reverse_sync: Option<(Vec<usize>, usize)>,
@@ -190,6 +193,7 @@ impl Network {
             hub: port.is_some(),
             mesh,
             syncing: None,
+            sync_pass: 0,
             voting,
             joined_height: None,
             reverse_sync: None,
@@ -906,23 +910,41 @@ impl Network {
             }
             return Ok(None);
         }
-        if let Some(own) = self.mesh.clone() {
-            // Select a common history source by height and node ID. A
-            // request is only a hint. The application verifies and applies
-            // each signed decision before requesting the next height.
-            if self.syncing.is_none() {
-                let heights = self.direct(|peer| peer.channel(SYNC, &request(h)), sync_height)?;
-                let tip = heights.iter().copied().max().unwrap_or(h).max(h);
-                let source = heights.iter().position(|&n| n == tip);
-                if let Some(i) =
-                    source.filter(|&i| tip > h || self.peers[i].peer_id() < own.as_str())
-                {
-                    if tip > h {
-                        self.syncing = Some((i, tip));
+        if self.mesh.is_some() {
+            // One pass per gossip hop. Select a source explicitly so peers
+            // with different neighborhoods don't wait for requests that
+            // will go to another server. Serve lower heights first. Strictly
+            // increasing source heights prevent circular waits.
+            while self.sync_pass < MESH_HOPS {
+                if self.syncing.is_none() {
+                    let count = self.peers.len();
+                    let heights =
+                        self.direct(|peer| peer.channel(SYNC, &request(h)), sync_height)?;
+                    if heights.len() != count {
+                        return Err("mesh disconnected during discovery");
                     }
-                } else {
+                    let tip = heights.iter().copied().max().unwrap_or(h);
+                    let source = heights.iter().position(|&n| n == tip && n > h);
+                    let requests = self.gather_indexed(|i, peer| {
+                        let selected = source == Some(i);
+                        peer.channel(STATE, &step(h, 0, if selected { 2 } else { 1 }))?;
+                        let (ch, raw) = peer.read_channel(4096)?;
+                        if ch != STATE {
+                            return Err("expected mesh sync selection");
+                        }
+                        if raw == step(heights[i], 0, 1) {
+                            return Ok(false);
+                        }
+                        if heights[i] < h && raw == step(heights[i], 0, 2) {
+                            return Ok(true);
+                        }
+                        Err("invalid mesh sync selection")
+                    })?;
+                    if requests.len() != count {
+                        return Err("mesh disconnected during selection");
+                    }
                     self.gather_indexed(|i, peer| {
-                        if heights[i] == h {
+                        if !requests[i] {
                             return Ok(());
                         }
                         let start = sync_height(peer)?;
@@ -931,16 +953,21 @@ impl Network {
                         }
                         serve_history(peer, h, history, start)
                     })?;
+                    if self.peers.len() != count {
+                        return Err("mesh disconnected during sync");
+                    }
+                    self.syncing = source.map(|i| (i, tip));
                 }
-            }
-            if let Some((i, tip)) = self.syncing {
-                let peer = &mut self.peers[i];
-                peer.channel(SYNC, &request(h))?;
-                match read_history(peer, h, chain, set, enable)? {
-                    Some(decision) if h < tip => return Ok(Some(decision)),
-                    None if h == tip => self.syncing = None,
-                    _ => return Err("inconsistent mesh sync height"),
+                if let Some((i, tip)) = self.syncing {
+                    let peer = &mut self.peers[i];
+                    peer.channel(SYNC, &request(h))?;
+                    match read_history(peer, h, chain, set, enable)? {
+                        Some(decision) if h < tip => return Ok(Some(decision)),
+                        None if h == tip => self.syncing = None,
+                        _ => return Err("inconsistent mesh sync height"),
+                    }
                 }
+                self.sync_pass += 1;
             }
             self.direct(
                 |peer| peer.channel(STATE, &step(h, 0, 1)),
@@ -1069,14 +1096,16 @@ impl Network {
         if self.hub {
             let committee = self.committee;
             let receive = |peer: &mut Link| Transition::receive(peer, h, committee);
-            let transitions = if self.mesh.is_some() {
-                self.direct(|peer| best.send(peer, h), receive)?
-            } else {
-                self.gather(receive)?
-            };
-            for other in transitions {
-                if other.round > best.round {
-                    best = other;
+            for _ in 0..if self.mesh.is_some() { MESH_HOPS } else { 1 } {
+                let transitions = if self.mesh.is_some() {
+                    self.direct(|peer| best.send(peer, h), receive)?
+                } else {
+                    self.gather(receive)?
+                };
+                for other in transitions {
+                    if other.round > best.round {
+                        best = other;
+                    }
                 }
             }
         } else {
@@ -1181,17 +1210,19 @@ impl Network {
         if self.hub {
             let committee = self.committee;
             let receive = |peer: &mut Link| Certified::receive(peer, h, round, committee);
-            let certificates = if self.mesh.is_some() {
-                self.direct(
-                    |peer| Certified::send(peer, h, round, best.as_ref()),
-                    receive,
-                )?
-            } else {
-                self.gather(receive)?
-            };
-            for other in certificates.into_iter().flatten() {
-                if best.as_ref().is_none_or(|b| b.round < other.round) {
-                    best = Some(other);
+            for _ in 0..if self.mesh.is_some() { MESH_HOPS } else { 1 } {
+                let certificates = if self.mesh.is_some() {
+                    self.direct(
+                        |peer| Certified::send(peer, h, round, best.as_ref()),
+                        receive,
+                    )?
+                } else {
+                    self.gather(receive)?
+                };
+                for other in certificates.into_iter().flatten() {
+                    if best.as_ref().is_none_or(|b| b.round < other.round) {
+                        best = Some(other);
+                    }
                 }
             }
             if self.mesh.is_none() {

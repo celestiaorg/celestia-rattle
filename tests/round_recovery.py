@@ -13,11 +13,19 @@ from broadcast_commit import rpc
 from follow_peer import node
 from observer_stream import receive, exchange
 from participants import setup
+from mesh_roster import roster
 from protocol import fields, frame, frames, msg, num
 
 
 def run(
-    path, leader, locked=False, enable=1, shared=False, transition=None, divided=False
+    path,
+    leader,
+    locked=False,
+    enable=1,
+    shared=False,
+    transition=None,
+    divided=False,
+    ring=False,
 ):
     keys, init, time, _ = setup(path, 4, enable)
     order = sorted(keys, key=lambda key: sha256(key).digest()[:20])
@@ -313,6 +321,10 @@ def run(
     if leader:
         relay_index = holder if transition in ("gap", "lock-minority") else 1
         order[0], order[relay_index] = order[relay_index], order[0]
+    if ring:
+        # Put the only proof holder opposite the next proposer.
+        order[2], order[3] = order[3], order[2]
+        endpoints = roster(path / "mesh", [keys[k] for k in order], ring=True)
     with ExitStack() as stack:
         peers = []
         for i, key in enumerate(order):
@@ -323,8 +335,11 @@ def run(
                     log,
                     init,
                     f"--validator={home}",
-                    endpoint,
-                    f"--round-size={len(order)}",
+                    *(
+                        endpoints[home]
+                        if ring
+                        else [endpoint, f"--round-size={len(order)}"]
+                    ),
                     "--block-ms=150",
                     "--stop-height=2",
                 )
@@ -352,7 +367,7 @@ def run(
         final_round,
         transition,
         "from",
-        "relay" if leader else "spoke",
+        "ring" if ring else "relay" if leader else "spoke",
         "with lock",
         locked,
         "shared",

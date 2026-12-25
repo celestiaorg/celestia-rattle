@@ -14,13 +14,14 @@ from commit_vectors import exe
 from follow_peer import node, wait
 from live_votes import verify_history
 from participants import setup
+from mesh_roster import roster
 from protocol import fields, frame, frames, msg, num
 from signed_registration import register
 from signed_rewards import operator
 from undelegate_gas import unbond
 
 
-def run(path, enable, adding, remove_relay=False):
+def run(path, enable, adding, remove_relay=False, mesh=False):
     def transaction(key, sender, chain):
         nonlocal new_key, new_addr
         if adding:
@@ -59,12 +60,14 @@ def run(path, enable, adding, remove_relay=False):
     if adding:
         nodes[new_key] = (path / "new", path / "new-log")
         order.append(new_key)
+    if mesh:
+        endpoints = roster(path / "mesh", [nodes[k] for k in order])
     with ExitStack() as stack:
         relay = http = None
         processes = []
         for k in order:
             home, log = nodes[k]
-            if k == new_key:
+            if k == new_key and not mesh:
                 wait(http, 6)
             endpoint = "--round-port=0" if not processes else f"--round-peer={relay}"
             proc, addr = stack.enter_context(
@@ -74,13 +77,13 @@ def run(path, enable, adding, remove_relay=False):
                     f"--validator={home}",
                     "--block-ms=250",
                     "--stop-height=10",
-                    endpoint,
+                    *(endpoints[home] if mesh else [endpoint]),
                 )
             )
             if not processes:
                 http = addr
                 relay = proc.stderr.readline().decode().strip()
-            if len(processes) == 3:
+            if len(processes) == (len(order) - 1 if mesh else 3):
                 wait(http, 1)
                 body = {
                     "id": 1,
@@ -116,7 +119,7 @@ def run(path, enable, adding, remove_relay=False):
         committees.append(committee)
         signatures = [dict(fields(v))[1] for k, v in fields(d[2]) if k == 4]
         assert len(signatures) == len(members), (h, signatures, active)
-        if h == 10:
+        if mesh or h == 10:
             assert signatures == [2] * len(members)
     assert active and active <= 7, active
     if not adding:
@@ -125,13 +128,15 @@ def run(path, enable, adding, remove_relay=False):
         assert last[1] == 2 and last[2] == active - 1
     for k, (_, log) in nodes.items():
         end = (
-            active if not adding and not remove_relay and k == departing else len(rows)
+            active
+            if not mesh and not adding and not remove_relay and k == departing
+            else len(rows)
         )
         assert log.read_bytes() == b"".join(map(frame, rows[:end]))
     verify_history(init, rows[1:], committees, enable)
     print(
         "Added" if adding else "Retired relay" if remove_relay else "Removed",
-        "validator at",
+        "mesh validator at" if mesh else "validator at",
         active,
         "extensions",
         enable,

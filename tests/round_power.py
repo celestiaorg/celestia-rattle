@@ -103,6 +103,8 @@ def run(path, power, include_large, enable, timed=False, mesh=False):
         weight, "of", power + 6, "quorum", quorum, "extensions", enable, "matched Rust"
     )
 
+    return nodes, init, committee, active
+
 
 if __name__ == "__main__":
     for enable in (0, 2):

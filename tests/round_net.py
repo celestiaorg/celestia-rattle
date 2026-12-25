@@ -42,7 +42,7 @@ def check(path, enable, missing=False, behind=False, mesh=False, ring=False):
             # transaction and two rounds where this signer was absent.
             active.insert(0 if behind else len(active), nodes[absent])
         if mesh:
-            endpoints = roster(path / "mesh", active, ring)
+            endpoints = roster(path / "mesh", active, ring and len(active) == 4)
         with ExitStack() as stack:
             peers = []
             for i, (home, log) in enumerate(active):
