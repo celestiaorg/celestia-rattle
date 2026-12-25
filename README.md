@@ -1027,6 +1027,11 @@ timeouts, and single-hop packet forwarding. `tests/forward_failures.py` checks
 rollback and error acknowledgements for missing or closed channels, missing
 capabilities, sequences and connections, and disabled transfers. It also
 checks transfer capability ownership on custom ports and the ICA host port.
+Run `python tests/packet_unicode.py` for signed ICS20 packets containing
+UTF-16 escape pairs, isolated surrogates and truncated UTF-8 in the memo,
+receiver, sender and denomination. The JSON decoder emits a replacement
+character for each invalid byte, as in Go's encoding/json.
+
 Forwarding includes retries, refunds, ordered next-hop JSON and selected
 metadata error acknowledgements. `tests/forward_retry.py` compares timeout
 and timeout-on-close callbacks for malformed memos, insufficient escrow,
