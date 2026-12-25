@@ -5026,6 +5026,9 @@ pub fn receive(input: &mut impl Read) -> Res<Option<Vec<u8>>> {
 #[derive(Default, Clone)]
 pub struct NodeOptions {
     recording: Option<String>,
+    // Directory of the state database and the log size of one checkpoint.
+    state: Option<String>,
+    state_log: Option<usize>,
     pub checkpoint: Option<String>,
     pub checkpoint_rpc: Option<String>,
     pub snapshot_from: Option<String>,
@@ -5321,6 +5324,8 @@ impl NodeOptions {
                         value.as_bytes(),
                     )?)?)
                 }
+                "--state" if !value.is_empty() => node.state = Some(value.to_string()),
+                "--state-log-bytes" => node.state_log = Some(number()?),
                 "--home" if !value.is_empty() => node.home = Some(value.to_string()),
                 _ => return Err("unknown ABCI node option"),
             }
@@ -5431,6 +5436,7 @@ struct Session {
     sync: Option<crate::snapshot::Sync>,
     app: App,
     journal: Option<crate::journal::Journal>,
+    database: Option<crate::database::Database>,
 }
 
 impl Session {
@@ -5454,7 +5460,23 @@ impl Session {
         if chain.is_some() {
             app.keep_recent = 100;
         }
+        let mut database = None;
+        if let Some(path) = &node.state {
+            let chain = chain.ok_or("a state directory needs a chain ID")?;
+            let (mut db, saved) =
+                crate::database::Database::open(path, chain.as_bytes(), app.keep_recent)?;
+            if let Some(limit) = node.state_log {
+                (db.limit, db.part) = (limit, limit);
+            }
+            if let Some(saved) = saved {
+                app = App::recover(saved)?;
+                // Later commits go to a new log, after any interrupted record.
+                db.begin(&app)?;
+            }
+            database = Some(db);
+        }
         let journal = match path {
+            Some(_) if database.is_some() => return Err("choose a journal or a state directory"),
             Some(p) => Some(crate::journal::Journal::open(p, &mut app, chain)?),
             None => None,
         };
@@ -5487,6 +5509,7 @@ impl Session {
             capture,
             app,
             journal,
+            database,
             sync,
             node,
         })
@@ -5524,6 +5547,9 @@ impl Session {
                         _ => vec![],
                     });
                     if let Some((height, data)) = sync.completed.take() {
+                        if let Some(db) = &mut self.database {
+                            db.save(&self.app)?;
+                        }
                         if let Some(journal) = &mut self.journal {
                             journal.snapshot(height, &data, &self.app.committed)?
                         }
@@ -5557,6 +5583,11 @@ impl Session {
             Ok(answer) => {
                 if let Some(journal) = &mut self.journal {
                     journal.record(raw, &self.app.committed)?;
+                }
+                if kind == 11
+                    && let Some(db) = &mut self.database
+                {
+                    db.commit(&self.app)?;
                 }
                 if kind == 11
                     && let Some(sync) = &mut self.sync
@@ -6434,6 +6465,60 @@ impl App {
     }
 
     pub fn restore(
+        stores: Vec<Store>,
+        height: usize,
+        expected: &[u8],
+        chain: &[u8],
+        version: usize,
+    ) -> Res<Self> {
+        let mut app = Self::assemble(stores, height, expected, chain, version)?;
+        app.history_base = height - 1;
+        app.history
+            .push(app.stores.iter_mut().map(|s| s.tree.retain()).collect());
+        app.times.push(app.now);
+        app.node_status.push(Self::reset_header(height));
+        Ok(app)
+    }
+
+    // Continue from the versions that a database kept.
+    pub fn recover(saved: crate::database::Recovered) -> Res<Self> {
+        let last = saved.versions.last().ok_or("no committed state")?;
+        let first = saved.versions[0].height;
+        let mut app = Self::assemble(
+            saved.stores,
+            last.height,
+            &last.commitment,
+            &saved.chain,
+            0,
+        )?;
+        app.history_base = first - 1;
+        for version in saved.versions {
+            app.history.push(version.roots);
+            app.times.push(version.time);
+            app.node_status.push(version.status);
+        }
+        Ok(app)
+    }
+
+    // Describe the retained heights, or only the last one.
+    pub fn versions(&self, all: bool) -> Vec<crate::database::Version> {
+        let first = if all { 0 } else { self.history.len() - 1 };
+        (first..self.history.len())
+            .map(|i| crate::database::Version {
+                height: self.history_base + 1 + i,
+                time: self.times[i],
+                commitment: self.committed.clone(),
+                status: self.node_status[i].clone(),
+                roots: self.history[i].clone(),
+            })
+            .collect()
+    }
+
+    pub fn stores(&self) -> &[Store] {
+        &self.stores
+    }
+
+    fn assemble(
         mut stores: Vec<Store>,
         height: usize,
         expected: &[u8],
@@ -6482,11 +6567,6 @@ impl App {
         app.validators = Some(crate::staking::Set::restore(stake)?);
         app.height = height;
         app.reset_check_header();
-        app.history_base = height - 1;
-        app.history
-            .push(stores.iter_mut().map(|s| s.tree.retain()).collect());
-        app.times.push(app.now);
-        app.node_status.push(Self::reset_header(height));
         app.chain = chain.to_vec();
         app.committed = commitment;
         app.stores = stores;
