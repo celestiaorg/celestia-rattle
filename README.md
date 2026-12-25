@@ -3060,8 +3060,12 @@ historical committee, checks age, power and timestamp, and returns the
 base64 evidence hash. Local proposals select pending reports by height
 and hash up to the evidence byte limit. A draft with an explicit evidence
 list uses that list. Committed hashes are rebuilt from the log. Pending
-reports are local, capped at 10,000 and lost on restart. Run
-`python tests/live_evidence.py` with the RPC and nodestore oracles.
+reports are capped at 10,000 and lost on restart. After catching up, mesh
+and relay validators exchange up to 1 MiB of pending duplicate votes per
+pass using EvidenceList messages on channel 0x38. Each validator checks
+the reports before forwarding them or proposing a block. All participants
+must support this synchronized exchange. Run `python tests/live_evidence.py`
+and `python tests/round_evidence.py` with the RPC and nodestore oracles.
 
 Live HTTP and WebSocket clients can use `broadcast_tx_commit`. The server
 admits the transaction to its local pool and waits up to ten seconds for

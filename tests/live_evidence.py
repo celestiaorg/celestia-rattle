@@ -34,7 +34,7 @@ def vote(raw):
         block_id=dict(hash=bid[1].hex(), parts=dict(total=part[1], hash=part[2].hex())),
         timestamp=when(v[5]),
         validator_address=v[6].hex(),
-        validator_index=0,
+        validator_index=v.get(7, 0),
         signature=b64encode(v[8]).decode(),
     )
 
