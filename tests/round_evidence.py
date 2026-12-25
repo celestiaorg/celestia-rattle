@@ -85,21 +85,24 @@ def run(path, mesh, enable):
                 + msg(8, key.sign(frame(doc)))
             )
 
-        a, b = conflict(1), conflict(2)
-        single = msg(1, a) + msg(2, b) + num(3, 10) + num(4, 2) + msg(5, h[4])
-        evidence = dict(
-            type="tendermint/DuplicateVoteEvidence",
-            value=dict(
-                vote_a=vote(a),
-                vote_b=vote(b),
-                Timestamp=when(h[4]),
-                TotalVotingPower="10",
-                ValidatorPower="2",
-            ),
-        )
-        req = dict(id=1, method="broadcast_evidence", params=[evidence])
-        reply = json.loads(rpc(sender, json.dumps(req).encode()))
-        assert "result" in reply, reply
+        reports = {}
+        for n in (2, 3, 4, 2):
+            a, b = conflict(1), conflict(n)
+            single = msg(1, a) + msg(2, b) + num(3, 10) + num(4, 2) + msg(5, h[4])
+            evidence = dict(
+                type="tendermint/DuplicateVoteEvidence",
+                value=dict(
+                    vote_a=vote(a),
+                    vote_b=vote(b),
+                    Timestamp=when(h[4]),
+                    TotalVotingPower="10",
+                    ValidatorPower="2",
+                ),
+            )
+            req = dict(id=1, method="broadcast_evidence", params=[evidence])
+            reply = json.loads(rpc(sender, json.dumps(req).encode()))
+            assert "result" in reply, reply
+            reports[sha256(single).digest()] = msg(1, msg(1, single))
         codes = [p.wait(timeout=15) for p in peers]
         assert codes == [0] * 4, [p.stderr.read() for p in peers]
     logs = [log.read_bytes() for _, log in active]
@@ -109,7 +112,7 @@ def run(path, mesh, enable):
     assert dict(fields(second[1]))[14] == next(
         a for a, k in members if nodes[k] == active[-1]
     )
-    assert second[3] == msg(1, msg(1, single))
+    assert second[3] == b"".join(reports[k] for k in sorted(reports))
     verify_history(init, rows, [committee] * 2, enable)
     print("line" if mesh else "relay", enable, "evidence, votes and ABCI matched Rust")
 
