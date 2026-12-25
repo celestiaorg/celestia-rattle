@@ -2203,6 +2203,31 @@ corrupted data and incompatible heights.
 `node_key.json`. It creates the file, readable only by its owner, if it is
 missing. Go and Rattle nodes can use the same file.
 
+### Peer network
+
+`target/celestia-signed p2p-probe HOME CHAIN_ID [--option=value]...` joins
+the peer network of a chain without running the chain. It prints its own
+address and then `net_info` every ten seconds. The node key and address
+book are `HOME/config/node_key.json` and `HOME/config/addrbook.json`, in
+the formats of a Go node.
+
+| Option | Meaning |
+| --- | --- |
+| `--p2p-laddr=HOST:PORT` | Accept peers here. Without it, only dial. |
+| `--external-address=HOST:PORT` | The address to tell peers |
+| `--persistent-peers=ID@HOST:PORT,...` | Always stay connected to these |
+| `--seeds=ID@HOST:PORT,...` | Ask these for peers when none are known |
+| `--max-inbound-peers=40`, `--max-outbound-peers=10` | Connection limits |
+| `--private-peer-ids=ID,...` | Never tell others about these |
+| `--unconditional-peer-ids=ID,...` | Accept these above the limit |
+| `--allow-duplicate-ip=false` | Accept several peers from one IP |
+| `--addr-book-strict=true` | Learn only publicly routable addresses |
+| `--moniker=NAME`, `--seconds=N`, `--report=N` | Name, run time, interval |
+
+Host names are looked up on each dial. Run
+`CELESTIA_APPD=/path/to/celestia-appd python3 tests/p2p_probe.py 300` to
+check both dial directions and peer exchange against a Go node.
+
 ### Loopback peer exchange
 
 `target/celestia-signed peer-seed CHAIN_ID PORT` reads up to 250 numeric
