@@ -7,7 +7,9 @@ from signed_warp import setup_warp, deliver, check
 from protocol import msg, num
 
 
-def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False, amount=100):
+def hooks(
+    a, b, keys, tx, identifier, call, legacy, *, alternate=False, amount=100, edge=False
+):
     setup, create, enroll, packet, mailbox, warp = setup_warp(a, keys, identifier, call)
     noop = identifier(b"router_post_dispatch")
     tree = identifier(b"router_post_dispatch", 3, 1)
@@ -38,7 +40,15 @@ def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False, amount=1
             + msg(9, md),
         )
 
-    def forward(addr, md, denom=b"utia", cap=b"5000"):
+    def forward(
+        addr,
+        md,
+        denom=b"utia",
+        cap=b"5000",
+        recipient=recipient,
+        token=token,
+        hook=noop,
+    ):
         fee = msg(1, denom) + msg(2, cap)
         return msg(1, b"/celestia.forwarding.v1.MsgForward") + msg(
             2,
@@ -48,7 +58,7 @@ def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False, amount=1
             + msg(4, recipient)
             + msg(5, token)
             + msg(6, fee)
-            + msg(7, noop)
+            + msg(7, hook)
             + msg(8, md),
         )
 
@@ -120,6 +130,30 @@ def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False, amount=1
                 [forward(bech32(addr), b"0xcafe")],
             ]
         )
+    if edge:
+
+        def bare():
+            return forward(
+                bech32(addr),
+                b"cafe",
+                recipient=recipient[2:].upper(),
+                token=token[2:].upper(),
+                hook=noop[2:].upper(),
+            )
+
+        items = [
+            setup,
+            [forward(bech32(addr), b"cafe")],
+            [bare()],
+            [create, enroll, register, config],
+            [bare()],
+            [forward(bech32(addr), b"ff", hook=b"xyz")],
+            [forward(bech32(addr), b"ff", hook=b"z" * 64)],
+            [deliver(a, mailbox, packet)],
+            [deliver(a, mailbox, deposit)],
+            [bare()],
+        ]
+        want = [0, 1, 1, 0, 3, 1, 1, 0, 0, 0]
     return (
         [[tx(0, i, *messages)] for i, messages in enumerate(items)],
         want,
@@ -130,5 +164,6 @@ def hooks(a, b, keys, tx, identifier, call, legacy, *, alternate=False, amount=1
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         check(net, hooks)
+    check("empty", partial(hooks, edge=True))
     check("empty", partial(hooks, alternate=True))
     check("empty", partial(hooks, amount=2**253 + 175))

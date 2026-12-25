@@ -876,7 +876,9 @@ forwarding address. Run `python tests/signed_hooks.py` for signed dispatch,
 synthetic forwarding, metadata errors, alternate fees and rollback tests.
 
 Forwarding derives the address from the destination, recipient, token and
-optional hook. The relayer covers quoted gas. The zkISM keeper tracks
+optional hook. The forwarding transaction accepts 32-byte hexadecimal
+addresses with or without the `0x` prefix and preserves the token spelling
+in the event. The relayer covers quoted gas. The zkISM keeper tracks
 trusted states, membership submissions and single-use message IDs.
 For SP1 proof verification, the signed build includes the celestia-rs
 Groth16 verifier under the MIT license in `verifier/LICENSE-celestia-rs`.
@@ -1504,6 +1506,11 @@ synced decision log. Use a separate process, directory and log per key.
 The same flag works with `observe-http PORT LOG`.
 
 ### Direct validator mesh
+
+Run `tests/consensus_cases.sh` after building the signed executable and
+the ABCI, RPC and nodestore oracles. The suite starts loopback validators
+with temporary identities and compares signed votes, decisions and ABCI
+results with celestia-rs.
 
 For a local group of 2 to 33 nodes, choose a fixed loopback port and a
 private home directory per node. Generate or read each transport identity
