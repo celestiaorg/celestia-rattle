@@ -1,0 +1,845 @@
+// The CometBFT Switch: it accepts and dials peers, applies the connection
+// limits and hands each message to the reactor that owns its channel.
+//
+// A peer's reader thread runs its whole life: every reactor's `add_peer`,
+// then `receive` for each message, and `remove_peer` last. A slow reactor
+// therefore delays only the peer that it is working for.
+use crate::{
+    Res,
+    mconn::{self, Channel, Connection, Message, lock},
+    net_info::{Connection as Stats, Network},
+    netaddr::{self, NetAddr},
+    node_key::{Pair, id, random},
+    proto::{Msg, bytes, integer, message},
+    secret::{FrameReader, FrameWriter, SELF, Session},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const BUSY: &str = "peer is already connected or being dialed";
+pub const DUPLICATE: &str = "duplicate peer";
+pub const DUPLICATE_IP: &str = "duplicate peer IP";
+pub const FULL: &str = "too many peers";
+const STOPPED: &str = "switch stopped";
+
+// Handshakes in progress. They hold a thread each before we know the peer.
+const HANDSHAKES: usize = 64;
+const POLL: Duration = Duration::from_millis(25);
+const RECONNECT: Duration = Duration::from_secs(5);
+const RECONNECT_FAST: u32 = 20;
+const RECONNECT_MAX: Duration = Duration::from_secs(600);
+const JITTER_MS: u64 = 3000;
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub trait Reactor: Send + Sync {
+    fn channels(&self) -> Vec<Channel>;
+    // Keep only a weak reference to the switch, which owns its reactors.
+    fn start(&self, _switch: &Arc<Switch>) -> Res<()> {
+        Ok(())
+    }
+    fn stop(&self) {}
+    fn add_peer(&self, _peer: &Arc<Peer>) {}
+    fn remove_peer(&self, _peer: &Arc<Peer>, _reason: &str) {}
+    // An error disconnects the peer.
+    fn receive(&self, channel: u8, peer: &Arc<Peer>, message: Vec<u8>) -> Res<()>;
+    // The largest message to accept from this peer now. Larger ones, up to
+    // the channel's capacity, are skipped without holding them in memory.
+    fn recv_limit(&self, _channel: u8, _peer: &Arc<Peer>) -> usize {
+        usize::MAX
+    }
+}
+
+// Go requires channels that this node does not serve yet. Accept and ignore
+// what peers send there.
+pub struct Drain(pub Vec<Channel>);
+impl Reactor for Drain {
+    fn channels(&self) -> Vec<Channel> {
+        self.0.clone()
+    }
+    fn receive(&self, _: u8, _: &Arc<Peer>, _: Vec<u8>) -> Res<()> {
+        Ok(())
+    }
+    fn recv_limit(&self, _: u8, _: &Arc<Peer>) -> usize {
+        0
+    }
+}
+
+pub struct Config {
+    pub pair: Pair,
+    pub chain: String,
+    pub app_version: usize,
+    pub moniker: String,
+    // Listen on this host:port, or accept no connections.
+    pub listen: Option<String>,
+    // The host:port to tell peers. Empty means the listen address.
+    pub external: String,
+    // Addresses in the ID@host:port form.
+    pub persistent: Vec<String>,
+    pub unconditional: Vec<String>,
+    pub max_inbound: usize,
+    pub max_outbound: usize,
+    pub allow_duplicate_ip: bool,
+    pub handshake: Duration,
+    pub dial: Duration,
+    pub connection: mconn::Config,
+}
+impl Config {
+    pub fn new(pair: Pair, chain: &str) -> Self {
+        Self {
+            pair,
+            chain: chain.into(),
+            app_version: 0,
+            moniker: "celestia-rattle".into(),
+            listen: None,
+            external: String::new(),
+            persistent: vec![],
+            unconditional: vec![],
+            max_inbound: 40,
+            max_outbound: 10,
+            allow_duplicate_ip: false,
+            handshake: Duration::from_secs(20),
+            dial: Duration::from_secs(3),
+            connection: mconn::Config::default(),
+        }
+    }
+}
+
+pub struct Peer {
+    pub id: String,
+    pub node: Vec<u8>,
+    pub outbound: bool,
+    pub persistent: bool,
+    pub unconditional: bool,
+    // The address of the socket. An inbound peer uses a temporary port.
+    pub socket: SocketAddr,
+    channels: Vec<u8>,
+    conn: Connection,
+    stats: Arc<Stats>,
+}
+impl Peer {
+    pub fn has_channel(&self, channel: u8) -> bool {
+        self.channels.contains(&channel)
+    }
+    pub fn try_send(&self, channel: u8, message: &Message) -> bool {
+        self.has_channel(channel) && self.conn.try_send(channel, message)
+    }
+    pub fn send(&self, channel: u8, message: &Message) -> bool {
+        self.has_channel(channel) && self.conn.send(channel, message)
+    }
+    pub fn is_running(&self) -> bool {
+        self.conn.is_running()
+    }
+    // Safe to call from any thread and more than once.
+    pub fn stop(&self, reason: &'static str) {
+        self.conn.close(reason);
+    }
+    // Send what is queued before disconnecting.
+    pub fn flush_stop(&self) {
+        self.conn.flush_close();
+    }
+    // The address that the peer says it listens on. This may wait for DNS.
+    pub fn listen_addr(&self) -> Res<NetAddr> {
+        let node = Msg::parse(&self.node)?;
+        let listen = std::str::from_utf8(node.b(3)).map_err(|_| "invalid listen address")?;
+        let socket = netaddr::resolve(netaddr::strip_protocol(listen))?;
+        NetAddr::new(&self.id, socket.ip(), socket.port())
+    }
+}
+
+struct Persistent {
+    id: String,
+    endpoint: String,
+    failures: u32,
+    next: Instant,
+}
+
+#[derive(Default)]
+struct Registry {
+    peers: BTreeMap<String, Arc<Peer>>,
+    dialing: BTreeSet<String>,
+    // Every open socket counts here, also during its handshake.
+    ips: BTreeMap<IpAddr, usize>,
+    handshakes: usize,
+}
+
+pub struct Switch {
+    config: Config,
+    id: String,
+    reactors: Vec<Arc<dyn Reactor>>,
+    channels: Vec<Channel>,
+    owners: BTreeMap<u8, usize>,
+    listener: Option<TcpListener>,
+    pub listen: Option<SocketAddr>,
+    node: Vec<u8>,
+    registry: Mutex<Registry>,
+    persistent: Mutex<Vec<Persistent>>,
+    stopped: AtomicBool,
+}
+
+// Holds one connection's place in the IP table until the socket is closed.
+struct Place {
+    switch: Arc<Switch>,
+    ip: IpAddr,
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut registry = lock(&self.switch.registry);
+        if let Some(n) = registry.ips.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                registry.ips.remove(&self.ip);
+            }
+        }
+    }
+}
+
+// A small random delay, so that nodes do not dial each other in step.
+pub fn jitter(limit_ms: u64) -> Duration {
+    let mut word = [0; 8];
+    if let Ok(seed) = random() {
+        word.copy_from_slice(&seed[..8]);
+    }
+    Duration::from_millis(u64::from_le_bytes(word) % limit_ms.max(1))
+}
+pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Res<()> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(work)
+        .map(|_| ())
+        .map_err(|_| "cannot start a thread")
+}
+
+fn backoff(failures: u32) -> Duration {
+    if failures < RECONNECT_FAST {
+        return RECONNECT;
+    }
+    let power = (failures - RECONNECT_FAST + 1).min(6);
+    Duration::from_secs(3u64.pow(power)).clamp(RECONNECT, RECONNECT_MAX)
+}
+
+impl Switch {
+    // Bind the listener and start the reactors and the network threads.
+    pub fn start(config: Config, reactors: Vec<Arc<dyn Reactor>>) -> Res<Arc<Self>> {
+        let own = id(&config.pair[32..]);
+        let mut owners = BTreeMap::new();
+        let mut channels = vec![];
+        for (i, reactor) in reactors.iter().enumerate() {
+            for channel in reactor.channels() {
+                if owners.insert(channel.id, i).is_some() {
+                    return Err("two reactors use one channel");
+                }
+                channels.push(channel);
+            }
+        }
+        let rank = |c: &Channel| crate::channels::ALL.iter().position(|k| k.id == c.id);
+        channels.sort_by_key(rank);
+        let mut persistent = vec![];
+        for address in &config.persistent {
+            let (id, endpoint) = netaddr::split_id(address)?;
+            netaddr::split_port(endpoint)?;
+            if id != own {
+                persistent.push(Persistent {
+                    id,
+                    endpoint: endpoint.into(),
+                    failures: 0,
+                    next: Instant::now(),
+                });
+            }
+        }
+        let listener = match &config.listen {
+            Some(address) => {
+                let address = netaddr::resolve(netaddr::strip_protocol(address))?;
+                let listener = TcpListener::bind(address).map_err(|_| "cannot listen for peers")?;
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|_| "cannot listen for peers")?;
+                Some(listener)
+            }
+            None => None,
+        };
+        let listen = listener.as_ref().and_then(|l| l.local_addr().ok());
+        let ids = channels.iter().map(|c| c.id).collect::<Vec<_>>();
+        let node = node_info(&config, &own, listen, &ids);
+        let invalid = crate::peer::validate(&Msg::parse(&node)?)?;
+        if !invalid.is_empty() {
+            return Err("invalid local node information");
+        }
+        let switch = Arc::new(Self {
+            id: own,
+            reactors,
+            channels,
+            owners,
+            listener,
+            listen,
+            node,
+            registry: Mutex::new(Registry::default()),
+            persistent: Mutex::new(persistent),
+            stopped: AtomicBool::new(false),
+            config,
+        });
+        for reactor in &switch.reactors {
+            reactor.start(&switch)?;
+        }
+        if switch.listener.is_some() {
+            let s = switch.clone();
+            spawn("p2p accept", move || s.accept_loop())?;
+        }
+        let s = switch.clone();
+        spawn("p2p reconnect", move || s.reconnect_loop())?;
+        Ok(switch)
+    }
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for peer in self.peers() {
+            peer.flush_stop();
+        }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !lock(&self.registry).peers.is_empty() && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        for peer in self.peers() {
+            peer.stop(STOPPED);
+        }
+        for reactor in &self.reactors {
+            reactor.stop();
+        }
+    }
+    pub fn is_running(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub fn peers(&self) -> Vec<Arc<Peer>> {
+        lock(&self.registry).peers.values().cloned().collect()
+    }
+    pub fn peer(&self, id: &str) -> Option<Arc<Peer>> {
+        lock(&self.registry).peers.get(id).cloned()
+    }
+    // Outbound, inbound and dialing peers, without the unconditional ones.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let registry = lock(&self.registry);
+        let counted = registry.peers.values().filter(|p| !p.unconditional);
+        let (out, inbound): (Vec<_>, Vec<_>) = counted.partition(|p| p.outbound);
+        (out.len(), inbound.len(), registry.dialing.len())
+    }
+    // Queue a message for every peer with this channel, without waiting for
+    // slow ones. The result is the number of peers that took it.
+    pub fn broadcast(&self, channel: u8, message: Vec<u8>) -> usize {
+        let message = Arc::new(message);
+        let peers = self.peers();
+        let sent = peers.iter().filter(|p| p.try_send(channel, &message));
+        sent.count()
+    }
+    pub fn net_info(&self) -> Res<String> {
+        let mut network = Network::new(&Msg::parse(&[])?);
+        if let Some(address) = self.listen {
+            network.listen(&address.to_string());
+        }
+        for peer in self.peers() {
+            network.register(&peer.node, peer.outbound, peer.socket, &peer.stats)?;
+        }
+        Ok(network.json())
+    }
+    pub fn is_persistent(&self, id: &str) -> bool {
+        lock(&self.persistent).iter().any(|p| p.id == id)
+    }
+    pub fn is_dialing_or_connected(&self, addr: &NetAddr) -> bool {
+        let registry = lock(&self.registry);
+        self.known(&registry, addr)
+    }
+    fn known(&self, registry: &Registry, addr: &NetAddr) -> bool {
+        registry.dialing.contains(&addr.id)
+            || registry.peers.contains_key(&addr.id)
+            || !self.config.allow_duplicate_ip
+                && registry
+                    .peers
+                    .values()
+                    .any(|p| p.socket.ip().to_canonical() == addr.socket.ip())
+    }
+
+    fn place(self: &Arc<Self>, ip: IpAddr) -> Res<Place> {
+        let ip = ip.to_canonical();
+        let mut registry = lock(&self.registry);
+        let count = registry.ips.entry(ip).or_insert(0);
+        if *count > 0 && !self.config.allow_duplicate_ip {
+            return Err(DUPLICATE_IP);
+        }
+        *count += 1;
+        Ok(Place {
+            switch: self.clone(),
+            ip,
+        })
+    }
+
+    fn accept_loop(self: Arc<Self>) {
+        let Some(listener) = &self.listener else {
+            return;
+        };
+        while self.is_running() {
+            match listener.accept() {
+                Ok((socket, address)) => self.accepted(socket, address),
+                // Running out of files is temporary, so never stop listening.
+                Err(_) => thread::sleep(POLL),
+            }
+        }
+    }
+    fn accepted(self: &Arc<Self>, socket: TcpStream, address: SocketAddr) {
+        let Ok(place) = self.place(address.ip()) else {
+            return;
+        };
+        {
+            let mut registry = lock(&self.registry);
+            if registry.handshakes >= HANDSHAKES {
+                return;
+            }
+            registry.handshakes += 1;
+        }
+        let switch = self.clone();
+        let started = spawn("p2p peer", move || {
+            let session = socket
+                .set_nonblocking(false)
+                .map_err(|_| "peer socket setup")
+                .and_then(|_| switch.handshake(socket, None));
+            lock(&switch.registry).handshakes -= 1;
+            // Scanners and full nodes fail here all the time. Do not log it.
+            if let Ok((peer, reader, writer)) =
+                session.and_then(|session| switch.admit(session, address, false))
+            {
+                switch.serve(&peer, reader, writer);
+            }
+            drop(place);
+        });
+        if started.is_err() {
+            lock(&self.registry).handshakes -= 1;
+        }
+    }
+    fn handshake(&self, socket: TcpStream, expected: Option<&str>) -> Res<Session> {
+        let timeout = self.config.handshake;
+        Session::open(socket, &self.config.pair, &self.node, expected, timeout)
+    }
+
+    // Dial a peer and return when it is added or refused.
+    pub fn dial(self: &Arc<Self>, addr: &NetAddr) -> Res<()> {
+        self.dial_below(addr, usize::MAX)
+    }
+    // Dial only if there is still room for an outbound peer.
+    pub fn dial_free(self: &Arc<Self>, addr: &NetAddr) -> Res<()> {
+        self.dial_below(addr, self.config.max_outbound)
+    }
+    fn dial_below(self: &Arc<Self>, addr: &NetAddr, most: usize) -> Res<()> {
+        if addr.id == self.id {
+            return Err(SELF);
+        }
+        {
+            let mut registry = lock(&self.registry);
+            if self.known(&registry, addr) {
+                return Err(BUSY);
+            }
+            let peers = registry.peers.values();
+            let outbound = peers.filter(|p| p.outbound && !p.unconditional).count();
+            if outbound + registry.dialing.len() >= most {
+                return Err(FULL);
+            }
+            registry.dialing.insert(addr.id.clone());
+        }
+        let result = self.dial_marked(addr);
+        lock(&self.registry).dialing.remove(&addr.id);
+        result
+    }
+    fn dial_marked(self: &Arc<Self>, addr: &NetAddr) -> Res<()> {
+        if !self.is_running() {
+            return Err(STOPPED);
+        }
+        let socket = TcpStream::connect_timeout(&addr.socket, self.config.dial)
+            .map_err(|_| "peer connection failed")?;
+        let place = self.place(addr.socket.ip())?;
+        let session = self.handshake(socket, Some(&addr.id))?;
+        let (peer, reader, writer) = self.admit(session, addr.socket, true)?;
+        let (switch, added) = (self.clone(), peer.clone());
+        let started = spawn("p2p peer", move || {
+            switch.serve(&peer, reader, writer);
+            drop(place);
+        });
+        if started.is_err() {
+            added.stop("cannot start a thread");
+            lock(&self.registry).peers.remove(&added.id);
+        }
+        started
+    }
+
+    fn admit(
+        &self,
+        session: Session,
+        socket: SocketAddr,
+        outbound: bool,
+    ) -> Res<(Arc<Peer>, FrameReader, FrameWriter)> {
+        let Session {
+            id,
+            node,
+            reader,
+            writer,
+        } = session;
+        let channels = Msg::parse(&node)?.b(6).to_vec();
+        let ids = self.channels.iter().map(|c| c.id).collect::<Vec<_>>();
+        let stats = Arc::new(Stats::new(&ids));
+        let connection = &self.config.connection;
+        let conn = Connection::new(reader.socket(), &self.channels, connection, stats.clone())?;
+        let peer = Arc::new(Peer {
+            persistent: self.is_persistent(&id),
+            unconditional: self.config.unconditional.contains(&id),
+            id,
+            node,
+            outbound,
+            socket,
+            channels,
+            conn,
+            stats,
+        });
+        let mut registry = lock(&self.registry);
+        // Checked under the lock: `stop` closes the peers that it finds.
+        if !self.is_running() {
+            return Err(STOPPED);
+        }
+        if registry.peers.contains_key(&peer.id) {
+            return Err(DUPLICATE);
+        }
+        if !outbound && !peer.unconditional {
+            let inbound = registry
+                .peers
+                .values()
+                .filter(|p| !p.outbound && !p.unconditional);
+            if inbound.count() >= self.config.max_inbound {
+                return Err(FULL);
+            }
+        }
+        registry.peers.insert(peer.id.clone(), peer.clone());
+        Ok((peer, reader, writer))
+    }
+
+    // Runs on the peer's reader thread until the peer is gone.
+    fn serve(&self, peer: &Arc<Peer>, reader: FrameReader, writer: FrameWriter) {
+        let start = Instant::now();
+        let sender = peer.clone();
+        let writing = thread::Builder::new()
+            .name("p2p send".into())
+            .spawn(move || sender.conn.write_loop(writer));
+        if writing.is_err() {
+            peer.stop("cannot start a thread");
+        }
+        for reactor in &self.reactors {
+            reactor.add_peer(peer);
+        }
+        let reason = peer.conn.read_loop(
+            reader,
+            |channel| match self.owners.get(&channel) {
+                Some(i) => self.reactors[*i].recv_limit(channel, peer),
+                None => 0,
+            },
+            |channel, message| match self.owners.get(&channel) {
+                Some(i) => self.reactors[*i].receive(channel, peer, message),
+                None => Err("unknown peer channel"),
+            },
+        );
+        for reactor in &self.reactors {
+            reactor.remove_peer(peer, reason);
+        }
+        if let Ok(writing) = writing {
+            let _ = writing.join();
+        }
+        lock(&self.registry).peers.remove(&peer.id);
+        if let Some(p) = lock(&self.persistent).iter_mut().find(|p| p.id == peer.id) {
+            // A peer that drops us at once is tried less and less often.
+            if start.elapsed() > Duration::from_secs(60) {
+                p.failures = 0;
+            } else {
+                p.failures = p.failures.saturating_add(1);
+            }
+            p.next = Instant::now() + backoff(p.failures) + jitter(JITTER_MS);
+        }
+    }
+
+    // Keep the persistent peers connected. Unlike Go, which stops after a
+    // day, this never gives up on one.
+    fn reconnect_loop(self: Arc<Self>) {
+        while self.is_running() {
+            for (id, endpoint) in self.due() {
+                let switch = self.clone();
+                let _ = spawn("p2p dial", move || switch.redial(&id, &endpoint));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    fn due(&self) -> Vec<(String, String)> {
+        let now = Instant::now();
+        let mut due = vec![];
+        for p in lock(&self.persistent).iter_mut() {
+            if now >= p.next && self.peer(&p.id).is_none() {
+                // Replaced by the outcome of this attempt.
+                p.next = now + RECONNECT_MAX;
+                due.push((p.id.clone(), p.endpoint.clone()));
+            }
+        }
+        due
+    }
+    fn redial(self: &Arc<Self>, id: &str, endpoint: &str) {
+        // Look the name up each time, because the peer may have moved.
+        let result = netaddr::resolve(endpoint)
+            .and_then(|s| NetAddr::new(id, s.ip(), s.port()))
+            .and_then(|addr| self.dial(&addr));
+        if let Err(reason) = result {
+            if let Some(p) = lock(&self.persistent).iter_mut().find(|p| p.id == id) {
+                p.failures = p.failures.saturating_add(1);
+                p.next = Instant::now() + backoff(p.failures) + jitter(JITTER_MS);
+            }
+            if reason != BUSY && self.is_running() {
+                eprintln!("persistent peer {id}: {reason}");
+            }
+        }
+    }
+}
+
+fn node_info(config: &Config, id: &str, listen: Option<SocketAddr>, channels: &[u8]) -> Vec<u8> {
+    let address = match listen {
+        _ if !config.external.is_empty() => netaddr::strip_protocol(&config.external).into(),
+        Some(address) => format!("tcp://{address}"),
+        // Go refuses an empty address. Port 0 can never be dialed.
+        None => "tcp://0.0.0.0:0".into(),
+    };
+    let mut version = vec![];
+    integer(&mut version, 1, 8);
+    integer(&mut version, 2, 11);
+    integer(&mut version, 3, config.app_version);
+    let mut node = message(1, &version);
+    bytes(&mut node, 2, id.as_bytes());
+    bytes(&mut node, 3, address.as_bytes());
+    bytes(&mut node, 4, config.chain.as_bytes());
+    bytes(&mut node, 5, b"0.38.17");
+    bytes(&mut node, 6, channels);
+    bytes(&mut node, 7, config.moniker.as_bytes());
+    bytes(&mut node, 8, &message(1, b"off"));
+    node
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::{channels, node_key};
+
+    // Records what the switch calls, and echoes messages when asked to.
+    pub struct Recorder {
+        pub log: Mutex<Vec<String>>,
+        echo: bool,
+        channel: Channel,
+    }
+    impl Recorder {
+        pub fn new(echo: bool) -> Arc<Self> {
+            Arc::new(Self {
+                log: Mutex::new(vec![]),
+                echo,
+                channel: channels::STATE,
+            })
+        }
+        pub fn on(channel: Channel) -> Arc<Self> {
+            Arc::new(Self {
+                log: Mutex::new(vec![]),
+                echo: false,
+                channel,
+            })
+        }
+        fn has(&self, entry: &str) -> bool {
+            lock(&self.log).iter().any(|e| e == entry)
+        }
+    }
+    impl Reactor for Recorder {
+        fn channels(&self) -> Vec<Channel> {
+            vec![self.channel]
+        }
+        fn add_peer(&self, _: &Arc<Peer>) {
+            lock(&self.log).push("add".into());
+        }
+        fn remove_peer(&self, _: &Arc<Peer>, reason: &str) {
+            lock(&self.log).push(format!("remove {reason}"));
+        }
+        fn receive(&self, channel: u8, peer: &Arc<Peer>, message: Vec<u8>) -> Res<()> {
+            if message == b"bad" {
+                return Err("bad message");
+            }
+            lock(&self.log).push(format!("{channel} {}", message.len()));
+            if self.echo {
+                peer.send(channel, &Arc::new(message));
+            }
+            Ok(())
+        }
+    }
+    pub fn config() -> Config {
+        let mut config = Config::new(node_key::generate().unwrap(), "chain");
+        config.listen = Some("127.0.0.1:0".into());
+        config.allow_duplicate_ip = true;
+        config
+    }
+    pub fn address(switch: &Switch) -> NetAddr {
+        let listen = switch.listen.unwrap();
+        NetAddr::new(switch.id(), listen.ip(), listen.port()).unwrap()
+    }
+    pub fn wait(what: &str, test: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !test() {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn start(config: Config) -> Arc<Switch> {
+        Switch::start(config, vec![Recorder::new(false)]).unwrap()
+    }
+
+    #[test]
+    fn messages_reach_the_reactor_between_add_and_remove() {
+        let (near, far) = (Recorder::new(false), Recorder::new(true));
+        let drain = Arc::new(Drain(vec![channels::BLOCKSYNC]));
+        let a = Switch::start(config(), vec![near.clone(), drain.clone()]).unwrap();
+        let b = Switch::start(config(), vec![far.clone(), drain]).unwrap();
+        a.dial(&address(&b)).unwrap();
+        assert_eq!(a.dial(&address(&b)), Err(BUSY));
+        assert_eq!(a.broadcast(0x20, vec![0; 5000]), 1);
+        assert_eq!(a.broadcast(0x40, vec![0; 100_000]), 1);
+        assert_eq!(a.broadcast(0x22, vec![0; 1]), 0);
+        wait("echo", || near.has("32 5000"));
+        assert_eq!((a.counts(), b.counts()), ((1, 0, 0), (0, 1, 0)));
+        let info = a.net_info().unwrap();
+        assert!(
+            info.contains(b.id()) && info.contains(r#""n_peers":"1""#),
+            "{info}"
+        );
+        a.broadcast(0x20, b"bad".to_vec());
+        wait("removal", || a.peers().is_empty() && b.peers().is_empty());
+        assert_eq!(*lock(&far.log), ["add", "32 5000", "remove bad message"]);
+        assert_eq!(*lock(&near.log), ["add", "32 5000", "remove peer read"]);
+        assert!(lock(&a.registry).ips.is_empty() && lock(&b.registry).ips.is_empty());
+        a.stop();
+        b.stop();
+    }
+
+    #[test]
+    fn limits_and_identities_are_enforced() {
+        let mut limited = config();
+        let friend = config();
+        limited.max_inbound = 1;
+        limited.unconditional = vec![id(&friend.pair[32..])];
+        let hub = start(limited);
+        let target = address(&hub);
+        let first = start(config());
+        first.dial(&target).unwrap();
+        wait("first", || hub.counts().1 == 1);
+        // The hub refuses the second peer after the handshake, as Go does.
+        let second = start(config());
+        let _ = second.dial(&target);
+        wait("refusal", || second.peers().is_empty());
+        assert_eq!(hub.peers().len(), 1);
+        let friend = start(friend);
+        friend.dial(&target).unwrap();
+        wait("friend", || hub.peers().len() == 2);
+        assert_eq!(hub.counts(), (0, 1, 0));
+        assert_eq!(hub.dial(&target), Err(SELF));
+        let mut other = target.clone();
+        other.id = "11".repeat(20);
+        assert_eq!(second.dial(&other), Err("wrong peer ID"));
+        // Our own node behind an unknown ID.
+        let mut own = address(&second);
+        own.id = "11".repeat(20);
+        assert_eq!(second.dial(&own), Err(SELF));
+        for s in [hub, first, second, friend] {
+            s.stop();
+        }
+    }
+
+    #[test]
+    fn one_connection_per_ip() {
+        let mut strict = config();
+        strict.allow_duplicate_ip = false;
+        let hub = start(strict);
+        let (a, b) = (start(config()), start(config()));
+        a.dial(&address(&hub)).unwrap();
+        wait("peer", || hub.peers().len() == 1);
+        assert!(b.dial(&address(&hub)).is_err());
+        assert_eq!(hub.dial(&address(&b)), Err(BUSY));
+        a.stop();
+        wait("free IP", || lock(&hub.registry).ips.is_empty());
+        b.dial(&address(&hub)).unwrap();
+        b.stop();
+        hub.stop();
+    }
+
+    #[test]
+    fn persistent_peer_is_dialed_again() {
+        let hub_config = config();
+        let pair = hub_config.pair;
+        let hub = start(hub_config);
+        let target = address(&hub);
+        let mut client = config();
+        client.persistent = vec![format!("{}@localhost:{}", target.id, target.socket.port())];
+        let client = start(client);
+        wait("first", || hub.peers().len() == 1);
+        assert!(client.peers()[0].persistent);
+        hub.stop();
+        wait("loss", || client.peers().is_empty());
+        let mut again = config();
+        again.pair = pair;
+        again.listen = Some(target.socket.to_string());
+        drop(hub);
+        let hub = loop {
+            match Switch::start(
+                Config {
+                    pair,
+                    listen: again.listen.clone(),
+                    ..config()
+                },
+                vec![Recorder::new(false)],
+            ) {
+                Ok(hub) => break hub,
+                Err(_) => thread::sleep(POLL),
+            }
+        };
+        wait("again", || hub.peers().len() == 1);
+        client.stop();
+        hub.stop();
+    }
+
+    #[test]
+    fn retry_delays_follow_go() {
+        let seconds = |n| backoff(n).as_secs();
+        assert_eq!((seconds(1), seconds(19)), (5, 5));
+        assert_eq!((seconds(21), seconds(22), seconds(24)), (9, 27, 243));
+        assert_eq!((seconds(26), seconds(u32::MAX)), (600, 600));
+    }
+
+    // Sockets that never speak must not stop others from connecting.
+    #[test]
+    fn silent_sockets_do_not_block_peers() {
+        let hub = start(config());
+        let target = address(&hub);
+        let silent = (0..HANDSHAKES - 1)
+            .map(|_| TcpStream::connect(target.socket).unwrap())
+            .collect::<Vec<_>>();
+        let peer = start(config());
+        peer.dial(&target).unwrap();
+        wait("peer", || hub.peers().len() == 1);
+        drop(silent);
+        peer.stop();
+        hub.stop();
+    }
+}

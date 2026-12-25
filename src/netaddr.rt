@@ -1,0 +1,279 @@
+// Peer addresses in the ID@host:port form, and Go's rules for which of them
+// are valid, local or publicly routable.
+use crate::Res;
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+};
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn strip_protocol(address: &str) -> &str {
+    address.split_once("://").map_or(address, |(_, rest)| rest)
+}
+
+// Go's net.SplitHostPort: an IPv6 host is only accepted in brackets.
+pub fn split_port(endpoint: &str) -> Res<(&str, u16)> {
+    let (host, port) = endpoint.rsplit_once(':').ok_or("missing port in address")?;
+    let host = match host.strip_prefix('[') {
+        Some(inner) => inner.strip_suffix(']').ok_or("missing ']' in address")?,
+        None if host.contains([':', ']']) => return Err("too many colons in address"),
+        None => host,
+    };
+    if host.is_empty() {
+        return Err("host is empty");
+    }
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid port in address");
+    }
+    Ok((host, port.parse().map_err(|_| "invalid port in address")?))
+}
+
+// The syntax check of Go's resolver. It never performs a lookup.
+pub fn domain_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let dotted = bytes.last() == Some(&b'.');
+    if bytes.is_empty() || bytes.len() > 254 || bytes.len() == 254 && !dotted {
+        return false;
+    }
+    let labels = s.strip_suffix('.').unwrap_or(s);
+    labels.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }) && labels.bytes().any(|b| !b.is_ascii_digit() && b != b'.')
+}
+
+// Look up a host name. A numeric address needs no lookup.
+pub fn resolve(endpoint: &str) -> Res<SocketAddr> {
+    let (host, port) = split_port(endpoint)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip.to_canonical(), port));
+    }
+    if !domain_name(host) {
+        return Err("invalid host name");
+    }
+    let found = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "host name lookup failed")?;
+    let found = preferred(found).ok_or("host name has no address")?;
+    Ok(SocketAddr::new(found.ip().to_canonical(), port))
+}
+
+// Most nodes listen on IPv4 only, so an IPv6 address is the second choice.
+fn preferred(found: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    found.min_by_key(|address| address.is_ipv6())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Class {
+    pub valid: bool,
+    pub local: bool,
+    pub routable: bool,
+}
+
+pub fn classify(ip: IpAddr) -> Class {
+    let (invalid, local, reserved) = match ip.to_canonical() {
+        IpAddr::V4(a) => (
+            a.is_broadcast(),
+            a.is_loopback() || a.octets()[0] == 0,
+            a.is_private() || a.is_link_local(),
+        ),
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            (
+                s[0] == 0x2001 && s[1] == 0xdb8,
+                a.is_loopback(),
+                s[0] & 0xfe00 == 0xfc00
+                    || s[0] == 0xfe80 && s[1..4] == [0, 0, 0]
+                    || s[0] == 0x2001 && s[1] & 0xfff0 == 0x10,
+            )
+        }
+    };
+    let valid = !ip.is_unspecified() && !invalid;
+    Class {
+        valid,
+        local,
+        routable: valid && !local && !reserved,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct NetAddr {
+    pub id: String,
+    pub socket: SocketAddr,
+}
+impl fmt::Display for NetAddr {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}@{}", self.id, self.socket)
+    }
+}
+// The ID and the still unresolved endpoint of an address.
+pub fn split_id(address: &str) -> Res<(String, &str)> {
+    let (id, endpoint) = strip_protocol(address)
+        .split_once('@')
+        .ok_or("address has no peer ID")?;
+    if !valid_id(id) {
+        return Err("invalid peer ID");
+    }
+    Ok((id.to_ascii_lowercase(), endpoint))
+}
+impl NetAddr {
+    pub fn new(id: &str, ip: IpAddr, port: u16) -> Res<Self> {
+        if !valid_id(id) {
+            return Err("invalid peer ID");
+        }
+        Ok(Self {
+            id: id.to_ascii_lowercase(),
+            socket: SocketAddr::new(ip.to_canonical(), port),
+        })
+    }
+    pub fn parse(address: &str) -> Res<Self> {
+        let (id, endpoint) = split_id(address)?;
+        let socket = resolve(endpoint)?;
+        Ok(Self { id, socket })
+    }
+    pub fn class(&self) -> Class {
+        classify(self.socket.ip())
+    }
+    // Addresses in one group are likely run by one operator. The address
+    // book limits how many of its buckets a single group can fill.
+    pub fn group(&self, strict: bool) -> String {
+        let class = self.class();
+        if strict && class.local {
+            return "local".into();
+        }
+        if strict && !class.routable {
+            return "unroutable".into();
+        }
+        let v4 = |a: u8, b: u8| Ipv4Addr::new(a, b, 0, 0).to_string();
+        match self.socket.ip().to_canonical() {
+            IpAddr::V4(ip) => v4(ip.octets()[0], ip.octets()[1]),
+            IpAddr::V6(ip) => {
+                let s = ip.segments();
+                let o = ip.octets();
+                if s[..6] == [0, 0, 0, 0, 0xffff, 0] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                    return v4(o[12], o[13]);
+                }
+                if s[0] == 0x2002 {
+                    return v4(o[2], o[3]);
+                }
+                if s[..2] == [0x2001, 0] {
+                    return v4(!o[12], !o[13]);
+                }
+                if s[..3] == [0xfd87, 0xd87e, 0xeb43] {
+                    return format!("tor:{}", o[6] & 15);
+                }
+                let third = if s[..2] == [0x2001, 0x470] {
+                    s[2] & 0xf000
+                } else {
+                    0
+                };
+                Ipv6Addr::new(s[0], s[1], third, 0, 0, 0, 0, 0).to_string()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ID: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+    // Both tables come from Go's TestAddrBookGroupKey.
+    const RELAXED: &[(&str, &str)] = &[
+        ("12.1.2.3", "12.1.0.0"),
+        ("173.1.2.3", "173.1.0.0"),
+        ("196.1.2.3", "196.1.0.0"),
+        ("2002:0c01:0203::", "12.1.0.0"),
+        ("2001:0:1234::f3fe:fdfc", "12.1.0.0"),
+        ("64:ff9b::0c01:0203", "12.1.0.0"),
+        ("::ffff:0:0c01:0203", "12.1.0.0"),
+        ("fd87:d87e:eb43:1234::5678", "tor:2"),
+        ("fd87:d87e:eb43:1245::6789", "tor:2"),
+        ("fd87:d87e:eb43:1345::6789", "tor:3"),
+        ("2602:100::1", "2602:100::"),
+        ("2602:0100::1234", "2602:100::"),
+        ("2001:470:1f10:a1::2", "2001:470:1000::"),
+        ("2001:0470:1f10:a1::2", "2001:470:1000::"),
+    ];
+    const STRICT: &[(&str, &str)] = &[
+        ("127.0.0.1", "local"),
+        ("::1", "local"),
+        ("0.0.0.0", "local"),
+        ("0.1.2.3", "local"),
+        ("255.255.255.255", "unroutable"),
+        ("10.1.2.3", "unroutable"),
+        ("172.16.1.2", "unroutable"),
+        ("192.168.1.2", "unroutable"),
+        ("2001:db8::1234", "unroutable"),
+        ("169.254.1.2", "unroutable"),
+        ("fc00::1234", "unroutable"),
+        ("2001:10::1234", "unroutable"),
+        ("fe80::1234", "unroutable"),
+    ];
+
+    #[test]
+    fn ipv4_is_preferred() {
+        let list = ["[::1]:7", "10.0.0.1:7", "10.0.0.2:7"].map(|a| a.parse().unwrap());
+        assert_eq!(preferred(list.into_iter()), Some(list[1]));
+        assert_eq!(preferred(list.into_iter().take(1)), Some(list[0]));
+        assert_eq!(preferred(list.into_iter().take(0)), None);
+    }
+    #[test]
+    fn groups_match_go() {
+        for (table, strict) in [(RELAXED, false), (STRICT, true)] {
+            for (ip, want) in table {
+                let addr = NetAddr::new(ID, ip.parse().unwrap(), 26656).unwrap();
+                assert_eq!(addr.group(strict), *want, "{ip}");
+            }
+        }
+    }
+
+    #[test]
+    fn host_names_resolve_and_bad_addresses_fail() {
+        let host = NetAddr::parse(&format!("tcp://{ID}@localhost:26656")).unwrap();
+        assert!(host.socket.ip().is_loopback() && host.socket.port() == 26656);
+        assert_eq!(
+            NetAddr::parse(&format!("{ID}@[::ffff:1.2.3.4]:5"))
+                .unwrap()
+                .to_string(),
+            format!("{ID}@1.2.3.4:5")
+        );
+        for bad in [
+            "",
+            "@",
+            "1.2.3.4:5",
+            "xx@1.2.3.4:5",
+            &format!("{ID}@1.2.3.4"),
+            &format!("{ID}@1.2.3.4:65536"),
+            &format!("{ID}@1.2.3.4:+5"),
+            &format!("{ID}@:5"),
+            &format!("{ID}@::1:5"),
+            &format!("{ID}@[::1:5"),
+            &format!("{ID}@-a.example:5"),
+            &format!("{ID}@1.2.3:5"),
+            &format!("{ID}@a..b:5"),
+        ] {
+            assert!(NetAddr::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn domain_names_match_go() {
+        for name in ["a", "example.com", "example.com.", "a_b.c-d.e1", "1.a"] {
+            assert!(domain_name(name), "{name}");
+        }
+        let long = "a".repeat(64);
+        for name in [
+            "", ".", "a..b", "-a", "a-", "a-.b", "1.2.3", "ü", "a b", &long,
+        ] {
+            assert!(!domain_name(name), "{name}");
+        }
+    }
+}

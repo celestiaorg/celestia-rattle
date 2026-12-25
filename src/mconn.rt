@@ -1,0 +1,728 @@
+// CometBFT MConnection: many channels share one encrypted connection. Each
+// peer has one reader thread and one writer thread. Senders only append to
+// bounded queues, so a slow peer never blocks the code that feeds it.
+use crate::{
+    Res,
+    net_info::Connection as Stats,
+    proto::{Msg, integer, message},
+    secret::{FrameReader, FrameWriter, delimited},
+    wire,
+};
+use std::{
+    collections::VecDeque,
+    net::{Shutdown, TcpStream},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+// Shared bytes let a broadcast queue one message for every peer.
+pub type Message = Arc<Vec<u8>>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Channel {
+    pub id: u8,
+    pub priority: u32,
+    // Queued messages, not counting the one being sent.
+    pub queue: usize,
+    // The largest message that a peer may send.
+    pub capacity: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    // Bytes per second. Zero means unlimited.
+    pub send_rate: u64,
+    pub recv_rate: u64,
+    pub payload: usize,
+    pub ping: Duration,
+    pub pong: Duration,
+}
+impl Default for Config {
+    // The rates are those that celestia-appd writes to config.toml.
+    fn default() -> Self {
+        Self {
+            send_rate: 200 << 20,
+            recv_rate: 200 << 20,
+            payload: 1024,
+            ping: Duration::from_secs(60),
+            pong: Duration::from_secs(45),
+        }
+    }
+}
+
+const BATCH: usize = 32;
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+const STATS: Duration = Duration::from_secs(2);
+const SAMPLE: Duration = Duration::from_millis(100);
+// A Go queue is bounded only by its length. Blocks of 128 MiB also need a
+// limit in bytes. A message is admitted while the queue is below it.
+const QUEUE_BYTES: usize = 32 << 20;
+
+// No thread leaves partial state behind, so a poisoned lock is still usable.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct Flow {
+    start: Instant,
+    bytes: u64,
+    limit: u64,
+}
+impl Flow {
+    fn new(rate: u64) -> Self {
+        Self {
+            start: Instant::now(),
+            bytes: 0,
+            limit: if rate == 0 {
+                u64::MAX
+            } else {
+                (rate / 10).max(1)
+            },
+        }
+    }
+    fn add(&mut self, n: usize) {
+        self.bytes = self.bytes.saturating_add(n as u64);
+    }
+    // The time left until this sample period has room for another packet.
+    fn wait(&mut self, now: Instant) -> Duration {
+        let passed = now.saturating_duration_since(self.start);
+        if passed >= SAMPLE {
+            self.start = now;
+            self.bytes = 0;
+        }
+        if self.bytes < self.limit {
+            return Duration::ZERO;
+        }
+        SAMPLE.saturating_sub(passed)
+    }
+}
+
+fn varint_size(n: usize) -> usize {
+    (usize::BITS - n.leading_zeros()).div_ceil(7).max(1) as usize
+}
+// Go derives the largest packet from a full payload on a one-byte channel.
+fn max_packet(payload: usize) -> usize {
+    let inner = 5 + varint_size(payload) + payload;
+    1 + varint_size(inner) + inner
+}
+
+fn push_packet(out: &mut Vec<u8>, channel: u8, eof: bool, data: &[u8]) {
+    let mut head = vec![];
+    integer(&mut head, 1, channel as usize);
+    integer(&mut head, 2, eof as usize);
+    if !data.is_empty() {
+        head.push(26);
+        wire::number(&mut head, data.len());
+    }
+    let inner = head.len() + data.len();
+    wire::number(out, 1 + varint_size(inner) + inner);
+    out.push(26);
+    wire::number(out, inner);
+    out.extend_from_slice(&head);
+    out.extend_from_slice(data);
+}
+
+enum Packet<'a> {
+    Ping,
+    Pong,
+    Data(usize, bool, &'a [u8]),
+}
+fn parse(raw: &[u8]) -> Res<Packet<'_>> {
+    match Msg::parse(raw)?.last_message(&[1, 2, 3]) {
+        Some((1, _)) => Ok(Packet::Ping),
+        Some((2, _)) => Ok(Packet::Pong),
+        Some((_, body)) => {
+            let body = Msg::parse(body)?;
+            Ok(Packet::Data(body.n(1), body.n(2) != 0, body.b(3)))
+        }
+        None => Err("unknown peer packet"),
+    }
+}
+
+struct Outbound {
+    spec: Channel,
+    queue: VecDeque<Message>,
+    // Bytes of the first message that are already sent.
+    offset: usize,
+    bytes: usize,
+    recent: u64,
+}
+impl Outbound {
+    fn has_room(&self) -> bool {
+        // The message being sent has left Go's queue.
+        let sending = (self.offset > 0) as usize;
+        self.queue.len() < self.spec.queue + sending && self.bytes < QUEUE_BYTES
+    }
+}
+
+struct State {
+    channels: Vec<Outbound>,
+    pong_due: bool,
+    pong_by: Option<Instant>,
+    flush_by: Option<Instant>,
+    closed: Option<&'static str>,
+    // The writer sleeps on its condition variable.
+    idle: bool,
+}
+impl State {
+    fn pending(&self) -> bool {
+        self.channels.iter().any(|c| !c.queue.is_empty())
+    }
+    // Pick the channel with the least recent traffic for its priority.
+    fn pack(&mut self, payload: usize, out: &mut Vec<u8>) -> Option<(u8, usize)> {
+        let ratio = |c: &Outbound| c.recent as f64 / c.spec.priority.max(1) as f64;
+        let mut best: Option<usize> = None;
+        for (i, c) in self.channels.iter().enumerate() {
+            if !c.queue.is_empty() && best.is_none_or(|b| ratio(c) < ratio(&self.channels[b])) {
+                best = Some(i);
+            }
+        }
+        let c = &mut self.channels[best?];
+        let first = c.queue.front()?;
+        let rest = &first[c.offset..];
+        let chunk = &rest[..rest.len().min(payload)];
+        let eof = chunk.len() == rest.len();
+        let before = out.len();
+        push_packet(out, c.spec.id, eof, chunk);
+        let size = out.len() - before;
+        c.recent = c.recent.saturating_add(size as u64);
+        if eof {
+            c.bytes -= first.len();
+            c.offset = 0;
+            c.queue.pop_front();
+        } else {
+            c.offset += payload;
+        }
+        Some((c.spec.id, size))
+    }
+}
+
+pub struct Connection {
+    config: Config,
+    state: Mutex<State>,
+    work: Condvar,
+    room: Condvar,
+    socket: TcpStream,
+    running: AtomicBool,
+    stats: Arc<Stats>,
+}
+
+impl Connection {
+    pub fn new(
+        socket: &TcpStream,
+        channels: &[Channel],
+        config: &Config,
+        stats: Arc<Stats>,
+    ) -> Res<Self> {
+        // A peer that accepts nothing for this long is as dead as one that
+        // does not answer a ping.
+        socket
+            .set_write_timeout(Some(config.pong))
+            .map_err(|_| "peer socket setup")?;
+        Ok(Self {
+            config: config.clone(),
+            state: Mutex::new(State {
+                channels: channels
+                    .iter()
+                    .map(|spec| Outbound {
+                        spec: *spec,
+                        queue: VecDeque::new(),
+                        offset: 0,
+                        bytes: 0,
+                        recent: 0,
+                    })
+                    .collect(),
+                pong_due: false,
+                pong_by: None,
+                flush_by: None,
+                closed: None,
+                idle: false,
+            }),
+            work: Condvar::new(),
+            room: Condvar::new(),
+            socket: socket.try_clone().map_err(|_| "peer socket setup")?,
+            running: AtomicBool::new(true),
+            stats,
+        })
+    }
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+    // Close at once. The first reason wins, and both threads then finish.
+    pub fn close(&self, reason: &'static str) {
+        {
+            let mut state = lock(&self.state);
+            state.closed.get_or_insert(reason);
+            self.running.store(false, Ordering::Release);
+        }
+        let _ = self.socket.shutdown(Shutdown::Both);
+        self.work.notify_all();
+        self.room.notify_all();
+    }
+    // Refuse new messages, send the queued ones and then close.
+    pub fn flush_close(&self) {
+        let mut state = lock(&self.state);
+        state.flush_by.get_or_insert(Instant::now() + FLUSH_TIMEOUT);
+        drop(state);
+        self.work.notify_all();
+        self.room.notify_all();
+    }
+
+    fn queue(&self, id: u8, message: &Message, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut state = lock(&self.state);
+        let Some(i) = state.channels.iter().position(|c| c.spec.id == id) else {
+            return false;
+        };
+        loop {
+            if state.closed.is_some() || state.flush_by.is_some() {
+                return false;
+            }
+            if state.channels[i].has_room() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = match self.room.wait_timeout(state, left) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        let channel = &mut state.channels[i];
+        channel.bytes += message.len();
+        channel.queue.push_back(message.clone());
+        let wake = std::mem::take(&mut state.idle);
+        drop(state);
+        if wake {
+            self.work.notify_one();
+        }
+        true
+    }
+    // Queue a message without waiting. False means that the queue is full,
+    // the channel is unknown or the connection is closed.
+    pub fn try_send(&self, channel: u8, message: &Message) -> bool {
+        self.queue(channel, message, Duration::ZERO)
+    }
+    // Wait up to ten seconds for room, as Go does.
+    pub fn send(&self, channel: u8, message: &Message) -> bool {
+        self.queue(channel, message, SEND_TIMEOUT)
+    }
+
+    // Runs on the writer thread until the connection closes.
+    pub fn write_loop(&self, mut writer: FrameWriter) {
+        let mut flow = Flow::new(self.config.send_rate);
+        let mut ping = Instant::now() + self.config.ping;
+        let mut decay = Instant::now() + STATS;
+        let mut out = vec![];
+        let mut sent: Vec<(u8, usize)> = vec![];
+        loop {
+            out.clear();
+            sent.clear();
+            let mut state = lock(&self.state);
+            loop {
+                if state.closed.is_some() {
+                    return;
+                }
+                let now = Instant::now();
+                if state.pong_by.is_some_and(|by| now >= by) {
+                    drop(state);
+                    return self.close("pong timeout");
+                }
+                if now >= decay {
+                    for c in &mut state.channels {
+                        c.recent = c.recent / 5 * 4;
+                    }
+                    decay = now + STATS;
+                }
+                if std::mem::take(&mut state.pong_due) {
+                    wire::frame(&mut out, &message(2, &[]));
+                }
+                if now >= ping {
+                    wire::frame(&mut out, &message(1, &[]));
+                    state.pong_by.get_or_insert(now + self.config.pong);
+                    ping = now + self.config.ping;
+                }
+                let pending = state.pending();
+                let throttle = flow.wait(now);
+                if pending && throttle.is_zero() {
+                    for _ in 0..BATCH {
+                        let Some(packet) = state.pack(self.config.payload, &mut out) else {
+                            break;
+                        };
+                        sent.push(packet);
+                    }
+                }
+                if !out.is_empty() {
+                    break;
+                }
+                if state.flush_by.is_some_and(|by| !pending || now >= by) {
+                    drop(state);
+                    return self.close("stopped");
+                }
+                let mut until = ping.min(decay);
+                if let Some(by) = state.pong_by {
+                    until = until.min(by);
+                }
+                if pending {
+                    until = until.min(now + throttle);
+                }
+                state.idle = !pending;
+                state = match self
+                    .work
+                    .wait_timeout(state, until.saturating_duration_since(now))
+                {
+                    Ok((guard, _)) => guard,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+                state.idle = false;
+            }
+            drop(state);
+            if !sent.is_empty() {
+                self.room.notify_all();
+            }
+            if let Err(reason) = writer.send(&out) {
+                return self.close(reason);
+            }
+            flow.add(out.len());
+            let mut control = out.len();
+            for (channel, size) in &sent {
+                self.stats.outgoing(*channel as usize, *size);
+                control -= size;
+            }
+            if control > 0 {
+                self.stats.outgoing(usize::MAX, control);
+            }
+        }
+    }
+
+    // Runs on the reader thread until the connection closes, and returns the
+    // reason. `limit` is asked when a message starts: a message over it is
+    // skipped without buffering it, for example a block nobody requested.
+    pub fn read_loop(
+        &self,
+        mut reader: FrameReader,
+        limit: impl Fn(u8) -> usize,
+        mut deliver: impl FnMut(u8, Vec<u8>) -> Res<()>,
+    ) -> &'static str {
+        let mut input = Input::new(&lock(&self.state).channels);
+        let mut flow = Flow::new(self.config.recv_rate);
+        let largest = max_packet(self.config.payload);
+        let mut step = || -> Res<()> {
+            let throttle = flow.wait(Instant::now());
+            if !throttle.is_zero() {
+                std::thread::sleep(throttle);
+            }
+            let raw = delimited(largest, |dst| reader.exact(dst))?;
+            let size = raw.len() + varint_size(raw.len());
+            flow.add(size);
+            self.stats.incoming(size);
+            match parse(&raw)? {
+                Packet::Ping => {
+                    lock(&self.state).pong_due = true;
+                    self.work.notify_one();
+                }
+                Packet::Pong => lock(&self.state).pong_by = None,
+                Packet::Data(channel, eof, data) => {
+                    if let Some((id, message)) = input.push(channel, eof, data, &limit)? {
+                        deliver(id, message)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        loop {
+            if let Err(reason) = step() {
+                self.close(reason);
+                return lock(&self.state).closed.unwrap_or(reason);
+            }
+        }
+    }
+}
+
+struct Inbound {
+    id: u8,
+    capacity: usize,
+    limit: usize,
+    data: Vec<u8>,
+    skipped: usize,
+}
+struct Input(Vec<Inbound>);
+impl Input {
+    fn new(channels: &[Outbound]) -> Self {
+        Self(
+            channels
+                .iter()
+                .map(|c| Inbound {
+                    id: c.spec.id,
+                    capacity: c.spec.capacity,
+                    limit: 0,
+                    data: vec![],
+                    skipped: 0,
+                })
+                .collect(),
+        )
+    }
+    // Add a packet, and return the message that it completes.
+    fn push(
+        &mut self,
+        channel: usize,
+        eof: bool,
+        data: &[u8],
+        limit: impl Fn(u8) -> usize,
+    ) -> Res<Option<(u8, Vec<u8>)>> {
+        let c = self
+            .0
+            .iter_mut()
+            .find(|c| c.id as usize == channel)
+            .ok_or("unknown peer channel")?;
+        if c.data.is_empty() && c.skipped == 0 {
+            c.limit = c.capacity.min(limit(c.id));
+        }
+        let total = c.data.len() + c.skipped + data.len();
+        if total > c.capacity {
+            return Err("peer receive capacity");
+        }
+        if c.skipped > 0 || total > c.limit {
+            c.data = vec![];
+            c.skipped = if eof { 0 } else { total };
+            return Ok(None);
+        }
+        c.data.extend_from_slice(data);
+        Ok(eof.then(|| (c.id, std::mem::take(&mut c.data))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::{self, Session};
+    use std::{sync::mpsc, thread::JoinHandle};
+
+    const CHANNELS: [Channel; 2] = [
+        Channel {
+            id: 1,
+            priority: 1,
+            queue: 4,
+            capacity: 100_000,
+        },
+        Channel {
+            id: 2,
+            priority: 10,
+            queue: 4000,
+            capacity: 3000,
+        },
+    ];
+    struct End {
+        conn: Arc<Connection>,
+        inbox: mpsc::Receiver<(u8, Vec<u8>)>,
+        reader: JoinHandle<&'static str>,
+        writer: JoinHandle<()>,
+    }
+    fn message_of(n: usize) -> Message {
+        Arc::new((0..n).map(|i| i as u8).collect())
+    }
+    fn connection(session: &Session, config: &Config) -> Arc<Connection> {
+        let stats = Arc::new(Stats::new(&[1, 2]));
+        Arc::new(Connection::new(session.reader.socket(), &CHANNELS, config, stats).unwrap())
+    }
+    fn run(session: Session, config: &Config) -> End {
+        let conn = connection(&session, config);
+        let (send, inbox) = mpsc::channel();
+        let (a, b) = (conn.clone(), conn.clone());
+        let (reader, writer) = (session.reader, session.writer);
+        End {
+            conn,
+            inbox,
+            reader: std::thread::spawn(move || {
+                a.read_loop(
+                    reader,
+                    |id| if id == 1 { 50_000 } else { usize::MAX },
+                    |id, m| send.send((id, m)).map_err(|_| "inbox"),
+                )
+            }),
+            writer: std::thread::spawn(move || b.write_loop(writer)),
+        }
+    }
+    fn ends(config: &Config) -> (End, End) {
+        let (a, b) = secret::tests::pair();
+        (run(a, config), run(b, config))
+    }
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn channels_interleave_and_messages_keep_their_order() {
+        let (a, b) = ends(&Config::default());
+        for n in [0, 1, 1024, 1025, 50_000] {
+            assert!(a.conn.send(1, &message_of(n)));
+            assert!(a.conn.send(2, &message_of(n % 3000)));
+        }
+        let got = (0..10)
+            .map(|_| b.inbox.recv_timeout(WAIT).unwrap())
+            .collect::<Vec<_>>();
+        for id in [1, 2] {
+            let sizes = got
+                .iter()
+                .filter(|(c, _)| *c == id)
+                .map(|(_, m)| m.len())
+                .collect::<Vec<_>>();
+            let last = if id == 1 { 50_000 } else { 50_000 % 3000 };
+            assert_eq!(sizes, [0, 1, 1024, 1025, last]);
+        }
+        assert!(got.iter().all(|(_, m)| *m == *message_of(m.len())));
+        assert!(!a.conn.try_send(9, &message_of(1)));
+        a.conn.close("done");
+        assert_eq!(a.reader.join().unwrap(), "done");
+        assert_eq!(b.reader.join().unwrap(), "peer read");
+        a.writer.join().unwrap();
+        b.writer.join().unwrap();
+        assert!(!b.conn.try_send(1, &message_of(1)));
+    }
+
+    // A message over the current limit is dropped but the peer stays. One
+    // over the channel capacity ends the connection.
+    #[test]
+    fn oversized_messages_are_skipped_then_fatal() {
+        let (a, b) = ends(&Config::default());
+        assert!(a.conn.send(1, &message_of(60_000)));
+        assert!(a.conn.send(1, &message_of(7)));
+        assert_eq!(b.inbox.recv_timeout(WAIT).unwrap().1.len(), 7);
+        assert!(a.conn.send(2, &message_of(3001)));
+        assert_eq!(b.reader.join().unwrap(), "peer receive capacity");
+    }
+
+    #[test]
+    fn priority_divides_the_bandwidth() {
+        let (session, _peer) = secret::tests::pair();
+        let conn = connection(&session, &Config::default());
+        for _ in 0..4 {
+            assert!(conn.try_send(1, &message_of(90_000)));
+        }
+        assert!(!conn.try_send(1, &message_of(1)));
+        for _ in 0..200 {
+            assert!(conn.try_send(2, &message_of(2048)));
+        }
+        let mut state = lock(&conn.state);
+        let mut out = vec![];
+        let low = (0..220)
+            .filter(|_| state.pack(1024, &mut out).unwrap().0 == 1)
+            .count();
+        assert!((18..=22).contains(&low), "{low}");
+    }
+
+    #[test]
+    fn full_queue_waits_for_room_and_close_releases_the_sender() {
+        let (session, _peer) = secret::tests::pair();
+        let conn = connection(&session, &Config::default());
+        while conn.try_send(1, &message_of(1)) {}
+        let blocked = conn.clone();
+        let sender = std::thread::spawn(move || blocked.send(1, &message_of(1)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!sender.is_finished());
+        conn.close("bye");
+        assert!(!sender.join().unwrap());
+    }
+
+    #[test]
+    fn queued_bytes_are_bounded() {
+        let (session, _peer) = secret::tests::pair();
+        let conn = connection(&session, &Config::default());
+        let big = message_of(QUEUE_BYTES / 2 + 1);
+        assert!(conn.try_send(1, &big) && conn.try_send(1, &big));
+        assert!(!conn.try_send(1, &big));
+    }
+
+    #[test]
+    fn flush_close_delivers_the_queue() {
+        let (a, b) = ends(&Config::default());
+        for _ in 0..500 {
+            assert!(a.conn.send(2, &message_of(3000)));
+        }
+        a.conn.flush_close();
+        assert!(!a.conn.send(2, &message_of(1)));
+        assert_eq!(a.reader.join().unwrap(), "stopped");
+        assert_eq!(b.reader.join().unwrap(), "peer read");
+        assert_eq!(b.inbox.iter().count(), 500);
+    }
+
+    #[test]
+    fn pings_keep_a_live_peer_and_drop_a_silent_one() {
+        let config = Config {
+            ping: Duration::from_millis(60),
+            pong: Duration::from_millis(50),
+            ..Config::default()
+        };
+        let (a, b) = ends(&config);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(a.conn.is_running() && b.conn.is_running());
+        let (session, _silent) = secret::tests::pair();
+        let start = Instant::now();
+        assert_eq!(run(session, &config).reader.join().unwrap(), "pong timeout");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn rates_limit_both_directions() {
+        for (send_rate, recv_rate) in [(200_000, 0), (0, 200_000)] {
+            let config = Config {
+                send_rate,
+                recv_rate,
+                ..Config::default()
+            };
+            let (a, b) = ends(&config);
+            let start = Instant::now();
+            for _ in 0..2 {
+                assert!(a.conn.send(1, &message_of(50_000)));
+            }
+            for _ in 0..2 {
+                b.inbox.recv_timeout(WAIT).unwrap();
+            }
+            let spent = start.elapsed();
+            assert!(
+                spent > Duration::from_millis(200) && spent < WAIT,
+                "{spent:?}"
+            );
+        }
+    }
+
+    // Every mutation of a valid packet must be an error or a packet.
+    #[test]
+    fn malformed_packets_never_panic() {
+        let mut good = vec![];
+        push_packet(&mut good, 1, true, &[5; 40]);
+        assert!(good.len() - 1 <= max_packet(40));
+        let channels = CHANNELS.map(|spec| Outbound {
+            spec,
+            queue: VecDeque::new(),
+            offset: 0,
+            bytes: 0,
+            recent: 0,
+        });
+        let mut input = Input::new(&channels);
+        let mut seed = 1u64;
+        for round in 0..200_000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut raw = good[1..].to_vec();
+            raw[(seed >> 33) as usize % 12] = (seed >> 50) as u8;
+            raw.truncate(if round % 3 == 0 {
+                (seed >> 20) as usize % 45
+            } else {
+                45
+            });
+            if let Ok(Packet::Data(channel, eof, data)) = parse(&raw) {
+                if input.push(channel, eof, data, |_| usize::MAX).is_err() {
+                    input = Input::new(&channels);
+                }
+            }
+        }
+    }
+}

@@ -3,8 +3,10 @@
 use crate::{
     Res,
     block_store::Store,
+    node_key::{Pair, generate as identity, id, random},
     packets,
     proto::{Msg, bytes, integer, message},
+    secret::{FrameReader, FrameWriter, Session, delimited},
     wire::{Reader, frame},
 };
 use std::{
@@ -17,49 +19,12 @@ use std::{
     time::Duration,
 };
 
-unsafe extern "C" {
-    safe fn peer_ephemeral(seed: &[u8], out: &mut [u8]) -> bool;
-    safe fn peer_session(seed: &[u8], remote: &[u8], out: &mut [u8]) -> bool;
-    safe fn peer_frame(key: &[u8], seq: usize, frame: &mut [u8], open: usize) -> bool;
-}
-
-fn random() -> Res<[u8; 32]> {
-    let mut seed = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut seed))
-        .map_err(|_| "peer entropy unavailable")?;
-    Ok(seed)
-}
-fn id(pk: &[u8]) -> String {
-    crate::block::hex(&crate::sha256::hash(pk.to_vec())[..20]).to_lowercase()
-}
-fn delimited(limit: usize, mut read: impl FnMut(&mut [u8]) -> Res<()>) -> Res<Vec<u8>> {
-    let mut size = 0usize;
-    for i in 0..5 {
-        let mut c = [0u8; 1];
-        read(&mut c)?;
-        size |= ((c[0] & 127) as usize) << (7 * i);
-        if size > limit {
-            return Err("oversized peer message");
-        }
-        if c[0] < 128 {
-            let mut body = vec![0u8; size];
-            read(&mut body)?;
-            return Ok(body);
-        }
-    }
-    Err("invalid peer length")
-}
 pub struct Link {
     remote: String,
     node: Vec<u8>,
     stats: Arc<crate::net_info::Connection>,
-    socket: TcpStream,
-    session: [u8; 96],
-    input: usize,
-    output: usize,
-    pending: Vec<u8>,
-    pos: usize,
+    reader: FrameReader,
+    writer: FrameWriter,
 }
 impl Link {
     pub fn peer_id(&self) -> &str {
@@ -68,9 +33,10 @@ impl Link {
     pub fn round_timeout(&self, ms: Option<u32>) -> Res<()> {
         if let Some(ms) = ms {
             let limit = Some(Duration::from_millis(u64::from(ms)));
-            self.socket
+            let socket = self.reader.socket();
+            socket
                 .set_read_timeout(limit)
-                .and_then(|_| self.socket.set_write_timeout(limit))
+                .and_then(|_| socket.set_write_timeout(limit))
                 .map_err(|_| "round socket timeout")?;
         }
         Ok(())
@@ -90,123 +56,36 @@ impl Link {
         Ok(())
     }
     fn register(&self, shared: &Shared, outbound: bool) -> Res<()> {
-        let socket = self.socket.peer_addr().map_err(|_| "peer address")?;
+        let socket = self
+            .reader
+            .socket()
+            .peer_addr()
+            .map_err(|_| "peer address")?;
         shared
             .lock()
             .map_err(|_| "observer lock")?
             .network()
             .register(&self.node, outbound, socket, &self.stats)
     }
-    fn send(&mut self, data: &[u8]) -> Res<()> {
-        send_frames(
-            &mut self.socket,
-            &self.session[32..64],
-            &mut self.output,
-            data,
-        )
-    }
-    fn exact(&mut self, mut dst: &mut [u8]) -> Res<()> {
-        while !dst.is_empty() {
-            if self.pos == self.pending.len() {
-                let mut buf = [0u8; 1044];
-                self.socket.read_exact(&mut buf).map_err(|_| "peer read")?;
-                if !peer_frame(&self.session[..32], self.input, &mut buf, 1) {
-                    return Err("invalid peer frame");
-                }
-                self.input += 1;
-                let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
-                if len == 0 || len > 1024 {
-                    return Err("invalid peer frame size");
-                }
-                self.pending = buf[4..4 + len].to_vec();
-                self.pos = 0;
-            }
-            let n = (self.pending.len() - self.pos).min(dst.len());
-            dst[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
-            self.pos += n;
-            dst = &mut dst[n..];
-        }
-        Ok(())
-    }
-    fn exchange(&mut self, raw: &[u8], limit: usize) -> Res<Vec<u8>> {
-        let mut send = vec![];
-        frame(&mut send, raw);
-        self.send(&send)?;
-        delimited(limit, |part| self.exact(part))
-    }
     fn connect(
-        mut socket: TcpStream,
-        identity: &[u8],
+        socket: TcpStream,
+        identity: &Pair,
         local: &[u8],
         expected: Option<&str>,
     ) -> Res<Self> {
-        let timeout = Some(Duration::from_secs(10));
+        let session = Session::open(socket, identity, local, expected, Duration::from_secs(10))?;
+        let socket = session.reader.socket();
         socket
-            .set_read_timeout(timeout)
-            .map_err(|_| "peer read timeout")?;
-        socket
-            .set_write_timeout(timeout)
-            .map_err(|_| "peer write timeout")?;
-        socket.set_nodelay(true).map_err(|_| "peer socket setup")?;
-        let secret = random()?;
-        let mut ephemeral = [0u8; 32];
-        if !peer_ephemeral(&secret, &mut ephemeral) {
-            return Err("peer key generation");
-        }
-        let mut send = vec![];
-        frame(&mut send, &message(1, &ephemeral));
-        socket.write_all(&send).map_err(|_| "peer key write")?;
-        let peer = delimited(1024, |dst| {
-            socket.read_exact(dst).map_err(|_| "peer key read")
-        })?;
-        let mut session = [0u8; 96];
-        if !peer_session(&secret, Msg::parse(&peer)?.b(1), &mut session) {
-            return Err("peer key agreement");
-        }
-        let mut sig = [0u8; 64];
-        if !crate::privval::consensus_sign(identity, &session[64..], &mut sig) {
-            return Err("peer signature");
-        }
-        let mut link = Self {
-            remote: String::new(),
-            node: vec![],
-            stats: Arc::new(crate::net_info::Connection::new(Msg::parse(local)?.b(6))),
-            socket,
-            session,
-            input: 0,
-            output: 0,
-            pending: vec![],
-            pos: 0,
-        };
-        let mut auth = message(1, &message(1, &identity[32..]));
-        bytes(&mut auth, 2, &sig);
-        let peer = link.exchange(&auth, 1024)?;
-        let proof = Msg::parse(&peer)?;
-        let key = Msg::parse(proof.b(1))?;
-        key.check_tags(&[10], &[])?;
-        let pk = key.b(1);
-        if pk == &identity[32..] || !crate::validator_signature(pk, &link.session[64..], proof.b(2))
-        {
-            return Err("peer authentication failed");
-        }
-        let remote = id(pk);
-        if expected.is_some_and(|wanted| remote != wanted) {
-            return Err("wrong peer ID");
-        }
-        let info = link.exchange(local, 10240)?;
-        let node = Msg::parse(&info)?;
-        if node.b(2) != remote.as_bytes()
-            || !crate::peer::validate(&node)?.is_empty()
-            || !crate::peer::compatible(&Msg::parse(local)?, &node)?.is_empty()
-        {
-            return Err("incompatible peer");
-        }
-        link.socket
             .set_read_timeout(Some(Duration::from_secs(90)))
+            .and_then(|_| socket.set_write_timeout(Some(Duration::from_secs(10))))
             .map_err(|_| "peer idle timeout")?;
-        link.remote = remote;
-        link.node = info;
-        Ok(link)
+        Ok(Self {
+            remote: session.id,
+            node: session.node,
+            stats: Arc::new(crate::net_info::Connection::new(Msg::parse(local)?.b(6))),
+            reader: session.reader,
+            writer: session.writer,
+        })
     }
     fn transmit(&mut self, raw: &[u8]) -> Res<()> {
         self.channel(64, raw)
@@ -215,7 +94,7 @@ impl Link {
         let mut input = vec![];
         frame(&mut input, &packets::packet(ch, true, raw));
         let data = packets::run("encode", 1024, &input)?;
-        self.send(&data)?;
+        self.writer.send(&data)?;
         self.stats.outgoing(ch, data.len());
         Ok(())
     }
@@ -251,7 +130,7 @@ impl Link {
         let mut stream = packets::Stream::default();
         let mut size = 0;
         loop {
-            let raw = delimited(1040, |dst| self.exact(dst))?;
+            let raw = delimited(1040, |dst| self.reader.exact(dst))?;
             let mut input = vec![];
             frame(&mut input, &raw);
             self.stats.incoming(input.len());
@@ -269,7 +148,7 @@ impl Link {
                 1 => {
                     let mut pong = vec![];
                     frame(&mut pong, &message(2, &[]));
-                    self.send(&pong)?;
+                    self.writer.send(&pong)?;
                     self.stats.outgoing(0, pong.len());
                 }
                 2 => {}
@@ -289,15 +168,6 @@ impl Link {
             }
         }
     }
-}
-fn identity() -> Res<[u8; 64]> {
-    let mut pair = [0u8; 64];
-    let (seed, key) = pair.split_at_mut(32);
-    seed.copy_from_slice(&random()?);
-    if !crate::privval::consensus_public(seed, key) {
-        return Err("node identity generation");
-    }
-    Ok(pair)
 }
 // A peer ID identifies one advertised service. Keep these files separate
 // from the validator key, and never replace an unreadable identity.
@@ -389,7 +259,7 @@ impl Archive {
         }
     }
 }
-fn respond(socket: TcpStream, pair: &[u8], local: &[u8], store: &Archive) -> Res<()> {
+fn respond(socket: TcpStream, pair: &Pair, local: &[u8], store: &Archive) -> Res<()> {
     let mut link = Link::connect(socket, pair, local, None)?;
     if let Archive::Live(shared) | Archive::Cat(shared) = store {
         link.register(shared, false)?;
@@ -758,20 +628,6 @@ impl Follower {
         }
     }
 }
-fn send_frames(socket: &mut TcpStream, key: &[u8], seq: &mut usize, data: &[u8]) -> Res<()> {
-    for chunk in data.chunks(1024) {
-        let mut buf = [0u8; 1044];
-        buf[..4].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
-        buf[4..4 + chunk.len()].copy_from_slice(chunk);
-        if !peer_frame(key, *seq, &mut buf, 0) {
-            return Err("peer seal failed");
-        }
-        *seq += 1;
-        socket.write_all(&buf).map_err(|_| "peer write")?;
-    }
-    Ok(())
-}
-
 pub type Shared = Arc<std::sync::Mutex<crate::rpc::Server>>;
 pub fn cat(
     port: Option<u16>,
@@ -802,26 +658,28 @@ pub fn cat(
 
 // Keep full duplex reads running while a large requested transaction is
 // being written. There is exactly one writer for the outbound sequence.
-fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
+fn gossip(link: Link, shared: &Shared) -> Res<()> {
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     use std::time::Instant;
-    let mut socket = link.socket.try_clone().map_err(|_| "CAT socket")?;
-    let key = link.session[32..64].to_vec();
-    link.session[32..64].fill(0);
-    let mut seq = link.output;
-    let stats = link.stats.clone();
-    let mut peer = crate::cat::Peer::open(
-        link.remote.clone(),
-        &mut shared.lock().map_err(|_| "CAT lock")?.requests,
-    )?;
+    let Link {
+        remote,
+        stats,
+        mut reader,
+        mut writer,
+        ..
+    } = link;
+    let socket = reader.socket().try_clone().map_err(|_| "CAT socket")?;
+    let received = stats.clone();
+    let mut peer =
+        crate::cat::Peer::open(remote, &mut shared.lock().map_err(|_| "CAT lock")?.requests)?;
     let (send, recv) = sync_channel(2);
     std::thread::spawn(move || -> Res<()> {
         let mut stream = packets::Stream::default();
         loop {
-            let raw = delimited(1040, |dst| link.exact(dst))?;
+            let raw = delimited(1040, |dst| reader.exact(dst))?;
             let mut input = vec![];
             frame(&mut input, &raw);
-            link.stats.incoming(input.len());
+            received.incoming(input.len());
             let packet = stream.decode(1024, &input)?;
             if stream.pending_bytes() > ((8 << 20) + 32) {
                 return Err("CAT receive capacity");
@@ -844,12 +702,12 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
             if ping.elapsed() >= Duration::from_secs(30) {
                 let mut buf = vec![];
                 frame(&mut buf, &message(1, &[]));
-                send_frames(&mut socket, &key, &mut seq, &buf)?;
+                writer.send(&buf)?;
                 stats.outgoing(0, buf.len());
                 ping = Instant::now();
             }
             for (channel, raw) in packets_out {
-                write_cat(&stats, &mut socket, &key, &mut seq, channel, &raw)?;
+                write_cat(&stats, &mut writer, channel, &raw)?;
             }
             let packet = match recv.recv_timeout(tick.saturating_duration_since(Instant::now())) {
                 Ok(data) => data,
@@ -862,7 +720,7 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
                 1 => {
                     let mut pong = vec![];
                     frame(&mut pong, &message(2, &[]));
-                    send_frames(&mut socket, &key, &mut seq, &pong)?;
+                    writer.send(&pong)?;
                     stats.outgoing(0, pong.len());
                 }
                 2 => {}
@@ -873,7 +731,7 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
                         peer.receive(&mut state, packet.n(1), packet.b(3))?
                     };
                     for (channel, reply) in replies {
-                        write_cat(&stats, &mut socket, &key, &mut seq, channel, &reply)?;
+                        write_cat(&stats, &mut writer, channel, &reply)?;
                     }
                 }
                 _ => return Err("invalid CAT packet"),
@@ -887,16 +745,14 @@ fn gossip(mut link: Link, shared: &Shared) -> Res<()> {
 
 fn write_cat(
     stats: &crate::net_info::Connection,
-    socket: &mut TcpStream,
-    key: &[u8],
-    seq: &mut usize,
+    writer: &mut FrameWriter,
     channel: usize,
     data: &[u8],
 ) -> Res<()> {
     let mut msg = vec![];
     frame(&mut msg, &packets::packet(channel, true, data));
     let data = packets::run("encode", 1024, &msg)?;
-    send_frames(socket, key, seq, &data)?;
+    writer.send(&data)?;
     stats.outgoing(channel, data.len());
     Ok(())
 }

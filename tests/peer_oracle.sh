@@ -12,6 +12,8 @@ for line in open('target/peer.jsonl'):
     artifact = json.loads(line)
     if artifact['reason'] == 'compiler-artifact':
         for f in artifact['filenames']:
+            if f.endswith(('.rlib', '.rmeta', '.so')):
+                folders[f.rsplit('/',1)[0]] = None
             if f.endswith('.rlib'):
                 libs[artifact['target']['name']] = f
             if f.endswith(('.rlib', '.rmeta', '.so')):
