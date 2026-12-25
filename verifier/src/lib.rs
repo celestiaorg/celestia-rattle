@@ -304,6 +304,102 @@ pub unsafe extern "C" fn snapshot_zlib(
     encoder.total_out() as usize
 }
 
+/// Add whole 64-byte blocks to a SHA-256 state of eight big-endian words.
+/// Return false, without a change, when a length does not fit.
+///
+/// # Safety
+/// The adapter supplies disjoint borrowed input and mutable output slices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sha256_blocks(
+    state: *mut u8,
+    state_len: usize,
+    blocks: *const u8,
+    len: usize,
+) -> bool {
+    if state_len != 32 || len % 64 != 0 {
+        return false;
+    }
+    // SAFETY: See the slice contract above. A block is a plain array of 64
+    // bytes, so any slice of whole blocks is a valid slice of arrays.
+    let (state, blocks) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(state, 32),
+            std::slice::from_raw_parts(
+                blocks.cast::<sha2::digest::generic_array::GenericArray<u8, _>>(),
+                len / 64,
+            ),
+        )
+    };
+    let mut words = [0; 8];
+    for (word, bytes) in words.iter_mut().zip(state.chunks(4)) {
+        *word = u32::from_be_bytes(bytes.try_into().unwrap());
+    }
+    sha2::compress256(&mut words, blocks);
+    for (word, bytes) in words.iter().zip(state.chunks_mut(4)) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    true
+}
+
+type Streams = std::sync::Mutex<(usize, std::collections::BTreeMap<usize, flate2::Decompress>)>;
+static INFLATE: Streams = std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+
+/// Start one zlib stream. Rattle holds an identifier and never a pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn inflate_open() -> usize {
+    let mut table = INFLATE.lock().unwrap();
+    table.0 += 1;
+    let id = table.0;
+    table.1.insert(id, flate2::Decompress::new(true));
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn inflate_close(id: usize) {
+    INFLATE.lock().unwrap().1.remove(&id);
+}
+
+/// Decode the next part of a stream. Return 0 on malformed input. Otherwise
+/// bits 62 and 63 hold 1 when the stream continues and 2 at its end, bits 31
+/// to 61 the consumed bytes and bits 0 to 30 the produced bytes. Slices take
+/// two registers each, so a third one would not reach this function intact.
+///
+/// # Safety
+/// The adapter supplies disjoint borrowed input and mutable output slices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inflate_step(
+    id: usize,
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    if cap == 0 || len >= 1 << 31 || cap >= 1 << 31 {
+        return 0;
+    }
+    // SAFETY: See the slice contract above.
+    let (src, dst) = unsafe {
+        (
+            std::slice::from_raw_parts(data, len),
+            std::slice::from_raw_parts_mut(out, cap),
+        )
+    };
+    // Take the decoder out so that streams never wait for each other.
+    let Some(mut decoder) = INFLATE.lock().unwrap().1.remove(&id) else {
+        return 0;
+    };
+    let (before_in, before_out) = (decoder.total_in(), decoder.total_out());
+    let status = match decoder.decompress(src, dst, flate2::FlushDecompress::None) {
+        Ok(flate2::Status::StreamEnd) => 2,
+        Ok(_) => 1,
+        Err(_) => return 0,
+    };
+    let used = (decoder.total_in() - before_in) as usize;
+    let made = (decoder.total_out() - before_out) as usize;
+    INFLATE.lock().unwrap().1.insert(id, decoder);
+    status << 62 | used << 31 | made
+}
+
 /// Restore GF(2^16) shards using the same SIMD library as celestia-rs.
 ///
 /// # Safety

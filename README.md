@@ -1230,9 +1230,8 @@ for retry. The ordered digests determine the position of each chunk.
 It checks chunk digests, the compressed stream digest, IAVL structure,
 the reconstructed multistore root and, when present, the staking history
 header. The signed build uses flate2 for zlib through the verifier library.
-The implementation buffers the image in memory, limits compressed and
-uncompressed data to roughly 128 MiB each and supports up to 1,024 chunks,
-128 stores and a million nodes. This targets small devnets.
+An import works on one chunk at a time, so it can load a Mainnet snapshot.
+An export still buffers the whole image and is limited to 128 MiB.
 
 Only a completed restore enters the chain-specific journal. Restarting
 during transfer requires a fresh offer. The restored height is the oldest
@@ -1240,6 +1239,29 @@ available state. After building the Rust oracles with tests/oracle.sh,
 the snapshot tests round-trip each devnet through the celestia-rs importer,
 recompress and split the stream, exercise retries and restarts, and compare
 the remaining FinalizeBlock and Commit replies byte for byte.
+
+Check a snapshot directory of a Go node, with files named `0`, `1` and so on:
+
+```sh
+target/celestia-signed snapshot-check DIRECTORY HEIGHT CHAIN_ID APP_HASH
+```
+
+### State database
+
+`--state=DIRECTORY` keeps the state on disk, so that a restart does not
+replay the journal:
+
+```sh
+target/celestia-signed abci-signed-snapshots CHAIN_ID --state=DIRECTORY
+python3 tests/state_database.py
+```
+
+All of the state stays in memory: about 4.4 GB for Mainnet. The directory
+holds a checkpoint of the tree and a log of the later changes. Each block
+appends one hashed record and syncs it before the commit returns. When the
+log passes `--state-log-bytes`, the node writes a new checkpoint in small
+parts, one for each block, and then removes the old files. A torn last record
+is dropped, and the block runs again. Any other damage stops the node.
 
 ### Peer state sync
 

@@ -1,0 +1,440 @@
+// Durable application state without replaying old blocks.
+//
+// Every store keeps its IAVL nodes in numbered slots. Each commit appends the
+// slots that it wrote to a log. A checkpoint copies all slots, a few per
+// block, while the node keeps running. It can mix slots from several heights,
+// because recovery then writes every slot that changed after the checkpoint
+// began. Nodes that no retained version uses are released afterwards.
+use crate::{
+    Res,
+    abci::App,
+    proto::{Msg, bytes, integer, message},
+    sha256::{Hasher, hash},
+    state::{Store, Tree},
+    wire::{self, Reader},
+};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8] = b"celestia-rattle/state/1\n";
+// One checkpoint part bounds both the memory and the delay of a commit.
+const PART: usize = 8 << 20;
+const RECORD: usize = 1 << 30;
+
+// One committed height. Roots follow the store order of the application.
+#[derive(Clone)]
+pub struct Version {
+    pub height: usize,
+    pub time: usize,
+    pub commitment: Vec<u8>,
+    pub status: Vec<u8>,
+    pub roots: Vec<usize>,
+}
+
+impl Version {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        integer(&mut out, 1, self.height);
+        integer(&mut out, 2, self.time);
+        bytes(&mut out, 3, &self.commitment);
+        bytes(&mut out, 4, &self.status);
+        let mut roots = Vec::new();
+        for root in &self.roots {
+            wire::number(&mut roots, *root);
+        }
+        bytes(&mut out, 5, &roots);
+        out
+    }
+    fn decode(raw: &[u8]) -> Res<Self> {
+        let m = Msg::parse(raw)?;
+        let mut roots = Vec::new();
+        let mut input = Reader { rest: m.b(5) };
+        while !input.rest.is_empty() {
+            roots.push(input.number()?);
+        }
+        Ok(Self {
+            height: m.n(1),
+            time: m.n(2),
+            commitment: m.b(3).to_vec(),
+            status: m.b(4).to_vec(),
+            roots,
+        })
+    }
+}
+
+pub struct Recovered {
+    pub chain: Vec<u8>,
+    pub stores: Vec<Store>,
+    pub versions: Vec<Version>,
+}
+
+// Length-delimited records. Each checksum covers all earlier records too.
+struct Writer {
+    file: File,
+    previous: Vec<u8>,
+    size: usize,
+}
+
+impl Writer {
+    fn create(path: &Path) -> Res<Self> {
+        let mut file = File::create(path).map_err(|_| "cannot create state file")?;
+        file.write_all(MAGIC).map_err(|_| "state write")?;
+        Ok(Self {
+            file,
+            previous: hash(MAGIC.to_vec()),
+            size: MAGIC.len(),
+        })
+    }
+    fn append(&mut self, record: &[u8]) -> Res<()> {
+        if record.len() > RECORD {
+            return Err("oversized state record");
+        }
+        let mut digest = Hasher::new();
+        digest.update(&self.previous);
+        digest.update(record);
+        self.previous = digest.finish();
+        let mut packet = Vec::with_capacity(record.len() + 40);
+        packet.extend_from_slice(&(record.len() as u64).to_le_bytes());
+        packet.extend_from_slice(record);
+        packet.extend_from_slice(&self.previous);
+        self.size += packet.len();
+        self.file.write_all(&packet).map_err(|_| "state write")?;
+        self.file.sync_data().map_err(|_| "state sync")
+    }
+}
+
+struct Input {
+    file: BufReader<File>,
+    previous: Vec<u8>,
+    at: usize,
+    size: usize,
+}
+
+impl Input {
+    fn open(path: &Path) -> Res<Self> {
+        let file = File::open(path).map_err(|_| "cannot open state file")?;
+        let size = file.metadata().map_err(|_| "state metadata")?.len() as usize;
+        let mut input = Self {
+            file: BufReader::with_capacity(1 << 20, file),
+            previous: hash(MAGIC.to_vec()),
+            at: MAGIC.len(),
+            size,
+        };
+        let mut magic = vec![0; MAGIC.len()];
+        input
+            .file
+            .read_exact(&mut magic)
+            .map_err(|_| "truncated state file")?;
+        if magic != MAGIC {
+            return Err("unrecognized state file");
+        }
+        Ok(input)
+    }
+    // None marks the end or a record that a crash interrupted. Only the last
+    // record can be incomplete, so damage before it is an error.
+    fn next(&mut self) -> Res<Option<Vec<u8>>> {
+        let rest = self.size - self.at;
+        if rest < 40 {
+            return Ok(None);
+        }
+        let mut header = [0; 8];
+        self.file
+            .read_exact(&mut header)
+            .map_err(|_| "state read")?;
+        let length = u64::from_le_bytes(header) as usize;
+        if length == 0 || length > rest - 40 {
+            return Ok(None);
+        }
+        let mut record = vec![0; length + 32];
+        self.file
+            .read_exact(&mut record)
+            .map_err(|_| "state read")?;
+        let checksum = record.split_off(length);
+        let mut digest = Hasher::new();
+        digest.update(&self.previous);
+        digest.update(&record);
+        let expected = digest.finish();
+        if checksum != expected {
+            if length == rest - 40 {
+                return Ok(None);
+            }
+            return Err("state checksum mismatch");
+        }
+        self.previous = expected;
+        self.at += length + 40;
+        Ok(Some(record))
+    }
+}
+
+struct Checkpoint {
+    output: Writer,
+    // The next store and slot to copy, and the slot counts at the start.
+    store: usize,
+    slot: usize,
+    counts: Vec<usize>,
+}
+
+pub struct Database {
+    path: PathBuf,
+    chain: Vec<u8>,
+    // Holds an exclusive lock for the life of the process.
+    _lock: File,
+    log: Option<Writer>,
+    // Height at which the current log and checkpoint started.
+    base: usize,
+    checkpoint: Option<Checkpoint>,
+    // Start another checkpoint when the log grows beyond this size.
+    pub limit: usize,
+    pub part: usize,
+}
+
+fn sync_directory(path: &Path) -> Res<()> {
+    File::open(path)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| "state directory sync")
+}
+
+fn schema(stores: &[Store], chain: &[u8], versions: &[Version]) -> Vec<u8> {
+    let mut out = Vec::new();
+    bytes(&mut out, 1, chain);
+    for store in stores {
+        let mut item = Vec::new();
+        bytes(&mut item, 1, &store.name);
+        integer(&mut item, 2, store.tree.slots());
+        bytes(&mut out, 2, &item);
+    }
+    for version in versions {
+        bytes(&mut out, 3, &version.encode());
+    }
+    out
+}
+
+impl Database {
+    fn file(&self, kind: &str, height: usize) -> PathBuf {
+        self.path.join(format!("{kind}-{height:020}"))
+    }
+
+    fn heights(path: &Path, kind: &str) -> Res<Vec<usize>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(path).map_err(|_| "cannot read state directory")? {
+            let entry = entry.map_err(|_| "cannot read state directory")?;
+            let name = entry.file_name();
+            if let Some(height) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(kind))
+                .and_then(|n| n.strip_prefix('-'))
+                .and_then(|n| n.parse().ok())
+            {
+                out.push(height);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    pub fn open(path: &str, chain: &[u8], keep: usize) -> Res<(Self, Option<Recovered>)> {
+        let path = PathBuf::from(path);
+        std::fs::create_dir_all(&path).map_err(|_| "cannot create state directory")?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.join("lock"))
+            .map_err(|_| "cannot open state lock")?;
+        lock.try_lock().map_err(|_| "state already locked")?;
+        let mut db = Self {
+            path,
+            chain: chain.to_vec(),
+            _lock: lock,
+            log: None,
+            base: 0,
+            checkpoint: None,
+            limit: 1 << 30,
+            part: PART,
+        };
+        let Some(base) = Self::heights(&db.path, "checkpoint")?.pop() else {
+            // A crash before the first complete checkpoint leaves no state.
+            db.remove(usize::MAX)?;
+            return Ok((db, None));
+        };
+        let recovered = db.recover(base, keep)?;
+        Ok((db, Some(recovered)))
+    }
+
+    fn recover(&mut self, base: usize, keep: usize) -> Res<Recovered> {
+        let mut input = Input::open(&self.file("checkpoint", base))?;
+        let first = input.next()?.ok_or("empty checkpoint")?;
+        let header = Msg::parse(&first)?;
+        if header.b(1) != self.chain {
+            return Err("state belongs to another chain");
+        }
+        let mut stores = Vec::new();
+        for raw in header.many(2) {
+            let item = Msg::parse(raw)?;
+            stores.push(Store {
+                name: item.b(1).to_vec(),
+                tree: Tree::with_slots(item.n(2))?,
+            });
+        }
+        let mut versions = Vec::new();
+        for raw in header.many(3) {
+            versions.push(Version::decode(raw)?);
+        }
+        let mut complete = false;
+        while let Some(record) = input.next()? {
+            let m = Msg::parse(&record)?;
+            if m.n(1) == 0 {
+                complete = true;
+                break;
+            }
+            let store = stores.get_mut(m.n(1) - 1).ok_or("unknown store")?;
+            store.tree.load(m.b(2))?;
+        }
+        if !complete {
+            return Err("incomplete checkpoint");
+        }
+        // A later log exists when a newer checkpoint did not finish.
+        for start in Self::heights(&self.path, "log")? {
+            if start < base {
+                continue;
+            }
+            let mut input = Input::open(&self.file("log", start))?;
+            while let Some(record) = input.next()? {
+                let m = Msg::parse(&record)?;
+                let version = Version::decode(m.b(1))?;
+                if version.height != versions.last().map_or(0, |v: &Version| v.height) + 1 {
+                    return Err("missing state height");
+                }
+                for (i, raw) in m.many(2).into_iter().enumerate() {
+                    let item = Msg::parse(raw)?;
+                    if i == stores.len() {
+                        stores.push(Store {
+                            name: item.b(1).to_vec(),
+                            tree: Tree::new(),
+                        });
+                    }
+                    if stores[i].name != item.b(1) {
+                        return Err("state store order changed");
+                    }
+                    stores[i].tree.load(item.b(2))?;
+                }
+                versions.push(version);
+            }
+        }
+        let old = versions.len().saturating_sub(keep.max(1));
+        versions.drain(..old);
+        for (i, store) in stores.iter_mut().enumerate() {
+            let roots: Vec<usize> = versions
+                .iter()
+                .filter_map(|v| v.roots.get(i).copied())
+                .collect();
+            store.tree.rebuild(&roots)?;
+        }
+        Ok(Recovered {
+            chain: self.chain.clone(),
+            stores,
+            versions,
+        })
+    }
+
+    // Delete the files that started before a height.
+    fn remove(&self, height: usize) -> Res<()> {
+        for kind in ["checkpoint", "log", "partial"] {
+            for start in Self::heights(&self.path, kind)? {
+                if start < height {
+                    std::fs::remove_file(self.file(kind, start))
+                        .map_err(|_| "cannot remove old state")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Start a checkpoint together with the log that completes it.
+    pub fn begin(&mut self, app: &App) -> Res<()> {
+        let (stores, versions) = (app.stores(), app.versions(true));
+        let height = versions.last().ok_or("no committed state")?.height;
+        let mut output = Writer::create(&self.file("partial", height))?;
+        output.append(&schema(stores, &self.chain, &versions))?;
+        self.log = Some(Writer::create(&self.file("log", height))?);
+        self.base = height;
+        sync_directory(&self.path)?;
+        self.checkpoint = Some(Checkpoint {
+            output,
+            store: 0,
+            slot: 1,
+            counts: stores.iter().map(|s| s.tree.slots()).collect(),
+        });
+        Ok(())
+    }
+
+    // Copy one part. Publish the file under its final name when it is complete.
+    fn advance(&mut self, stores: &[Store]) -> Res<()> {
+        let Some(work) = &mut self.checkpoint else {
+            return Ok(());
+        };
+        if work.store < work.counts.len() {
+            let mut data = Vec::new();
+            let tree = &stores[work.store].tree;
+            while work.slot < work.counts[work.store] && data.len() < self.part {
+                tree.save(work.slot, &mut data);
+                work.slot += 1;
+            }
+            let mut record = Vec::with_capacity(data.len() + 16);
+            integer(&mut record, 1, work.store + 1);
+            bytes(&mut record, 2, &data);
+            work.output.append(&record)?;
+            if work.slot >= work.counts[work.store] {
+                work.store += 1;
+                work.slot = 1;
+            }
+            return Ok(());
+        }
+        work.output.append(&message(3, b"end"))?;
+        self.checkpoint = None;
+        std::fs::rename(
+            self.file("partial", self.base),
+            self.file("checkpoint", self.base),
+        )
+        .map_err(|_| "cannot publish checkpoint")?;
+        sync_directory(&self.path)?;
+        self.remove(self.base)
+    }
+
+    // Write a complete checkpoint now. State sync and the first block use it.
+    pub fn save(&mut self, app: &App) -> Res<()> {
+        self.begin(app)?;
+        while self.checkpoint.is_some() {
+            self.advance(app.stores())?;
+        }
+        Ok(())
+    }
+
+    // Make one committed height durable before anyone can learn about it.
+    pub fn commit(&mut self, app: &App) -> Res<()> {
+        let stores = app.stores();
+        let Some(log) = &mut self.log else {
+            return self.save(app);
+        };
+        let mut record = message(1, &app.versions(false)[0].encode());
+        for store in stores {
+            let mut data = Vec::new();
+            for slot in store.tree.written() {
+                store.tree.save(*slot as usize, &mut data);
+            }
+            let mut item = Vec::new();
+            bytes(&mut item, 1, &store.name);
+            bytes(&mut item, 2, &data);
+            bytes(&mut record, 2, &item);
+        }
+        log.append(&record)?;
+        if self.checkpoint.is_some() {
+            return self.advance(stores);
+        }
+        if log.size > self.limit {
+            return self.begin(app);
+        }
+        Ok(())
+    }
+}
