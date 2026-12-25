@@ -1,0 +1,326 @@
+// The Reed-Solomon extension of data squares: Leopard's additive FFT, over
+// GF(2^8) for squares up to 128 shares wide and GF(2^16) for wider ones, as
+// rsmt2d selects them. The parity bytes are part of the data root.
+use crate::{Res, shares::SIZE};
+
+// Shares in one column block. The rows of a block then fit into the cache.
+const BLOCK: usize = 8;
+const WIDEST: usize = 512;
+const THREADS: usize = 16;
+
+struct Field {
+    bits: usize,
+    log: Vec<u16>,
+    exp: Vec<u16>,
+}
+impl Field {
+    fn new(wide: bool) -> Self {
+        let (bits, polynomial, basis): (usize, usize, &[u16]) = if wide {
+            (
+                16,
+                0x1002d,
+                &[
+                    0x0001, 0xacca, 0x3c0e, 0x163e, 0xc582, 0xed2e, 0x914c, 0x4012, 0x6c98, 0x10d8,
+                    0x6a72, 0xb900, 0xfdb8, 0xfb34, 0xff38, 0x991e,
+                ],
+            )
+        } else {
+            (8, 0x11d, &[1, 214, 152, 146, 86, 200, 88, 230])
+        };
+        let order = 1 << bits;
+        let mut plain = vec![0u16; order];
+        let mut state = 1;
+        for i in 0..order - 1 {
+            plain[state] = i as u16;
+            state <<= 1;
+            if state >= order {
+                state ^= polynomial;
+            }
+        }
+        plain[0] = (order - 1) as u16;
+        let mut cantor = vec![0u16; order];
+        for (bit, value) in basis.iter().enumerate() {
+            for j in 0..1 << bit {
+                cantor[j + (1 << bit)] = cantor[j] ^ value;
+            }
+        }
+        let log: Vec<u16> = cantor.iter().map(|x| plain[*x as usize]).collect();
+        let mut exp = vec![0u16; order];
+        for (i, l) in log.iter().enumerate() {
+            exp[*l as usize] = i as u16;
+        }
+        exp[order - 1] = exp[0];
+        Self { bits, log, exp }
+    }
+    // The logarithm of zero.
+    fn modulus(&self) -> usize {
+        self.log.len() - 1
+    }
+    fn times(&self, x: usize, log: usize) -> usize {
+        if x == 0 {
+            return 0;
+        }
+        let sum = self.log[x] as usize + log;
+        self.exp[(sum + (sum >> self.bits)) & self.modulus()] as usize
+    }
+    // Logarithms of the first `count` factors of the butterflies.
+    fn skew(&self, count: usize) -> Vec<usize> {
+        let modulus = self.modulus();
+        let last = self.bits - 1;
+        let mut skew = vec![0usize; modulus];
+        let mut temp: Vec<usize> = (1..self.bits).map(|i| 1 << i).collect();
+        for m in 0..last {
+            let step = 1 << (m + 1);
+            skew[(1 << m) - 1] = 0;
+            for i in m..last {
+                let s = 1 << (i + 1);
+                let mut j = (1 << m) - 1;
+                while j < s {
+                    skew[j + s] = skew[j] ^ temp[i];
+                    j += step;
+                }
+            }
+            let product = self.times(temp[m], self.log[temp[m] ^ 1] as usize);
+            temp[m] = modulus - self.log[product] as usize;
+            for i in m + 1..last {
+                let sum = self.log[temp[i] ^ 1] as usize + temp[m];
+                temp[i] = self.times(temp[i], (sum + (sum >> self.bits)) & modulus);
+            }
+        }
+        skew.truncate(count);
+        skew.iter().map(|x| self.log[*x] as usize).collect()
+    }
+}
+
+// Products of one factor with every low byte and every high byte.
+struct Factor {
+    low: [u16; 256],
+    high: [u16; 256],
+}
+
+struct Code {
+    width: usize,
+    wide: bool,
+    // None for the factor zero.
+    factors: Vec<Option<Factor>>,
+}
+
+fn xor(out: &mut [u8], input: &[u8]) {
+    for (a, b) in out.iter_mut().zip(input) {
+        *a ^= *b;
+    }
+}
+
+impl Code {
+    fn new(width: usize) -> Self {
+        let wide = width > 128;
+        let field = Field::new(wide);
+        let mut factors = Vec::with_capacity(2 * width);
+        for log in field.skew(2 * width - 1) {
+            if log == field.modulus() {
+                factors.push(None);
+                continue;
+            }
+            let mut factor = Factor {
+                low: [0; 256],
+                high: [0; 256],
+            };
+            // Multiplication is linear, so eight products give the others.
+            for bit in 0..8 {
+                let low = field.times(1 << bit, log) as u16;
+                let high = if wide {
+                    field.times(256 << bit, log) as u16
+                } else {
+                    0
+                };
+                for i in 0..1 << bit {
+                    factor.low[i + (1 << bit)] = factor.low[i] ^ low;
+                    factor.high[i + (1 << bit)] = factor.high[i] ^ high;
+                }
+            }
+            factors.push(Some(factor));
+        }
+        Self {
+            width,
+            wide,
+            factors,
+        }
+    }
+
+    // out ^= input * factor
+    fn add(&self, out: &mut [u8], input: &[u8], factor: usize) {
+        let Some(factor) = &self.factors[factor] else {
+            return;
+        };
+        if !self.wide {
+            for (a, b) in out.iter_mut().zip(input) {
+                *a ^= factor.low[*b as usize] as u8;
+            }
+            return;
+        }
+        // 32 low bytes come before their 32 high bytes.
+        for (out, input) in out.chunks_exact_mut(64).zip(input.chunks_exact(64)) {
+            let (out_low, out_high) = out.split_at_mut(32);
+            let (low, high) = input.split_at(32);
+            for i in 0..32 {
+                let product = factor.low[low[i] as usize] ^ factor.high[high[i] as usize];
+                out_low[i] ^= product as u8;
+                out_high[i] ^= (product >> 8) as u8;
+            }
+        }
+    }
+
+    // Replace the data shards, each `size` bytes long, by their parity.
+    fn encode(&self, shards: &mut [u8], size: usize) {
+        let mut distance = 1;
+        while distance < self.width {
+            for start in (0..self.width).step_by(2 * distance) {
+                for i in start..start + distance {
+                    let (a, b) = shards[i * size..].split_at_mut(distance * size);
+                    xor(&mut b[..size], &a[..size]);
+                    let factor = start + distance + self.width - 1;
+                    self.add(&mut a[..size], &b[..size], factor);
+                }
+            }
+            distance *= 2;
+        }
+        while distance > 1 {
+            distance /= 2;
+            for start in (0..self.width).step_by(2 * distance) {
+                for i in start..start + distance {
+                    let (a, b) = shards[i * size..].split_at_mut(distance * size);
+                    self.add(&mut a[..size], &b[..size], start + distance - 1);
+                    xor(&mut b[..size], &a[..size]);
+                }
+            }
+        }
+    }
+
+    // Encode columns first..last of the upper half of the square.
+    fn columns(&self, upper: &[u8], first: usize, last: usize) -> Vec<u8> {
+        let row = 2 * self.width * SIZE;
+        let mut out = Vec::with_capacity((last - first) * SIZE * self.width);
+        for block in (first..last).step_by(BLOCK) {
+            let bytes = block * SIZE..last.min(block + BLOCK) * SIZE;
+            let start = out.len();
+            for line in upper.chunks_exact(row) {
+                out.extend_from_slice(&line[bytes.clone()]);
+            }
+            self.encode(&mut out[start..], bytes.len());
+        }
+        out
+    }
+}
+
+// How many threads share the work of a square. Small ones do not need any.
+pub fn threads(width: usize) -> usize {
+    if width < 32 {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    cores.min(THREADS)
+}
+
+pub fn extend(ods: &[u8]) -> Res<Vec<u8>> {
+    let mut width = 1;
+    while width < WIDEST && width * width * SIZE < ods.len() {
+        width *= 2;
+    }
+    if width * width * SIZE != ods.len() {
+        return Err("expected a power-of-two square of width 1..512");
+    }
+    let code = Code::new(width);
+    let half = width * SIZE;
+    let mut eds = vec![0; ods.len() * 4];
+    let (upper, lower) = eds.split_at_mut(ods.len() * 2);
+    let tasks = threads(width);
+    let share = width.div_ceil(tasks);
+    std::thread::scope(|scope| {
+        let code = &code;
+        for (rows, data) in upper
+            .chunks_mut(share * 2 * half)
+            .zip(ods.chunks(share * half))
+        {
+            let mut work = move || {
+                for (row, data) in rows.chunks_exact_mut(2 * half).zip(data.chunks_exact(half)) {
+                    row[..half].copy_from_slice(data);
+                    row[half..].copy_from_slice(data);
+                    code.encode(&mut row[half..], SIZE);
+                }
+            };
+            if tasks == 1 {
+                work();
+            } else {
+                scope.spawn(work);
+            }
+        }
+    });
+    let share = (2 * width).div_ceil(tasks).next_multiple_of(BLOCK);
+    let upper = &*upper;
+    std::thread::scope(|scope| {
+        let code = &code;
+        let mut running = Vec::new();
+        let mut place = |first: usize, parity: Vec<u8>| {
+            let last = (2 * width).min(first + share);
+            let mut from = 0;
+            for block in (first..last).step_by(BLOCK) {
+                let size = (last.min(block + BLOCK) - block) * SIZE;
+                for line in lower.chunks_exact_mut(2 * half) {
+                    line[block * SIZE..][..size].copy_from_slice(&parity[from..from + size]);
+                    from += size;
+                }
+            }
+        };
+        for first in (0..2 * width).step_by(share) {
+            let last = (2 * width).min(first + share);
+            if tasks == 1 {
+                place(first, code.columns(upper, first, last));
+            } else {
+                running.push((first, scope.spawn(move || code.columns(upper, first, last))));
+            }
+        }
+        for (first, thread) in running {
+            place(first, thread.join().map_err(|_| "erasure coding failed")?);
+        }
+        Ok(())
+    })?;
+    Ok(eds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The data roots that celestia-app v11.0.3 computes for these shares.
+    #[test]
+    fn data_roots_match_go() {
+        for (width, expected) in [
+            (1, "413FADE711514D9C74B07715AAF7570855B89300889370B7B71A6448B1D12B31"),
+            (2, "F9E21C2EA696758A339B5D61D244E208E7128CCF4D789EEA1B464D16FEF07939"),
+            (4, "8B5F386D632B4B923A980369EF5A307CA4FEB5BEA0C04E9B1AEE02715729110F"),
+            (8, "D495AE10109E4D5623663CE74432B2017E254E6EEB000335A094FBC0DF398896"),
+            (16, "7C98CA9478D8CD97611010013116B3B6618A004798BC6017F3AF13D10A74B693"),
+            (32, "9EDDA592536F01F09F8797949AB5CED7700C8AB055D6A7BCCD31233D1F6BF762"),
+            (64, "3CDD5B8C9EC902DBA74B4665B7461EB462F1A560841D1FCB97968F04C1E1924E"),
+            (128, "352D51811513702E895A34F35E6ECBDFF2CD7CD588A0C42FE07049955F7B4B00"),
+            (256, "5547A99C02E9C83C076E5D3F8C05C703CF436267C3C18E078E5D17E0714C026F"),
+            (512, "402CCDB80DC3FB8A22F2335692176397874A8AA1B3D88BEA28166D65E17B7B31"),
+        ] {
+            let mut x = width as u32;
+            let mut ods = vec![0; width * width * SIZE];
+            for (i, share) in ods.chunks_mut(SIZE).enumerate() {
+                share[25..29].copy_from_slice(&(i as u32 / 7 + 1).to_be_bytes());
+                for byte in &mut share[29..] {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *byte = (x >> 24) as u8;
+                }
+            }
+            let start = std::time::Instant::now();
+            let root = crate::square::header(&ods, true).unwrap();
+            eprintln!("width {width}: {:?}", start.elapsed());
+            assert_eq!(crate::block::hex(&root), expected, "width {width}");
+        }
+        assert!(extend(&vec![0; 3 * SIZE]).is_err());
+        assert!(extend(&[]).is_err());
+    }
+}
