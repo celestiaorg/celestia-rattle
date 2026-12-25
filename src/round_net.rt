@@ -19,6 +19,8 @@ pub struct Network {
     peers: Vec<Link>,
     hub: bool,
     mesh: Option<String>,
+    repair: Option<(peer_link::Mesh, u32)>,
+    span_limit: usize,
     syncing: Option<(usize, usize)>,
     sync_pass: usize,
     hops: usize,
@@ -227,10 +229,12 @@ impl Network {
         let since = std::time::Instant::now();
         let budget = std::time::Duration::from_millis(u64::from(node.round_reconnect.unwrap_or(0)));
         let mut mesh = None;
+        let mut repair = None;
         let (peers, listener) = if let Some(path) = &node.round_mesh {
-            let (id, links) =
+            let (id, links, endpoint) =
                 peer_link::mesh(shared, chain, node, path, node.round_start.unwrap_or(30000))?;
             mesh = Some(id);
+            repair = node.round_reconnect.map(|wait| (endpoint, wait));
             (links, None)
         } else {
             loop {
@@ -263,6 +267,8 @@ impl Network {
             peers,
             hub: port.is_some(),
             mesh,
+            repair,
+            span_limit: 0,
             syncing: None,
             sync_pass: 0,
             hops: 1,
@@ -279,6 +285,9 @@ impl Network {
     }
     fn discover_span(&mut self) -> Res<usize> {
         use crate::mesh_topology::{CHANNEL, Graph, LIMIT};
+        for peer in &self.peers {
+            peer.mesh_channels(self.repair.is_some())?;
+        }
         let mut graph = Graph::default();
         let own = self.mesh.as_deref().ok_or("missing mesh identity")?;
         graph.announce(own, self.peers.iter().map(|p| p.peer_id()))?;
@@ -304,6 +313,7 @@ impl Network {
             if let Some(span) = graph.diameter()? {
                 if distance >= span {
                     // Keep one repair pass for interrupted direct delivery.
+                    self.span_limit = graph.size() - 1;
                     return Ok(span.max(2));
                 }
             }
@@ -973,26 +983,17 @@ fn decode_history(
 impl Network {
     // Re-run discovery on the same authenticated endpoint after quorum
     // loss. Drop incomplete vote batches, retaining durable signer state.
-    pub fn regroup(
-        &mut self,
-        shared: &peer_link::Shared,
-        chain: &[u8],
-        node: &crate::abci::NodeOptions,
-    ) -> Res<()> {
+    pub fn regroup(&mut self, node: &crate::abci::NodeOptions) -> Res<()> {
         let wait = node.round_reconnect.ok_or("missing retry interval")?;
         self.peers.clear();
         self.joined_height = None;
         self.resumed = false;
         self.reverse_sync = None;
-        if let Some(path) = &node.round_mesh {
+        if let Some((endpoint, _)) = &self.repair {
             self.syncing = None;
             self.sync_pass = 0;
             self.hops = 1;
-            let (own, links) = peer_link::mesh(shared, chain, node, path, wait)?;
-            if self.mesh.as_ref() != Some(&own) {
-                return Err("mesh identity changed");
-            }
-            self.peers = links;
+            endpoint.fill(&mut self.peers, wait)?;
         } else {
             let listener = self.listener.as_ref().ok_or("missing round listener")?;
             let count = self.size.saturating_sub(usize::from(self.voting));
@@ -1001,6 +1002,52 @@ impl Network {
         for peer in &self.peers {
             peer.track_round(self.committee)?;
         }
+        Ok(())
+    }
+    fn repair_mesh(&mut self, h: usize) -> Res<()> {
+        use crate::mesh_topology::REPAIR;
+        let Some((endpoint, _)) = &self.repair else {
+            return Ok(());
+        };
+        let incoming = endpoint.poll(&self.peers)?;
+        let mut join = incoming.is_some();
+        // A missing link can increase the diameter. A connected component
+        // has a simple path of at most N-1 edges between any two members.
+        for _ in 0..self.span_limit {
+            let packet = step(h, 0, if join { 2 } else { 1 });
+            let replies = self.direct(
+                |peer| peer.channel(REPAIR, &packet),
+                |peer| {
+                    let (ch, raw) = peer.read_channel(4096)?;
+                    if ch != REPAIR {
+                        return Err("expected mesh repair");
+                    }
+                    if raw == step(h, 0, 2) {
+                        return Ok(true);
+                    }
+                    if raw == step(h, 0, 1) {
+                        return Ok(false);
+                    }
+                    Err("invalid mesh repair height")
+                },
+            )?;
+            join |= replies.contains(&true);
+        }
+        if !join {
+            return Ok(());
+        }
+        if let Some(peer) = incoming {
+            self.peers.push(peer);
+        }
+        let (endpoint, wait) = self.repair.as_ref().ok_or("missing mesh roster")?;
+        endpoint.fill(&mut self.peers, *wait)?;
+        for peer in &self.peers {
+            peer.track_round(self.committee)?;
+        }
+        self.sync_pass = 0;
+        self.syncing = None;
+        self.resumed = false;
+        self.joined_height = None;
         Ok(())
     }
     pub fn catch_up(
@@ -1022,6 +1069,9 @@ impl Network {
             for peer in &self.peers {
                 peer.track_round(self.committee)?;
             }
+        }
+        if self.joined_height.is_some_and(|previous| previous != h) {
+            self.repair_mesh(h)?;
         }
         if let Some(previous) = self.joined_height {
             if previous != h {

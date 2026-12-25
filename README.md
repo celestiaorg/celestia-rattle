@@ -13,7 +13,7 @@ client checks. The smaller executable includes data availability tools and
 an unsigned simulator. Loopback peers support authenticated block sync and
 CAT transaction gossip. Networked validators follow staking changes,
 rotate past absent proposers and repropose locked blocks with verified
-prevote certificates. Validators can rejoin a running relay and
+prevote certificates. Validators can rejoin a running relay or a reconnecting mesh and
 synchronize missed decisions. Peer exchange supports pinned loopback seeds.
 Validators can exchange proposals and votes directly in a loopback mesh
 or through a relay. Both modes use synchronized phases.
@@ -1539,8 +1539,8 @@ proof to neighbors that missed it. A four-node ring test exercises both
 paths by omitting the link between each pair of opposite validators.
 A four-node line also exercises three-hop history, block and vote delivery.
 For sparse tests each roster must include its own node and its direct
-neighbors. Use reciprocal links and keep the graph connected. Only the
-startup topology is measured. Losing a link can increase the distance
+neighbors. Use reciprocal links and keep the graph connected. Topology is measured at startup and after a group reforms.
+Losing a link can increase the distance
 beyond the number of forwarding passes or partition the group.
 Each node checks voting power against the on-chain committee,
 including validators omitted from the roster.
@@ -1552,8 +1552,17 @@ milliseconds for all configured links, then repeats topology discovery,
 history synchronization and round recovery. Handshake timeouts apply
 separately. The group stops if the roster remains unavailable. Run
 `python tests/round_regroup.py` for recovery after half the validators
-go offline. To restore links while the remaining validators still have
-quorum, restart the group with the updated roster.
+go offline.
+
+The same reconnect option keeps mesh listeners open while the connected
+validators still have quorum. Between heights, nodes check for returning
+peers on their pinned endpoints. They announce a return on channel 0x25
+across the surviving links, wait up to N milliseconds for the full roster,
+then measure the topology and synchronize history before voting again.
+All peers must agree on enabling this option. A partial return can still
+time out if other missing endpoints remain offline. Run
+`python tests/round_rejoin.py` for full and ring meshes with a validator
+returning as either the dialer or the listener.
 A connected observer can start voting at the height a staking update
 takes effect. A retired voter continues following without signing.
 Mesh mode uses fixed membership for connections and cannot be combined

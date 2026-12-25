@@ -75,6 +75,15 @@ impl Link {
         }
         Ok(())
     }
+    pub fn mesh_channels(&self, repair: bool) -> Res<()> {
+        let channels = Msg::parse(&self.node)?.b(6);
+        if !channels.contains(&0x38)
+            || channels.contains(&(crate::mesh_topology::REPAIR as u8)) != repair
+        {
+            return Err("incompatible mesh channels");
+        }
+        Ok(())
+    }
     pub fn track_round(&self, size: usize) -> Res<()> {
         *self.stats.consensus.lock().map_err(|_| "peer state lock")? =
             Some(crate::peer_state::Live::new(size));
@@ -1017,6 +1026,54 @@ fn round_listener(
     Ok(relay)
 }
 
+pub struct Mesh {
+    relay: RoundListener,
+    own: String,
+    members: std::collections::BTreeMap<String, std::net::SocketAddr>,
+}
+impl Mesh {
+    // During normal operation only poll endpoints absent from the active
+    // graph. Keep a returning link separate until the height boundary.
+    pub fn poll(&self, peers: &[Link]) -> Res<Option<Link>> {
+        let missing = |key: &str| !peers.iter().any(|p| p.peer_id() == key);
+        if let Some((key, addr)) = self
+            .members
+            .iter()
+            .find(|(key, _)| *key < &self.own && missing(key))
+        {
+            if let Ok(socket) = TcpStream::connect_timeout(addr, Duration::from_millis(250)) {
+                let link = Link::connect(socket, &self.relay.pair, &self.relay.local, Some(key))?;
+                link.register(&self.relay.shared, true)?;
+                return Ok(Some(link));
+            }
+        } else if let Some(link) = self.relay.accept()? {
+            if !self.members.contains_key(link.peer_id())
+                || !missing(link.peer_id())
+                || link.peer_id() <= self.own.as_str()
+            {
+                return Err("unexpected mesh identity");
+            }
+            return Ok(Some(link));
+        }
+        Ok(None)
+    }
+    pub fn fill(&self, peers: &mut Vec<Link>, wait: u32) -> Res<()> {
+        let start = std::time::Instant::now();
+        let budget = Duration::from_millis(u64::from(wait));
+        while peers.len() < self.members.len() {
+            if start.elapsed() >= budget {
+                return Err("mesh startup timeout");
+            }
+            if let Some(peer) = self.poll(peers)? {
+                peers.push(peer);
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        peers.sort_by(|a, b| a.peer_id().cmp(b.peer_id()));
+        Ok(())
+    }
+}
 // Use the same node key for inbound and outbound links. Higher IDs dial
 // lower IDs in order, so every pair establishes exactly one connection.
 pub fn mesh(
@@ -1025,10 +1082,13 @@ pub fn mesh(
     node: &crate::abci::NodeOptions,
     path: &str,
     wait: u32,
-) -> Res<(String, Vec<Link>)> {
+) -> Res<(String, Vec<Link>, Mesh)> {
     let port = node.round_port.ok_or("missing mesh port")?;
-    let channels = &[32, 33, 34, crate::mesh_topology::CHANNEL as u8, 0x38, 64];
-    let relay = round_listener(shared, chain, port, node.home.as_deref(), channels)?;
+    let mut channels = vec![32, 33, 34, crate::mesh_topology::CHANNEL as u8, 0x38, 64];
+    if node.round_reconnect.is_some() {
+        channels.push(crate::mesh_topology::REPAIR as u8);
+    }
+    let relay = round_listener(shared, chain, port, node.home.as_deref(), &channels)?;
     let own = id(&relay.pair[32..]);
     let mut members = std::collections::BTreeMap::new();
     let mut addresses = std::collections::BTreeSet::new();
@@ -1062,32 +1122,14 @@ pub fn mesh(
     {
         return Err("expected local endpoint in mesh of 2 to 33 nodes");
     }
-    let start = std::time::Instant::now();
-    let budget = Duration::from_millis(u64::from(wait));
+    let endpoint = Mesh {
+        relay,
+        own: own.clone(),
+        members,
+    };
     let mut links = vec![];
-    while !members.is_empty() {
-        if start.elapsed() >= budget {
-            return Err("mesh startup timeout");
-        }
-        if let Some((key, addr)) = members.first_key_value().filter(|(key, _)| *key < &own) {
-            if let Ok(socket) = TcpStream::connect_timeout(addr, Duration::from_millis(250)) {
-                let link = Link::connect(socket, &relay.pair, &relay.local, Some(key))?;
-                link.register(shared, true)?;
-                links.push(link);
-                members.pop_first();
-                continue;
-            }
-        } else if let Some(link) = relay.accept()? {
-            if members.remove(link.peer_id()).is_none() {
-                return Err("unexpected mesh identity");
-            }
-            links.push(link);
-            continue;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    links.sort_by(|a, b| a.peer_id().cmp(b.peer_id()));
-    Ok((own, links))
+    endpoint.fill(&mut links, wait)?;
+    Ok((own, links, endpoint))
 }
 
 pub fn committee(
