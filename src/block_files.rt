@@ -1,0 +1,272 @@
+// Blocks on disk, in files that each hold a fixed range of heights. The oldest
+// files are deleted as a whole, so pruning never rewrites data.
+//
+// Record: data length (8), height (8), data, SHA-256 of everything before it.
+use crate::{Res, sha256::Hasher};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+const HEADER: usize = 16;
+const TRAILER: usize = 32;
+// Two maximal blocks and their commits stay well below this size.
+const LARGEST: usize = 512 << 20;
+
+// Where to read one block. Copy it out of a lock, then read without the lock.
+#[derive(Clone)]
+pub struct Place {
+    file: PathBuf,
+    height: usize,
+    offset: usize,
+    length: usize,
+}
+
+struct Segment {
+    first: usize,
+    // Offset and data length of each block.
+    blocks: Vec<(usize, usize)>,
+    size: usize,
+}
+
+pub struct BlockFiles {
+    path: PathBuf,
+    span: usize,
+    segments: Vec<Segment>,
+    output: Option<File>,
+}
+
+fn checksum(header: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut digest = Hasher::new();
+    digest.update(header);
+    digest.update(data);
+    digest.finish()
+}
+
+fn header(height: usize, length: usize) -> Vec<u8> {
+    let mut out = (length as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&(height as u64).to_le_bytes());
+    out
+}
+
+impl Place {
+    pub fn read(&self) -> Res<Vec<u8>> {
+        let mut file = File::open(&self.file).map_err(|_| "cannot open block file")?;
+        file.seek(SeekFrom::Start(self.offset as u64))
+            .map_err(|_| "block seek")?;
+        let mut raw = vec![0; HEADER + self.length + TRAILER];
+        file.read_exact(&mut raw).map_err(|_| "block read")?;
+        let sum = raw.split_off(HEADER + self.length);
+        let data = raw.split_off(HEADER);
+        if raw != header(self.height, self.length) || sum != checksum(&raw, &data) {
+            return Err("block checksum mismatch");
+        }
+        Ok(data)
+    }
+}
+
+impl BlockFiles {
+    fn file(&self, first: usize) -> PathBuf {
+        self.path.join(format!("blocks-{first:020}"))
+    }
+
+    // Read the record headers of every file and drop an interrupted record.
+    pub fn open(path: &Path, span: usize) -> Res<Self> {
+        std::fs::create_dir_all(path).map_err(|_| "cannot create block directory")?;
+        let mut store = Self {
+            path: path.to_path_buf(),
+            span: span.max(1),
+            segments: Vec::new(),
+            output: None,
+        };
+        let mut firsts: Vec<usize> = Vec::new();
+        for entry in std::fs::read_dir(path).map_err(|_| "cannot read block directory")? {
+            let name = entry
+                .map_err(|_| "cannot read block directory")?
+                .file_name();
+            if let Some(first) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("blocks-"))
+                .and_then(|n| n.parse().ok())
+            {
+                firsts.push(first);
+            }
+        }
+        firsts.sort();
+        let count = firsts.len();
+        for (i, first) in firsts.into_iter().enumerate() {
+            let segment = store.scan(first, i + 1 == count)?;
+            if store.tip() != 0 && first != store.tip() + 1 {
+                return Err("missing block file");
+            }
+            if segment.blocks.is_empty() {
+                std::fs::remove_file(store.file(first)).map_err(|_| "cannot remove block file")?;
+            } else {
+                store.segments.push(segment);
+            }
+        }
+        Ok(store)
+    }
+
+    fn scan(&self, first: usize, last: bool) -> Res<Segment> {
+        let path = self.file(first);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|_| "cannot open block file")?;
+        let size = file.metadata().map_err(|_| "block metadata")?.len() as usize;
+        let mut segment = Segment {
+            first,
+            blocks: Vec::new(),
+            size: 0,
+        };
+        while size - segment.size >= HEADER + TRAILER {
+            let height = first + segment.blocks.len();
+            let mut raw = [0; HEADER];
+            file.seek(SeekFrom::Start(segment.size as u64))
+                .map_err(|_| "block seek")?;
+            file.read_exact(&mut raw).map_err(|_| "block read")?;
+            let length = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+            if length > size - segment.size - HEADER - TRAILER {
+                break;
+            }
+            if raw != *header(height, length) {
+                if raw == [0; HEADER] {
+                    break;
+                }
+                return Err("invalid block file");
+            }
+            segment.blocks.push((segment.size, length));
+            segment.size += HEADER + length + TRAILER;
+        }
+        // Only the newest record can be incomplete after a crash.
+        if last && let Some((offset, length)) = segment.blocks.last().copied() {
+            let place = Place {
+                file: path,
+                height: first + segment.blocks.len() - 1,
+                offset,
+                length,
+            };
+            if place.read().is_err() {
+                segment.blocks.pop();
+                segment.size = offset;
+            }
+        }
+        if segment.size != size {
+            if !last {
+                return Err("invalid block file");
+            }
+            file.set_len(segment.size as u64)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| "cannot repair block file")?;
+        }
+        Ok(segment)
+    }
+
+    // Lowest and highest stored heights, or zero for an empty store.
+    pub fn base(&self) -> usize {
+        self.segments.first().map_or(0, |s| s.first)
+    }
+
+    pub fn tip(&self) -> usize {
+        self.segments
+            .last()
+            .map_or(0, |s| s.first + s.blocks.len() - 1)
+    }
+
+    pub fn place(&self, height: usize) -> Option<Place> {
+        let i = self.segments.partition_point(|s| s.first <= height);
+        let segment = self.segments.get(i.checked_sub(1)?)?;
+        let (offset, length) = *segment.blocks.get(height - segment.first)?;
+        Some(Place {
+            file: self.file(segment.first),
+            height,
+            offset,
+            length,
+        })
+    }
+
+    // Make one block durable. An empty store can start at any height.
+    pub fn append(&mut self, height: usize, data: &[u8]) -> Res<()> {
+        if height == 0 || (self.tip() != 0 && height != self.tip() + 1) || data.len() > LARGEST {
+            return Err("unexpected block height or size");
+        }
+        if self
+            .segments
+            .last()
+            .is_none_or(|s| s.blocks.len() >= self.span)
+        {
+            self.output = None;
+            let file = File::create(self.file(height)).map_err(|_| "cannot create block file")?;
+            File::open(&self.path)
+                .and_then(|d| d.sync_all())
+                .map_err(|_| "block directory sync")?;
+            self.output = Some(file);
+            self.segments.push(Segment {
+                first: height,
+                blocks: Vec::new(),
+                size: 0,
+            });
+        }
+        let path = self.file(self.segments[self.segments.len() - 1].first);
+        let segment = self.segments.last_mut().unwrap();
+        if self.output.is_none() {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(|_| "cannot open block file")?;
+            file.seek(SeekFrom::Start(segment.size as u64))
+                .map_err(|_| "block seek")?;
+            self.output = Some(file);
+        }
+        let mut raw = header(height, data.len());
+        let sum = checksum(&raw, data);
+        raw.extend_from_slice(data);
+        raw.extend_from_slice(&sum);
+        let file = self.output.as_mut().unwrap();
+        file.write_all(&raw).map_err(|_| "block write")?;
+        file.sync_data().map_err(|_| "block sync")?;
+        segment.blocks.push((segment.size, data.len()));
+        segment.size += raw.len();
+        Ok(())
+    }
+
+    // Delete the files whose blocks are all below a height.
+    pub fn prune(&mut self, retain: usize) -> Res<()> {
+        while self.segments.len() > 1 && self.segments[1].first <= retain {
+            let first = self.segments.remove(0).first;
+            std::fs::remove_file(self.file(first)).map_err(|_| "cannot remove block file")?;
+        }
+        Ok(())
+    }
+}
+
+// Test driver. Each argument is add:FIRST:LAST:SIZE, get:HEIGHT or prune:HEIGHT.
+pub fn run(path: &str, span: &str, steps: &[String]) -> Res<()> {
+    let number = |s: &str| s.parse::<usize>().map_err(|_| "invalid number");
+    let mut store = BlockFiles::open(Path::new(path), number(span)?)?;
+    for step in steps {
+        let mut parts = step.split(':');
+        let name = parts.next().unwrap_or("");
+        let numbers = parts.map(number).collect::<Res<Vec<usize>>>()?;
+        match (name, numbers.as_slice()) {
+            ("add", [first, last, size]) => {
+                for height in *first..=*last {
+                    store.append(height, &vec![height as u8; *size + height])?;
+                }
+            }
+            ("get", [height]) => match store.place(*height) {
+                Some(place) => {
+                    let data = place.read()?;
+                    let same = data.iter().all(|b| *b == *height as u8);
+                    println!("{} {same}", data.len());
+                }
+                None => println!("none"),
+            },
+            ("prune", [height]) => store.prune(*height)?,
+            _ => return Err("unknown block step"),
+        }
+    }
+    println!("{} {}", store.base(), store.tip());
+    Ok(())
+}
