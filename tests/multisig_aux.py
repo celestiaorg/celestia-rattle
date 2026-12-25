@@ -25,10 +25,16 @@ def run(net, nested):
     def scenario(a, b, keys, tx, legacy):
         payer = keys[1]
 
-        def make(seq, self_paid=False, wrong_sequence=False):
+        def make(seq, self_paid=False, wrong_sequence=False, leaf=3, short=False):
+            choices = {**selected, 0: {0: leaf, 1: 1} if nested else leaf}
+            if short:
+                if nested:
+                    choices[0] = {0: leaf}
+                else:
+                    del choices[2]
             body = msg(1, send(sender, b, 25))
             seq_field = num(3, seq) if seq else b""
-            owner = msg(1, public) + msg(2, mode(tree, selected)) + seq_field
+            owner = msg(1, public) + msg(2, mode(tree, choices)) + seq_field
             other = msg(1, key_bytes(payer)[0]) + msg(2, mode(payer, 1)) + seq_field
             fee = msg(1, msg(1, b"utia") + msg(2, b"10000")) + num(2, 400000)
             auth = msg(1, owner)
@@ -42,13 +48,15 @@ def run(net, nested):
             if n:
                 aux += num(5, n)
             out = raw + msg(
-                3, signature(tree, selected, {1: direct + num(4, 2), 3: aux})
+                3, signature(tree, choices, {1: direct + num(4, 2), 3: aux, leaf: aux})
             )
             if not self_paid:
                 out += msg(3, signature(payer, 1, {1: direct + num(4, 3)}))
             return out
 
         cases = [
+            *[make(0, leaf=mode_id) for mode_id in (0, 2, 191, 73)],
+            make(0, short=True),
             make(0, self_paid=True),
             make(0, wrong_sequence=True),
             make(0),
@@ -58,7 +66,11 @@ def run(net, nested):
         def checks(h):
             return [msg(8, msg(1, item)) for item in cases] if h == 1 else []
 
-        return [[], cases[:3], cases[3:]], [4, 4, 0, 0], checks
+        return (
+            [[], cases[:4], cases[4:-1], cases[-1:]],
+            [4] * (len(cases) - 2) + [0, 0],
+            checks,
+        )
 
     compare(net, scenario, configure)
 
