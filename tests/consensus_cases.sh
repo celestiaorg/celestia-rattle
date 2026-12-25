@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for suite in \
-    votes vote_set height_votes participants round_rpc \
+    votes vote_set height_votes participants round_rpc wal signer_wal \
     evidence live_evidence round_evidence \
     round_net round_power round_disconnect round_membership \
     round_recovery round_split round_regroup round_reconnect round_selection \

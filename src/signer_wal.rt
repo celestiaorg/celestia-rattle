@@ -1,0 +1,148 @@
+// A local signer's CometBFT WAL. The observer log is authoritative for
+// committed blocks. The private validator state is authoritative for signing.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer, message},
+    validator::Last,
+    wal,
+};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
+
+pub struct Log {
+    file: File,
+    failed: bool,
+}
+fn read_record(file: &mut File) -> Res<Option<Vec<u8>>> {
+    let mut header = [0; 8];
+    if file
+        .read(&mut header[..1])
+        .map_err(|_| "cannot read consensus WAL")?
+        == 0
+    {
+        return Ok(None);
+    }
+    file.read_exact(&mut header[1..])
+        .map_err(|_| "truncated consensus WAL")?;
+    let len = u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
+    if len == 0 || len > wal::MAX {
+        return Err("invalid consensus WAL length");
+    }
+    let mut raw = vec![0; len];
+    file.read_exact(&mut raw)
+        .map_err(|_| "truncated consensus WAL")?;
+    if header[..4] != wal::crc(&raw).to_be_bytes() {
+        return Err("damaged consensus WAL");
+    }
+    Ok(Some(raw))
+}
+
+impl Log {
+    pub fn open(path: &Path, chain: &[u8], public: &[u8], state: &Last, tip: usize) -> Res<Self> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| "cannot open consensus WAL")?;
+        file.try_lock().map_err(|_| "consensus WAL locked")?;
+        let mut last = Last::default();
+        let mut height = None;
+        while let Some(raw) = read_record(&mut file)? {
+            let timed = Msg::parse(&raw)?;
+            timed.check_tags(&[10, 18], &[])?;
+            let timestamp = Msg::parse(timed.b(1))?;
+            timestamp.check_tags(&[8, 16], &[])?;
+            if timed.many(1).is_empty() || timestamp.n(2) >= 1_000_000_000 {
+                return Err("bad WAL timestamp");
+            }
+            let envelope = Msg::parse(timed.b(2))?;
+            if !envelope.many(4).is_empty() {
+                envelope.check_tags(&[34], &[])?;
+                let end = Msg::parse(envelope.b(4))?;
+                end.check_tags(&[8], &[])?;
+                let h = end.n(1);
+                if h > tip || height.is_some_and(|prev| h <= prev) {
+                    return Err("consensus WAL height conflicts with block log");
+                }
+                height = Some(h);
+                continue;
+            }
+            envelope.check_tags(&[18], &[])?;
+            let info = Msg::parse(envelope.b(2))?;
+            info.check_tags(&[10], &[])?;
+            let packet = Msg::parse(info.b(1))?;
+            let (tag, body) = packet.variant()?;
+            if !matches!(tag, 3 | 6) {
+                return Err("unexpected local WAL message");
+            }
+            packet.check_tags(&[tag * 8 + 2], &[])?;
+            let wrapper = Msg::parse(body)?;
+            wrapper.check_tags(&[10], &[])?;
+            let signed = Msg::parse(wrapper.b(1))?;
+            if tag == 3 {
+                signed.check_tags(&[8, 16, 24, 32, 42, 50, 58], &[])?;
+            } else {
+                signed.check_tags(&[8, 16, 24, 34, 42, 50, 56, 66, 74, 82], &[])?;
+            }
+            if (tag == 3) != (signed.n(1) == 32) || signed.n(2) <= height.unwrap_or(0) {
+                return Err("invalid local WAL position");
+            }
+            if tag == 6 && signed.b(6) != &crate::sha256::hash(public.to_vec())[..20] {
+                return Err("wrong WAL validator");
+            }
+            last.verify(&signed, chain, public)
+                .map_err(|_| "invalid WAL signature or order")?;
+        }
+        if last.pos > state.pos || (last.pos == state.pos && last.doc != state.doc) {
+            return Err("validator state behind or inconsistent with WAL");
+        }
+        let mut log = Self {
+            file,
+            failed: false,
+        };
+        if height != Some(tip) {
+            log.end(tip)?;
+        }
+        Ok(log)
+    }
+    fn append(&mut self, envelope: &[u8]) -> Res<()> {
+        if self.failed {
+            return Err("consensus WAL write previously failed");
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "invalid WAL clock")?;
+        let mut stamp = vec![];
+        integer(&mut stamp, 1, now.as_secs() as usize);
+        integer(&mut stamp, 2, now.subsec_nanos() as usize);
+        let mut raw = message(1, &stamp);
+        bytes(&mut raw, 2, envelope);
+        if raw.len() > wal::MAX {
+            return Err("oversized WAL message");
+        }
+        self.failed = true;
+        self.file
+            .write_all(&wal::crc(&raw).to_be_bytes())
+            .and_then(|_| self.file.write_all(&(raw.len() as u32).to_be_bytes()))
+            .and_then(|_| self.file.write_all(&raw))
+            .and_then(|_| self.file.sync_all())
+            .map_err(|_| "cannot sync consensus WAL")?;
+        self.failed = false;
+        Ok(())
+    }
+    pub fn end(&mut self, height: usize) -> Res<()> {
+        let mut end = vec![];
+        integer(&mut end, 1, height);
+        self.append(&message(4, &end))
+    }
+    pub fn signed(&mut self, signed: &[u8], proposal: bool) -> Res<()> {
+        let packet = message(if proposal { 3 } else { 6 }, &message(1, signed));
+        self.append(&message(2, &message(1, &packet)))
+    }
+}

@@ -9,6 +9,7 @@ from subprocess import check_output
 from apply_chain import exe
 from follow_peer import node, wait
 from live_votes import verify_history
+from signer_wal import records as wal_records
 from mesh_roster import roster
 from participants import setup
 from protocol import fields, frames, msg, num
@@ -32,6 +33,7 @@ def run(path, enable, ring, dial):
                     log,
                     init,
                     f"--validator={home}",
+                    "--consensus-wal=on",
                     *endpoints[home],
                     "--round-reconnect-ms=5000",
                     "--block-ms=350",
@@ -62,6 +64,26 @@ def run(path, enable, ring, dial):
         counts.append(sum(dict(fields(v))[1] == 2 for k, v in fields(commit) if k == 4))
     assert counts[:4] == [4, 4, 3, 3] and counts[-1] == 4, counts
     verify_history(init, rows, [committee] * 8, enable)
+    for k, (home, _) in nodes.items():
+        wal = (home / "consensus.wal").read_bytes()
+        assert (
+            check_output(["target/nodestore_oracle", "--wal-roundtrip"], input=wal)
+            == wal
+        )
+        signed = set()
+        markers = []
+        for entry in wal_records(wal):
+            envelope = dict(fields(dict(fields(entry[8:]))[2]))
+            if 4 in envelope:
+                markers.append(dict(fields(envelope[4])).get(1, 0))
+                continue
+            packet = dict(fields(envelope[2]))[1]
+            _, body = next(fields(packet))
+            signed.add(dict(fields(dict(fields(body))[1]))[2])
+        assert markers == list(range(9))
+        assert 8 in signed
+        if k == offline:
+            assert signed.isdisjoint({3, 4})
     print(
         "ring" if ring else "full",
         "dial" if dial else "accept",

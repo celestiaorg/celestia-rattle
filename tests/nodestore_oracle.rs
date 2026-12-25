@@ -35,6 +35,16 @@ fn main() {
     let mut input = vec![];
     std::io::stdin().read_to_end(&mut input).unwrap();
     let mut data = &input[..];
+    if std::env::args().nth(1).as_deref() == Some("--wal-roundtrip") {
+        let (records, used, error) = consensus::wal::decode_all(data);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(used, data.len());
+        let mut output = std::io::stdout().lock();
+        for record in records {
+            output.write_all(&consensus::wal::encode(&record).unwrap()).unwrap();
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--snapshot-state") {
         snapshot_state(data);
         return;

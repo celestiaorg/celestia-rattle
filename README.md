@@ -1387,6 +1387,19 @@ Genesis logs use `observe-store` instead.
 
 ## Consensus write-ahead log tools
 
+With `--solo=HOME` or `--validator=HOME`, pass `--consensus-wal=on` on
+each start to record local signed proposals and votes in
+`HOME/consensus.wal`. Each record is synced before the signed message
+leaves the signer. EndHeight markers follow the durable observer log.
+Startup checks checksums, message order, chain-bound signatures and the
+last signing position. It can restore a missing final marker from the
+observer log. It rejects damaged records and signer state behind the WAL.
+
+The file grows without rotation. It omits inbound peer traffic and timer
+events. Recovery still needs the observer log, validator state and round
+checkpoint. Run `python tests/signer_wal.py` after rebuilding the nodestore
+oracle to compare the records with the Rust WAL codec.
+
 These offline commands use the CometBFT consensus WAL format, separate
 from the signed ABCI journal. They read stdin and never edit log files.
 
@@ -1507,7 +1520,7 @@ The same flag works with `observe-http PORT LOG`.
 
 ### Direct validator mesh
 
-Run `tests/consensus_cases.sh` after building the signed executable and
+Run `tests/consensus_cases.sh` after building both executables and
 the ABCI, RPC and nodestore oracles. The suite starts loopback validators
 with temporary identities and compares signed votes, decisions and ABCI
 results with celestia-rs.
