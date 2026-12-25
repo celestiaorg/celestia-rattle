@@ -4,7 +4,7 @@ use crate::{
     Res,
     abci::App,
     proto::{Msg, bytes, integer, message},
-    sha256::hash,
+    sha256::{Hasher, hash},
     state::{Store, Tree},
     wire::{Reader, frame},
 };
@@ -13,15 +13,11 @@ pub const CHUNK: usize = 10_000_000;
 const MAX: usize = 128 << 20;
 const ITEM: usize = 64 << 20;
 
-fn compress(raw: &[u8], decode: bool) -> Res<Vec<u8>> {
-    let mut cap = if decode {
-        (raw.len() * 3).clamp(65536, MAX)
-    } else {
-        raw.len() + raw.len() / 100 + 1024
-    };
+fn compress(raw: &[u8]) -> Res<Vec<u8>> {
+    let mut cap = raw.len() + raw.len() / 100 + 1024;
     loop {
         let mut out = vec![0; cap];
-        let n = crate::snapshot_zlib(raw, &mut out, decode as usize);
+        let n = crate::snapshot_zlib(raw, &mut out, 0);
         if n == usize::MAX && cap < MAX {
             cap = (cap * 2).min(MAX);
             continue;
@@ -37,20 +33,20 @@ fn export(tree: &Tree, i: usize, stream: &mut Vec<u8>) -> Res<()> {
     if i == 0 {
         return Ok(());
     }
-    let n = &tree.nodes[i];
-    export(tree, n.left, stream)?;
-    export(tree, n.right, stream)?;
-    let key = if n.height == 0 {
-        &n.low
+    let n = tree.node(i);
+    let key = if n.height() == 0 {
+        tree.low(i)
     } else {
-        &tree.nodes[n.right].low
+        export(tree, n.left(), stream)?;
+        export(tree, n.right(), stream)?;
+        tree.low(n.right())
     };
     let mut raw = message(1, key);
-    if !n.value.is_empty() {
-        bytes(&mut raw, 2, &n.value)
+    if !n.value().is_empty() {
+        bytes(&mut raw, 2, n.value())
     }
     integer(&mut raw, 3, n.version);
-    integer(&mut raw, 4, n.height);
+    integer(&mut raw, 4, n.height());
     let item = message(2, &raw);
     if item.len() > ITEM || stream.len() + item.len() + 10 > MAX {
         return Err("snapshot exceeds memory limit");
@@ -87,7 +83,7 @@ impl Image {
             frame(&mut stream, &message(1, &message(1, &s.name)));
             export(&s.tree, *root, &mut stream)?;
         }
-        let data = compress(&stream, false)?;
+        let data = compress(&stream)?;
         let mut hashes = vec![];
         for chunk in data.chunks(CHUNK) {
             bytes(&mut hashes, 1, &hash(chunk.to_vec()))
@@ -102,77 +98,168 @@ impl Image {
     }
 }
 
+struct Inflate(usize);
+impl Drop for Inflate {
+    fn drop(&mut self) {
+        crate::inflate_close(self.0);
+    }
+}
+
 // Build from post-order nodes, retaining creation versions. Reinserting
 // keys into a fresh tree could change both the tree shape and commitment.
-fn import(data: &[u8], height: usize) -> Res<Vec<Store>> {
-    let stream = compress(data, true)?;
-    let mut input = Reader { rest: &stream };
-    let mut stores: Vec<Store> = vec![];
-    let mut stack: Vec<usize> = vec![];
-    let mut prev = vec![];
-    let mut nodes = 0;
-    while !input.rest.is_empty() {
-        let item = input.bytes()?;
-        if item.len() > ITEM {
+// Chunks are decoded as they arrive, so only the trees stay in memory.
+struct Import {
+    height: usize,
+    zlib: Inflate,
+    ended: bool,
+    received: usize,
+    produced: usize,
+    buffer: Vec<u8>,
+    stores: Vec<Store>,
+    stack: Vec<usize>,
+    previous: Vec<u8>,
+}
+
+impl Import {
+    fn new(height: usize) -> Self {
+        Self {
+            height,
+            zlib: Inflate(crate::inflate_open()),
+            ended: false,
+            received: 0,
+            produced: 0,
+            buffer: vec![],
+            stores: vec![],
+            stack: vec![],
+            previous: vec![],
+        }
+    }
+
+    fn push(&mut self, mut data: &[u8]) -> Res<()> {
+        self.received += data.len();
+        let mut out = vec![0; 1 << 20];
+        // The SDK closes its writer twice and repeats the 4-byte checksum.
+        // The chunk hashes already cover any byte after the stream.
+        while !self.ended {
+            let step = crate::inflate_step(self.zlib.0, data, &mut out);
+            let (status, used) = (step >> 62, step >> 31 & 0x7fffffff);
+            let made = step & 0x7fffffff;
+            if status == 0 || used > data.len() || made > out.len() {
+                return Err("invalid zlib stream");
+            }
+            self.ended = status == 2;
+            data = &data[used..];
+            // Real state compresses about four times.
+            self.produced += made;
+            if self.produced / 64 > self.received + (1 << 20) {
+                return Err("snapshot expands too much");
+            }
+            self.buffer.extend_from_slice(&out[..made]);
+            self.items()?;
+            // A full output slice can leave more bytes inside the decoder.
+            if used + made == 0 {
+                if data.is_empty() {
+                    break;
+                }
+                return Err("invalid zlib stream");
+            }
+        }
+        Ok(())
+    }
+
+    // Take every complete length-delimited item from the buffer.
+    fn items(&mut self) -> Res<()> {
+        let buffer = std::mem::take(&mut self.buffer);
+        let mut rest = buffer.as_slice();
+        loop {
+            let mut input = Reader { rest };
+            let Ok(size) = input.number() else {
+                break;
+            };
+            if size > ITEM {
+                return Err("oversized snapshot item");
+            }
+            let Ok(item) = input.take(size) else {
+                break;
+            };
+            self.item(item)?;
+            rest = input.rest;
+        }
+        if rest.len() > ITEM + 10 {
             return Err("oversized snapshot item");
         }
+        self.buffer = rest.to_vec();
+        Ok(())
+    }
+
+    fn item(&mut self, item: &[u8]) -> Res<()> {
         let (tag, value) = Msg::parse(item)?.variant()?;
         let m = Msg::parse(value)?;
         if tag == 1 {
-            if stack.len() > 1
-                || stores.len() >= 128
+            if self.stack.len() > 1
+                || self.stores.len() >= 128
                 || m.b(1).is_empty()
                 || m.b(1).len() > 128
-                || stores.iter().any(|s| s.name == m.b(1))
+                || self.stores.iter().any(|s| s.name == m.b(1))
             {
                 return Err("invalid snapshot store");
             }
-            stores.push(Store {
+            self.stores.push(Store {
                 name: m.b(1).to_vec(),
                 tree: Tree::new(),
             });
-            stack.clear();
-            prev.clear();
-            continue;
+            self.stack.clear();
+            self.previous.clear();
+            return Ok(());
         }
-        let tree = &mut stores.last_mut().ok_or("expected store marker")?.tree;
+        let store = self.stores.last_mut().ok_or("expected store marker")?;
+        let tree = &mut store.tree;
         let key = m.b(1);
         let v = m.n(3);
-        nodes += 1;
-        if tag != 2 || v == 0 || v > height || key.is_empty() || nodes > 1_000_000 {
+        if tag != 2 || v == 0 || v > self.height || key.is_empty() {
             return Err("invalid IAVL node");
         }
         let id = if m.n(4) == 0 {
-            if key <= prev.as_slice() {
+            if key <= self.previous.as_slice() {
                 return Err("unordered leaves");
             }
-            prev = key.to_vec();
+            self.previous = key.to_vec();
             tree.leaf(key, m.b(2), v)
         } else {
-            let right = stack.pop().ok_or("missing right child")?;
-            let left = stack.pop().ok_or("missing left child")?;
-            let a = &tree.nodes[left];
-            let b = &tree.nodes[right];
-            if b.low != key
+            let right = self.stack.pop().ok_or("missing right child")?;
+            let left = self.stack.pop().ok_or("missing left child")?;
+            let a = tree.node(left);
+            let b = tree.node(right);
+            if tree.low(right) != key
                 || !m.b(2).is_empty()
                 || v < a.version.max(b.version)
-                || a.height.abs_diff(b.height) > 1
-                || m.n(4) != a.height.max(b.height) + 1
+                || a.height().abs_diff(b.height()) > 1
+                || m.n(4) != a.height().max(b.height()) + 1
             {
                 return Err("invalid IAVL branch");
             }
             tree.join(left, right, v)
         };
         tree.root = id;
-        stack.push(id);
-        if stack.len() > 64 {
+        self.stack.push(id);
+        if self.stack.len() > 64 {
             return Err("invalid snapshot depth");
         }
+        Ok(())
     }
-    if stack.len() > 1 {
-        return Err("unfinished tree");
+
+    fn finish(self) -> Res<Vec<Store>> {
+        if !self.ended {
+            return Err("truncated zlib stream");
+        }
+        if !self.buffer.is_empty() {
+            return Err("truncated snapshot item");
+        }
+        if self.stack.len() > 1 {
+            return Err("unfinished tree");
+        }
+        Ok(self.stores)
     }
-    Ok(stores)
 }
 
 struct Restore {
@@ -180,7 +267,10 @@ struct Restore {
     expected: Vec<u8>,
     version: usize,
     next: usize,
-    data: Vec<u8>,
+    digest: Hasher,
+    import: Import,
+    // The replay journal stores the compressed snapshot.
+    data: Option<Vec<u8>>,
 }
 fn result(code: usize) -> Vec<u8> {
     let mut out = vec![];
@@ -192,6 +282,7 @@ fn result(code: usize) -> Vec<u8> {
 pub struct Sync {
     pub chain: Vec<u8>,
     pub completed: Option<(usize, Vec<u8>)>,
+    pub keep_data: bool,
     interval: Option<usize>,
     keep: usize,
     listed_tip: usize,
@@ -383,7 +474,9 @@ impl Sync {
                     expected: m.b(2).to_vec(),
                     version: m.n(3),
                     next: 0,
-                    data: vec![],
+                    digest: Hasher::new(),
+                    import: Import::new(s.n(1)),
+                    data: self.keep_data.then(Vec::new),
                 });
                 Ok(result(1))
             }
@@ -408,24 +501,31 @@ impl Sync {
                     self.restore = Some(r);
                     return Ok(out);
                 }
-                if r.data.len() + chunk.len() > MAX - 1024 {
+                if let Some(data) = &mut r.data {
+                    if data.len() + chunk.len() > MAX - 1024 {
+                        return Ok(result(5));
+                    }
+                    data.extend_from_slice(chunk);
+                }
+                r.digest.update(chunk);
+                if let Err(e) = r.import.push(chunk) {
+                    eprintln!("snapshot rejected: {e}");
                     return Ok(result(5));
                 }
-                r.data.extend_from_slice(chunk);
                 r.next += 1;
                 if r.next < sums.len() {
                     self.restore = Some(r);
                     return Ok(result(1));
                 }
-                if hash(r.data.clone()) != s.b(4) {
+                if r.digest.finish() != s.b(4) {
                     return Ok(result(5));
                 }
-                let restored = import(&r.data, s.n(1)).and_then(|stores| {
+                let restored = r.import.finish().and_then(|stores| {
                     App::restore(stores, s.n(1), &r.expected, &self.chain, r.version)
                 });
                 match restored {
                     Ok(next) => {
-                        self.completed = Some((s.n(1), r.data));
+                        self.completed = Some((s.n(1), r.data.unwrap_or_default()));
                         *app = next;
                         Ok(result(1))
                     }
@@ -442,5 +542,22 @@ impl Sync {
 
 pub fn recover(raw: &[u8], expected: &[u8], chain: &[u8]) -> Res<App> {
     let m = Msg::parse(raw)?;
-    App::restore(import(m.b(2), m.n(1))?, m.n(1), expected, chain, 0)
+    let mut import = Import::new(m.n(1));
+    import.push(m.b(2))?;
+    App::restore(import.finish()?, m.n(1), expected, chain, 0)
+}
+
+// Rebuild the state in a Go snapshot directory and check its commitment.
+pub fn check_directory(path: &str, height: &str, chain: &str, expected: &str) -> Res<String> {
+    let height = height.parse().map_err(|_| "invalid snapshot height")?;
+    let expected = crate::wire::hex(expected)?;
+    let mut import = Import::new(height);
+    let mut count = 0;
+    while let Ok(chunk) = std::fs::read(std::path::Path::new(path).join(count.to_string())) {
+        import.push(&chunk)?;
+        count += 1;
+    }
+    let app = App::restore(import.finish()?, height, &expected, chain.as_bytes(), 0)?;
+    let nodes: usize = app.snapshot_state()?.1.iter().map(|s| s.tree.live()).sum();
+    Ok(format!("{count} chunks and {nodes} nodes matched at height {height}"))
 }

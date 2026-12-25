@@ -1,5 +1,8 @@
 // Path-copying IAVL. Index zero is empty. Children of an unchanged node
 // keep their original versions when another path is updated.
+//
+// Mainnet has millions of nodes, so each one is a fixed-size record. A branch
+// names the leaf that holds its lowest key instead of copying the key.
 use crate::{
     Res,
     proto::{Msg, bytes, message},
@@ -8,50 +11,151 @@ use crate::{
     wire::{self, Reader},
 };
 
+const FRESH: u8 = 1;
+const HASHED: u8 = 2;
+
+#[derive(Clone, Default)]
 pub struct Node {
-    pub low: Vec<u8>,
-    pub value: Vec<u8>,
-    pub left: usize,
-    pub right: usize,
-    pub height: usize,
-    pub size: usize,
+    digest: [u8; 32],
+    // A leaf stores its key followed by its value.
+    data: Box<[u8]>,
     pub version: usize,
-    pub digest: Vec<u8>,
+    split: u32,
+    left: u32,
+    right: u32,
+    low: u32,
+    size: u32,
+    // Retained roots and retained parents that point here.
+    links: u32,
+    height: u8,
+    flags: u8,
 }
 
 impl Node {
     pub fn prefix(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         // Go binary.PutVarint zigzags each nonnegative header field.
-        wire::number(&mut bytes, self.height * 2);
-        wire::number(&mut bytes, self.size * 2);
+        wire::number(&mut bytes, self.height() * 2);
+        wire::number(&mut bytes, self.size as usize * 2);
         wire::number(&mut bytes, self.version * 2);
         bytes
+    }
+    pub fn height(&self) -> usize {
+        self.height as usize
+    }
+    pub fn left(&self) -> usize {
+        self.left as usize
+    }
+    pub fn right(&self) -> usize {
+        self.right as usize
+    }
+    pub fn digest(&self) -> &[u8] {
+        &self.digest
+    }
+    pub fn value(&self) -> &[u8] {
+        &self.data[self.split as usize..]
     }
 }
 
 pub struct Tree {
     // Genesis and the first FinalizeBlock share one sorted batch.
     pub genesis_flushed: bool,
-    pub nodes: Vec<Node>,
+    nodes: Vec<Node>,
+    // Slots of released nodes, and slots written since the last commit.
+    free: Vec<u32>,
+    fresh: Vec<u32>,
     pub root: usize,
 }
 
 impl Tree {
     pub fn new() -> Self {
+        let empty = Node {
+            digest: hash(Vec::new()).try_into().unwrap(),
+            flags: HASHED,
+            ..Default::default()
+        };
         Self {
             genesis_flushed: false,
-            nodes: vec![Node {
-                low: Vec::new(),
-                value: Vec::new(),
-                left: 0,
-                right: 0,
-                height: 0,
-                size: 0,
-                version: 0,
-                digest: hash(Vec::new()),
-            }],
+            nodes: vec![empty],
+            free: Vec::new(),
+            fresh: Vec::new(),
             root: 0,
+        }
+    }
+
+    pub fn node(&self, i: usize) -> &Node {
+        &self.nodes[i]
+    }
+
+    // The lowest key below a node. Its leaf lives as long as the node does.
+    pub fn low(&self, i: usize) -> &[u8] {
+        let leaf = &self.nodes[self.nodes[i].low as usize];
+        &leaf.data[..leaf.split as usize]
+    }
+
+    // Nodes in memory, including those that only older versions use.
+    pub fn live(&self) -> usize {
+        self.nodes.len() - 1 - self.free.len()
+    }
+
+    fn insert(&mut self, mut node: Node) -> usize {
+        node.flags = FRESH;
+        let i = match self.free.pop() {
+            Some(i) => i as usize,
+            None => {
+                self.nodes.push(Node::default());
+                self.nodes.len() - 1
+            }
+        };
+        // Four billion nodes would need more memory than any supported host.
+        let id = u32::try_from(i).expect("tree index overflow");
+        if node.height == 0 {
+            node.low = id;
+        }
+        self.nodes[i] = node;
+        self.fresh.push(id);
+        i
+    }
+
+    // Keep a committed root readable until it is released. Unreachable nodes
+    // written since the previous commit are intermediate results.
+    pub fn retain(&mut self) -> usize {
+        let mut stack = vec![self.root as u32];
+        while let Some(i) = stack.pop() {
+            let node = &mut self.nodes[i as usize];
+            node.links += 1;
+            if node.flags & FRESH != 0 {
+                node.flags &= !FRESH;
+                if node.height != 0 {
+                    stack.push(node.left);
+                    stack.push(node.right);
+                }
+            }
+        }
+        for i in std::mem::take(&mut self.fresh) {
+            if self.nodes[i as usize].flags & FRESH != 0 {
+                self.nodes[i as usize] = Node::default();
+                self.free.push(i);
+            }
+        }
+        self.root
+    }
+
+    // Drop one retained root and every node that no other root uses.
+    pub fn release(&mut self, root: usize) {
+        let mut stack = vec![root as u32];
+        while let Some(i) = stack.pop() {
+            let node = &mut self.nodes[i as usize];
+            node.links = node.links.checked_sub(1).expect("released twice");
+            if node.links > 0 || i == 0 {
+                continue;
+            }
+            let node = std::mem::take(node);
+            if node.height != 0 {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+            self.free.push(i);
         }
     }
 
@@ -60,16 +164,16 @@ impl Tree {
         while i != 0 {
             let node = &self.nodes[i];
             if node.height == 0 {
-                return if key == node.low.as_slice() {
-                    Some(&node.value)
+                return if key == self.low(i) {
+                    Some(node.value())
                 } else {
                     None
                 };
             }
-            i = if key < self.nodes[node.right].low.as_slice() {
-                node.left
+            i = if key < self.low(node.right()) {
+                node.left()
             } else {
-                node.right
+                node.right()
             };
         }
         None
@@ -97,36 +201,31 @@ impl Tree {
     }
 
     pub fn leaf(&mut self, key: &[u8], value: &[u8], version: usize) -> usize {
-        let i = self.nodes.len();
-        self.nodes.push(Node {
-            low: key.to_vec(),
-            value: value.to_vec(),
-            left: 0,
-            right: 0,
-            height: 0,
+        let mut data = Vec::with_capacity(key.len() + value.len());
+        data.extend_from_slice(key);
+        data.extend_from_slice(value);
+        self.insert(Node {
+            data: data.into_boxed_slice(),
+            split: key.len() as u32,
             size: 1,
             version,
-            digest: Vec::new(),
-        });
-        i
+            ..Default::default()
+        })
     }
 
     pub fn join(&mut self, left: usize, right: usize, version: usize) -> usize {
         let a = &self.nodes[left];
         let b = &self.nodes[right];
         let node = Node {
-            low: a.low.clone(),
-            value: Vec::new(),
-            left,
-            right,
+            left: left as u32,
+            right: right as u32,
+            low: a.low,
             height: 1 + a.height.max(b.height),
             size: a.size + b.size,
             version,
-            digest: Vec::new(),
+            ..Default::default()
         };
-        let i = self.nodes.len();
-        self.nodes.push(node);
-        i
+        self.insert(node)
     }
 
     fn rebalance(&mut self, l: usize, r: usize, v: usize) -> usize {
@@ -139,25 +238,25 @@ impl Tree {
         let lh = self.nodes[l].height;
         let rh = self.nodes[r].height;
         if lh > rh + 1 {
-            let a = self.nodes[l].left;
-            let b = self.nodes[l].right;
+            let a = self.nodes[l].left();
+            let b = self.nodes[l].right();
             if self.nodes[a].height >= self.nodes[b].height {
                 let right = self.join(b, r, v);
                 return self.join(a, right, v);
             }
-            let left = self.join(a, self.nodes[b].left, v);
-            let right = self.join(self.nodes[b].right, r, v);
+            let left = self.join(a, self.nodes[b].left(), v);
+            let right = self.join(self.nodes[b].right(), r, v);
             return self.join(left, right, v);
         }
         if rh > lh + 1 {
-            let a = self.nodes[r].left;
-            let b = self.nodes[r].right;
+            let a = self.nodes[r].left();
+            let b = self.nodes[r].right();
             if self.nodes[b].height >= self.nodes[a].height {
                 let left = self.join(l, a, v);
                 return self.join(left, b, v);
             }
-            let left = self.join(l, self.nodes[a].left, v);
-            let right = self.join(self.nodes[a].right, b, v);
+            let left = self.join(l, self.nodes[a].left(), v);
+            let right = self.join(self.nodes[a].right(), b, v);
             return self.join(left, right, v);
         }
         self.join(l, r, v)
@@ -166,25 +265,25 @@ impl Tree {
     fn change(&mut self, i: usize, key: &[u8], value: Option<&[u8]>, v: usize) -> usize {
         if self.nodes[i].height == 0 {
             let Some(bytes) = value else {
-                return if key == self.nodes[i].low.as_slice() {
+                return if key == self.low(i) {
                     0
                 } else {
                     i
                 };
             };
             let fresh = self.leaf(key, bytes, v);
-            if i == 0 || key == self.nodes[i].low.as_slice() {
+            if i == 0 || key == self.low(i) {
                 return fresh;
             }
-            return if key < self.nodes[i].low.as_slice() {
+            return if key < self.low(i) {
                 self.join(fresh, i, v)
             } else {
                 self.join(i, fresh, v)
             };
         }
-        let l = self.nodes[i].left;
-        let r = self.nodes[i].right;
-        if key < self.nodes[r].low.as_slice() {
+        let l = self.nodes[i].left();
+        let r = self.nodes[i].right();
+        if key < self.low(r) {
             let next = self.change(l, key, value, v);
             if next == l {
                 return i;
@@ -207,28 +306,30 @@ impl Tree {
         Ok(())
     }
 
-    fn digest(&mut self, i: usize) -> Vec<u8> {
+    fn digest(&mut self, i: usize) -> [u8; 32] {
         let n = &self.nodes[i];
-        if !n.digest.is_empty() {
-            return n.digest.clone();
+        if n.flags & HASHED != 0 {
+            return n.digest;
         }
         let mut bytes = n.prefix();
         if n.height == 0 {
-            wire::frame(&mut bytes, &n.low);
-            wire::frame(&mut bytes, &hash(n.value.clone()));
+            wire::frame(&mut bytes, self.low(i));
+            wire::frame(&mut bytes, &hash(n.value().to_vec()));
         } else {
-            let l = n.left;
-            let r = n.right;
+            let l = n.left();
+            let r = n.right();
             wire::frame(&mut bytes, &self.digest(l));
             wire::frame(&mut bytes, &self.digest(r));
         }
-        let d = hash(bytes);
-        self.nodes[i].digest = d.clone();
-        d
+        let digest = hash(bytes).try_into().unwrap();
+        let node = &mut self.nodes[i];
+        node.digest = digest;
+        node.flags |= HASHED;
+        digest
     }
 
     pub fn root_hash(&mut self) -> Vec<u8> {
-        self.digest(self.root)
+        self.digest(self.root).to_vec()
     }
 }
 
@@ -336,7 +437,7 @@ fn replay_queries(data: &[u8], queries: Option<Reader>) -> Res<Vec<u8>> {
             let tree = &stores[id].tree;
             let offset = 32 * (index * (stores.len() + 1) + stores.len());
             let mut reply = message(1, &out[offset..offset + 32]);
-            bytes(&mut reply, 2, &tree.nodes[roots[id]].digest);
+            bytes(&mut reply, 2, tree.node(roots[id]).digest());
             if !q.many(6).is_empty() {
                 if !q.many(3).is_empty() || !q.many(4).is_empty() || q.n(5) != 0 {
                     return Err("proof requires a single key");
@@ -436,22 +537,23 @@ impl<'a> Iterator for Range<'a> {
             }
             let node = &self.tree.nodes[id];
             if node.height == 0 {
-                if node.low >= self.lower && self.below_end(&node.low) {
-                    return Some((&node.low, &node.value));
+                let key = self.tree.low(id);
+                if key >= self.lower.as_slice() && self.below_end(key) {
+                    return Some((key, node.value()));
                 }
                 continue;
             }
-            let split = &self.tree.nodes[node.right].low;
-            let left = split > &self.lower;
+            let split = self.tree.low(node.right());
+            let left = split > self.lower.as_slice();
             let right = self.below_end(split);
             if self.reverse && left {
-                self.stack.push(node.left);
+                self.stack.push(node.left());
             }
             if right {
-                self.stack.push(node.right);
+                self.stack.push(node.right());
             }
             if !self.reverse && left {
-                self.stack.push(node.left);
+                self.stack.push(node.left());
             }
         }
         None
