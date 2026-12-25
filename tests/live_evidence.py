@@ -122,7 +122,7 @@ def scenario(path):
     )
     evidence = dict(type="tendermint/DuplicateVoteEvidence", value=body)
     digest = check_output(
-        ["target/rpc_oracle", "--evidence"], input=json.dumps(evidence).encode()
+        ["target/rpc_oracle", "--evidence-hash"], input=json.dumps(evidence).encode()
     )
     assert digest == sha256(single).digest()
     expected = dict(hash=b64encode(digest).decode())

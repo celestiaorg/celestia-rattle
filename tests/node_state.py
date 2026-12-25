@@ -5,7 +5,8 @@ from subprocess import check_output, run
 
 from commit_vectors import exe
 from protocol import fields, frame, frames, msg, num, oracle
-from standalone import NETWORKS, ROOT
+from signed_replay import recorded
+from standalone import NETWORKS
 
 
 def compare(net, records):
@@ -108,6 +109,6 @@ if __name__ == "__main__":
     for net in sys.argv[1:] or NETWORKS:
         print(
             net,
-            compare(net, oracle((ROOT / net / "abci.rec").read_bytes(), True)),
+            compare(net, oracle(recorded(net), True)),
             "state records matched",
         )

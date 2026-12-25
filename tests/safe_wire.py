@@ -1,5 +1,6 @@
 """Deliver malformed and repeated module queries through the ICA host router."""
 
+import os
 import re
 from pathlib import Path
 
@@ -10,7 +11,8 @@ from signed_scenario import compare
 
 def scenario(a, b, keys, tx, legacy):
     host = Path(
-        "../celestia-rs/crates/tier-3-app-modules/x/icahost/src/host.rs"
+        os.getenv("CELESTIA_RS", "../celestia-rs")
+        + "/crates/tier-3-app-modules/x/icahost/src/host.rs"
     ).read_text()
     routes = host.split("pub const MODULE_QUERY_SAFE:")[1].split("];", 1)[0]
     paths = [p.encode() for p in re.findall(r'"(/[^"]+)"', routes)]

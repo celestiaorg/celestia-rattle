@@ -5,21 +5,26 @@ import os
 from pathlib import Path
 import random
 import subprocess
+import sys
 from sdk_math import check
 from protocol import HERE
+
+BINARY = HERE.parent / "target/math_oracle"
 
 
 def build():
     root = HERE.parent
     ref = Path(os.environ.get("CELESTIA_RS", root.parent / "celestia-rs"))
     target = root / "target"
-    libraries = {}
+    libraries, folders = {}, {}
     for line in (target / "artifacts.jsonl").read_text().splitlines():
         artifact = json.loads(line)
         if artifact["reason"] == "compiler-artifact":
             for path in artifact["filenames"]:
                 if path.endswith(".rlib"):
                     libraries[artifact["target"]["name"]] = Path(path)
+                if path.endswith((".rlib", ".rmeta", ".so")):
+                    folders[Path(path).parent] = None
     # Keep the upstream test implementation local to the ignored build directory.
     source = (ref / "crates/tier-0-primitives/math/tests/conformance.rs").read_text()
     src = target / "math_reference.rs"
@@ -32,17 +37,11 @@ fn main() {
 }
 """
     )
-    binary = target / "math_reference"
-    cmd = ["rustc", "--edition=2024", "-Awarnings", str(src), "-o", str(binary)]
+    cmd = ["rustc", "--edition=2024", "-Awarnings", str(src), "-o", str(BINARY)]
+    for folder in folders:
+        cmd.extend(["-L", f"dependency={folder}"])
     for name in ["math", "serde", "serde_json"]:
-        cmd.extend(
-            [
-                "--extern",
-                f"{name}={libraries[name]}",
-                "-L",
-                f"dependency={libraries[name].parent}",
-            ]
-        )
+        cmd.extend(["--extern", f"{name}={libraries[name]}"])
     subprocess.run(
         cmd,
         check=True,
@@ -50,8 +49,6 @@ fn main() {
             os.environ, CARGO_MANIFEST_DIR=str(ref / "crates/tier-0-primitives/math")
         ),
     )
-    return binary
-
 
 def generate():
     rng = random.Random(7179)
@@ -86,8 +83,11 @@ def generate():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--build"]:
+        build()
+        sys.exit()
     cases = [dict(op=op, args=args, out="") for op, args in generate()]
-    results = subprocess.check_output([build()], input=json.dumps(cases).encode())
+    results = subprocess.check_output([BINARY], input=json.dumps(cases).encode())
     for case, line in zip(cases, results.decode().splitlines(), strict=True):
         case["out"] = line
     check(cases)

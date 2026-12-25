@@ -1,13 +1,15 @@
 """Compare protobuf error text across the SDK message registry."""
 
 import json
+import os
 from pathlib import Path
 from subprocess import check_output
 from protocol import frame, frames, num, msg
 from commit_vectors import exe
 
+REFERENCE = Path(os.getenv("CELESTIA_RS", "../celestia-rs"))
 schema = json.loads(
-    Path("../celestia-rs/conformance/fixtures/txdecode/registry.json").read_text()
+    (REFERENCE / "conformance/fixtures/txdecode/registry.json").read_text()
 )
 types = {m["name"]: m for m in schema["messages"]}
 

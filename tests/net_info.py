@@ -92,7 +92,7 @@ def check(path):
                 remote = next(
                     p
                     for p in current["peers"]
-                    if p["node_info"]["channels"] == "20212240"
+                    if p["node_info"]["channels"] == "2021223840"
                 )
                 assert row["node_address"].startswith(remote["node_info"]["id"] + "@")
                 state = row["peer_state"]
@@ -116,7 +116,7 @@ def check(path):
                     for key in ("SendMonitor", "RecvMonitor"):
                         assert int(p["connection_status"][key]["Bytes"]) > 0
             remaining = network(origin, 1)["peers"][0]
-            assert remaining["node_info"]["channels"] == "20212240"
+            assert remaining["node_info"]["channels"] == "2021223840"
     print(
         "Verified three listeners, peer identities, directions, traffic counters and disconnects"
     )

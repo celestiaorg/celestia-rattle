@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from protocol import fields, frame, frames, msg, num, oracle
 from signed_check import TARGET
-from signed_replay import ROOT, values
+from signed_replay import recorded, values
 from standalone import NETWORKS, tcp_replies
 
 
@@ -30,7 +30,7 @@ def snapshot(height, chunks):
 
 
 def run(name):
-    recording = (ROOT / name / "abci.rec").read_bytes()
+    recording = recorded(name)
     data = [(r, a) for r, a, _ in oracle(recording, True) if next(fields(r))[0] in (5, 20, 11)]
     chain = dict(fields(next(fields(data[0][0]))[1]))[2]
     height = len(data) // 4

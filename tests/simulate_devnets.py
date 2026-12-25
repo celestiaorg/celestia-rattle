@@ -3,7 +3,8 @@
 import sys
 from subprocess import check_output
 from protocol import fields, frame, frames, msg, oracle
-from standalone import ROOT, TARGET, NETWORKS, values
+from signed_replay import recorded
+from standalone import TARGET, NETWORKS, values
 
 
 def queries(tx):
@@ -12,7 +13,7 @@ def queries(tx):
 
 
 def run(net):
-    records = oracle((ROOT / net / "abci.rec").read_bytes(), True)
+    records = oracle(recorded(net), True)
     stream = []
     original = {}
     height = 0

@@ -4,7 +4,8 @@ import json
 from subprocess import run as invoke
 
 from commit_vectors import exe
-from standalone import NETWORKS, ROOT
+from signed_replay import ROOT, recorded
+from standalone import NETWORKS
 
 
 def run(net):
@@ -14,7 +15,7 @@ def run(net):
     path = ROOT / net
     height = json.loads((path / "meta.json").read_text())["committed_heights"]
     options = ["--go-text"] if net == "ibc-upgrades" else []
-    raw = (path / "abci.rec").read_bytes()
+    raw = recorded(net)
     if options:
         strict = invoke([exe, mode], input=raw, capture_output=True, check=False)
         assert strict.returncode == 2 and b"exchange 261 " in strict.stderr
@@ -33,5 +34,5 @@ def run(net):
 
 if __name__ == "__main__":
     total = sum(run(net) for net in NETWORKS)
-    assert total == 25504
+    assert total == 25497
     print(total, "exchanges matched, including four normalized Go diagnostics")

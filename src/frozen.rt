@@ -1,0 +1,260 @@
+// Accounts with exposed keys. From app version 11 their funds can only move
+// to a recovery address. Lists come from celestia-app v11.0.3, app/frozen.
+use crate::{Res, address, auth, gas::Meter, proto::Msg, state::Tree};
+use std::sync::OnceLock;
+
+pub const ERROR: &str = "account is frozen: funds can only move to the whitehat address";
+const MAX_FEE: u128 = 1_000_000;
+
+pub struct Network {
+    listed: Vec<Vec<u8>>,
+    recovery: Vec<u8>,
+    recovery_text: &'static str,
+    collector: Vec<u8>,
+}
+
+impl Network {
+    pub fn has(&self, addr: &[u8]) -> bool {
+        self.listed
+            .binary_search_by(|item| item.as_slice().cmp(addr))
+            .is_ok()
+    }
+    // The bank keeper applies this after the debit and before each credit.
+    pub fn sendable(&self, from: &[u8], to: &[u8]) -> bool {
+        !self.has(from) || to == self.recovery.as_slice() || to == self.collector.as_slice()
+    }
+}
+
+fn load(list: &str, recovery_text: &'static str) -> Network {
+    let decode = |text: &str| address::decode(text.as_bytes()).expect("embedded address");
+    let mut listed: Vec<Vec<u8>> = list
+        .lines()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| decode(line))
+        .collect();
+    listed.sort();
+    listed.dedup();
+    Network {
+        listed,
+        recovery: decode(recovery_text),
+        recovery_text,
+        collector: crate::sha256::hash(b"fee_collector".to_vec())[..20].to_vec(),
+    }
+}
+
+static MAINNET: OnceLock<Network> = OnceLock::new();
+static MOCHA: OnceLock<Network> = OnceLock::new();
+static CORTO: OnceLock<Network> = OnceLock::new();
+
+// Rules in force for an exact chain ID and consensus app version.
+pub fn active(chain: &[u8], version: usize) -> Option<&'static Network> {
+    if version < 11 {
+        return None;
+    }
+    match chain {
+        b"celestia" => Some(MAINNET.get_or_init(|| {
+            load(
+                include_str!("frozen/celestia.txt"),
+                "celestia1atuap9kfnt6y8ykvn3437e7j3z8qffh33pzt53",
+            )
+        })),
+        b"mocha-5" => Some(MOCHA.get_or_init(|| {
+            load(
+                include_str!("frozen/mocha-5.txt"),
+                "celestia1xk4tasrhcr3w6jyq4xzd8x6aapv9hmfuh8mcxn",
+            )
+        })),
+        b"corto-1" => Some(CORTO.get_or_init(|| {
+            load(
+                include_str!("frozen/corto-1.txt"),
+                "celestia1yny4dz396zd2vp85fnqynnnq6pnj00lz95xv09",
+            )
+        })),
+        _ => None,
+    }
+}
+
+// A withdraw address set earlier in the same transaction does not count.
+pub struct Check<'a> {
+    pub network: &'static Network,
+    pub rewards: Option<&'a Tree>,
+}
+
+pub fn reject(meter: &mut Meter, detail: &str) -> &'static str {
+    let reason = if detail.is_empty() {
+        ERROR.to_string()
+    } else {
+        format!("{detail}: {ERROR}")
+    };
+    *meter.failure = Some(crate::bank::TxFailure {
+        gas_wanted: true,
+        space: b"frozen",
+        code: 2,
+        gas: meter.used,
+        reason,
+    });
+    "account is frozen"
+}
+
+fn allowed(network: &Network, any: &Msg) -> Res<bool> {
+    Ok(match any.b(1) {
+        crate::bank::SEND | crate::staking::UNDELEGATE | crate::distribution::CLAIM => true,
+        crate::distribution::SET => {
+            Msg::parse(any.b(2))?.b(2) == network.recovery_text.as_bytes()
+        }
+        _ => false,
+    })
+}
+
+fn url(any: &Msg) -> String {
+    String::from_utf8_lossy(any.b(1)).to_string()
+}
+
+impl Check<'_> {
+    pub fn ante(&self, signers: &[Vec<u8>], fee: &Msg, body: &Msg, meter: &mut Meter) -> Res<()> {
+        if !fee.b(4).is_empty() {
+            let granter = crate::bank::account(fee.b(4))?;
+            if self.network.has(&granter) {
+                return Err(reject(meter, "listed fee granter"));
+            }
+        }
+        let listed = signers.iter().any(|addr| self.network.has(addr));
+        if listed {
+            let mut excess = false;
+            let mut paid = Vec::new();
+            for item in fee.many(1) {
+                let coin = Msg::parse(item)?;
+                let limit = if coin.b(1) == b"utia" { MAX_FEE } else { 0 };
+                // Amounts above the limit may exceed 128 bits.
+                excess |= crate::limits::difference(limit.to_string().as_bytes(), coin.b(2))?
+                    .is_none();
+                paid.push(format!(
+                    "{}{}",
+                    String::from_utf8_lossy(coin.b(2)),
+                    String::from_utf8_lossy(coin.b(1))
+                ));
+            }
+            if excess {
+                let detail = format!("fee {} exceeds {MAX_FEE}utia", paid.join(","));
+                return Err(reject(meter, &detail));
+            }
+        }
+        for item in body.many(1) {
+            let any = Msg::parse(item)?;
+            if listed && !allowed(self.network, &any)? {
+                return Err(reject(meter, &format!("{} not allowed", url(&any))));
+            }
+            self.message(&any, meter)?;
+        }
+        Ok(())
+    }
+
+    fn message(&self, any: &Msg, meter: &mut Meter) -> Res<()> {
+        match any.b(1) {
+            crate::distribution::CLAIM => self.withdraw(&Msg::parse(any.b(2))?, meter),
+            crate::promise::PAY | crate::promise::TIMEOUT => {
+                self.promise(&Msg::parse(Msg::parse(any.b(2))?.b(2))?, meter)
+            }
+            crate::authz::EXEC => {
+                // The nested-message rule has already rejected a MsgExec in here.
+                for item in Msg::parse(any.b(2))?.many(2) {
+                    let inner = Msg::parse(item)?;
+                    let mut signers = Vec::new();
+                    if let Err((code, reason)) = auth::collect_signers(&inner, &mut signers) {
+                        return Err(meter.reject(code.max(1), reason));
+                    }
+                    if !allowed(self.network, &inner)?
+                        && signers.iter().any(|addr| self.network.has(addr))
+                    {
+                        let detail = format!("{} not allowed in MsgExec", url(&inner));
+                        return Err(reject(meter, &detail));
+                    }
+                    if inner.b(1) != crate::authz::EXEC {
+                        self.message(&inner, meter)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn withdraw(&self, m: &Msg, meter: &mut Meter) -> Res<()> {
+        // The handler rejects a malformed address.
+        let Ok(owner) = address::signer(m.b(1), "celestia") else {
+            return Ok(());
+        };
+        if !self.network.has(&owner) {
+            return Ok(());
+        }
+        let mut key = vec![3u8, owner.len() as u8];
+        key.extend_from_slice(&owner);
+        let stored = self.rewards.and_then(|tree| tree.at(tree.root, &key));
+        meter.read(key.len(), stored.unwrap_or_default().len())?;
+        match stored {
+            Some(to) if to != owner.as_slice() && to != self.network.recovery.as_slice() => {
+                Err(reject(
+                    meter,
+                    "withdraw address is neither the delegator nor the whitehat",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn promise(&self, p: &Msg, meter: &mut Meter) -> Res<()> {
+        let key = Msg::parse(p.b(8))?.b(1);
+        if key.len() != 33 {
+            return Err(meter.reject(8, "payment promise signer key: invalid pubkey".to_string()));
+        }
+        if promise_listed(self.network, key) {
+            return Err(reject(meter, "payment promise from a listed escrow"));
+        }
+        Ok(())
+    }
+}
+
+// A key that is not a curve point cannot belong to a listed account.
+pub fn promise_listed(network: &Network, key: &[u8]) -> bool {
+    let mut addr = [0u8; 20];
+    crate::cosmos_address(key, &mut addr) && network.has(&addr)
+}
+
+// One decision per request: chain, version, body, fee and a stored withdraw
+// address for the test account. Tests compare it with the tagged Go decorator.
+pub fn decide(raw: &[u8]) -> Res<Vec<u8>> {
+    let m = Msg::parse(raw)?;
+    let mut out = Vec::new();
+    let Some(network) = active(m.b(1), m.n(2)) else {
+        return Ok(out);
+    };
+    let body = Msg::parse(m.b(3))?;
+    let mut rewards = Tree::new();
+    if !m.b(5).is_empty() {
+        let owner = crate::bank::account(m.b(6))?;
+        let mut key = vec![3u8, owner.len() as u8];
+        key.extend_from_slice(&owner);
+        rewards.write(&key, Some(&crate::bank::account(m.b(5))?), 1)?;
+    }
+    let mut failure = None;
+    let mut meter = Meter {
+        used: 0,
+        limit: usize::MAX,
+        failure: &mut failure,
+    };
+    let check = Check {
+        network,
+        rewards: Some(&rewards),
+    };
+    let signers = auth::body_signers(&body)?;
+    let result = check.ante(&signers, &Msg::parse(m.b(4))?, &body, &mut meter);
+    if let Some(f) = failure {
+        crate::proto::integer(&mut out, 1, f.code);
+        crate::proto::bytes(&mut out, 2, f.space);
+        crate::proto::bytes(&mut out, 3, f.reason.as_bytes());
+    } else {
+        result?;
+    }
+    Ok(out)
+}

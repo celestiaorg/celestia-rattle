@@ -5,7 +5,7 @@ from subprocess import check_output
 from tempfile import TemporaryDirectory
 
 from node_queries import probe
-from protocol import fields, frame, frames, msg
+from protocol import HERE, fields, frame, frames, msg, oracle
 from signed_check import TARGET, execute, sign, send
 from signed_scenario import compare
 from signed_redelegation import history
@@ -75,20 +75,20 @@ def run(net):
 
 
 def upgrade():
-    items = history("upgrade")
+    # A Go v11 node committed five blocks, then reached the v12 upgrade.
+    items = [r for r, _, _ in oracle((HERE / "fixtures/v12-upgrade.rec").read_bytes(), True)
+             if next(fields(r))[0] in (5, 20, 11)][:12]
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
-        expected = reference(items, "--home=" + str(root / "rust"))
-        actual = execute(items, "--home=" + str(root / "rattle"))
-        assert expected == actual
-        assert actual[-1][0] == 1 and b'UPGRADE "v11"' in actual[-1][1]
-        plan = Path("data/upgrade-info.json")
-        assert (root / "rust" / plan).read_bytes() == (
-            root / "rattle" / plan
-        ).read_bytes()
+        actual = execute(items, "--home=" + str(root))
+        assert actual[-1] == (1, msg(1, b'UPGRADE "v12" NEEDED at height: 6: '))
+        plan = root / "data/upgrade-info.json"
+        assert plan.read_bytes() == (
+            b'{"name":"v12","time":"0001-01-01T00:00:00Z","height":6}')
         blocked = root / "file"
         blocked.write_text("unchanged")
-        check(items, "--home=" + str(blocked))
+        failed = execute(items, "--home=" + str(blocked))
+        assert failed[:-1] == actual[:-1] and failed[-1][0] == 1
         assert blocked.read_text() == "unchanged"
         print("Upgrade plan and filesystem failure matched")
 
