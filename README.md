@@ -15,7 +15,8 @@ CAT transaction gossip. Networked validators follow staking changes,
 rotate past absent proposers and repropose locked blocks with verified
 prevote certificates. Validators can rejoin a running relay and
 synchronize missed decisions. Peer exchange supports pinned loopback seeds.
-The consensus network still uses a single relay with synchronized phases.
+Validators can exchange proposals and votes directly in a loopback mesh
+or through a relay. Both modes use synchronized phases.
 Asynchronous consensus gossip and some SDK message routes remain incomplete.
 
 ## Build
@@ -1481,6 +1482,45 @@ store and application oracles.
 participant with its own validator-init directory, application, pool and
 synced decision log. Use a separate process, directory and log per key.
 The same flag works with `observe-http PORT LOG`.
+
+### Direct validator mesh
+
+For a local group of 2 to 33 nodes, choose a fixed loopback port and a
+private home directory per node. Generate or read each transport identity
+with `target/celestia-signed round-id HOME`. This uses the same persistent
+peer key as a round listener. Each validator still needs its own consensus
+key and signing state. For example, with two existing validator directories
+and an agreed genesis, create a roster with
+
+```sh
+printf '%s@127.0.0.1:27701\n' "$(target/celestia-signed round-id first)" > mesh.txt
+printf '%s@127.0.0.1:27702\n' "$(target/celestia-signed round-id second)" >> mesh.txt
+```
+
+Start one process per terminal with the same roster, including the local
+endpoint in each copy.
+
+```sh
+target/celestia-signed observe-http 26657 first.log --genesis=genesis.json --validator=first --home=first --round-port=27701 --round-mesh=mesh.txt
+target/celestia-signed observe-http 26658 second.log --genesis=genesis.json --validator=second --home=second --round-port=27702 --round-mesh=mesh.txt
+```
+
+Each pair establishes one authenticated connection. The higher ID dials
+the lower ID. Startup waits for every listed peer, by default for 30 seconds
+plus any handshake already in progress. Set `--round-start-ms=N` to change
+the wait. A node behind the group fetches missing decisions from the lowest
+ID at the greatest advertised height. Each decision goes through the same
+signature checks and ABCI execution as relay catch-up. The mesh exchanges
+round proofs, proposals, block parts and signed votes concurrently across
+links. Each node checks voting power against the on-chain committee,
+including validators omitted from the roster.
+
+Use `--round-timeout-ms=N` to bound socket idle time after synchronization.
+Restart the group with an updated roster to add peers or restore links.
+Mesh mode uses fixed membership for connections and cannot be combined
+with `--round-peer`, `--round-size` or `--round-reconnect-ms`. Run
+`python tests/round_mesh.py` for restart, missed proposers, weighted
+quorum and Rust comparisons with and without vote extensions.
 
 ### Networked test group
 

@@ -12,6 +12,7 @@ from apply_chain import sign, blobs, sample
 from broadcast_commit import rpc
 from follow_peer import node
 from participants import setup
+from mesh_roster import roster
 from protocol import frame, frames, fields, num, msg
 from live_votes import verify_history
 
@@ -31,7 +32,7 @@ def large_blob(key, addr, chain):
     return msg(1, tx) + msg(2, dict(fields(sample(size)))[2]) + msg(3, b"BLOB")
 
 
-def check(path, enable, missing=False, behind=False):
+def check(path, enable, missing=False, behind=False, mesh=False):
     nodes, init, _, tx = setup(path, 4, enable, make_tx=large_blob if enable else None)
     absent = min(nodes, key=lambda k: sha256(k).digest()[:20]) if missing else None
     active = [v for k, v in nodes.items() if k != absent]
@@ -40,6 +41,8 @@ def check(path, enable, missing=False, behind=False):
             # Rejoin from genesis after six decisions, including a signed
             # transaction and two rounds where this signer was absent.
             active.insert(0 if behind else len(active), nodes[absent])
+        if mesh:
+            endpoints = roster(path / "mesh", active)
         with ExitStack() as stack:
             peers = []
             for i, (home, log) in enumerate(active):
@@ -48,11 +51,14 @@ def check(path, enable, missing=False, behind=False):
                     "--block-ms=250",
                     f"--stop-height={end}",
                 ]
-                if missing:
+                if mesh:
+                    options.extend(endpoints[home])
+                    options.append("--cat-port=0" if i == 0 else f"--cat-peer={cat}")
+                elif missing:
                     options.append(f"--round-size={len(active)}")
-                if i == 0:
+                if not mesh and i == 0:
                     options.extend(["--cat-port=0", "--round-port=0"])
-                else:
+                elif not mesh:
                     options.extend([f"--round-peer={relay}", f"--cat-peer={cat}"])
                 proc, http = stack.enter_context(node(log, init, *options))
                 peers.append(proc)
@@ -103,6 +109,7 @@ def check(path, enable, missing=False, behind=False):
     verify_history(init, rows, [committee] * len(rows), enable)
     print(
         enable,
+        "mesh" if mesh else "relay",
         "relay rejoined"
         if behind
         else ("one validator rejoined" if missing else "all validators online"),

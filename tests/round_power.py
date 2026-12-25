@@ -12,10 +12,11 @@ from commit_vectors import exe
 from follow_peer import node
 from live_votes import verify_history
 from participants import setup
+from mesh_roster import roster
 from protocol import fields, frame, frames, msg, num
 
 
-def run(path, power, include_large, enable, timed=False):
+def run(path, power, include_large, enable, timed=False, mesh=False):
     nodes, init, _, _ = setup(path, 4, enable)
     large = next(iter(nodes))
     rest = sorted(set(nodes) - {large}, key=lambda k: sha256(k).digest()[:20])
@@ -41,6 +42,8 @@ def run(path, power, include_large, enable, timed=False):
     ]
     committee = b"".join(msg(1, v) for v in vals) + msg(2, vals[0])
     with ExitStack() as stack:
+        if mesh:
+            endpoints = roster(path / "mesh", [nodes[k] for k in active])
         relay = None
         procs = []
         for key in active:
@@ -54,8 +57,7 @@ def run(path, power, include_large, enable, timed=False):
                     log,
                     init,
                     f"--validator={home}",
-                    endpoint,
-                    *options,
+                    *(endpoints[home] if mesh else [endpoint, *options]),
                     "--block-ms=100",
                     "--stop-height=4",
                 )

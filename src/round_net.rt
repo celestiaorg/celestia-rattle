@@ -1,5 +1,5 @@
-// Loopback validator group, one connection per spoke. The relay forwards the
-// elected proposal and votes. Every node independently runs participate()
+// Loopback validators exchange proposals and votes directly or through
+// a relay. Every node independently runs participate()
 // before signing and validates the full decision before applying it.
 use crate::{
     Res,
@@ -15,6 +15,8 @@ const SIZE: usize = 65536;
 pub struct Network {
     peers: Vec<Link>,
     hub: bool,
+    mesh: Option<String>,
+    syncing: Option<(usize, usize)>,
     voting: bool,
     joined_height: Option<usize>,
     reverse_sync: Option<(Vec<usize>, usize)>,
@@ -151,26 +153,33 @@ impl Network {
         }
         let since = std::time::Instant::now();
         let budget = std::time::Duration::from_millis(u64::from(node.round_reconnect.unwrap_or(0)));
-        let (peers, listener) = loop {
-            match peer_link::committee(
-                shared,
-                chain,
-                port,
-                node.round_peer.as_deref(),
-                size + usize::from(port.is_some() && !voting),
-                node.home.as_deref(),
-                node.round_start,
-                failed,
-            ) {
-                Err("peer connection failed" | "peer read" | "peer write")
-                    if since.elapsed() < budget =>
-                {
-                    let delay = budget
-                        .saturating_sub(since.elapsed())
-                        .min(std::time::Duration::from_millis(200));
-                    std::thread::sleep(delay);
+        let mut mesh = None;
+        let (peers, listener) = if let Some(path) = &node.round_mesh {
+            let (id, links) = peer_link::mesh(shared, chain, node, path)?;
+            mesh = Some(id);
+            (links, None)
+        } else {
+            loop {
+                match peer_link::committee(
+                    shared,
+                    chain,
+                    port,
+                    node.round_peer.as_deref(),
+                    size + usize::from(port.is_some() && !voting),
+                    node.home.as_deref(),
+                    node.round_start,
+                    failed,
+                ) {
+                    Err("peer connection failed" | "peer read" | "peer write")
+                        if since.elapsed() < budget =>
+                    {
+                        let delay = budget
+                            .saturating_sub(since.elapsed())
+                            .min(std::time::Duration::from_millis(200));
+                        std::thread::sleep(delay);
+                    }
+                    result => break result?,
                 }
-                result => break result?,
             }
         };
         for peer in &peers {
@@ -179,6 +188,8 @@ impl Network {
         Ok(Self {
             peers,
             hub: port.is_some(),
+            mesh,
+            syncing: None,
             voting,
             joined_height: None,
             reverse_sync: None,
@@ -188,6 +199,25 @@ impl Network {
             size,
             limit: participants,
             timeout,
+        })
+    }
+    // Exchange independently on each authenticated link. Opposite send
+    // orders let both ends transfer blocks larger than the TCP buffers.
+    fn direct<T: Send>(
+        &mut self,
+        send: impl Fn(&mut Link) -> Res<()> + Sync,
+        receive: impl Fn(&mut Link) -> Res<T> + Sync,
+    ) -> Res<Vec<T>> {
+        let own = self.mesh.clone().ok_or("missing mesh identity")?;
+        self.gather(|peer| {
+            if own.as_str() < peer.peer_id() {
+                send(peer)?;
+                receive(peer)
+            } else {
+                let item = receive(peer)?;
+                send(peer)?;
+                Ok(item)
+            }
         })
     }
     // Read from different spokes concurrently. Keep input order stable
@@ -255,6 +285,31 @@ impl Network {
         // A step marks the end of a batch, independent of the connected
         // count. The step is framing only and carries no voting power.
         let end = step(h, round, if phase == 1 { 5 } else { 7 });
+        if self.mesh.is_some() {
+            let batch = self.direct(
+                |peer| match own {
+                    Some(v) => send_vote(peer, v),
+                    None => peer.channel(STATE, &end),
+                },
+                |peer| {
+                    let (ch, raw) = peer.read_channel(2 << 20)?;
+                    if ch == STATE && raw == end {
+                        return Ok(None);
+                    }
+                    if ch != VOTE {
+                        return Err("expected mesh vote");
+                    }
+                    Ok(Some(vote_payload(&raw)?.to_vec()))
+                },
+            )?;
+            votes.extend(batch.into_iter().flatten());
+            if let Some(v) = own {
+                votes.push(v.to_vec());
+            }
+            // Certificate order must not depend on which vote was local.
+            votes.sort();
+            return Ok(votes);
+        }
         if self.hub {
             votes = self.gather(vote)?;
             // The relay may itself have left the validator set. Forward
@@ -347,7 +402,7 @@ impl Network {
             offer = Some(Offer::from_reply(state.b(8))?);
         }
         if self.hub {
-            let offers = self.gather(|peer| {
+            let receive = |peer: &mut Link| {
                 let (ch, raw) = peer.read_channel(4096)?;
                 if ch == DATA {
                     return Ok(Some(Offer::read(peer, h, round, &raw, size)?));
@@ -356,7 +411,18 @@ impl Network {
                     return Err("unexpected round step");
                 }
                 Ok(None)
-            })?;
+            };
+            let offers = if self.mesh.is_some() {
+                self.direct(
+                    |peer| match &offer {
+                        Some(local) => local.send(peer, h, round),
+                        None => peer.channel(STATE, &step(h, round, 3)),
+                    },
+                    receive,
+                )?
+            } else {
+                self.gather(receive)?
+            };
             // Several recipients can replay the same signed proposal.
             // Send it only to peers still waiting for a proposal.
             for candidate in offers {
@@ -385,7 +451,7 @@ impl Network {
                 }
             }
         }
-        if self.hub && offer.is_none() {
+        if self.hub && self.mesh.is_none() && offer.is_none() {
             self.relay(|_, peer| peer.channel(STATE, &step(h, round, 4)))?;
         }
         let mut previous: Vec<Vec<u8>> = vec![];
@@ -461,7 +527,7 @@ impl Network {
                 } else {
                     None
                 };
-            if self.hub && phase == 1 {
+            if self.hub && self.mesh.is_none() && phase == 1 {
                 if let Some(block) = &offer {
                     self.relay(|sender, peer| {
                         if !sources[sender] {
@@ -677,7 +743,55 @@ impl Network {
             }
             return Ok(None);
         }
-        if self.hub {
+        if let Some(own) = self.mesh.clone() {
+            // Select a common history source by height and node ID. A
+            // request is only a hint. The application verifies and applies
+            // each signed decision before requesting the next height.
+            if self.syncing.is_none() {
+                let heights = self.direct(|peer| peer.channel(SYNC, &request(h)), sync_height)?;
+                let tip = heights.iter().copied().max().unwrap_or(h).max(h);
+                let source = heights.iter().position(|&n| n == tip);
+                if let Some(i) =
+                    source.filter(|&i| tip > h || self.peers[i].peer_id() < own.as_str())
+                {
+                    if tip > h {
+                        self.syncing = Some((i, tip));
+                    }
+                } else {
+                    self.gather_indexed(|i, peer| {
+                        if heights[i] == h {
+                            return Ok(());
+                        }
+                        let start = sync_height(peer)?;
+                        if start != heights[i] {
+                            return Err("mesh height changed");
+                        }
+                        serve_history(peer, h, history, start)
+                    })?;
+                }
+            }
+            if let Some((i, tip)) = self.syncing {
+                let peer = &mut self.peers[i];
+                peer.channel(SYNC, &request(h))?;
+                match read_history(peer, h, chain, set, enable)? {
+                    Some(decision) if h < tip => return Ok(Some(decision)),
+                    None if h == tip => self.syncing = None,
+                    _ => return Err("inconsistent mesh sync height"),
+                }
+            }
+            self.direct(
+                |peer| peer.channel(STATE, &step(h, 0, 1)),
+                |peer| {
+                    if peer.read_channel(4096)? != (STATE, step(h, 0, 1)) {
+                        return Err("inconsistent mesh height");
+                    }
+                    Ok(())
+                },
+            )?;
+            for peer in &self.peers {
+                peer.round_timeout(self.timeout)?;
+            }
+        } else if self.hub {
             // Hold the initial requests while the relay replays a longer log.
             // Heights only select a source. Every decision still goes through
             // the normal verifier and application before the next request.
@@ -791,7 +905,13 @@ impl Network {
         };
         if self.hub {
             let committee = self.committee;
-            for other in self.gather(|peer| Transition::receive(peer, h, committee))? {
+            let receive = |peer: &mut Link| Transition::receive(peer, h, committee);
+            let transitions = if self.mesh.is_some() {
+                self.direct(|peer| best.send(peer, h), receive)?
+            } else {
+                self.gather(receive)?
+            };
+            for other in transitions {
                 if other.round > best.round {
                     best = other;
                 }
@@ -814,7 +934,7 @@ impl Network {
             }
             act(&advance)?;
         }
-        if self.hub {
+        if self.hub && self.mesh.is_none() {
             self.relay(|_, peer| best.send(peer, h))?;
         }
         self.resumed = true;
@@ -897,16 +1017,23 @@ impl Network {
         };
         if self.hub {
             let committee = self.committee;
-            for other in self
-                .gather(|peer| Certified::receive(peer, h, round, committee))?
-                .into_iter()
-                .flatten()
-            {
+            let receive = |peer: &mut Link| Certified::receive(peer, h, round, committee);
+            let certificates = if self.mesh.is_some() {
+                self.direct(
+                    |peer| Certified::send(peer, h, round, best.as_ref()),
+                    receive,
+                )?
+            } else {
+                self.gather(receive)?
+            };
+            for other in certificates.into_iter().flatten() {
                 if best.as_ref().is_none_or(|b| b.round < other.round) {
                     best = Some(other);
                 }
             }
-            self.relay(|_, peer| Certified::send(peer, h, round, best.as_ref()))?;
+            if self.mesh.is_none() {
+                self.relay(|_, peer| Certified::send(peer, h, round, best.as_ref()))?;
+            }
             Ok(best)
         } else {
             let peer = &mut self.peers[0];
