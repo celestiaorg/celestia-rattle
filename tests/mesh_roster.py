@@ -8,7 +8,7 @@ from subprocess import check_output
 from commit_vectors import exe
 
 
-def roster(path, active):
+def roster(path, active, ring=False):
     hosts = {}
     lines = []
     with ExitStack() as stack:
@@ -36,4 +36,12 @@ def roster(path, active):
                 "--round-timeout-ms=8000",
             ]
     path.write_text("\n".join(reversed(lines)) + "\n")
+    if ring:
+        # Opposite validators must learn each other's signed proposal
+        # and votes through one of their two common neighbors.
+        assert len(lines) == 4
+        for i, (home, _) in enumerate(active):
+            local = path.with_name(f"neighbors-{i}")
+            local.write_text("\n".join(lines[j % 4] for j in (i - 1, i, i + 1)) + "\n")
+            hosts[home][2] = f"--round-mesh={local}"
     return hosts

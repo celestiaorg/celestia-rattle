@@ -7,6 +7,8 @@ from round_power import run
 
 if __name__ == "__main__":
     for enable in (0, 2):
+        with TemporaryDirectory() as tmp:
+            check(Path(tmp), enable, mesh=True, ring=True)
         for missing in (False, True):
             with TemporaryDirectory() as tmp:
                 check(Path(tmp), enable, missing, mesh=True)

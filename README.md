@@ -1512,7 +1512,12 @@ the wait. A node behind the group fetches missing decisions from the lowest
 ID at the greatest advertised height. Each decision goes through the same
 signature checks and ABCI execution as relay catch-up. The mesh exchanges
 round proofs, proposals, block parts and signed votes concurrently across
-links. Each node checks voting power against the on-chain committee,
+links. After direct delivery, peers announce the validator indexes they
+have seen using Comet HasVote messages and send missing votes to each
+other. Peers with a proposal also forward its signed header, parts and
+proof to neighbors that missed it. A four-node ring test exercises both
+paths by omitting the link between each pair of opposite validators.
+Each node checks voting power against the on-chain committee,
 including validators omitted from the roster.
 
 Use `--round-timeout-ms=N` to bound socket idle time after synchronization.

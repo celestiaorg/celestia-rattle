@@ -274,6 +274,168 @@ impl Network {
         });
         result
     }
+    // A link may disappear after delivering a vote to only part of the
+    // group. Exchange Comet HasVote messages, then forward just the votes
+    // missing from each neighbor. Advertisements never count as votes.
+    fn gossip_votes(
+        &mut self,
+        h: usize,
+        r: usize,
+        kind: usize,
+        votes: Vec<Vec<u8>>,
+        end: &[u8],
+    ) -> Res<Vec<Vec<u8>>> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let size = self.committee;
+        let index = |raw: &[u8]| {
+            let v = Msg::parse(raw)?;
+            if v.n(1) != kind || v.n(2) != h || v.n(3) != r || v.n(7) >= size {
+                return Err("wrong mesh vote position");
+            }
+            Ok(v.n(7))
+        };
+        let mut known = BTreeMap::new();
+        let mut announcements = vec![];
+        for v in votes {
+            let i = index(&v)?;
+            if known.insert(i, v).is_some() {
+                return Err("duplicate mesh vote");
+            }
+            let mut has = vec![];
+            integer(&mut has, 1, h);
+            integer(&mut has, 2, r);
+            integer(&mut has, 3, kind);
+            integer(&mut has, 4, i);
+            announcements.push(message(7, &has));
+        }
+        let inventories = self.direct(
+            |peer| {
+                for packet in &announcements {
+                    peer.channel(STATE, packet)?;
+                }
+                peer.channel(STATE, end)
+            },
+            |peer| {
+                let mut seen = BTreeSet::new();
+                loop {
+                    let (ch, raw) = peer.read_channel(4096)?;
+                    if ch != STATE {
+                        return Err("expected mesh inventory");
+                    }
+                    if raw == end {
+                        return Ok(seen);
+                    }
+                    let packet = Msg::parse(&raw)?;
+                    packet.check_tags(&[58], &[])?;
+                    let has = Msg::parse(packet.b(7))?;
+                    has.check_tags(&[8, 16, 24, 32], &[])?;
+                    if has.n(1) != h
+                        || has.n(2) != r
+                        || has.n(3) != kind
+                        || has.n(4) >= size
+                        || !seen.insert(has.n(4))
+                    {
+                        return Err("invalid mesh inventory");
+                    }
+                }
+            },
+        )?;
+        let own = self
+            .mesh
+            .as_deref()
+            .ok_or("missing mesh identity")?
+            .to_owned();
+        let batches = self.gather_indexed(|i, peer| {
+            let send = |peer: &mut Link| {
+                for (slot, v) in &known {
+                    if !inventories[i].contains(slot) {
+                        send_vote(peer, v)?;
+                    }
+                }
+                peer.channel(STATE, end)
+            };
+            let first = own.as_str() < peer.peer_id();
+            if first {
+                send(peer)?;
+            }
+            let mut received = BTreeMap::new();
+            loop {
+                let (ch, raw) = peer.read_channel(2 << 20)?;
+                if ch == STATE && raw == end {
+                    break;
+                }
+                if ch != VOTE {
+                    return Err("expected forwarded vote");
+                }
+                let v = vote_payload(&raw)?;
+                let slot = index(v)?;
+                if known.contains_key(&slot)
+                    || !inventories[i].contains(&slot)
+                    || received.insert(slot, v.to_vec()).is_some()
+                {
+                    return Err("unexpected forwarded vote");
+                }
+            }
+            if !first {
+                send(peer)?;
+            }
+            Ok(received)
+        })?;
+        for batch in batches {
+            for (slot, v) in batch {
+                if let Some(previous) = known.get(&slot) {
+                    if previous != &v {
+                        return Err("conflicting forwarded vote");
+                    }
+                } else {
+                    known.insert(slot, v);
+                }
+            }
+        }
+        Ok(known.into_values().collect())
+    }
+
+    // Tell neighbors whether we received the signed proposal. A recipient
+    // can supply all authenticated parts to a neighbor missing the offer.
+    fn gossip_offer(&mut self, h: usize, r: usize, offer: &mut Option<Offer>) -> Res<()> {
+        let have = step(h, r, 4);
+        let need = step(h, r, 3);
+        let remote = self.direct(
+            |peer| peer.channel(STATE, if offer.is_some() { &have } else { &need }),
+            |peer| {
+                let (ch, raw) = peer.read_channel(4096)?;
+                if ch != STATE || (raw != have && raw != need) {
+                    return Err("expected proposal status");
+                }
+                Ok(raw == have)
+            },
+        )?;
+        let size = self.committee;
+        let received = self.gather_indexed(|i, peer| {
+            match (&offer, remote[i]) {
+                (Some(local), false) => local.send(peer, h, r)?,
+                (None, true) => {
+                    let (ch, raw) = peer.read_channel(4096)?;
+                    if ch != DATA {
+                        return Err("expected forwarded proposal");
+                    }
+                    return Ok(Some(Offer::read(peer, h, r, &raw, size)?));
+                }
+                _ => (),
+            }
+            Ok(None)
+        })?;
+        for candidate in received.into_iter().flatten() {
+            if let Some(local) = offer.as_ref() {
+                if local != &candidate {
+                    return Err("conflicting forwarded proposal");
+                }
+            } else {
+                *offer = Some(candidate);
+            }
+        }
+        Ok(())
+    }
     fn exchange(
         &mut self,
         own: Option<&[u8]>,
@@ -306,9 +468,7 @@ impl Network {
             if let Some(v) = own {
                 votes.push(v.to_vec());
             }
-            // Certificate order must not depend on which vote was local.
-            votes.sort();
-            return Ok(votes);
+            return self.gossip_votes(h, round, phase, votes, &end);
         }
         if self.hub {
             votes = self.gather(vote)?;
@@ -450,6 +610,9 @@ impl Network {
                     return Err("expected proposal or nil round");
                 }
             }
+        }
+        if self.mesh.is_some() {
+            self.gossip_offer(h, round, &mut offer)?;
         }
         if self.hub && self.mesh.is_none() && offer.is_none() {
             self.relay(|_, peer| peer.channel(STATE, &step(h, round, 4)))?;

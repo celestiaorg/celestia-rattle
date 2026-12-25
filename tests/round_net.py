@@ -32,7 +32,7 @@ def large_blob(key, addr, chain):
     return msg(1, tx) + msg(2, dict(fields(sample(size)))[2]) + msg(3, b"BLOB")
 
 
-def check(path, enable, missing=False, behind=False, mesh=False):
+def check(path, enable, missing=False, behind=False, mesh=False, ring=False):
     nodes, init, _, tx = setup(path, 4, enable, make_tx=large_blob if enable else None)
     absent = min(nodes, key=lambda k: sha256(k).digest()[:20]) if missing else None
     active = [v for k, v in nodes.items() if k != absent]
@@ -42,7 +42,7 @@ def check(path, enable, missing=False, behind=False, mesh=False):
             # transaction and two rounds where this signer was absent.
             active.insert(0 if behind else len(active), nodes[absent])
         if mesh:
-            endpoints = roster(path / "mesh", active)
+            endpoints = roster(path / "mesh", active, ring)
         with ExitStack() as stack:
             peers = []
             for i, (home, log) in enumerate(active):
@@ -109,7 +109,7 @@ def check(path, enable, missing=False, behind=False, mesh=False):
     verify_history(init, rows, [committee] * len(rows), enable)
     print(
         enable,
-        "mesh" if mesh else "relay",
+        "ring" if ring else "mesh" if mesh else "relay",
         "relay rejoined"
         if behind
         else ("one validator rejoined" if missing else "all validators online"),
