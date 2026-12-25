@@ -2197,6 +2197,12 @@ repair a database in place. The signed chain tests compare journal bytes
 with normal ABCI execution, reopen the journal and check rejection of
 corrupted data and incompatible heights.
 
+### Node identity
+
+`target/celestia-signed node-id FILE` prints the peer ID of a CometBFT
+`node_key.json`. It creates the file, readable only by its owner, if it is
+missing. Go and Rattle nodes can use the same file.
+
 ### Loopback peer exchange
 
 `target/celestia-signed peer-seed CHAIN_ID PORT` reads up to 250 numeric
