@@ -56,3 +56,4 @@ args[4]="target/snapshot_oracle"
 args.extend(["--extern","snapshots="+libs["snapshots"]])
 subprocess.run(args,check=True)
 PY
+python3 tests/math_reference.py --build

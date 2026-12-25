@@ -37,6 +37,23 @@ driver on PATH. The tested driver was the unofficial
 [dvelkow preview](https://github.com/dvelkow/rattle-prebuilt) for 3237c149.
 No compiler or binary is vendored.
 
+### Fast build and full test run
+
+`build-rustc.sh` builds both executables with rustc in about a minute. It
+removes the dialect attribute from copies of the sources and changes nothing
+else. CI uses this build. It does not replace a build with Rattle.
+
+```sh
+export CELESTIA_RS=../celestia-rs        # commit 2da1bf7c, for the oracles
+export CELESTIA_RELEASES=../releases     # a newer checkout with v11 recordings
+./build-rustc.sh
+for script in tests/*oracle.sh; do bash "$script"; done
+python3 -m pip install -r tests/requirements.txt
+python3 tests/run_all.py
+```
+
+`.github/workflows/ci.yml` names the tested commits.
+
 ## Signed ABCI experiment
 
 The optional signed executable runs the simulator's keeper subset on

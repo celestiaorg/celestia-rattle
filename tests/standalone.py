@@ -11,7 +11,7 @@ import subprocess
 
 from protocol import fields, frame, frames, oracle, msg, read_uint
 from signed_check import TARGET
-from signed_replay import recorded, values
+from signed_replay import ROOT, recorded, values
 
 NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", "v9-vesting",
             "staking", "v9-staking", "cli", "staking-lifecycle", "evidence", "gov", "v9-gov", "consensus", "v9-exec",
@@ -104,7 +104,7 @@ def run(net, tcp=False):
             if tag == 21:
                 transactions += len(values(result, 2))
         commits += kind == 11
-    assert commits == json.loads(path.with_name("meta.json").read_text())["committed_heights"]
+    assert commits == json.loads((ROOT / net / "meta.json").read_text())["committed_heights"]
     print(f"{net}: {commits} commits, {transactions} transaction results, {len(records)} replies")
 
 

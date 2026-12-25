@@ -1,10 +1,11 @@
 """Check devnets recorded from Go v10.5 and v11 releases on this node."""
+import os
+import sys
+from pathlib import Path
 from struct import unpack_from
 from subprocess import run
-import sys
 
 from commit_vectors import exe
-from signed_replay import ROOT
 
 NETWORKS = ("v9-upgrade-replay", "v105-authz-feegrant", "v105-closure-authz-feegrant",
             "v105-closure-blob", "v105-closure-fibre", "v105-closure-gov",
@@ -13,7 +14,9 @@ NETWORKS = ("v9-upgrade-replay", "v105-authz-feegrant", "v105-closure-authz-feeg
             "v105-live-tx", "v105-populated-governance", "v105-populated-staking",
             "v11-cli", "v110-live-tx")
 
-
+# These recordings are newer than the reference that the oracles build from.
+ROOT = Path(os.environ.get("CELESTIA_RELEASES") or os.environ.get(
+    "CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
 INFO, QUERY = b"\x1a", b"\x32"
 
 
