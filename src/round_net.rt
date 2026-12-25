@@ -553,6 +553,88 @@ impl Network {
         }
         Ok(())
     }
+    // Each reader returns the link along with its vote. A validator that
+    // has sent its own vote can immediately receive verified votes from
+    // other validators, even while another reader is waiting for input.
+    fn relay_votes(
+        &mut self,
+        mut checked: Round,
+        own: Option<&[u8]>,
+        end: &[u8],
+    ) -> Res<Vec<Vec<u8>>> {
+        if let Some(raw) = own {
+            checked.observe_unique(raw)?;
+        }
+        let mut failed = vec![false; self.peers.len()];
+        let mut ready: Vec<(usize, &mut Link)> = Vec::new();
+        for (group, peers) in self.peers.chunks_mut(32).enumerate() {
+            std::thread::scope(|scope| -> Res<()> {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let count = peers.len();
+                for (offset, peer) in peers.iter_mut().enumerate() {
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        let result = vote(peer);
+                        let _ = tx.send((group * 32 + offset, peer, result));
+                    });
+                }
+                drop(tx);
+                for _ in 0..count {
+                    let (index, peer, result) = rx.recv().map_err(|_| "round reader failed")?;
+                    let raw = match result {
+                        Ok(raw) => raw,
+                        Err("peer read" | "peer write") => {
+                            failed[index] = true;
+                            continue;
+                        }
+                        Err(reason) => return Err(reason),
+                    };
+                    checked.observe_unique(&raw)?;
+                    for (j, other) in &mut ready {
+                        if !failed[*j] {
+                            match send_vote(other, &raw) {
+                                Ok(()) => (),
+                                Err("peer write") => failed[*j] = true,
+                                Err(reason) => return Err(reason),
+                            }
+                        }
+                    }
+                    // Backfill earlier arrivals and the relay's own vote.
+                    for prior in checked.slots() {
+                        if prior.is_empty() || prior == &raw {
+                            continue;
+                        }
+                        match send_vote(peer, prior) {
+                            Ok(()) => (),
+                            Err("peer write") => {
+                                failed[index] = true;
+                                break;
+                            }
+                            Err(reason) => return Err(reason),
+                        }
+                    }
+                    ready.push((index, peer));
+                }
+                Ok(())
+            })?;
+        }
+        for (index, peer) in ready {
+            if !failed[index] {
+                match peer.channel(STATE, end) {
+                    Ok(()) => (),
+                    Err("peer write") => failed[index] = true,
+                    Err(reason) => return Err(reason),
+                }
+            }
+        }
+        let mut index = 0;
+        self.peers.retain(|_| {
+            let keep = !failed[index];
+            index += 1;
+            keep
+        });
+        Ok(checked.into_votes())
+    }
     fn exchange(
         &mut self,
         own: Option<&[u8]>,
@@ -561,7 +643,7 @@ impl Network {
         phase: usize,
     ) -> Res<Vec<Vec<u8>>> {
         let h = context.n(2);
-        let mut votes = vec![];
+        let mut checked = Round::at(context, round, phase)?;
         // A step marks the end of a batch, independent of the connected
         // count. The step is framing only and carries no voting power.
         let end = step(h, round, if phase == 1 { 5 } else { 7 });
@@ -582,14 +664,12 @@ impl Network {
                     Ok(Some(vote_payload(&raw)?.to_vec()))
                 },
             )?;
-            votes.extend(batch.into_iter().flatten());
             if let Some(v) = own {
-                votes.push(v.to_vec());
+                checked.observe_unique(v)?;
             }
             // Only announce votes authenticated against this height's
             // committed set. The application checks the final batch again.
-            let mut checked = Round::at(context, round, phase)?;
-            for raw in votes {
+            for raw in batch.into_iter().flatten() {
                 checked.observe_unique(&raw)?;
             }
             for _ in 1..self.hops {
@@ -598,41 +678,25 @@ impl Network {
             return Ok(checked.into_votes());
         }
         if self.hub {
-            votes = self.gather(vote)?;
-            // The relay may itself have left the validator set. Forward
-            // exactly the signed votes, indexed in surviving peer order.
-            if let Some(v) = own {
-                votes.push(v.to_vec());
-            }
-            let mut checked = Round::at(context, round, phase)?;
-            for raw in &votes {
-                checked.observe_unique(raw)?;
-            }
-            self.relay(|skip, peer| {
-                for (j, raw) in votes.iter().enumerate() {
-                    if j != skip {
-                        send_vote(peer, raw)?;
-                    }
-                }
-                peer.channel(STATE, &end)
-            })?;
-        } else {
-            let peer = &mut self.peers[0];
-            let vote = own.ok_or("missing local vote")?;
-            send_vote(peer, vote)?;
-            votes.push(vote.to_vec());
-            loop {
-                let (ch, raw) = peer.read_channel(2 << 20)?;
-                if ch == STATE && raw == end {
-                    break;
-                }
-                if ch != VOTE || votes.len() >= self.size {
-                    return Err("unexpected round vote batch");
-                }
-                votes.push(vote_payload(&raw)?.to_vec());
-            }
+            return self.relay_votes(checked, own, &end);
         }
-        Ok(votes)
+        let peer = &mut self.peers[0];
+        let vote = own.ok_or("missing local vote")?;
+        checked.observe_unique(vote)?;
+        send_vote(peer, vote)?;
+        let mut count = 1;
+        loop {
+            let (ch, raw) = peer.read_channel(2 << 20)?;
+            if ch == STATE && raw == end {
+                break;
+            }
+            if ch != VOTE || count >= self.size {
+                return Err("unexpected round vote batch");
+            }
+            checked.observe_unique(vote_payload(&raw)?)?;
+            count += 1;
+        }
+        Ok(checked.into_votes())
     }
     pub fn decide(
         &mut self,

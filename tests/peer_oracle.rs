@@ -20,7 +20,10 @@ async fn main() {
     let cat = args.get(3);
     let pex = cat.is_some_and(|m| m == "pex");
     let snapshot = cat.is_some_and(|m| m == "snapshot");
-    let channels = if snapshot {
+    let delayed = cat.is_some_and(|m| m == "pause-prevote");
+    let channels = if delayed {
+        vec![32, 33, 34, 56, 64]
+    } else if snapshot {
         vec![0x60, 0x61]
     } else if pex {
         vec![p2p::pex::PEX_CHANNEL]
@@ -74,6 +77,49 @@ async fn main() {
         MConnConfig::default(),
     )
     .unwrap();
+    if delayed {
+        // Follow one Rattle relay round up to receipt of the proposal.
+        // Leave this peer connected without submitting its prevote.
+        use celestia_core_proto::tendermint::{blocksync, consensus};
+        use prost::Message as _;
+        let step = |step| {
+            let event = consensus::NewRoundStep {
+                height: 1,
+                step,
+                last_commit_round: -1,
+                ..Default::default()
+            };
+            consensus::Message {
+                sum: Some(consensus::message::Sum::NewRoundStep(event)),
+            }
+            .encode_to_vec()
+        };
+        let request = blocksync::Message {
+            sum: Some(blocksync::message::Sum::BlockRequest(
+                blocksync::BlockRequest { height: 1 },
+            )),
+        };
+        for (channel, data, response) in [
+            (64, request.encode_to_vec(), 32),
+            (56, vec![], 56),
+            (32, step(1), 32),
+            (32, step(3), 33),
+        ] {
+            assert!(link.send(channel, data).await);
+            let (ch, reply) = tokio::time::timeout(Duration::from_secs(12), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ch, response);
+            if ch == 32 {
+                assert_eq!(reply, step(1));
+            }
+        }
+        println!("proposal received");
+        std::io::stdout().flush().unwrap();
+        while rx.recv().await.is_some() {}
+        return;
+    }
     if cat.is_some_and(|m| m == "sticky") {
         println!("{id}");
     }

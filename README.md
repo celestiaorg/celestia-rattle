@@ -1521,7 +1521,7 @@ The same flag works with `observe-http PORT LOG`.
 ### Direct validator mesh
 
 Run `tests/consensus_cases.sh` after building both executables and
-the ABCI, RPC and nodestore oracles. The suite starts loopback validators
+the ABCI, RPC, peer and nodestore oracles. The suite starts loopback validators
 with temporary identities and compares signed votes, decisions and ABCI
 results with celestia-rs.
 
@@ -1675,7 +1675,12 @@ wait for a stalled validator, or on each spoke to bound the wait for a
 stalled relay. This positive per-socket idle timeout
 applies after initial synchronization. Allow time for block production,
 proposal validation and signing. It is independent of the block interval.
-The relay ends each batch of prevotes and precommits with a round step marker.
+The relay verifies each arriving vote and sends it to connected validators
+that have already voted. New arrivals receive the earlier votes. Each
+validator assembles the batch in committee order. A round step marker
+still ends each phase after the reads finish or time out. Run
+`python tests/round_stream.py` with the Rust peer oracle to check vote
+delivery while one peer holds its prevote.
 Use the same protocol version on every participant. Each signer checks
 the collected votes against the full committee. By default, losing quorum stops
 the group. Invalid messages still stop the exchange. The schedule is
