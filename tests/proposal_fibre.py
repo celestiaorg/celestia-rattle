@@ -31,7 +31,8 @@ def fixture(configure=None):
     )
     supply = app["bank"]["supply"][0]
     supply["amount"] = str(int(supply["amount"]) + 1000000)
-    promise = dict(fields(dict(fields(dict(fields(item))[2]))[2]))
+    inner_promise = dict(fields(dict(fields(item))[2]))[2]
+    promise = dict(fields(inner_promise))
     pubkey = dict(fields(promise[8]))[1]
     signer = bech32(new("ripemd160", sha256(pubkey).digest()).digest())
     amount = {"amount": "100000000", "denom": "utia"}
@@ -53,8 +54,21 @@ def fixture(configure=None):
         + num(6, init[6]),
     )
 
-    def make(i, gas=400000, timeout=False):
+    def make(i, gas=400000, timeout=False, signatures=None, promise_signature=None):
         payload = item.replace(owner, who)
+        if promise_signature is not None:
+            old = msg(9, promise[9])
+            changed = inner_promise.replace(old, msg(9, promise_signature))
+            outer = dict(fields(payload))
+            fields_ = outer[2].replace(msg(2, inner_promise), msg(2, changed))
+            payload = msg(1, outer[1]) + msg(2, fields_)
+        if signatures is not None:
+            outer = dict(fields(payload))
+            inner = dict(fields(outer[2]))
+            body = msg(1, who) + msg(2, inner[2])
+            payload = msg(1, outer[1]) + msg(
+                2, body + b"".join(msg(3, s) for s in signatures)
+            )
         if timeout:
             payload = msg(1, b"/celestia.fibre.v1.MsgPaymentPromiseTimeout") + msg(
                 2, msg(1, who) + msg(2, dict(fields(dict(fields(item))[2]))[2])
@@ -82,7 +96,10 @@ def run():
     def prepare(items):
         return msg(16, num(1, 100000) + b"".join(msg(2, t) for t in items) + header)
 
+    invalid = [make(0, signatures=[b""])]
     probes = [
+        prepare(invalid),
+        process(invalid, header),
         prepare(txs),
         process(txs, header),
         process(txs[:1], header),
@@ -103,6 +120,8 @@ def run():
             actual[1][:16],
             expected[1][:16],
         )
+    assert not values(responses[-8][1], 1)
+    assert dict(fields(responses[-7][1]))[1] == 2
     answers = responses[-6:]
     assert answers[0] == answers[3] and values(answers[0][1], 1) == txs[:1]
     assert [dict(fields(x))[1] for _, x in answers[1:3]] == [2, 1]

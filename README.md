@@ -713,8 +713,9 @@ including lazy module account creation, vesting locks, duplicate rejection
 and atomic rollback. BeginBlock releases matured withdrawals and prunes
 old processed payment records. The signed binary verifies payment promises
 against the escrow public key and uses ed25519-dalek strict verification
-for historical validator signatures. It checks the certificate again in
-FinalizeBlock, where the reference assumes prior proposal verification.
+for historical validator signatures. PrepareProposal and ProcessProposal
+verify certificates. FinalizeBlock assumes prior proposal verification and
+checks the signed payment promise and settlement state.
 Noncanonical keys or signatures may therefore behave differently.
 Settlements debit available escrow before reducing pending withdrawals,
 pay the fee collector and record the hash and processing time. Timeouts
@@ -1142,7 +1143,8 @@ text, events, and the changed key-value pairs. Reads and writes charge the
 flat fee, key bytes and value bytes separately. Sponsored fees meter both
 allowance reads, allowed-message checks and the final write or revocation.
 Run `python tests/feegrant_gas.py` for v9 and v10 rollback comparisons. Fibre
-promise checks still aggregate some charges.
+signature gas includes a fixed charge plus a charge for each validator slot.
+The escrow and signature checks use an independent meter in CheckTx.
 
 The Celestia vectors exercise genesis account numbers, transaction wrapper
 sizes, rechecking blob shares against governance limits, nested messages,
@@ -1171,9 +1173,11 @@ gas charge and fails with the SDK unsupported-key error. Mixed messages
 share the ordered signer list. The app checks every selected signature
 before persisting any signer updates.
 
-The Fibre certificate test compares five complete CheckTx replies against
-the Rust app. It also signs four modified bodies with an ephemeral relayer
-so an invalid outer signature cannot mask a certificate error.
+The Fibre certificate tests compare CheckTx responses for altered signatures,
+missing escrow, insufficient voting power, excess signature slots and gas
+exhaustion. Run `python tests/signed_promises.py`, `python tests/fibre_admission.py`
+and `python tests/proposal_fibre.py` to check admission, proposal validation
+and settlement against Rust.
 
 ### Historical mainnet transactions
 

@@ -219,6 +219,25 @@ pub fn delivered(m: &Msg, chain: &[u8]) -> Result<Certificate, String> {
 }
 
 pub fn decode(m: &Msg, chain: &[u8]) -> Res<Certificate> {
+    let cert = material(m, chain)?;
+    let p = Msg::parse(m.b(2))?;
+    if p.b(9).len() != 64 {
+        return Err("invalid promise signature");
+    }
+    verify_promise(&p, &cert)?;
+    Ok(cert)
+}
+fn verify_promise(p: &Msg, cert: &Certificate) -> Res<()> {
+    let key = Msg::parse(p.b(8))?.b(1);
+    let verify = crate::verifier().ok_or("signed mode required")?;
+    if !verify(key, &crate::bank::account(&cert.owner)?, &cert.doc, p.b(9)) {
+        return Err("invalid promise signature");
+    }
+    Ok(())
+}
+// Only used locally to look up escrow and the processed digest before
+// signature verification. Never return unchecked material to the caller.
+fn material(m: &Msg, chain: &[u8]) -> Res<Certificate> {
     let p = Msg::parse(m.b(2))?;
     let key = Msg::parse(p.b(8))?.b(1);
     let ns = p.b(3);
@@ -230,7 +249,6 @@ pub fn decode(m: &Msg, chain: &[u8]) -> Res<Certificate> {
         || promise_error(&p)?.is_some()
         || p.n(4) > u32::MAX as usize
         || p.n(5) != 0
-        || p.b(9).len() != 64
     {
         return Err("invalid Fibre promise");
     }
@@ -251,8 +269,7 @@ pub fn decode(m: &Msg, chain: &[u8]) -> Res<Certificate> {
     let mut doc = b"COMET::RAW_BYTES::SIGN".to_vec();
     wire::frame(&mut doc, &body);
     let mut addr = vec![0; 20];
-    let verify = crate::verifier().ok_or("signed mode required")?;
-    if !crate::cosmos_address(key, &mut addr) || !verify(key, &addr, &doc, p.b(9)) {
+    if !crate::cosmos_address(key, &mut addr) {
         return Err("invalid promise signature");
     }
     let mut signed = doc.clone();
@@ -278,14 +295,25 @@ fn validators(
         .find(|s| s.name == b"staking")
         .ok_or("missing staking")?
         .tree;
-    let info = Msg::parse(
-        t.at(t.root, &crate::staking::historical_key(cert.height))
-            .ok_or("missing historical validators")?,
-    )?;
+    let Some(raw) = t.at(t.root, &crate::staking::historical_key(cert.height)) else {
+        *detail = Some(format!(
+            "validator signature validation failed: failed to get historical validator set at height {}: no historical info found: invalid request",
+            cert.height
+        ));
+        return Err("missing historical validators");
+    };
+    let info = Msg::parse(raw)?;
     let validators = info.many(2);
+    if signatures.len() > validators.len() {
+        *detail = Some(format!(
+            "validator signature validation failed: signature count {} exceeds validator count {}: invalid request: invalid request",
+            signatures.len(),
+            validators.len()
+        ));
+        return Err("invalid validator signature count");
+    }
     if signatures.is_empty()
         || signatures.len() > 1000
-        || signatures.len() > validators.len()
         || signatures.iter().any(|s| !s.is_empty() && s.len() != 64)
     {
         return Err("invalid validator signature count");
@@ -327,18 +355,51 @@ fn validators(
             return Ok(());
         }
     }
+    if weight >= required {
+        return Ok(());
+    }
+    *detail = Some(format!(
+        "validator signature validation failed: signature validation failed: not enough voting power: collected {weight}, required {required}: invalid request: invalid request"
+    ));
     Err("not enough validator power")
 }
 
-pub fn check(
-    tx: &[u8],
-    stores: &[Store],
-    chain: &[u8],
-    check_time: Option<(i128, usize)>,
-) -> Res<()> {
-    check_detail(tx, stores, chain, check_time, &mut None)
+pub struct Admission<'a> {
+    pub stores: &'a [Store],
+    pub chain: &'a [u8],
+    pub now: i128,
+    pub height: usize,
 }
-pub fn check_detail(
+impl Admission<'_> {
+    pub fn verify(&self, tx: &[u8], meter: &mut crate::gas::Meter) -> Res<()> {
+        let mut detail = None;
+        let result = check_detail(
+            tx,
+            self.stores,
+            self.chain,
+            Some((self.now, self.height)),
+            &mut detail,
+        );
+        if let Some(why) = detail {
+            let code = match result {
+                Err(
+                    "invalid validator signature"
+                    | "invalid validator signature count"
+                    | "not enough validator power"
+                    | "missing historical validators"
+                    | "invalid promise signature",
+                ) => 18,
+                _ => 1,
+            };
+            return Err(meter.reject(code, why));
+        }
+        result
+    }
+}
+pub fn proposal(tx: &[u8], stores: &[Store], chain: &[u8]) -> Res<()> {
+    check_detail(tx, stores, chain, None, &mut None)
+}
+fn check_detail(
     tx: &[u8],
     stores: &[Store],
     chain: &[u8],
@@ -349,10 +410,6 @@ pub fn check_detail(
     let messages = body.many(1);
     for item in &messages {
         let any = Msg::parse(item)?;
-        if any.b(1) == TIMEOUT {
-            decode(&Msg::parse(any.b(2))?, chain)?;
-            continue;
-        }
         if any.b(1) != PAY {
             continue;
         }
@@ -360,9 +417,17 @@ pub fn check_detail(
             return Err("expected one Fibre payment");
         }
         let m = Msg::parse(any.b(2))?;
-        let cert = decode(&m, chain)?;
-        validators(&cert, m.many(3), stores, detail)?;
+        let p = Msg::parse(m.b(2))?;
         if let Some((now, height)) = check_time {
+            if p.b(1) != chain {
+                *detail = Some(format!(
+                    "payment promise chain_id {} does not match executing chain {}",
+                    crate::bank::quoted_denom(p.b(1)),
+                    crate::bank::quoted_denom(chain)
+                ));
+                return Err("invalid promise chain");
+            }
+            let cert = material(&m, chain)?;
             let tree = &stores
                 .iter()
                 .find(|s| s.name == b"fibre")
@@ -382,6 +447,21 @@ pub fn check_detail(
                 },
                 detail,
             )?;
+            if p.b(9).len() != 64 {
+                *detail = Some(format!(
+                    "payment promise validation failed: signature must be 64 bytes, got {}: invalid request",
+                    p.b(9).len()
+                ));
+                return Err("invalid promise signature");
+            }
+            if let Err(reason) = verify_promise(&p, &cert) {
+                *detail=Some("payment promise validation failed: signature verification failed: invalid request".into());
+                return Err(reason);
+            }
+            validators(&cert, m.many(3), stores, detail)?;
+        } else {
+            let cert = decode(&m, chain)?;
+            validators(&cert, m.many(3), stores, detail)?;
         }
     }
     Ok(())

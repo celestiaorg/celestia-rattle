@@ -55,7 +55,7 @@ if __name__ == "__main__":
         payload=tamper(any_msg,part).replace(m[1],sender)
         signed=sign(key,sender,seq=0,chain=init[2],account=2,messages=[payload],gas=400000,fee_amount=20000)
         checks.append(msg(8,msg(1,signed)))
-    errors=[dict(fields(v)).get(3) for k,v in execute(requests+checks) if k==9]
-    assert len(errors)==4 and errors[0].startswith(b"validator signature validation failed: invalid signature at index 0:"), errors
-    assert errors[1:]==[reason for _,reason in invalid[1:]], errors
-    print("Matched all five SDK replies and rejected four independently signed certificate changes")
+    expected=[next(fields(r)) for q,r,_ in oracle(b"".join(map(frame,requests+checks))) if next(fields(q))[0]==8]
+    actual=[(k,v) for k,v in execute(requests+checks) if k==9]
+    assert actual==expected
+    print("Matched five outer signature checks and four independently signed certificate changes")
