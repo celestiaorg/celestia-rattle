@@ -304,6 +304,43 @@ pub unsafe extern "C" fn snapshot_zlib(
     encoder.total_out() as usize
 }
 
+/// Add whole 64-byte blocks to a SHA-256 state of eight big-endian words.
+/// Return false, without a change, when a length does not fit.
+///
+/// # Safety
+/// The adapter supplies disjoint borrowed input and mutable output slices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sha256_blocks(
+    state: *mut u8,
+    state_len: usize,
+    blocks: *const u8,
+    len: usize,
+) -> bool {
+    if state_len != 32 || len % 64 != 0 {
+        return false;
+    }
+    // SAFETY: See the slice contract above. A block is a plain array of 64
+    // bytes, so any slice of whole blocks is a valid slice of arrays.
+    let (state, blocks) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(state, 32),
+            std::slice::from_raw_parts(
+                blocks.cast::<sha2::digest::generic_array::GenericArray<u8, _>>(),
+                len / 64,
+            ),
+        )
+    };
+    let mut words = [0; 8];
+    for (word, bytes) in words.iter_mut().zip(state.chunks(4)) {
+        *word = u32::from_be_bytes(bytes.try_into().unwrap());
+    }
+    sha2::compress256(&mut words, blocks);
+    for (word, bytes) in words.iter().zip(state.chunks_mut(4)) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    true
+}
+
 type Streams = std::sync::Mutex<(usize, std::collections::BTreeMap<usize, flate2::Decompress>)>;
 static INFLATE: Streams = std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
 
