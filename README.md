@@ -1124,9 +1124,12 @@ failure gas and the state root after recovery.
 
 The signed application verifies LegacyAminoPubKey accounts with secp256k1
 leaves. It derives the address from the Amino public key tree and checks
-the threshold and bit array at each nested level. Direct and legacy Amino
-leaf signatures can be mixed for supported messages. These transactions
-use one top-level signer. Run `python3 tests/signed_multisig.py` for nested
+the threshold and bit array at each nested level. Members can mix direct,
+legacy Amino and auxiliary signatures for supported messages. A DirectAux
+member signs the complete threshold public key and the owning account's
+sequence. The fee payer cannot use an auxiliary signature. Run
+`python3 tests/multisig_aux.py` for mixed modes with a separate payer in
+CheckTx and FinalizeBlock. Run `python3 tests/signed_multisig.py` for nested
 thresholds, nonconsecutive keys, aggregate events, gas and rejection tests.
 
 ### Ante gas boundaries
