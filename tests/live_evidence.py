@@ -57,7 +57,7 @@ def scenario(path):
             frames(check_output([exe, "observe-stream"], input=data + frame(msg(4))))
         )[-1]
 
-    def signed(block):
+    def signed(block, absent=False):
         header = dict(fields(block))[1]
         h = dict(fields(header))
         bh = check_output([exe, "consensus", "header"], input=header)
@@ -73,6 +73,9 @@ def scenario(path):
         )
         commit = num(1, h[3]) + msg(3, bid)
         for a, _, k in pairs:
+            if absent and a == pairs[-1][0]:
+                commit += msg(4, num(1, 1) + msg(3, num(1, (-62135596800) % (1 << 64))))
+                continue
             commit += msg(
                 4, num(1, 2) + msg(2, a) + msg(3, stamp) + msg(4, k.sign(frame(doc)))
             )
@@ -195,6 +198,48 @@ def scenario(path):
         with node(other, init) as (server, peer):
             receive(server)
             assert exchange(server, msg(4), 3)[-1] == draft
+        # Peer evidence and the durable queue both use EvidenceList.
+        # Sign a conflicting header at the same height with the same set.
+        changed = dict(fields(first))
+        changed[1] = encode(h | {14: pairs[1][0]})
+        competing = dict(fields(signed(encode(changed), absent=True)))
+        signed_header = msg(1, changed[1]) + msg(2, competing[3])
+        conflict = msg(1, signed_header) + msg(2, committee)
+        attack = msg(1, conflict) + num(2, 1)
+        attack += b"".join(msg(3, v) for v in vals[:-1]) + num(4, 8) + msg(5, h[4])
+        light = Path(tmp) / "light"
+        light.write_bytes(prefix)
+        pending = Path(f"{light}.evidence")
+
+        def install(raw):
+            batch = msg(1, msg(2, raw))
+            pending.write_bytes(sha256(batch).digest() + batch)
+
+        install(attack.replace(num(4, 8) + msg(5, h[4]), num(4, 7) + msg(5, h[4])))
+        try:
+            with node(light, init):
+                raise RuntimeError("accepted incorrect voting power")
+        except AssertionError as err:
+            assert "invalid light client evidence" in str(err), err
+        install(attack)
+        with node(light, init) as (server, peer):
+            receive(server)
+            draft = exchange(server, msg(4), 3)[-1]
+            assert dict(fields(draft))[3] == msg(1, msg(2, attack))
+            rec = signed(draft)
+            calls = list(
+                frames(
+                    check_output(
+                        ["target/nodestore_oracle"], input=history + frame(rec)
+                    )
+                )
+            )[-2:]
+            expected = oracle(stream + b"".join(map(frame, calls + [msg(11)])))[-3:]
+            try:
+                assert exchange(server, decision(rec), 3) == [r for _, r, _ in expected]
+            except TypeError:
+                raise AssertionError(server.stderr.read())
+            assert not pending.exists()
         snapshot.write_bytes(saved[:-1])
         try:
             with node(log, init):

@@ -3064,8 +3064,9 @@ reports are capped at 10,000. HTTP observers with a log atomically save
 them to `LOG.evidence` before acknowledging admission. Startup verifies the
 checksum, rechecks each pending report against replayed history and drops
 committed and expired reports. After catching up, mesh
-and relay validators exchange up to 1 MiB of pending duplicate votes per
-pass using EvidenceList messages on channel 0x38. Each validator checks
+and relay validators exchange up to 1 MiB of pending evidence per
+pass using EvidenceList messages on channel 0x38. This binary path supports
+duplicate votes and light-client attacks. Each validator checks
 the reports before forwarding them or proposing a block. All participants
 must support this synchronized exchange. Run `python tests/live_evidence.py`
 and `python tests/round_evidence.py` with the RPC and nodestore oracles.
