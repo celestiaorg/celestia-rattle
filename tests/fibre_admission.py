@@ -5,9 +5,15 @@ from protocol import fields, frame, msg, oracle
 from signed_check import execute
 
 
-def run(missing):
+def run(kind):
     def configure(app, now):
-        if missing:
+        if kind == "foreign":
+            supply = app["bank"]["supply"][0]
+            supply["amount"] = str(int(supply["amount"]) - 100000000)
+            balance = app["fibre"]["escrow_accounts"][0]["balance"]
+            balance["denom"] = "atom"
+            app["bank"]["supply"].insert(0, balance)
+        if kind == "missing":
             app["fibre"]["escrow_accounts"] = []
             app["bank"]["balances"].pop()
             supply = app["bank"]["supply"][0]
@@ -27,13 +33,27 @@ def run(missing):
         assert expected[i] == got[i], (i, expected[i], got[i])
     assert expected == got
     codes = [dict(fields(r)).get(1, 0) for _, r in got[-len(checks) :]]
-    assert codes == (
-        [1, 1, 1, 11, 1, 1, 11, 1, 1, 1]
-        if missing
-        else [18, 18, 18, 11, 18, 18, 11, 18, 18, 0]
+    assert (
+        codes
+        == {
+            "missing": [1, 1, 1, 11, 1, 1, 11, 1, 1, 1],
+            "foreign": [
+                111222,
+                111222,
+                111222,
+                11,
+                111222,
+                111222,
+                11,
+                111222,
+                111222,
+                111222,
+            ],
+            "funded": [18, 18, 18, 11, 18, 18, 11, 18, 18, 0],
+        }[kind]
     )
-    print("missing" if missing else "funded", codes)
-    if not missing:
+    print(kind, codes)
+    if kind == "funded":
         # Drive FinalizeBlock independently to verify the SDK execution mode.
         # ProcessProposal rejects this certificate before a live block commits.
         delivery = req + [
@@ -47,5 +67,5 @@ def run(missing):
 
 
 if __name__ == "__main__":
-    for missing in (False, True):
-        run(missing)
+    for kind in ("foreign", "funded", "missing"):
+        run(kind)
