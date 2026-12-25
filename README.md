@@ -1509,8 +1509,11 @@ Each pair establishes one authenticated connection. The higher ID dials
 the lower ID. Startup waits for every listed peer, by default for 30 seconds
 plus any handshake already in progress. Set `--round-start-ms=N` to change
 the wait. A node behind its neighbors fetches missing decisions from the lowest
-ID at the greatest advertised height. Two passes allow a newly caught-up
-neighbor to serve the history to another peer. Each decision goes through the same
+ID at the greatest advertised height. During startup each node shares its
+direct links on mesh channel 0x24. Nodes calculate the graph diameter and
+use that many exchange passes, with a minimum of two for interrupted
+delivery. The announcements never add addresses or confer voting power.
+A newly caught-up neighbor can serve the history to another peer. Each decision goes through the same
 signature checks and ABCI execution as relay catch-up. The mesh exchanges
 round proofs, proposals, block parts and signed votes concurrently across
 links. After direct delivery, peers announce the validator indexes they
@@ -1518,9 +1521,11 @@ have seen using Comet HasVote messages and send missing votes to each
 other. Peers with a proposal also forward its signed header, parts and
 proof to neighbors that missed it. A four-node ring test exercises both
 paths by omitting the link between each pair of opposite validators.
-Round transitions and prevote certificates also travel up to two hops.
+A four-node line also exercises three-hop history, block and vote delivery.
 For sparse tests each roster must include its own node and its direct
-neighbors, with reciprocal links and a maximum distance of two hops.
+neighbors. Use reciprocal links and keep the graph connected. Only the
+startup topology is measured. Losing a link can increase the distance
+beyond the number of forwarding passes or partition the group.
 Each node checks voting power against the on-chain committee,
 including validators omitted from the roster.
 

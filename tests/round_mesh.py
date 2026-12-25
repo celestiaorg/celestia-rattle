@@ -15,7 +15,7 @@ from round_recovery import run as recover
 from round_power import run
 
 
-def two_hops(path, enable):
+def catch_up(path, enable, line=False):
     nodes, init, committee, active = run(path, 7, True, enable, mesh=True)
     chain = dict(fields(next(fields(init))[1]))[2]
     home = path / "observer"
@@ -25,7 +25,9 @@ def two_hops(path, enable):
     # reaches it only through two new signers starting from genesis.
     left, right = [nodes[k] for k in nodes if k not in active]
     members = [nodes[active[0]], left, (home, path / "read-only-log"), right]
-    options = roster(path / "neighbors", members, True)
+    if line:
+        members[2], members[3] = members[3], members[2]
+    options = roster(path / "neighbors", members, ring=not line, line=line)
     with ExitStack() as stack:
         peers = []
         for signer, log in members:
@@ -48,11 +50,19 @@ def two_hops(path, enable):
     rows = list(frames(logs[0]))[1:]
     assert len(rows) == 8
     verify_history(init, rows, [committee] * 8, enable)
-    print("Two-hop sync and eight commits matched Rust, extensions", enable)
+    print(
+        "Line" if line else "Ring",
+        "sync and eight commits matched Rust, extensions",
+        enable,
+    )
 
 
 if __name__ == "__main__":
     for enable in (0, 2):
+        with TemporaryDirectory() as tmp:
+            catch_up(Path(tmp), enable, line=True)
+        with TemporaryDirectory() as tmp:
+            check(Path(tmp), enable, mesh=True, line=True)
         for adding in (True, False):
             with TemporaryDirectory() as tmp:
                 membership(Path(tmp), enable, adding, mesh=True)
@@ -67,7 +77,7 @@ if __name__ == "__main__":
                     ring=True,
                 )
         with TemporaryDirectory() as tmp:
-            two_hops(Path(tmp), enable)
+            catch_up(Path(tmp), enable)
         for missing in (True, False):
             with TemporaryDirectory() as tmp:
                 check(Path(tmp), enable, missing, mesh=True, ring=True)
