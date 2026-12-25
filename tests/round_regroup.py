@@ -9,15 +9,18 @@ from tempfile import TemporaryDirectory
 from follow_peer import node
 from live_votes import verify_history
 from participants import setup
+from mesh_roster import roster
 from protocol import fields, frames, msg, num
 
 
-def run(path, enable, proposer_leaves):
+def run(path, enable, proposer_leaves, mesh=False):
     nodes, init, _, _ = setup(path, 4, enable)
     keys = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
     # Validator two proposes at height three. Cover both a checkpointed
     # proposal and a checkpointed nil prevote before the group reforms.
     absent = (2 if proposer_leaves else 1, 3)
+    if mesh:
+        endpoints = roster(path / "mesh", list(nodes.values()))
     with ExitStack() as stack:
 
         def start(i, end):
@@ -28,7 +31,7 @@ def run(path, enable, proposer_leaves):
                     log,
                     init,
                     f"--validator={home}",
-                    endpoint,
+                    *(endpoints[home] if mesh else [endpoint]),
                     "--block-ms=150",
                     "--round-reconnect-ms=5000",
                     f"--stop-height={end}",
@@ -70,7 +73,8 @@ def run(path, enable, proposer_leaves):
     committee = b"".join(msg(1, v) for v in vals) + msg(2, vals[0])
     verify_history(init, rows, [committee] * 6, enable)
     print(
-        "Recovered half-power outage, Rust matched, extensions",
+        "Mesh" if mesh else "Relay",
+        "recovered half-power outage, Rust matched, extensions",
         enable,
         "proposer offline",
         proposer_leaves,
@@ -80,5 +84,6 @@ def run(path, enable, proposer_leaves):
 if __name__ == "__main__":
     for enable in (0, 2):
         for leaves in (False, True):
-            with TemporaryDirectory() as tmp:
-                run(Path(tmp), enable, leaves)
+            for mesh in (True, False):
+                with TemporaryDirectory() as tmp:
+                    run(Path(tmp), enable, leaves, mesh)

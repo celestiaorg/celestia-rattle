@@ -1530,11 +1530,18 @@ Each node checks voting power against the on-chain committee,
 including validators omitted from the roster.
 
 Use `--round-timeout-ms=N` to bound socket idle time after synchronization.
-Restart the group with an updated roster to add peers or restore links.
+With `--round-reconnect-ms=N` on every node, loss of quorum triggers
+another connection attempt to the roster. The mesh waits up to N
+milliseconds for all configured links, then repeats topology discovery,
+history synchronization and round recovery. Handshake timeouts apply
+separately. The group stops if the roster remains unavailable. Run
+`python tests/round_regroup.py` for recovery after half the validators
+go offline. To restore links while the remaining validators still have
+quorum, restart the group with the updated roster.
 A connected observer can start voting at the height a staking update
 takes effect. A retired voter continues following without signing.
 Mesh mode uses fixed membership for connections and cannot be combined
-with `--round-peer`, `--round-size` or `--round-reconnect-ms`. Run
+with `--round-peer` or `--round-size`. Run
 `python tests/round_mesh.py` for restart, missed proposers, weighted
 quorum and Rust comparisons with and without vote extensions.
 
