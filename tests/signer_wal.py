@@ -67,6 +67,11 @@ def scenario(path):
         assert before == (log.read_bytes(), wal.read_bytes(), state.read_bytes())
 
     valid = wal.read_bytes()
+    # Every individual checksum and signature remains valid when a complete
+    # marker disappears. Only the height transition exposes the gap.
+    for missing in (0, 4, 8):
+        wal.write_bytes(b"".join(repaired[:missing] + repaired[missing + 1 :]))
+        refuse(b"invalid local WAL position")
     wal.write_bytes(valid[:-1])
     refuse(b"truncated consensus WAL")
     wal.write_bytes(valid[:-1] + bytes([valid[-1] ^ 1]))

@@ -12,7 +12,7 @@ from live_votes import verify_history
 from signer_wal import records as wal_records
 from mesh_roster import roster
 from participants import setup
-from protocol import fields, frames, msg, num
+from protocol import fields, frame, frames, msg, num
 
 
 def run(path, enable, ring, dial):
@@ -64,12 +64,19 @@ def run(path, enable, ring, dial):
         counts.append(sum(dict(fields(v))[1] == 2 for k, v in fields(commit) if k == 4))
     assert counts[:4] == [4, 4, 3, 3] and counts[-1] == 4, counts
     verify_history(init, rows, [committee] * 8, enable)
-    for k, (home, _) in nodes.items():
+    for k, (home, log) in nodes.items():
         wal = (home / "consensus.wal").read_bytes()
         assert (
             check_output(["target/nodestore_oracle", "--wal-roundtrip"], input=wal)
             == wal
         )
+        # Reopening must accept consecutive markers without local votes
+        # while a validator was catching up. No repair should be necessary.
+        check_output(
+            [exe, "observe-stream", log, f"--validator={home}", "--consensus-wal=on"],
+            input=frame(init),
+        )
+        assert (home / "consensus.wal").read_bytes() == wal
         signed = set()
         markers = []
         for entry in wal_records(wal):

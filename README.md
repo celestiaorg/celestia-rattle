@@ -1393,7 +1393,9 @@ each start to record local signed proposals and votes in
 leaves the signer. EndHeight markers follow the durable observer log.
 Startup checks checksums, message order, chain-bound signatures and the
 last signing position. It can restore a missing final marker from the
-observer log. It rejects damaged records and signer state behind the WAL.
+observer log. Signed messages must follow the marker for the preceding
+height. Startup rejects interior gaps between signed heights, damaged
+records and signer state behind the WAL.
 
 The file grows without rotation. It omits inbound peer traffic and timer
 events. Recovery still needs the observer log, validator state and round
