@@ -1027,6 +1027,12 @@ timeouts, and single-hop packet forwarding. `tests/forward_failures.py` checks
 rollback and error acknowledgements for missing or closed channels, missing
 capabilities, sequences and connections, and disabled transfers. It also
 checks transfer capability ownership on custom ports and the ICA host port.
+ICS20 packet data and ICS27 channel metadata apply the Rust adapter's
+128-level conversion limit and finite number checks before resolving
+duplicate fields. Run `python tests/packet_fields.py` for receipts,
+acknowledgements and timeouts with a shadowed field, and
+`python tests/ica_metadata.py` for the channel upgrade path.
+
 Run `python tests/packet_unicode.py` for signed ICS20 packets containing
 UTF-16 escape pairs, isolated surrogates and truncated UTF-8 in the memo,
 receiver, sender and denomination. The JSON decoder emits a replacement
