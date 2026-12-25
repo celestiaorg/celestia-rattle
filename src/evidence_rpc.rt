@@ -110,10 +110,95 @@ pub fn decode(raw: &[u8]) -> Result<Vec<u8>, String> {
 
 #[derive(Default)]
 pub struct Pending {
+    path: Option<std::path::PathBuf>,
     queue: BTreeMap<(usize, Vec<u8>), Vec<u8>>,
     committed: BTreeSet<Vec<u8>>,
 }
 impl Pending {
+    // The observer log lock serializes writers. Publish a complete snapshot
+    // before acknowledging admission. The log remains authoritative if a
+    // crash occurs between appending a block and pruning its evidence.
+    fn persist(&self) -> Res<()> {
+        use std::io::Write;
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let dir = std::fs::File::open(parent).map_err(|_| "evidence directory")?;
+        if self.queue.is_empty() {
+            match std::fs::remove_file(path) {
+                Ok(()) => return dir.sync_all().map_err(|_| "evidence directory sync"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err("cannot prune evidence"),
+            }
+        }
+        let raw = self.select(usize::MAX);
+        let checksum = crate::sha256::hash(raw.clone());
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "evidence clock")?
+            .as_nanos();
+        let temp = path.with_extension(format!("evidence.{}.{nonce}.tmp", std::process::id()));
+        let mut file =
+            std::fs::File::create_new(&temp).map_err(|_| "cannot create evidence snapshot")?;
+        if file
+            .write_all(&checksum)
+            .and_then(|_| file.write_all(&raw))
+            .and_then(|_| file.sync_all())
+            .and_then(|_| std::fs::rename(&temp, path))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(temp);
+            return Err("cannot save evidence");
+        }
+        dir.sync_all().map_err(|_| "evidence directory sync")
+    }
+    pub fn restore(
+        &mut self,
+        log: &str,
+        blocks: Option<&block_store::Store>,
+        state: Option<&state_store::Store>,
+    ) -> Res<()> {
+        let path = std::path::PathBuf::from(format!("{log}.evidence"));
+        let raw = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.path = Some(path);
+                return Ok(());
+            }
+            Err(_) => return Err("cannot load evidence"),
+        };
+        if raw.len() <= 32 || raw[..32] != crate::sha256::hash(raw[32..].to_vec()) {
+            return Err("corrupt evidence snapshot");
+        }
+        let blocks = blocks.ok_or("missing evidence history")?;
+        let state = state.ok_or("missing evidence state")?;
+        let latest = state.latest()?;
+        let params = Msg::parse(Msg::parse(latest.b(10))?.b(2))?;
+        let cutoff = timestamp(&Msg::parse(latest.b(5))?)? - timestamp(&Msg::parse(params.b(2))?)?;
+        let batch = Msg::parse(&raw[32..])?;
+        batch.check_tags(&[], &[10])?;
+        let items = batch.many(1);
+        for item in &items {
+            let e = Msg::parse(Msg::parse(item)?.b(1))?;
+            let height = Msg::parse(e.b(1))?.n(2);
+            if latest.n(3).saturating_sub(height) > params.n(1)
+                && timestamp(&Msg::parse(e.b(5))?)? < cutoff
+            {
+                continue;
+            }
+            self.add(item.to_vec(), blocks, state)?;
+        }
+        self.path = Some(path);
+        if self.queue.len() != items.len() {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     pub fn add(
         &mut self,
         raw: Vec<u8>,
@@ -165,10 +250,15 @@ impl Pending {
         if self.queue.len() >= 10000 {
             return Err("evidence pool full");
         }
-        self.queue.insert(key, raw);
+        self.queue.insert(key.clone(), raw);
+        if let Err(reason) = self.persist() {
+            self.queue.remove(&key);
+            return Err(reason);
+        }
         Ok(id)
     }
     pub fn update(&mut self, record: &Msg, state: &Msg) -> Res<()> {
+        let before = self.queue.len();
         let block = Msg::parse(record.b(1))?;
         for raw in Msg::parse(block.b(3))?.many(1) {
             let report = evidence::report(&Msg::parse(&message(1, raw))?)?;
@@ -193,6 +283,9 @@ impl Pending {
             for key in remove {
                 self.queue.remove(&key);
             }
+        }
+        if before != self.queue.len() {
+            self.persist()?;
         }
         Ok(())
     }

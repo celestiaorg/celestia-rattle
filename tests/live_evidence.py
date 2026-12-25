@@ -134,7 +134,13 @@ def scenario(path):
         log.write_bytes(
             frame(init) + b"".join(frame(decision(r)) for r in frames(history))
         )
-        for restart in (False, True):
+        snapshot = Path(f"{log}.evidence")
+        for phase in ("admit", "recover", "committed"):
+            restart = phase == "committed"
+            if restart:
+                assert not snapshot.exists()
+                # A crash after log sync can leave the pre-commit snapshot.
+                snapshot.write_bytes(saved)
             with node(log, init) as (server, peer):
                 receive(server)
 
@@ -142,7 +148,9 @@ def scenario(path):
                     request = dict(id=9, method="broadcast_evidence", params=[value])
                     return json.loads(rpc(peer, json.dumps(request).encode()))
 
-                if not restart:
+                if phase == "recover":
+                    assert exchange(server, msg(4), 3)[-1] == dict(fields(record))[1]
+                if phase == "admit":
                     assert "error" in submit(
                         evidence | dict(value=body | dict(ValidatorPower="3"))
                     )
@@ -160,6 +168,10 @@ def scenario(path):
                 for _ in range(2):
                     got = submit(evidence)
                     assert got.get("result") == expected, got
+                if phase == "admit":
+                    saved = snapshot.read_bytes()
+                    assert saved[32:] == msg(1, msg(1, single))
+                    continue
                 if not restart:
                     draft = exchange(server, msg(4), 3)[-1]
                     assert draft == dict(fields(record))[1]
@@ -168,6 +180,27 @@ def scenario(path):
                     except TypeError:
                         raise AssertionError(server.stderr.read())
                 assert not dict(fields(exchange(server, msg(4), 3)[-1]))[3]
+                assert not snapshot.exists()
+        other = Path(tmp) / "multiple"
+        other.write_bytes(prefix)
+        with node(other, init) as (server, peer):
+            receive(server)
+            for n in (2, 3):
+                reply = submit(
+                    evidence | dict(value=body | dict(vote_b=vote(conflicting(n))))
+                )
+                assert "result" in reply, reply
+            draft = exchange(server, msg(4), 3)[-1]
+            assert len(list(fields(dict(fields(draft))[3]))) == 2
+        with node(other, init) as (server, peer):
+            receive(server)
+            assert exchange(server, msg(4), 3)[-1] == draft
+        snapshot.write_bytes(saved[:-1])
+        try:
+            with node(log, init):
+                raise RuntimeError("accepted corrupt evidence snapshot")
+        except AssertionError as err:
+            assert "corrupt evidence snapshot" in str(err), err
     print(
         "Rust evidence hash, proposal, ABCI execution, duplicate suppression and restart matched"
     )

@@ -3060,7 +3060,10 @@ historical committee, checks age, power and timestamp, and returns the
 base64 evidence hash. Local proposals select pending reports by height
 and hash up to the evidence byte limit. A draft with an explicit evidence
 list uses that list. Committed hashes are rebuilt from the log. Pending
-reports are capped at 10,000 and lost on restart. After catching up, mesh
+reports are capped at 10,000. HTTP observers with a log atomically save
+them to `LOG.evidence` before acknowledging admission. Startup verifies the
+checksum, rechecks each pending report against replayed history and drops
+committed and expired reports. After catching up, mesh
 and relay validators exchange up to 1 MiB of pending duplicate votes per
 pass using EvidenceList messages on channel 0x38. Each validator checks
 the reports before forwarding them or proposing a block. All participants
