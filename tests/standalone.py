@@ -11,7 +11,7 @@ import subprocess
 
 from protocol import fields, frame, frames, oracle, msg, read_uint
 from signed_check import TARGET
-from signed_replay import ROOT, values
+from signed_replay import recorded, values
 
 NETWORKS = ("empty", "v9-empty", "blob", "v9-blob", "comet-queries", "vesting", "v9-vesting",
             "staking", "v9-staking", "cli", "staking-lifecycle", "evidence", "gov", "v9-gov", "consensus", "v9-exec",
@@ -82,8 +82,7 @@ def restart_reference(records):
 
 
 def run(net, tcp=False):
-    path = ROOT / net / "abci.rec"
-    records = oracle(path.read_bytes(), True)
+    records = oracle(recorded(net), True)
     if tcp:
         records = restart_reference(records)
         replies = tcp_replies(records)

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from commit_vectors import exe
 from peer_exchange import RUST, seed
 from protocol import fields, frame, msg, num, oracle
-from signed_replay import ROOT
+from signed_replay import recorded
 from snapshots import serve, snapshot
 from standalone import NETWORKS
 
@@ -16,7 +16,7 @@ from standalone import NETWORKS
 def check(net, path):
     history = [
         (r, a)
-        for r, a, _ in oracle((ROOT / net / "abci.rec").read_bytes(), True)
+        for r, a, _ in oracle(recorded(net), True)
         if next(fields(r))[0] in (5, 20, 11)
     ]
     chain = dict(fields(next(fields(history[0][0]))[1]))[2].decode()

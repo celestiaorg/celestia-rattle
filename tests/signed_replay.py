@@ -1,11 +1,42 @@
 """Replay supported signed and empty blocks without any reference mutations."""
 import os
 from pathlib import Path
+from struct import unpack_from
 import subprocess
 import sys
 from protocol import fields, frame, frames, oracle, read_bytes, HERE
 
 ROOT = Path(os.getenv("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures/devnet"
+
+HALT = b'UPGRADE "v11" NEEDED at height: 100: '
+
+
+def before_halt(raw):
+    """Drop the requests that the v10 binary refused at the upgrade height."""
+    records, at, commit = [], 0, 0
+    while at < len(raw):
+        conn, direction, size = unpack_from("<IBI", raw, at)
+        records.append((conn, direction, raw[at:at + 9 + size]))
+        at += 9 + size
+        # A Commit response is field 12 of the ABCI Response envelope.
+        if direction == 1 and records[-1][2][9:10] == b"\x62":
+            commit = len(records)
+    assert any(HALT in data for _, _, data in records[commit:])
+    kept = records[:commit]
+    # Another connection can have a request in flight at the last commit.
+    for conn in {c for c, _, _ in kept}:
+        while sum(1 - 2 * d for c, d, _ in kept if c == conn) > 0:
+            last = max(i for i, (c, d, _) in enumerate(kept) if (c, d) == (conn, 0))
+            del kept[last]
+    return b"".join(data for _, _, data in kept)
+
+
+def recorded(net):
+    """Read a devnet. This node continues where the v10 binary halted for v11."""
+    raw = (ROOT / net / "abci.rec").read_bytes()
+    return before_halt(raw) if net == "upgrade" else raw
+
+
 # These handlers only support ante rejections. Any successful execution
 # must fail the differential test until a keeper has been ported.
 ANTE_ONLY = {
@@ -141,10 +172,9 @@ def unrelated_writes(delta, request):
 
 
 def run(net):
-    path = ROOT / net / "abci.rec"
     requests = []
     expected = []
-    for req, answer, delta in oracle(path.read_bytes(), True):
+    for req, answer, delta in oracle(recorded(net), True):
         k, body = next(fields(req))
         if k == 5:
             requests.append((req, b""))

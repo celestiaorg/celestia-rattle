@@ -3,7 +3,7 @@ import subprocess
 import sys
 from protocol import frame,frames,fields,oracle,msg
 from standalone import NETWORKS
-from signed_replay import ROOT
+from signed_replay import recorded
 from signed_check import TARGET
 
 
@@ -73,4 +73,4 @@ def check(net,records):
 
 if __name__=="__main__":
     for net in sys.argv[1:] or NETWORKS:
-        check(net,oracle((ROOT/net/"abci.rec").read_bytes(),True))
+        check(net,oracle(recorded(net),True))

@@ -4,12 +4,12 @@ import sys
 
 from mempool import first, reap, test
 from protocol import fields, oracle
-from signed_replay import ROOT, values
+from signed_replay import recorded, values
 from standalone import NETWORKS
 
 
 def replay(net):
-    records = oracle((ROOT / net / "abci.rec").read_bytes(), True)
+    records = oracle(recorded(net), True)
     ops = []
     pending = []
     for req, reply, _ in records:

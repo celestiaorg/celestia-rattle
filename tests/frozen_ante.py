@@ -1,12 +1,9 @@
 """Compare frozen-account ante decisions with the tagged Go v11 release."""
 import json
-from pathlib import Path
-import os
 from subprocess import check_output
 
-from protocol import fields, frame, frames, msg, num
+from protocol import HERE, fields, frame, frames, msg, num
 
-root = Path(os.environ.get("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures"
 OWNER = "celestia1g4vjdrx32rq0vd4qckv4d93g05062lsprfdpmy"
 
 
@@ -26,7 +23,7 @@ def request(case):
 
 
 if __name__ == "__main__":
-    data = json.loads((root / "v11-frozen.json").read_text())
+    data = json.loads((HERE / "fixtures/v11-frozen.json").read_text())
     assert data["app_commit"] == "58be8ae90d00518800df5506b3a1e988f009c1c6"
     cases = data["vectors"]
     raw = b"".join(frame(request(c)) for c in cases)
