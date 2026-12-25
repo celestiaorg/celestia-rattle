@@ -1,0 +1,495 @@
+// Peer exchange on channel 0. It learns addresses from peers, serves them to
+// others and keeps enough outbound peers connected.
+use crate::{
+    Res, channels,
+    mconn::{Channel, lock},
+    netaddr::{self, NetAddr},
+    peer::record,
+    pex_book::Book,
+    proto::{Msg, bytes, message},
+    secret::SELF,
+    switch::{BUSY, DUPLICATE, Peer, Reactor, Switch, jitter, spawn},
+};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const BAN: i64 = 24 * 60 * 60 * 1000;
+const SAVE: Duration = Duration::from_secs(120);
+const REDIAL: Duration = Duration::from_secs(30);
+const ATTEMPTS: u32 = 8;
+const ATTEMPTS_MAX: usize = 10_000;
+const DIALERS: usize = 8;
+// The records in one reply. The rest of the message is a few bytes.
+const REPLY: usize = channels::PEX.capacity * 9 / 10;
+
+pub struct Config {
+    pub file: Option<PathBuf>,
+    // Accept only publicly routable addresses.
+    pub strict: bool,
+    // Addresses in the ID@host:port form.
+    pub seeds: Vec<String>,
+    // Never tell others about these peer IDs.
+    pub private: Vec<String>,
+    pub period: Duration,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            file: None,
+            strict: true,
+            seeds: vec![],
+            private: vec![],
+            period: Duration::from_secs(10),
+        }
+    }
+}
+
+struct Requests {
+    // The first two requests of a peer are free, as in Go.
+    count: u32,
+    last: Instant,
+}
+#[derive(Default)]
+struct State {
+    // When we asked a peer that has not answered yet.
+    asked: BTreeMap<String, Instant>,
+    requests: BTreeMap<String, Requests>,
+    attempts: BTreeMap<NetAddr, (u32, Instant)>,
+    wake: bool,
+    stopped: bool,
+}
+
+pub struct Pex {
+    config: Config,
+    book: Mutex<Book>,
+    state: Mutex<State>,
+    changed: Condvar,
+    switch: Mutex<Weak<Switch>>,
+    own: Mutex<Weak<Pex>>,
+    dialing_seeds: AtomicBool,
+}
+
+// Go's limit is on the whole message, so count each record with its frame.
+fn reply(addresses: &[NetAddr]) -> Vec<u8> {
+    let mut list = vec![];
+    for addr in addresses {
+        let before = list.len();
+        bytes(&mut list, 1, &record(addr));
+        if list.len() > REPLY {
+            list.truncate(before);
+            break;
+        }
+    }
+    message(2, &list)
+}
+fn addresses(list: &[u8]) -> Res<Vec<NetAddr>> {
+    let mut out = vec![];
+    for raw in Msg::parse(list)?.many(1) {
+        let m = Msg::parse(raw)?;
+        let field = |n| std::str::from_utf8(m.b(n)).map_err(|_| "invalid peer address");
+        let ip = field(2)?.parse().map_err(|_| "invalid peer address")?;
+        let port = u16::try_from(m.n(3)).map_err(|_| "invalid peer address")?;
+        // Go stores the ID as it is, so another node may relay a bad one.
+        if let Ok(addr) = NetAddr::new(field(1)?, ip, port) {
+            out.push(addr);
+        }
+    }
+    Ok(out)
+}
+
+impl Pex {
+    // `id` is this node's own peer ID.
+    pub fn new(config: Config, id: &str) -> Res<Arc<Self>> {
+        for seed in &config.seeds {
+            let (_, endpoint) = netaddr::split_id(seed)?;
+            netaddr::split_port(endpoint)?;
+        }
+        let mut book = Book::new(config.strict, id, &config.private)?;
+        if let Some(file) = &config.file {
+            book.load(file)?;
+        }
+        let pex = Arc::new(Self {
+            config,
+            book: Mutex::new(book),
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            switch: Mutex::new(Weak::new()),
+            own: Mutex::new(Weak::new()),
+            dialing_seeds: AtomicBool::new(false),
+        });
+        *lock(&pex.own) = Arc::downgrade(&pex);
+        Ok(pex)
+    }
+    // Other reactors report peers that proved useful.
+    pub fn mark_good(&self, id: &str) {
+        lock(&self.book).mark_good(id);
+    }
+    pub fn known(&self) -> usize {
+        lock(&self.book).len()
+    }
+    pub fn save(&self) -> Res<()> {
+        let Some(path) = &self.config.file else {
+            return Ok(());
+        };
+        let text = lock(&self.book).encode()?;
+        let part = path.with_extension("json.part");
+        std::fs::write(&part, text)
+            .and_then(|_| std::fs::rename(&part, path))
+            .map_err(|_| "cannot save address book")
+    }
+
+    fn ask(&self, peer: &Arc<Peer>) {
+        let mut state = lock(&self.state);
+        if state.asked.contains_key(&peer.id) {
+            return;
+        }
+        // Record it first: the answer may arrive before `try_send` returns.
+        state.asked.insert(peer.id.clone(), Instant::now());
+        drop(state);
+        if !peer.try_send(channels::PEX.id, &Arc::new(message(1, &[]))) {
+            lock(&self.state).asked.remove(&peer.id);
+        }
+    }
+    fn handle(&self, peer: &Arc<Peer>, message: &[u8]) -> Res<()> {
+        match Msg::parse(message)?.last_message(&[1, 2]) {
+            Some((1, _)) => {
+                self.requested(peer)?;
+                let list = reply(&lock(&self.book).selection());
+                // A full queue means that the last reply is still waiting.
+                peer.try_send(channels::PEX.id, &Arc::new(list));
+                Ok(())
+            }
+            Some((_, list)) => self.received(peer, list),
+            None => Err("unknown peer exchange message"),
+        }
+    }
+    fn requested(&self, peer: &Peer) -> Res<()> {
+        let mut state = lock(&self.state);
+        let now = Instant::now();
+        let requests = state.requests.entry(peer.id.clone()).or_insert(Requests {
+            count: 0,
+            last: now,
+        });
+        requests.count = requests.count.saturating_add(1);
+        if requests.count > 2 && now - requests.last < self.config.period / 3 {
+            return Err("too many peer address requests");
+        }
+        requests.last = now;
+        Ok(())
+    }
+    fn received(&self, peer: &Peer, list: &[u8]) -> Res<()> {
+        if lock(&self.state).asked.remove(&peer.id).is_none() {
+            return Err("unsolicited peer addresses");
+        }
+        let addresses = addresses(list)?;
+        // Without a usable address of its own, a peer still counts as one
+        // source by the IP that it is connected from.
+        let src = peer
+            .listen_addr()
+            .or_else(|_| NetAddr::new(&peer.id, peer.socket.ip(), peer.socket.port()))?;
+        let mut book = lock(&self.book);
+        for addr in &addresses {
+            // Most are known already, and unroutable ones are common.
+            let _ = book.add(addr, &src);
+        }
+        drop(book);
+        let seeds = self.config.seeds.iter();
+        let mut ids = seeds.filter_map(|s| netaddr::split_id(s).ok());
+        if ids.any(|(id, _)| id == peer.id) {
+            lock(&self.state).wake = true;
+            self.changed.notify_all();
+        }
+        Ok(())
+    }
+
+    fn run(self: Arc<Self>) {
+        let mut save = Instant::now() + SAVE;
+        let mut elapsed = true;
+        loop {
+            let Some(switch) = lock(&self.switch).upgrade() else {
+                return;
+            };
+            self.ensure(&switch, elapsed);
+            drop(switch);
+            if Instant::now() >= save {
+                self.report_save();
+                save = Instant::now() + SAVE;
+            }
+            let state = lock(&self.state);
+            let waited = self
+                .changed
+                .wait_timeout_while(state, self.config.period, |s| !s.wake && !s.stopped);
+            let (mut state, timeout) = match waited {
+                Ok(waited) => waited,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if state.stopped {
+                return;
+            }
+            state.wake = false;
+            elapsed = timeout.timed_out();
+        }
+    }
+    fn report_save(&self) {
+        if let Err(reason) = self.save() {
+            eprintln!("{reason}");
+        }
+    }
+
+    // Dial until there are enough outbound peers, and look for more addresses
+    // while the book is small.
+    fn ensure(self: &Arc<Self>, switch: &Arc<Switch>, elapsed: bool) {
+        let (out, _, dialing) = switch.counts();
+        let most = switch.config().max_outbound;
+        if out + dialing >= most {
+            return;
+        }
+        let selection = lock(&self.book).selection();
+        let empty = selection.is_empty();
+        let queue = selection
+            .into_iter()
+            .filter(|addr| !switch.is_dialing_or_connected(addr) && self.may_dial(addr))
+            .take(4 * most)
+            .collect::<Vec<_>>();
+        let dialers = queue.len().min(DIALERS);
+        let queue = Arc::new(Mutex::new(queue));
+        for _ in 0..dialers {
+            let (pex, switch, queue) = (self.clone(), switch.clone(), queue.clone());
+            let _ = spawn("pex dial", move || {
+                loop {
+                    let Some(addr) = lock(&queue).pop() else {
+                        return;
+                    };
+                    let result = switch.dial_free(&addr);
+                    pex.dialed(&addr, result);
+                }
+            });
+        }
+        let mut book = lock(&self.book);
+        if book.needs_more() {
+            book.reinstate();
+        }
+        if !book.needs_more() {
+            return;
+        }
+        drop(book);
+        let peers = switch.peers();
+        if elapsed && !peers.is_empty() {
+            let i = jitter(1 << 32).as_millis() as usize % peers.len();
+            self.ask(&peers[i]);
+        }
+        if empty {
+            self.dial_seeds(switch);
+        }
+    }
+    fn may_dial(&self, addr: &NetAddr) -> bool {
+        let mut state = lock(&self.state);
+        match state.attempts.get(addr) {
+            Some((n, _)) if *n > ATTEMPTS => {
+                state.attempts.remove(addr);
+                lock(&self.book).ban(&addr.id, BAN);
+                false
+            }
+            Some((_, last)) => last.elapsed() >= REDIAL,
+            None => true,
+        }
+    }
+    fn dialed(&self, addr: &NetAddr, result: Res<()>) {
+        let mut state = lock(&self.state);
+        if state.attempts.len() > ATTEMPTS_MAX {
+            state
+                .attempts
+                .retain(|_, (_, last)| last.elapsed() < REDIAL);
+        }
+        match result {
+            Err(reason) if reason == BUSY || reason == crate::switch::FULL => {}
+            Ok(()) | Err(DUPLICATE) => {
+                state.attempts.remove(addr);
+            }
+            Err(SELF) => lock(&self.book).add_own(addr),
+            // Somebody else answers at this address.
+            Err("peer authentication failed" | "wrong peer ID") => {
+                state.attempts.remove(addr);
+                lock(&self.book).ban(&addr.id, BAN);
+            }
+            Err(_) => {
+                let attempts = state.attempts.entry(addr.clone());
+                let entry = attempts.or_insert((0, Instant::now()));
+                *entry = (entry.0 + 1, Instant::now());
+                lock(&self.book).mark_attempt(&addr.id);
+            }
+        }
+    }
+    fn dial_seeds(self: &Arc<Self>, switch: &Arc<Switch>) {
+        if self.config.seeds.is_empty() || self.dialing_seeds.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (pex, dialer) = (self.clone(), switch.clone());
+        let started = spawn("pex seeds", move || {
+            let n = pex.config.seeds.len();
+            let first = jitter(1 << 32).as_millis() as usize % n;
+            for i in 0..n {
+                let seed = &pex.config.seeds[(first + i) % n];
+                match NetAddr::parse(seed).and_then(|addr| dialer.dial(&addr)) {
+                    Ok(()) | Err(BUSY) => break,
+                    Err(reason) => eprintln!("seed {seed}: {reason}"),
+                }
+            }
+            pex.dialing_seeds.store(false, Ordering::Release);
+        });
+        if started.is_err() {
+            self.dialing_seeds.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Reactor for Pex {
+    fn channels(&self) -> Vec<Channel> {
+        vec![channels::PEX]
+    }
+    fn start(&self, switch: &Arc<Switch>) -> Res<()> {
+        *lock(&self.switch) = Arc::downgrade(switch);
+        let pex = lock(&self.own).upgrade().ok_or("peer exchange is gone")?;
+        spawn("pex", move || pex.run())
+    }
+    fn stop(&self) {
+        lock(&self.state).stopped = true;
+        self.changed.notify_all();
+        self.report_save();
+    }
+    fn add_peer(&self, peer: &Arc<Peer>) {
+        if peer.outbound {
+            if peer.persistent {
+                if let Ok(addr) = NetAddr::new(&peer.id, peer.socket.ip(), peer.socket.port()) {
+                    let _ = lock(&self.book).add(&addr, &addr);
+                }
+            }
+            if lock(&self.book).needs_more() {
+                self.ask(peer);
+            }
+        } else if let Ok(addr) = peer.listen_addr() {
+            // It vouches only for itself.
+            let _ = lock(&self.book).add(&addr, &addr);
+        }
+    }
+    fn remove_peer(&self, peer: &Arc<Peer>, _: &str) {
+        let mut state = lock(&self.state);
+        state.asked.remove(&peer.id);
+        state.requests.remove(&peer.id);
+    }
+    fn receive(&self, _: u8, peer: &Arc<Peer>, message: Vec<u8>) -> Res<()> {
+        let result = self.handle(peer, &message);
+        if result.is_err() {
+            lock(&self.book).ban(&peer.id, BAN);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        node_key::id,
+        switch::tests::{Recorder, address, config, wait},
+    };
+
+    struct Node {
+        switch: Arc<Switch>,
+        pex: Arc<Pex>,
+    }
+    fn node(seeds: Vec<String>, file: Option<PathBuf>, max_outbound: usize) -> Node {
+        let mut p2p = config();
+        p2p.max_outbound = max_outbound;
+        let options = Config {
+            file,
+            strict: false,
+            seeds,
+            private: vec![],
+            period: Duration::from_millis(300),
+        };
+        let pex = Pex::new(options, &id(&p2p.pair[32..])).unwrap();
+        let switch = Switch::start(p2p, vec![pex.clone(), Recorder::new(false)]).unwrap();
+        Node { switch, pex }
+    }
+
+    #[test]
+    fn nodes_find_each_other_through_a_seed() {
+        let dir = std::env::temp_dir().join(format!("pex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("addrbook.json");
+        let hub = node(vec![], None, 0);
+        let seed = address(&hub.switch).to_string();
+        let mut nodes = (0..3)
+            .map(|_| node(vec![seed.clone()], None, 10))
+            .collect::<Vec<_>>();
+        nodes.push(node(vec![seed], Some(file.clone()), 10));
+        wait("full mesh", || {
+            nodes.iter().all(|n| n.switch.peers().len() == 4)
+        });
+        assert!(nodes.iter().all(|n| n.pex.known() >= 3));
+        nodes.pop().unwrap().switch.stop();
+        // The saved book alone is enough to find the others again.
+        let again = node(vec![], Some(file), 10);
+        assert!(again.pex.known() >= 3);
+        wait("known peers", || again.switch.peers().len() == 3);
+        for n in nodes.iter().chain([&again, &hub]) {
+            n.switch.stop();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn talk(messages: Vec<Vec<u8>>, reason: &str) {
+        let hub = node(vec![], None, 0);
+        let rude = Recorder::on(channels::PEX);
+        let client = Switch::start(config(), vec![rude.clone()]).unwrap();
+        client.dial(&address(&hub.switch)).unwrap();
+        for m in messages {
+            client.broadcast(0, m);
+        }
+        wait(reason, || client.peers().is_empty());
+        assert_eq!(hub.pex.known(), 0, "{reason}");
+        assert_eq!(lock(&hub.pex.book).selection().len(), 0);
+        client.stop();
+        hub.switch.stop();
+    }
+    #[test]
+    fn rude_peers_are_dropped_and_banned() {
+        let request = message(1, &[]);
+        talk(vec![request; 3], "too many requests");
+        talk(vec![reply(&[])], "unsolicited");
+        talk(vec![vec![0xff; 9]], "malformed");
+        talk(vec![vec![]], "empty");
+    }
+
+    #[test]
+    fn address_lists_are_bounded_and_checked() {
+        let addr = |n: usize| {
+            NetAddr::parse(&format!("{n:040x}@100.200.100.200:{}", 20_000 + n % 9)).unwrap()
+        };
+        let all = (0..5000).map(addr).collect::<Vec<_>>();
+        let sent = reply(&all);
+        assert!(sent.len() <= channels::PEX.capacity);
+        let got = addresses(Msg::parse(&sent).unwrap().b(2)).unwrap();
+        assert!(got.len() > 700 && got[..] == all[..got.len()]);
+        for (ip, port) in [("nope", 1), ("1.2.3.4", 65536), ("", 1)] {
+            let mut m = message(1, addr(1).id.as_bytes());
+            bytes(&mut m, 2, ip.as_bytes());
+            crate::proto::integer(&mut m, 3, port);
+            assert!(addresses(&message(1, &m)).is_err());
+        }
+        let mut odd = message(1, b"short");
+        bytes(&mut odd, 2, b"1.2.3.4");
+        assert_eq!(addresses(&message(1, &odd)), Ok(vec![]));
+        for cut in 0..200 {
+            let _ = addresses(&sent[4..4 + cut]);
+        }
+    }
+}
