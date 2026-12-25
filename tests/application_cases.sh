@@ -10,7 +10,7 @@ for suite in \
     delegate_gas undelegate_gas cancel_gas redelegate_gas validator_exit edit_gas register_gas unjail_gas \
     withdraw_address claim_errors claim_gas validator_deposit community_deposit deposit_gas \
     circuit_gas gov_circuit gov_grants gov_errors gov_denoms gov_params gov_payouts gov_escrow gov_actions gov_gas gov_cancel grant_errors wide_bank wide_vesting wide_fees wide_staking wide_gov wide_votes wide_mint wide_rewards wide_deposits wide_grants grant_encoding grant_routes exec_actions exec_coins exec_errors compact_text grant_gas \
-    allowance_errors allowance_reset allowance_expiry prune_grants
+    feegrant_gas allowance_errors allowance_reset allowance_expiry prune_grants
 do
     printf '\nRunning %s\n' "$suite"
     python -u "tests/$suite.py"

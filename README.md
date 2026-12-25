@@ -1139,7 +1139,9 @@ Run `python3 tests/ante_vectors.py` with zstd installed to exercise the
 `ante-vectors` command loads account and balance records into isolated
 caches. Tests compare gas wanted and consumed, priority, error codes and
 text, events, and the changed key-value pairs. Reads and writes charge the
-flat fee, key bytes and value bytes separately. Fee grants and Fibre
+flat fee, key bytes and value bytes separately. Sponsored fees meter both
+allowance reads, allowed-message checks and the final write or revocation.
+Run `python tests/feegrant_gas.py` for v9 and v10 rollback comparisons. Fibre
 promise checks still aggregate some charges.
 
 The Celestia vectors exercise genesis account numbers, transaction wrapper

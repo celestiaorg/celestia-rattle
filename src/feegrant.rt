@@ -3,7 +3,7 @@
 use crate::{
     Res, auth, bank,
     cache::Cache,
-    gas::{self, read, write},
+    gas,
     proto::{Msg, bytes, integer, message},
     state::Tree,
 };
@@ -326,21 +326,21 @@ fn accept(
     fee: &Limits,
     body: &Msg,
     now: i128,
-    gas: &mut usize,
+    checks: &mut usize,
 ) -> Res<Option<Vec<u8>>> {
     let a = Msg::parse(raw)?;
     let data = Msg::parse(a.b(2))?;
     let mut out = Vec::new();
     if a.b(1) == ALLOWED {
         let list = data.many(2);
-        *gas += 10 * list.len();
+        *checks += list.len();
         for item in body.many(1) {
-            *gas += 10;
+            *checks += 1;
             if !list.contains(&Msg::parse(item)?.b(1)) {
                 return Err("message does not exist in allowed messages: message not allowed");
             }
         }
-        let Some(updated) = accept(data.b(1), fee, body, now, gas)? else {
+        let Some(updated) = accept(data.b(1), fee, body, now, checks)? else {
             return Ok(None);
         };
         bytes(&mut out, 1, &updated);
@@ -421,11 +421,16 @@ pub fn rejection(
     fee: &Msg,
     body: &Msg,
     now: i128,
-    cost: &mut usize,
+    meter: &mut gas::Meter,
 ) -> Res<Option<(usize, &'static str)>> {
     let grant = Msg::parse(raw)?;
     let coins = limit(fee.many(1))?;
-    match accept(grant.b(3), &coins, body, now, cost) {
+    let mut checks = 0;
+    let decision = accept(grant.b(3), &coins, body, now, &mut checks);
+    for _ in 0..checks {
+        meter.charge(10, "check msg")?;
+    }
+    match decision {
         Ok(_) => Ok(None),
         Err(
             e
@@ -436,7 +441,17 @@ pub fn rejection(
                 &bank::account(grant.b(2))?,
                 &bank::account(grant.b(1))?,
             );
-            *cost += read(key.len(), raw.len()) + 2 * gas::DELETE;
+            // The keeper ignores the revoke error and returns the original
+            // expiration rejection with the gas consumed up to that point.
+            let mut revoke = gas::Meter {
+                used: meter.used,
+                limit: meter.limit,
+                failure: &mut None,
+            };
+            let _ = revoke
+                .read(key.len(), raw.len())
+                .and_then(|_| revoke.deletes(2));
+            meter.used = revoke.used;
             Ok(Some((3, e)))
         }
         Err(
@@ -451,6 +466,46 @@ pub fn rejection(
     }
 }
 
+// The speculative cache update and the ante meter run separately. Retain
+// the SDK operation boundaries so low gas stops at the exact failing access.
+pub struct FeeUse {
+    key: usize,
+    old: usize,
+    checks: usize,
+    next: Option<usize>,
+    expires: bool,
+}
+impl FeeUse {
+    pub fn charge(&self, meter: &mut gas::Meter) -> Res<()> {
+        meter.read(self.key, self.old)?;
+        for _ in 0..self.checks {
+            meter.charge(10, "check msg")?;
+        }
+        if let Some(len) = self.next {
+            meter.read(self.key, self.old)?;
+            meter.write(self.key, len)?;
+        } else {
+            // UseGrantedFees ignores RevokeAllowance's result. On exhaustion
+            // the payer lookup still attempts ReadFlat. The failure keeps
+            // its original location and gas count in the log.
+            let revoke = meter
+                .read(self.key, self.old)
+                .and_then(|_| meter.deletes(1 + usize::from(self.expires)));
+            if let Err(reason) = revoke {
+                meter.used = meter
+                    .used
+                    .checked_add(gas::read(0, 0))
+                    .ok_or("gas overflow")?;
+                if let Some(f) = meter.failure.as_mut() {
+                    f.gas = meter.used;
+                }
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn use_fee(
     cache: &mut Cache,
     tree: &Tree,
@@ -459,7 +514,7 @@ pub fn use_fee(
     fee: &Msg,
     body: &Msg,
     now: i128,
-) -> Res<(usize, bool)> {
+) -> Res<(Option<FeeUse>, bool)> {
     let k = crate::unbond::pair_key(0, to, from);
     let raw = cache.read(tree, &k).ok_or("fee allowance missing")?;
     let grant = Msg::parse(raw)?;
@@ -469,25 +524,31 @@ pub fn use_fee(
             return Err("fee allowance expired");
         }
     }
-    let mut gas = 2 * read(k.len(), raw.len());
+    let mut checks = 0;
     let coins = limit(fee.many(1))?;
-    let updated = accept(grant.b(3), &coins, body, now, &mut gas)?;
+    let updated = accept(grant.b(3), &coins, body, now, &mut checks)?;
+    let mut usage = FeeUse {
+        key: k.len(),
+        old: raw.len(),
+        checks,
+        next: None,
+        expires: exp.is_some(),
+    };
     if let Some(a) = updated {
         let mut next = message(1, grant.b(1));
         bytes(&mut next, 2, grant.b(2));
         bytes(&mut next, 3, &a);
-        gas += write(k.len(), next.len());
+        usage.next = Some(next.len());
         cache.set(k, Some(next));
-        Ok((gas, false))
+        Ok((Some(usage), false))
     } else {
         let mut meter = gas::Meter {
-            used: gas,
+            used: 0,
             limit: usize::MAX,
             failure: &mut None,
         };
         revoke(cache, from, to, exp.as_deref(), &mut meter)?;
-        gas = meter.used;
-        Ok((gas, true))
+        Ok((Some(usage), true))
     }
 }
 
