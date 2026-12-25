@@ -1,4 +1,4 @@
-"""Observe relay prevotes while a Rust transport peer holds the round open."""
+"""Observe proposal and prevote delivery while a Rust transport peer holds the round open."""
 
 from contextlib import ExitStack
 from hashlib import sha256
@@ -16,14 +16,17 @@ from protocol import fields, frames, msg, num
 from live_votes import verify_history
 
 
-def run(path, enable):
+def run(path, enable, pause_offer=False, spoke=False):
     nodes, init, _, _ = setup(path, 4, enable)
     keys = sorted(nodes, key=lambda k: sha256(k).digest()[:20])
     chain = dict(fields(next(fields(init))[1]))[2]
     with ExitStack() as stack:
         procs = []
         clients = []
-        for i, k in enumerate(keys[:3]):
+        order = keys[:3]
+        if spoke:
+            order[0], order[1] = order[1], order[0]
+        for i, k in enumerate(order):
             home, log = nodes[k]
             link = "--round-port=0" if not i else f"--round-peer={relay}"
             proc, http = stack.enter_context(
@@ -39,27 +42,33 @@ def run(path, enable):
             )
             if not i:
                 relay = proc.stderr.readline().decode().strip()
-            else:
+            elif k != keys[0]:
                 clients.append(http)
             procs.append(proc)
         delayed = stack.enter_context(
             Popen(
-                ["target/peer_oracle", chain, relay, "pause-prevote"],
+                [
+                    "target/peer_oracle",
+                    chain,
+                    relay,
+                    "pause-offer" if pause_offer else "pause-prevote",
+                ],
                 stdout=PIPE,
                 stderr=PIPE,
             )
         )
         stack.callback(delayed.kill)
         assert select([delayed.stdout], [], [], 10)[0]
-        assert delayed.stdout.readline().strip() == b"proposal received", (
-            delayed.stderr.read()
-        )
+        expected = b"waiting for proposal" if pause_offer else b"proposal received"
+        assert delayed.stdout.readline().strip() == expected, delayed.stderr.read()
         for http in clients:
             end = monotonic() + 4
             while True:
                 result = json.loads(rpc(http, None, "/dump_consensus_state"))["result"]
                 view = result["peers"][0]["peer_state"]
-                if int(view["stats"]["votes"]) == 2:
+                if pause_offer and int(view["stats"]["block_parts"]) > 0:
+                    break
+                if not pause_offer and int(view["stats"]["votes"]) == 2:
                     assert view["round_state"]["step"] == 4
                     break
                 assert monotonic() < end, view
@@ -78,12 +87,16 @@ def run(path, enable):
     rows = list(frames(logs[0]))[1:]
     verify_history(init, rows, [committee], enable)
     print(
-        "Both spokes got verified votes before the fourth peer left, commit matched Rust, extensions",
+        "Early delivery matched Rust",
+        "proposal" if pause_offer else "votes",
+        "spoke proposer" if spoke else "relay proposer",
+        "extensions",
         enable,
     )
 
 
 if __name__ == "__main__":
     for enable in (0, 1):
-        with TemporaryDirectory() as tmp:
-            run(Path(tmp), enable)
+        for pause_offer, spoke in [(False, False), (True, False), (True, True)]:
+            with TemporaryDirectory() as tmp:
+                run(Path(tmp), enable, pause_offer, spoke)

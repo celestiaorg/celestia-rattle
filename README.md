@@ -1675,12 +1675,17 @@ wait for a stalled validator, or on each spoke to bound the wait for a
 stalled relay. This positive per-socket idle timeout
 applies after initial synchronization. Allow time for block production,
 proposal validation and signing. It is independent of the block interval.
+The relay authenticates the first proposal and runs its local prevote
+step before forwarding the block to waiting peers. Other peers receive
+the block as they request it. A second, conflicting proposal stops the
+round even if some participants have already persisted a prevote.
 The relay verifies each arriving vote and sends it to connected validators
 that have already voted. New arrivals receive the earlier votes. Each
 validator assembles the batch in committee order. A round step marker
 still ends each phase after the reads finish or time out. Run
-`python tests/round_stream.py` with the Rust peer oracle to check vote
-delivery while one peer holds its prevote.
+`python tests/round_stream.py` with the Rust peer oracle to check delivery
+while one peer delays its proposal request or prevote. The test covers
+both relay and spoke proposers.
 Use the same protocol version on every participant. Each signer checks
 the collected votes against the full committee. By default, losing quorum stops
 the group. Invalid messages still stop the exchange. The schedule is

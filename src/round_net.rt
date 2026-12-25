@@ -73,6 +73,15 @@ impl Offer {
         }
         Ok(())
     }
+    fn append(&self, q: &mut Vec<u8>, include_proposal: bool) {
+        bytes(q, 4, &self.block);
+        if include_proposal {
+            bytes(q, 5, &self.proposal);
+            for v in &self.proof {
+                bytes(q, 8, v);
+            }
+        }
+    }
     fn send(&self, peer: &mut Link, h: usize, round: usize) -> Res<()> {
         peer.channel(DATA, &message(3, &message(1, &self.proposal)))?;
         let mut q = vec![];
@@ -553,18 +562,14 @@ impl Network {
         }
         Ok(())
     }
-    // Each reader returns the link along with its vote. A validator that
-    // has sent its own vote can immediately receive verified votes from
-    // other validators, even while another reader is waiting for input.
-    fn relay_votes(
+    // Only the reader owns a link until it has received one complete
+    // message. Hand it back to the coordinator for ordered writes.
+    fn stream<T: Send>(
         &mut self,
-        mut checked: Round,
-        own: Option<&[u8]>,
-        end: &[u8],
-    ) -> Res<Vec<Vec<u8>>> {
-        if let Some(raw) = own {
-            checked.observe_unique(raw)?;
-        }
+        read: impl Fn(&mut Link) -> Res<T> + Sync,
+        mut deliver: impl FnMut(T, usize, &mut Link, &mut [(usize, &mut Link)], &mut [bool]) -> Res<()>,
+    ) -> Res<()> {
+        let read = &read;
         let mut failed = vec![false; self.peers.len()];
         let mut ready: Vec<(usize, &mut Link)> = Vec::new();
         for (group, peers) in self.peers.chunks_mut(32).enumerate() {
@@ -574,7 +579,7 @@ impl Network {
                 for (offset, peer) in peers.iter_mut().enumerate() {
                     let tx = tx.clone();
                     scope.spawn(move || {
-                        let result = vote(peer);
+                        let result = read(peer);
                         let _ = tx.send((group * 32 + offset, peer, result));
                     });
                 }
@@ -589,43 +594,11 @@ impl Network {
                         }
                         Err(reason) => return Err(reason),
                     };
-                    checked.observe_unique(&raw)?;
-                    for (j, other) in &mut ready {
-                        if !failed[*j] {
-                            match send_vote(other, &raw) {
-                                Ok(()) => (),
-                                Err("peer write") => failed[*j] = true,
-                                Err(reason) => return Err(reason),
-                            }
-                        }
-                    }
-                    // Backfill earlier arrivals and the relay's own vote.
-                    for prior in checked.slots() {
-                        if prior.is_empty() || prior == &raw {
-                            continue;
-                        }
-                        match send_vote(peer, prior) {
-                            Ok(()) => (),
-                            Err("peer write") => {
-                                failed[index] = true;
-                                break;
-                            }
-                            Err(reason) => return Err(reason),
-                        }
-                    }
+                    deliver(raw, index, peer, &mut ready, &mut failed)?;
                     ready.push((index, peer));
                 }
                 Ok(())
             })?;
-        }
-        for (index, peer) in ready {
-            if !failed[index] {
-                match peer.channel(STATE, end) {
-                    Ok(()) => (),
-                    Err("peer write") => failed[index] = true,
-                    Err(reason) => return Err(reason),
-                }
-            }
         }
         let mut index = 0;
         self.peers.retain(|_| {
@@ -633,6 +606,45 @@ impl Network {
             index += 1;
             keep
         });
+        Ok(())
+    }
+    fn relay_votes(
+        &mut self,
+        mut checked: Round,
+        own: Option<&[u8]>,
+        end: &[u8],
+    ) -> Res<Vec<Vec<u8>>> {
+        if let Some(raw) = own {
+            checked.observe_unique(raw)?;
+        }
+        self.stream(vote, |raw, index, peer, ready, failed| {
+            checked.observe_unique(&raw)?;
+            for (j, other) in ready {
+                if !failed[*j] {
+                    match send_vote(other, &raw) {
+                        Ok(()) => (),
+                        Err("peer write") => failed[*j] = true,
+                        Err(reason) => return Err(reason),
+                    }
+                }
+            }
+            // Backfill earlier arrivals and the relay's own vote.
+            for prior in checked.slots() {
+                if prior.is_empty() || prior == &raw {
+                    continue;
+                }
+                match send_vote(peer, prior) {
+                    Ok(()) => (),
+                    Err("peer write") => {
+                        failed[index] = true;
+                        break;
+                    }
+                    Err(reason) => return Err(reason),
+                }
+            }
+            Ok(())
+        })?;
+        self.relay(|_, peer| peer.channel(STATE, end))?;
         Ok(checked.into_votes())
     }
     fn exchange(
@@ -728,7 +740,7 @@ impl Network {
             q
         };
         let mut offer = None;
-        let mut sources = vec![];
+        let mut early_prevote = None;
         let certified = if round > 0 {
             let certificate = if state.b(7).is_empty() {
                 state.b(6)
@@ -768,30 +780,66 @@ impl Network {
                 }
                 Ok(None)
             };
-            let offers = if self.mesh.is_some() {
-                self.direct(
+            if self.mesh.is_some() {
+                let offers = self.direct(
                     |peer| match &offer {
                         Some(local) => local.send(peer, h, round),
                         None => peer.channel(STATE, &step(h, round, 3)),
                     },
                     receive,
-                )?
+                )?;
+                for candidate in offers.into_iter().flatten() {
+                    if offer.as_ref().is_some_and(|local| local != &candidate) {
+                        return Err("multiple round proposals");
+                    }
+                    offer = Some(candidate);
+                }
             } else {
-                self.gather(receive)?
-            };
-            // Several recipients can replay the same signed proposal.
-            // Send it only to peers still waiting for a proposal.
-            for candidate in offers {
-                sources.push(candidate.is_some());
-                if let Some(block) = candidate {
-                    if let Some(existing) = &offer {
-                        if existing != &block {
+                // Validate the first offer through the normal prevote path
+                // before forwarding. Preserve the signed result for exchange.
+                let voting = self.voting;
+                self.stream(receive, |candidate, index, peer, waiting, failed| {
+                    let source = candidate.is_some();
+                    if let Some(block) = candidate {
+                        if offer.as_ref().is_some_and(|local| local != &block) {
                             return Err("multiple round proposals");
                         }
-                    } else {
                         offer = Some(block);
                     }
-                }
+                    let Some(block) = &offer else { return Ok(()) };
+                    if early_prevote.is_none() {
+                        block.authenticate(context, round, &proposer)?;
+                        let mut q = command(1);
+                        block.append(&mut q, true);
+                        early_prevote = Some(if voting {
+                            Some(match act(&q) {
+                                Err(
+                                    "proposal conflicts with locked block"
+                                    | "nil vote already checkpointed",
+                                ) => act(&command(4))?,
+                                result => result?,
+                            })
+                        } else {
+                            None
+                        });
+                        // All previous readers asked for this proposal.
+                        for (j, other) in waiting {
+                            match block.send(other, h, round) {
+                                Ok(()) => (),
+                                Err("peer write") => failed[*j] = true,
+                                Err(reason) => return Err(reason),
+                            }
+                        }
+                    }
+                    if !source {
+                        match block.send(peer, h, round) {
+                            Ok(()) => (),
+                            Err("peer write") => failed[index] = true,
+                            Err(reason) => return Err(reason),
+                        }
+                    }
+                    Ok(())
+                })?;
             }
         } else {
             let peer = &mut self.peers[0];
@@ -807,8 +855,10 @@ impl Network {
                 }
             }
         }
-        if let Some(candidate) = &offer {
-            candidate.authenticate(context, round, &proposer)?;
+        if early_prevote.is_none() {
+            if let Some(candidate) = &offer {
+                candidate.authenticate(context, round, &proposer)?;
+            }
         }
         for _ in 1..self.hops {
             let missing = offer.is_none();
@@ -826,13 +876,7 @@ impl Network {
         for phase in 1..=3 {
             let mut q = command(if offer.is_some() { phase } else { phase + 3 });
             if let Some(block) = &offer {
-                bytes(&mut q, 4, &block.block);
-                if phase < 3 {
-                    bytes(&mut q, 5, &block.proposal);
-                    for v in &block.proof {
-                        bytes(&mut q, 8, v);
-                    }
-                }
+                block.append(&mut q, phase < 3);
             }
             for raw in &previous {
                 bytes(&mut q, 6, raw);
@@ -879,7 +923,9 @@ impl Network {
                 }
             }
             let result =
-                if self.voting {
+                if let Some(saved) = early_prevote.take() {
+                    saved
+                } else if self.voting {
                     Some(match act(&q) {
                         Err("proposal conflicts with locked block")
                             if phase == 1 && offer.is_some() =>
@@ -895,16 +941,6 @@ impl Network {
                 } else {
                     None
                 };
-            if self.hub && self.mesh.is_none() && phase == 1 {
-                if let Some(block) = &offer {
-                    self.relay(|sender, peer| {
-                        if !sources[sender] {
-                            block.send(peer, h, round)?;
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
             let local = result.as_deref().map(Msg::parse).transpose()?;
             previous = self.exchange(local.as_ref().map(|r| r.b(1)), context, round, phase)?;
         }

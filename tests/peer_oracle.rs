@@ -20,7 +20,8 @@ async fn main() {
     let cat = args.get(3);
     let pex = cat.is_some_and(|m| m == "pex");
     let snapshot = cat.is_some_and(|m| m == "snapshot");
-    let delayed = cat.is_some_and(|m| m == "pause-prevote");
+    let pause_offer = cat.is_some_and(|m| m == "pause-offer");
+    let delayed = pause_offer || cat.is_some_and(|m| m == "pause-prevote");
     let channels = if delayed {
         vec![32, 33, 34, 56, 64]
     } else if snapshot {
@@ -78,8 +79,7 @@ async fn main() {
     )
     .unwrap();
     if delayed {
-        // Follow one Rattle relay round up to receipt of the proposal.
-        // Leave this peer connected without submitting its prevote.
+        // Hold one connection open before requesting the proposal or voting.
         use celestia_core_proto::tendermint::{blocksync, consensus};
         use prost::Message as _;
         let step = |step| {
@@ -105,6 +105,12 @@ async fn main() {
             (32, step(1), 32),
             (32, step(3), 33),
         ] {
+            if pause_offer && response == 33 {
+                println!("waiting for proposal");
+                std::io::stdout().flush().unwrap();
+                while rx.recv().await.is_some() {}
+                return;
+            }
             assert!(link.send(channel, data).await);
             let (ch, reply) = tokio::time::timeout(Duration::from_secs(12), rx.recv())
                 .await
