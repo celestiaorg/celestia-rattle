@@ -115,10 +115,14 @@ def together(tmp, seconds):
     ids = [run(h, "comet", "show-node-id") for h in homes]
     book = [f"{i}@127.0.0.1:{p}" for i, p in zip(ids, go_ports)]
 
+    # Old blocks leave the memory of the nodes during the test.
+    window = "--rpc-blocks=20"
+
     def rattle(i):
         others = ",".join(a for j, a in enumerate(book) if j != i)
         return start(homes[i], *OPEN, f"--validator={homes[i]}/signer",
-                     f"--p2p-laddr=127.0.0.1:{go_ports[i]}", f"--persistent-peers={others}")
+                     f"--p2p-laddr=127.0.0.1:{go_ports[i]}", f"--persistent-peers={others}",
+                     window)
 
     random = Random(5)
     with ExitStack() as stack:
@@ -150,12 +154,20 @@ def together(tmp, seconds):
                 live[victim] = nodes[victim].__enter__()
                 wait("restart", live[victim].ready)
                 height = goes[0].height()
-                wait("progress", lambda: live[victim].height() >= height + 2, 90)
+                try:
+                    wait("progress", lambda: live[victim].height() >= height + 2, 90)
+                except AssertionError:
+                    print(f"no progress after crash {crashes}, of v{victim}")
+                    for i, node in live.items():
+                        print(f"log of v{i}:", node.text()[-3000:])
+                    print("Go:", goes[0].rpc("consensus_state")["round_state"])
+                    raise
             height = goes[1].height() + 2
             everyone = [*goes, *live.values()]
             for node in everyone:
                 wait("last height", lambda: node.height() > height)
-            equal(everyone, begin, height)
+            # The hash of a block covers all blocks before it.
+            equal(everyone, max(begin, height - 12), height)
             # Every validator proposes and signs, also after its crashes.
             for home in homes:
                 signed = [h for h in range(height - 7, height) if address(home) in signers(goes[0], h)]

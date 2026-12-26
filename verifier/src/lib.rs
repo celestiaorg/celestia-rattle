@@ -410,6 +410,28 @@ pub unsafe extern "C" fn restore_large_parts(
     true
 }
 
+/// Replace data shards by their parity over GF(2^16), as `restore_large_parts`
+/// computes it. There are as many parity shards as data shards.
+///
+/// # Safety
+/// The slice must be exclusively writable for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn encode_large(shards: *mut u8, len: usize, size: usize) -> bool {
+    if size == 0 || size % 64 != 0 || len % size != 0 || !(129..=2049).contains(&(len / size)) {
+        return false;
+    }
+    // SAFETY: See the slice contract above.
+    let shards = unsafe { std::slice::from_raw_parts_mut(shards, len) };
+    let count = len / size;
+    let Ok(parity) = reed_solomon_simd::encode(count, count, shards.chunks_exact(size)) else {
+        return false;
+    };
+    for (shard, parity) in shards.chunks_exact_mut(size).zip(parity) {
+        shard.copy_from_slice(&parity);
+    }
+    true
+}
+
 /// Verify a recoverable EIP-191 signature and return the Ethereum signer.
 ///
 /// # Safety

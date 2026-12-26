@@ -1,16 +1,26 @@
 use crate::shares::{NS, SIZE};
 use crate::{Res, shares, square, wire};
+use std::sync::{Mutex, OnceLock};
 
-struct Entry {
-    shares: Vec<u8>,
+enum Body<'a> {
+    Blob(shares::Blob<'a>),
+    // The only share of a Fibre payment.
+    Fibre(Vec<u8>),
+}
+
+struct Entry<'a> {
+    ns: [u8; NS],
+    info: u8,
+    body: Body<'a>,
     owner: Option<usize>,
     start: usize,
     slot: usize,
+    count: usize,
     width: usize,
 }
 
-struct Payment {
-    tx: Vec<u8>,
+struct Payment<'a> {
+    tx: &'a [u8],
     indexes: Vec<usize>,
 }
 
@@ -24,17 +34,25 @@ pub fn count(bytes: usize) -> usize {
     }
 }
 
-fn pad(out: &mut Vec<u8>, target: usize, ns: &[u8], info: u8) -> Res<()> {
-    if out.len() > target * SIZE {
+// Fill the shares from `at` to `target` with padding, over zeros.
+fn pad(out: &mut [u8], at: usize, target: usize, ns: &[u8], info: u8) -> Res<()> {
+    if at > target || target * SIZE > out.len() {
         return Err("square placement overflow");
     }
-    while out.len() < target * SIZE {
-        let end = out.len() + SIZE;
-        out.extend_from_slice(ns);
-        out.push(info | 1);
-        out.resize(end, 0);
+    for share in out[at * SIZE..target * SIZE].chunks_exact_mut(SIZE) {
+        share[..NS].copy_from_slice(ns);
+        share[NS] = info | 1;
     }
     Ok(())
+}
+// Copy finished shares to a place. Return the end.
+fn put(out: &mut [u8], at: usize, shares: &[u8]) -> Res<usize> {
+    let end = at * SIZE + shares.len();
+    let place = out
+        .get_mut(at * SIZE..end)
+        .ok_or("square placement overflow")?;
+    place.copy_from_slice(shares);
+    Ok(end / SIZE)
 }
 
 fn fibre(tx: &[u8]) -> Res<Option<Vec<u8>>> {
@@ -71,141 +89,259 @@ fn fibre(tx: &[u8]) -> Res<Option<Vec<u8>>> {
 // can only lower it.
 pub const WIDEST: usize = 512;
 
-pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec<u8>> {
-    if limit == 0 || limit > WIDEST || limit & (limit - 1) != 0 || threshold == 0 {
-        return Err("invalid maximum width or threshold");
+// The transactions of a square and where they go, before any share exists.
+struct Plan<'a> {
+    ordinary: Vec<u8>,
+    accepted: Vec<u8>,
+    pff: Vec<u8>,
+    payments: Vec<Payment<'a>>,
+    entries: Vec<Entry<'a>>,
+    reserved: usize,
+    payload: usize,
+}
+
+impl<'a> Plan<'a> {
+    // With `exact`, all transactions have to fit and to be in order.
+    // Otherwise leave out the ones that do not fit.
+    fn new(data: &'a [u8], limit: usize, threshold: usize, exact: bool) -> Res<Self> {
+        if limit == 0 || limit > WIDEST || limit & (limit - 1) != 0 || threshold == 0 {
+            return Err("invalid maximum width or threshold");
+        }
+        let mut plan = Plan {
+            ordinary: Vec::new(),
+            accepted: Vec::new(),
+            pff: Vec::new(),
+            payments: Vec::new(),
+            entries: Vec::new(),
+            reserved: 0,
+            payload: 0,
+        };
+        let mut input = wire::Reader { rest: data };
+        while !input.rest.is_empty() {
+            plan.add(input.bytes()?, limit * limit, threshold, exact)?;
+        }
+        Ok(plan)
     }
-    let exact = mode == "construct";
-    let mut ordinary = Vec::new();
-    let mut accepted = Vec::new();
-    let mut pff = Vec::new();
-    let mut payments = Vec::new();
-    let mut entries = Vec::new();
-    let mut reserved = 0;
-    let mut payload = 0;
-    let mut input = wire::Reader { rest: data };
-    while !input.rest.is_empty() {
-        let tx = input.bytes()?;
+    // The shares that the square needs at most. This only grows, so the plan
+    // of an exact square also fits every limit that is not below it.
+    fn cells(&self) -> usize {
+        count(self.ordinary.len()) + count(self.reserved) + count(self.pff.len()) + self.payload
+    }
+    fn add(&mut self, tx: &'a [u8], limit: usize, threshold: usize, exact: bool) -> Res<()> {
         if tx.is_empty() {
             return Err("empty transaction");
         }
         let parsed = match wire::wrapper(tx) {
-            Ok(w) if w.marker.as_slice() == b"BLOB" && !w.items.is_empty() => w,
-            _ => {
-                if let Some(shares) = fibre(tx)? {
-                    let old = pff.len();
-                    wire::frame(&mut pff, tx);
-                    if count(ordinary.len()) + count(reserved) + count(pff.len()) + payload + 1
-                        > limit * limit
-                    {
-                        if exact {
-                            return Err("square full");
-                        }
-                        pff.truncate(old);
-                    } else {
-                        entries.push(Entry {
-                            shares,
-                            owner: None,
-                            start: 0,
-                            slot: 0,
-                            width: 1,
-                        });
-                        payload += 1;
-                    }
-                    continue;
-                }
-                if exact && (!payments.is_empty() || !pff.is_empty()) {
-                    return Err("ordinary transaction after blob");
-                }
-                let old = ordinary.len();
-                wire::frame(&mut ordinary, tx);
-                if count(ordinary.len()) + count(reserved) + count(pff.len()) + payload
-                    > limit * limit
-                {
-                    if exact {
-                        return Err("square full");
-                    }
-                    ordinary.truncate(old);
-                }
-                continue;
-            }
+            Ok(w) if w.marker == b"BLOB" && !w.items.is_empty() => w,
+            _ => return self.add_plain(tx, limit, exact),
         };
-        if exact && !pff.is_empty() {
+        if exact && !self.pff.is_empty() {
             return Err("blob after fibre");
         }
         // Reserve three varint bytes per index before actual positions are known.
         let indexes = vec![16384usize; parsed.items.len()];
         let mut worst = Vec::new();
-        wire::frame(&mut worst, &wire::indexed(&parsed.tx, &indexes));
-        let mut candidate = Vec::new();
-        let mut required = payload;
+        wire::frame(&mut worst, &wire::indexed(parsed.tx, &indexes));
+        let mut entries = Vec::new();
+        let mut payload = self.payload;
         for (slot, raw) in parsed.items.iter().enumerate() {
-            let shares = wire::blob(raw)?;
-            let n = shares.len() / SIZE;
-            let (_, width) = square::dimensions(n, threshold)?;
-            required += n + width - 1;
-            candidate.push(Entry {
-                shares,
-                owner: Some(payments.len()),
+            let blob = wire::blob(raw)?;
+            let count = blob.count();
+            let (_, width) = square::dimensions(count, threshold)?;
+            payload += count + width - 1;
+            entries.push(Entry {
+                ns: blob.ns,
+                info: blob.version * 2 + 1,
+                body: Body::Blob(blob),
+                owner: Some(self.payments.len()),
                 start: 0,
                 slot,
+                count,
                 width,
             });
         }
-        if count(ordinary.len()) + count(reserved + worst.len()) + count(pff.len()) + required
-            > limit * limit
-        {
-            if exact {
-                return Err("square full");
-            }
-            continue;
+        let compact =
+            count(self.ordinary.len()) + count(self.reserved + worst.len()) + count(self.pff.len());
+        if compact + payload > limit {
+            return if exact { Err("square full") } else { Ok(()) };
         }
-        reserved += worst.len();
-        payload = required;
-        entries.extend(candidate);
-        payments.push(Payment {
+        self.reserved += worst.len();
+        self.payload = payload;
+        self.entries.append(&mut entries);
+        self.payments.push(Payment {
             tx: parsed.tx,
             indexes,
         });
-        wire::frame(&mut accepted, tx);
-    }
-    if mode == "included" {
-        ordinary.extend_from_slice(&accepted);
-        ordinary.extend_from_slice(&pff);
-        return Ok(ordinary);
-    }
-    // Stable namespace order preserves transaction order for equal namespaces.
-    entries.sort_by(|a, b| a.shares[..NS].cmp(&b.shares[..NS]));
-    let mut out = shares::compact(1, &ordinary)?;
-    let mut cursor = out.len() / SIZE + count(reserved) + count(pff.len());
-    let (side, _) = square::dimensions((cursor + payload).max(1), threshold)?;
-    for e in &mut entries {
-        cursor = ((cursor + e.width - 1) / e.width) * e.width;
-        e.start = cursor;
-        if let Some(owner) = e.owner {
-            payments[owner].indexes[e.slot] = cursor;
+        if !exact {
+            wire::frame(&mut self.accepted, tx);
         }
-        cursor += e.shares.len() / SIZE;
+        Ok(())
     }
-    let mut pfb = Vec::new();
-    for p in &payments {
-        wire::frame(&mut pfb, &wire::indexed(&p.tx, &p.indexes));
+    fn add_plain(&mut self, tx: &[u8], limit: usize, exact: bool) -> Res<()> {
+        if let Some(shares) = fibre(tx)? {
+            let old = self.pff.len();
+            wire::frame(&mut self.pff, tx);
+            if self.cells() + 1 > limit {
+                if exact {
+                    return Err("square full");
+                }
+                self.pff.truncate(old);
+                return Ok(());
+            }
+            let mut ns = [0; NS];
+            ns.copy_from_slice(&shares[..NS]);
+            self.entries.push(Entry {
+                ns,
+                info: shares[NS],
+                body: Body::Fibre(shares),
+                owner: None,
+                start: 0,
+                slot: 0,
+                count: 1,
+                width: 1,
+            });
+            self.payload += 1;
+            return Ok(());
+        }
+        if exact && (!self.payments.is_empty() || !self.pff.is_empty()) {
+            return Err("ordinary transaction after blob");
+        }
+        let old = self.ordinary.len();
+        wire::frame(&mut self.ordinary, tx);
+        if self.cells() > limit {
+            if exact {
+                return Err("square full");
+            }
+            self.ordinary.truncate(old);
+        }
+        Ok(())
     }
-    out.extend_from_slice(&shares::compact(4, &pfb)?);
-    out.extend_from_slice(&shares::compact(5, &pff)?);
-    let mut previous = [0u8; NS];
-    previous[28] = 255;
-    let mut info = 1;
-    for e in &entries {
-        pad(&mut out, e.start, &previous, info)?;
-        out.extend_from_slice(&e.shares);
-        previous.copy_from_slice(&e.shares[..NS]);
-        info = e.shares[29];
+    fn included(mut self) -> Vec<u8> {
+        self.ordinary.append(&mut self.accepted);
+        self.ordinary.append(&mut self.pff);
+        self.ordinary
     }
-    let mut tail = [255u8; NS];
-    tail[28] = 254;
-    pad(&mut out, side * side, &tail, 1)?;
-    Ok(out)
+    fn shares(mut self, threshold: usize) -> Res<Vec<u8>> {
+        // Stable namespace order preserves transaction order for equal namespaces.
+        self.entries.sort_by(|a, b| a.ns.cmp(&b.ns));
+        let (side, _) = square::dimensions(self.cells().max(1), threshold)?;
+        let mut cursor = self.cells() - self.payload;
+        for e in &mut self.entries {
+            cursor = cursor.div_ceil(e.width) * e.width;
+            e.start = cursor;
+            if let Some(owner) = e.owner {
+                self.payments[owner].indexes[e.slot] = cursor;
+            }
+            cursor += e.count;
+        }
+        let mut pfb = Vec::new();
+        for p in &self.payments {
+            wire::frame(&mut pfb, &wire::indexed(p.tx, &p.indexes));
+        }
+        let mut out = vec![0; side * side * SIZE];
+        let mut at = put(&mut out, 0, &shares::compact(1, &self.ordinary)?)?;
+        at = put(&mut out, at, &shares::compact(4, &pfb)?)?;
+        at = put(&mut out, at, &shares::compact(5, &self.pff)?)?;
+        let mut previous = [0u8; NS];
+        previous[28] = 255;
+        let mut info = 1;
+        for e in &self.entries {
+            pad(&mut out, at, e.start, &previous, info)?;
+            at = e.start + e.count;
+            let place = out.get_mut(e.start * SIZE..at * SIZE);
+            let place = place.ok_or("square placement overflow")?;
+            match &e.body {
+                Body::Blob(blob) => {
+                    for (i, share) in place.chunks_exact_mut(SIZE).enumerate() {
+                        blob.write(i, share);
+                    }
+                }
+                Body::Fibre(share) => place.copy_from_slice(share),
+            }
+            previous = e.ns;
+            info = e.info;
+        }
+        let mut tail = [255u8; NS];
+        tail[28] = 254;
+        pad(&mut out, at, side * side, &tail, 1)?;
+        Ok(out)
+    }
+}
+
+pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec<u8>> {
+    let plan = Plan::new(data, limit, threshold, mode == "construct")?;
+    if mode == "included" {
+        return Ok(plan.included());
+    }
+    plan.shares(threshold)
+}
+
+// The width and the data root of a square.
+#[derive(Clone)]
+pub struct Root {
+    pub width: usize,
+    pub hash: Vec<u8>,
+    cells: usize,
+    key: Vec<u8>,
+}
+impl Root {
+    pub fn matches(&self, width: usize, hash: &[u8]) -> bool {
+        self.width == width && self.hash == hash
+    }
+}
+
+// A block needs its data root several times: for the proposal, for the checks
+// of consensus and for the application. Each one costs as much as all other
+// work on a full block, so remember the last ones.
+const KEPT: usize = 8;
+static ROOTS: OnceLock<Mutex<Vec<Root>>> = OnceLock::new();
+
+// Identify the transactions. The hash of each piece allows several threads.
+fn key(data: &[u8]) -> Res<Vec<u8>> {
+    const PIECE: usize = 1 << 20;
+    let pieces: Vec<&[u8]> = data.chunks(PIECE).collect();
+    let hashes = crate::parallel::map(pieces.len(), crate::parallel::cores(), |i| {
+        let mut hasher = crate::sha256::Hasher::new();
+        hasher.update(pieces[i]);
+        hasher.finish()
+    })?;
+    let mut all = data.len().to_be_bytes().to_vec();
+    all.extend_from_slice(&hashes.concat());
+    Ok(crate::sha256::hash(all))
+}
+
+// The data root for framed transactions. They have to fit in the limit.
+pub fn root(data: &[u8], limit: usize) -> Res<Root> {
+    let key = key(data)?;
+    let roots = ROOTS.get_or_init(Mutex::default);
+    let known = match roots.lock() {
+        Ok(roots) => roots.iter().find(|r| r.key == key).cloned(),
+        Err(_) => None,
+    };
+    if let Some(root) = known {
+        // The square does not depend on the limit, unless it is too large.
+        return if root.cells > limit * limit {
+            Err("square full")
+        } else {
+            Ok(root)
+        };
+    }
+    let plan = Plan::new(data, limit, 64, true)?;
+    let cells = plan.cells();
+    let ods = plan.shares(64)?;
+    let root = Root {
+        width: square::dimensions(ods.len() / SIZE, 64)?.0,
+        hash: square::header(&ods, true)?,
+        cells,
+        key,
+    };
+    if let Ok(mut roots) = roots.lock() {
+        if roots.len() >= KEPT {
+            roots.remove(0);
+        }
+        roots.push(root.clone());
+    }
+    Ok(root)
 }
 
 // A compact namespace forms a single sequence. Leave all padding in place
@@ -269,12 +405,12 @@ pub fn deconstruct(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
     let mut used = vec![false; side * side];
     while !r.rest.is_empty() {
         let w = wire::wrapper(r.bytes()?)?;
-        if w.marker.as_slice() != b"INDX" || w.items.len() != 1 {
+        if w.marker != b"INDX" || w.items.len() != 1 {
             return Err("expected packed index wrapper");
         }
-        let mut indexes = wire::Reader { rest: &w.items[0] };
+        let mut indexes = wire::Reader { rest: w.items[0] };
         let mut tx = Vec::new();
-        wire::field(&mut tx, 10, &w.tx);
+        wire::field(&mut tx, 10, w.tx);
         while !indexes.rest.is_empty() {
             let index = indexes.number()?;
             if index < pos / SIZE || index >= used.len() || used[index] {
@@ -315,4 +451,67 @@ pub fn tx_range(raw: &[u8], index: usize) -> Res<(usize, usize)> {
         }
     }
     Err("missing compact transaction")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, message};
+
+    fn payment(id: u8, size: usize) -> Vec<u8> {
+        let mut ns = vec![0; 27];
+        ns.push(id);
+        let mut blob = message(1, &ns);
+        bytes(&mut blob, 2, &vec![id; size]);
+        let mut tx = message(1, &[id; 300]);
+        bytes(&mut tx, 2, &blob);
+        bytes(&mut tx, 3, b"BLOB");
+        tx
+    }
+
+    // A known root must give the same answer as a new square for each limit.
+    #[test]
+    fn known_roots_respect_the_limit() {
+        for count in [0, 1, 3, 9] {
+            let mut data = vec![];
+            wire::frame(&mut data, &[9; 700]);
+            for id in 0..count {
+                wire::frame(&mut data, &payment(100 - id, 900 * (id as usize + 1)));
+            }
+            let mut fit = 0;
+            for round in 0..2 {
+                for limit in [512, 1, 2, 4, 8, 16, 128] {
+                    let fresh = build(&data, limit, 64, "construct");
+                    let root = root(&data, limit);
+                    assert_eq!(root.is_ok(), fresh.is_ok(), "{count} {limit}");
+                    if let (Ok(root), Ok(ods)) = (root, fresh) {
+                        let (width, _) = square::dimensions(ods.len() / SIZE, 64).unwrap();
+                        assert!(root.matches(width, &square::header(&ods, true).unwrap()));
+                        fit += round;
+                    }
+                }
+            }
+            assert!(fit > 1 && fit < 7, "{fit}");
+        }
+    }
+    #[test]
+    fn commitments_do_not_need_the_shares() {
+        for size in [1, 478, 479, 5000, 70_000, 700_000] {
+            let signer = [3; 20];
+            for version in [0, 1] {
+                let blob = shares::Blob {
+                    ns: [[0; 28].as_slice(), &[7]].concat().try_into().unwrap(),
+                    version,
+                    signer: &signer[..version as usize * 20],
+                    data: &vec![5; size],
+                };
+                let raw = blob.shares().unwrap();
+                assert_eq!(raw.len(), blob.count() * SIZE);
+                assert_eq!(
+                    square::blob_commitment(&blob, 64).unwrap(),
+                    square::commitment(&raw, 64).unwrap()
+                );
+            }
+        }
+    }
 }
