@@ -431,7 +431,7 @@ pub fn cosmos_tx(data: &[u8], legacy: bool) -> Result<Vec<u8>, String> {
 // Dynamic signer extraction re-reads the message, including nested
 // strings such as Coin.denom and QueryRequest.path. Bytes stay opaque.
 pub fn signer_text(url: &[u8], raw: &[u8]) -> crate::Res<Option<String>> {
-    fn visit(ty: usize, raw: &[u8], depth: usize) -> crate::Res<Option<String>> {
+    fn visit(ty: usize, raw: &[u8], dynamic: bool, depth: usize) -> crate::Res<Option<String>> {
         if depth > 100 {
             return Err("signer message depth");
         }
@@ -459,13 +459,21 @@ pub fn signer_text(url: &[u8], raw: &[u8]) -> crate::Res<Option<String>> {
                         | "ibc.core.channel.v1.ErrorReceipt"
                 )
             {
-                if let Some(bad) = visit(child, v, depth + 1)? {
+                if let Some(bad) = visit(child, v, dynamic, depth + 1)? {
                     return Ok(Some(bad));
                 }
             }
             if kind == 9 && std::str::from_utf8(v).is_err() {
-                let name = crate::text_fields::FIELDS[ty][i].0;
-                return Ok(Some(format!("{}.{name}", TYPES[ty].0)));
+                if dynamic {
+                    let name = crate::text_fields::FIELDS[ty][i].0;
+                    let name = format!("{}.{name}", TYPES[ty].0);
+                    return Ok(Some(format!("proto: field {name} contains invalid UTF-8")));
+                }
+                // The SDK decodes its own messages without this check, but an
+                // Any belongs to the protobuf library.
+                if TYPES[ty].0 == "google.protobuf.Any" {
+                    return Ok(Some("string field contains invalid UTF-8".into()));
+                }
             }
         }
         Ok(None)
@@ -473,10 +481,8 @@ pub fn signer_text(url: &[u8], raw: &[u8]) -> crate::Res<Option<String>> {
     let Ok(ty) = resolve(url, false) else {
         return Ok(None);
     };
-    if crate::text_fields::DYNAMIC.binary_search(&ty).is_err() {
-        return Ok(None);
-    }
-    visit(ty, raw, 0)
+    let dynamic = crate::text_fields::DYNAMIC.binary_search(&ty).is_ok();
+    visit(ty, raw, dynamic, 0)
 }
 
 // Returns the normalized transaction.
@@ -846,8 +852,9 @@ pub fn delegated(any: &[u8]) -> crate::Res<Vec<u8>> {
         for (i, &(field, kind, child, many, custom)) in TYPES[ty].4.iter().enumerate() {
             let values = m.many(field);
             let required = !many && !crate::text_fields::FIELDS[ty][i].1;
-            if custom == 1 && required && values.is_empty() {
+            if custom == 1 && required && m.b(field).is_empty() {
                 bytes(&mut out, field, b"0");
+                continue;
             }
             for v in values {
                 if kind == 11 && TYPES[child].0 != "google.protobuf.Any" {
@@ -867,6 +874,16 @@ pub fn delegated(any: &[u8]) -> crate::Res<Vec<u8>> {
     let mut out = crate::proto::message(1, any.b(1));
     crate::proto::bytes(&mut out, 2, &fill(any.b(2), ty)?);
     Ok(out)
+}
+
+// The content of a singular text or bytes field. An empty part does not change
+// a Go number that an earlier part set, except if the number is a pointer.
+fn single<'a>(m: &Msg<'a>, field: usize, custom: u8, pointer: bool) -> &'a [u8] {
+    if matches!(custom, 1 | 2) && !pointer {
+        let parts = m.many(field);
+        return parts.into_iter().rfind(|v| !v.is_empty()).unwrap_or(b"");
+    }
+    m.b(field)
 }
 
 // The encoding that Go gives a message after decoding it. Missing integers and
@@ -889,6 +906,8 @@ fn normal(raw: &[u8], ty: usize, depth: usize, form: &mut Form) -> crate::Res<Ve
             | "ibc.core.client.v1.MsgUpdateClient"
     ) {
         form.keep = form.keep.max(1);
+    } else if name == "cosmos.crypto.multisig.LegacyAminoPubKey" {
+        form.keep = 2;
     }
     let m = Msg::read(raw, true)?;
     let one = choice(name);
@@ -936,7 +955,7 @@ fn normal(raw: &[u8], ty: usize, depth: usize, form: &mut Form) -> crate::Res<Ve
                 }
             }
             9 | 12 => {
-                let v = m.b(field);
+                let v = single(&m, field, custom, crate::text_fields::FIELDS[ty][i].1);
                 // Go decodes the value of a registered Any in the same way.
                 if name == "google.protobuf.Any" && field == 2 {
                     if let Ok(inner) = resolve(m.b(1), false) {
@@ -1016,6 +1035,28 @@ pub fn go_bytes(s: &str) -> Vec<u8> {
             out.push(c as u8);
         } else {
             out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    out
+}
+
+// Put back the bytes of go_string in a text that also holds other bytes.
+pub fn restore(text: Vec<u8>) -> Vec<u8> {
+    if !text.contains(&0xf4) {
+        return text;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_slice();
+    while let Some((&first, tail)) = rest.split_first() {
+        match *rest {
+            [0xf4, 0x8f, high @ (0xbe | 0xbf), low, ..] => {
+                out.push((high << 6) | (low & 0x3f));
+                rest = &rest[4..];
+            }
+            _ => {
+                out.push(first);
+                rest = tail;
+            }
         }
     }
     out
@@ -1411,7 +1452,7 @@ fn canonical(raw: &[u8], ty: usize, depth: usize, style: Style) -> Result<Vec<u8
                         && style == Style::Legacy
                         && TYPES[ty].0 == "hyperlane.warp.v1.RemoteRouter")
                 {
-                    let v = m.b(field);
+                    let v = single(&m, field, custom, !required);
                     let value = match custom {
                         1 | 2 if v.is_empty() => b"0".to_vec(),
                         1 | 2 => canonical_number(v, custom == 2)?,

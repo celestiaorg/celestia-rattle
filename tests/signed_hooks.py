@@ -2,13 +2,25 @@
 
 import hashlib
 from functools import partial
-from signed_check import bech32
-from signed_warp import setup_warp, deliver, check
+
 from protocol import msg, num
+from signed_check import bech32
+from signed_warp import check, deliver, setup_warp
 
 
 def hooks(
-    a, b, keys, tx, identifier, call, legacy, *, alternate=False, amount=100, edge=False
+    a,
+    b,
+    keys,
+    tx,
+    identifier,
+    call,
+    legacy,
+    *,
+    alternate=False,
+    amount=100,
+    edge=False,
+    locked=(),
 ):
     setup, create, enroll, packet, mailbox, warp = setup_warp(a, keys, identifier, call)
     noop = identifier(b"router_post_dispatch")
@@ -154,6 +166,31 @@ def hooks(
             [bare()],
         ]
         want = [0, 1, 1, 0, 3, 1, 1, 0, 0, 0]
+    if locked:
+        # The forwarding address holds an account with locked coins of its own.
+        end, delayed = locked
+        locked = msg(1, b"hyperlane/" + token) + msg(2, b"70")
+        lock = msg(1, b"/cosmos.vesting.v1beta1.MsgCreateVestingAccount") + msg(
+            2,
+            msg(1, a)
+            + msg(2, bech32(addr))
+            + msg(3, locked)
+            + num(4, end)
+            + num(5, delayed)
+            + num(6, 1791955000),
+        )
+        items = [
+            setup,
+            [create, enroll, register, config],
+            [deliver(a, mailbox, packet)],
+            [lock],
+            [forward(bech32(addr), b"cafe")],
+            [deliver(a, mailbox, deposit)],
+            [both],
+            [forward(bech32(addr), b"cafe")],
+            [forward(bech32(addr), b"cafe")],
+        ]
+        want = None
     return (
         [[tx(0, i, *messages)] for i, messages in enumerate(items)],
         want,
@@ -168,3 +205,6 @@ if __name__ == "__main__":
     check("empty", partial(hooks, edge=True), recorded="hooks-edge")
     check("empty", partial(hooks, alternate=True), recorded="hooks-alternate")
     check("empty", partial(hooks, amount=2**253 + 175), recorded="hooks-amount")
+    # Nothing, one part or all of the locked coins is free at the first forward.
+    for i, locked in enumerate([(4000000000, 1), (1791956000, 0), (1791955001, 1)]):
+        check("empty", partial(hooks, locked=locked), recorded=f"hooks-locked-{i}")

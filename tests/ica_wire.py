@@ -150,6 +150,32 @@ def empty(a, b):
     return [(msg(1, item), True) for item in items]
 
 
+def raw_text(a, b):
+    """Return messages with texts that are not valid UTF-8."""
+    plan = msg(1, b"\xff") + num(3, 100)
+    upgrade = b"/cosmos.upgrade.v1beta1.MsgSoftwareUpgrade"
+    amount = msg(1, b"utia") + msg(2, b"5") + msg(2)
+    pay = msg(1, b) + msg(2, a) + msg(3, amount)
+    port, channel = msg(1, b"transfer"), msg(2, b"channel-0")
+    items = [
+        any_msg(upgrade, msg(1, b) + msg(2, plan)),
+        any_msg(upgrade, msg(1, b) + msg(2, plan + msg(5, msg(1, b"\xff")))),
+        any_msg(upgrade, msg(1, b) + msg(2, plan + msg(5, msg(1, b"/x")))),
+        any_msg(
+            b"/ibc.applications.transfer.v1.MsgTransfer",
+            port
+            + channel
+            + msg(3, msg(1, b"\xff") + msg(2, b"5"))
+            + msg(4, b)
+            + msg(5, a),
+        ),
+        # The empty amount does not replace the first one.
+        any_msg(b"/cosmos.bank.v1beta1.MsgSend", pay),
+        send(b, a, 1),
+    ]
+    return [(msg(1, item), True) for item in items]
+
+
 def generated(seed, app, count=60, pattern="", stays=()):
     """Return messages. The packets in stays fail and must be sent again."""
 
@@ -174,6 +200,7 @@ if __name__ == "__main__":
     for net, app in (("v9-empty", 9), ("empty", 10), ("empty", 11)):
         run(net, "ica-wire", shapes, app)
         run(net, "ica-empty", empty, app)
+        run(net, "ica-raw-text", raw_text, app, "state")
         for seed in SEEDS[app]:
             run(net, f"ica-fuzz-{seed}", generated(seed, app), app, "state")
         items = generated(109, app, 60, GOVERNED)

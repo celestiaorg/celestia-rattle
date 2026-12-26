@@ -2,6 +2,7 @@
 
 Validators miss votes, sign twice, lose all their stake and gain it again. Run
 with a first seed and a number of seeds, and GO_ORACLES, to try new histories.
+A third argument, polls, adds proposals that change the slashing parameters.
 Without arguments, this replays the recorded ones.
 """
 
@@ -16,6 +17,7 @@ from pathlib import Path
 from commit_vectors import exe
 from cryptography.hazmat.primitives.asymmetric import ec
 from go_vectors import RECORDS
+from message_fuzz import GOV
 from protocol import fields, frame, msg, num, read_bytes
 from signed_check import address, sign
 from signed_redelegation import history
@@ -23,6 +25,7 @@ from signed_rewards import operator
 from signed_spend import any_msg
 
 STAKE = b"/cosmos.staking.v1beta1.Msg"
+VOTE = b"/cosmos.gov.v1.Msg"
 DIST = b"/cosmos.distribution.v1beta1.Msg"
 KEYS = [ec.derive_private_key(5000 + i, ec.SECP256K1()) for i in range(7)]
 USERS = [address(k) for k in KEYS]
@@ -52,8 +55,9 @@ def coin(n):
 
 
 class History:
-    def __init__(self, seed, version, node):
+    def __init__(self, seed, version, node, polls=False):
         self.random = random.Random(seed)
+        self.polls, self.proposals = polls, 0
         self.version, self.node = version, node
         self.sequences = [0] * len(KEYS)
         self.time = 1791955000
@@ -95,6 +99,16 @@ class History:
             slash_fraction_double_sign=pick(FRACTIONS),
             slash_fraction_downtime=pick(FRACTIONS),
         )
+        if self.polls:
+            g["gov"]["params"].update(
+                min_deposit=[dict(denom="utia", amount="1000")],
+                expedited_min_deposit=[dict(denom="utia", amount="2000")],
+                max_deposit_period="30s",
+                voting_period=pick(["6s", "20s", "60s"]),
+                expedited_voting_period="1s",
+                quorum=pick(["0.1", "0.000001", "0.000001"]),
+                burn_vote_quorum=pick([True, False]),
+            )
         stake = g["genutil"]["gen_txs"][0]["body"]["messages"][0]
         self.main = stake["validator_address"].encode()
         self.operators = [self.main, *map(operator, USERS[:3])]
@@ -139,8 +153,44 @@ class History:
         body += msg(6, any_msg(b"/cosmos.crypto.ed25519.PubKey", msg(1, key)))
         return any_msg(STAKE + b"CreateValidator", body + msg(7, coin(self.amount())))
 
+    def poll(self, i):
+        """Submit a change of the slashing parameters, or fund or vote on one."""
+        r, user = self.random, USERS[i]
+        ident = num(1, r.randint(max(1, self.proposals - 2), max(1, self.proposals)))
+        kind = r.randrange(10)
+        if kind < 2 or not self.proposals:
+            fraction = lambda: b"%d" % int(float(r.choice(FRACTIONS)) * 10**18)
+            window = num(1, r.choice([2, 4, 9])) + msg(2, b"%d" % (5 * 10**17))
+            values = window + msg(3, num(1, r.choice([1, 9])))
+            values += msg(4, fraction()) + msg(5, fraction())
+            change = any_msg(
+                b"/cosmos.slashing.v1beta1.MsgUpdateParams",
+                msg(1, GOV) + msg(2, values),
+            )
+            deposit = msg(2, coin(r.choice([999, 1000, 2000, 2000, 5000])))
+            text = msg(4, b"m") + msg(5, b"t") + msg(6, b"s")
+            body = msg(1, change) + deposit + msg(3, user) + text
+            return any_msg(VOTE + b"SubmitProposal", body + num(7, r.randrange(2)))
+        if kind == 2:
+            body = ident + msg(2, user) + msg(3, coin(r.choice([1, 1000])))
+            return any_msg(VOTE + b"Deposit", body)
+        if kind < 8:
+            choice = r.choice([1] * 9 + [2, 3, 4])
+            return any_msg(VOTE + b"Vote", ident + msg(2, user) + num(3, choice))
+        parts = r.choice([[1], [5, 5], [3, 7], [1, 2, 7], [1, 2, 3, 4]])
+        options = b"".join(
+            msg(
+                3,
+                num(1, n) + msg(2, b"0.%d" % x if x < 10 and len(parts) > 1 else b"1"),
+            )
+            for n, x in enumerate(parts, 1)
+        )
+        return any_msg(VOTE + b"VoteWeighted", ident + msg(2, user) + options)
+
     def message(self, i):
         r = self.random
+        if self.polls and r.random() < 0.6:
+            return self.poll(i)
         user, op = USERS[i], r.choice(self.operators)
         if i < 3 and r.random() < 0.6:
             op = self.operators[i + 1]
@@ -261,6 +311,10 @@ class History:
                 if k == 2:
                     d = dict(fields(raw))
                     codes.append([d.get(1, 0), d.get(6, 0)])
+                    found = (
+                        n == 7 and b"voting_period_start" in v for n, v in fields(raw)
+                    )
+                    self.proposals += sum(found)
                 events.update(num(k, 1) + (raw if isinstance(raw, bytes) else b""))
             row = dict(fields(reply))
             self.rows.append([codes, row[5].hex()[:16], events.hexdigest()[:8]])
@@ -269,10 +323,10 @@ class History:
             assert kind == 12
 
 
-def play(command, seed, version, blocks):
+def play(command, seed, version, blocks, polls=False):
     node = Node(command)
     try:
-        h = History(seed, version, node)
+        h = History(seed, version, node, polls)
         h.run(blocks)
     finally:
         node.close()
@@ -289,24 +343,31 @@ def compare(want, got, label):
     assert want == got, label
 
 
+def replay(name, seeds, polls=False):
+    path = RECORDS / f"{name}.json"
+    if "GO_ORACLES" in os.environ:
+        plays = (play(go(9 + s % 3), s, 9 + s % 3, 50, polls) for s in seeds)
+        path.write_text("[\n" + ",\n".join(map(json.dumps, plays)) + "\n]\n")
+    for seed, want in zip(seeds, json.loads(path.read_text()), strict=True):
+        compare(want, play(PORT, seed, 9 + seed % 3, 50, polls), f"seed {seed}")
+        print(f"seed {seed}: {sum(len(r[0]) for r in want[1:])} transactions")
+
+
+PORT = [os.getenv("PORT", exe), "abci-signed"]
+
 if __name__ == "__main__":
-    port = [os.getenv("PORT", exe), "abci-signed"]
     if len(sys.argv) > 1:
-        first, count = map(int, sys.argv[1:])
+        first, count = map(int, sys.argv[1:3])
+        polls = sys.argv[3:] == ["polls"]
         for seed in range(first, first + count):
             version = 9 + seed % 3
-            want = play(go(version), seed, version, 60)
+            want = play(go(version), seed, version, 60, polls)
+            got = play(PORT, seed, version, 60, polls)
             try:
-                compare(want, play(port, seed, version, 60), f"seed {seed} v{version}")
+                compare(want, got, f"seed {seed} v{version}")
             except AssertionError as e:
                 print("DIFF", str(e)[:1500], flush=True)
         sys.exit()
-    path = RECORDS / "stake-fuzz.json"
-    # Each of these once found a difference.
-    seeds = [2, 5, 7, 8, 9, 11, 12, 49, 55, 62, 93, 105]
-    if "GO_ORACLES" in os.environ:
-        rows = [json.dumps(play(go(9 + s % 3), s, 9 + s % 3, 50)) for s in seeds]
-        path.write_text("[\n" + ",\n".join(rows) + "\n]\n")
-    for seed, want in zip(seeds, json.loads(path.read_text()), strict=True):
-        compare(want, play(port, seed, 9 + seed % 3, 50), f"seed {seed}")
-        print(f"seed {seed}: {sum(len(r[0]) for r in want[1:])} transactions")
+    # Most of these once found a difference.
+    replay("stake-fuzz", [2, 5, 7, 8, 9, 11, 12, 49, 55, 62, 93, 105])
+    replay("stake-votes", range(6), polls=True)

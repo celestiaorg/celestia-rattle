@@ -79,6 +79,17 @@ def merge(a, b, path=""):
     return a
 
 
+def differences(a, b, path=""):
+    if isinstance(a, dict) and isinstance(b, dict) and list(a) == list(b):
+        for k in a:
+            yield from differences(a[k], b[k], f"{path}/{k}")
+    elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        for x, y in zip(a, b):
+            yield from differences(x, y, path + "[]")
+    elif a != b:
+        yield path, a, b
+
+
 def sample(node, path, count):
     found = []
     for _ in range(count):
@@ -100,22 +111,26 @@ def stable(state):
 def rounds(net):
     ids = {a.split("@")[0]: a for a in net.book}
     for path in ("consensus_state", "dump_consensus_state"):
-        with ThreadPoolExecutor(4) as pool:
-            samples = list(pool.map(lambda n: sample(n, path, 150), net.nodes))
-        shapes = []
-        for found in samples:
-            whole = None
-            for item in found:
-                # The peer maps have changing keys.
-                last = item["round_state"].get("last_commit")
-                if last:
-                    assert set(last["peer_maj_23s"]) <= set(ids), last["peer_maj_23s"]
-                    last["peer_maj_23s"] = list(last["peer_maj_23s"].values())
-                whole = merge(whole, shape(item))
-            shapes.append(whole)
+        shapes = [None] * len(net.nodes)
+        # A node can lack a rare value, such as a claimed majority, in one series.
+        for _ in range(8):
+            with ThreadPoolExecutor(4) as pool:
+                samples = list(pool.map(lambda n: sample(n, path, 150), net.nodes))
+            for i, found in enumerate(samples):
+                for item in found:
+                    # The peer maps have changing keys.
+                    last = item["round_state"].get("last_commit")
+                    if last:
+                        assert set(last["peer_maj_23s"]) <= set(ids), last["peer_maj_23s"]
+                        last["peer_maj_23s"] = list(last["peer_maj_23s"].values())
+                    shapes[i] = merge(shapes[i], shape(item))
+            for other in shapes[1:]:
+                merge(shapes[0], other)
+            if all(dumps(other) == dumps(shapes[0]) for other in shapes):
+                break
         for other in shapes[1:]:
-            merge(shapes[0], other)
-            assert dumps(other) == dumps(shapes[0]), (dumps(shapes[0]), dumps(other))
+            assert dumps(other) == dumps(shapes[0]), (
+                list(differences(shapes[0], other)))
         print(path, "has the shape of Go", flush=True)
 
     # The last samples are whole states.
