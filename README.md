@@ -2335,6 +2335,7 @@ file in `--genesis`. All options for peers above work here too.
 | `--double-sign-check-height` | 0 | Do not start if the key signed one of this many last blocks |
 | `--minimum-gas-price` | network minimum | For transactions from peers and clients |
 | `--snapshot-interval`, `--snapshot-keep-recent` | off, 2 | Snapshots for other nodes |
+| `--snapshot-dir=DIR` | off | Start from the chunks in this directory, not from the snapshot of a peer. They must be the snapshot of `--trust-height`. For an old snapshot, make `--trust-period` longer than its age. |
 | `--state-log-bytes` | 1 GiB | Size of the state log that starts a checkpoint |
 | `--rest-port`, `--grpc-port` | off | The other servers. All of them listen on loopback. |
 
