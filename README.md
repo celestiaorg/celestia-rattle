@@ -4031,4 +4031,5 @@ target/celestia-signed segment --snapshot="$DIR" --debug="$OUT" < blocks
 It verifies the commit of every block and compares each app hash and result
 hash with the next header. At the first difference it stops. With `--debug` it
 then writes the results of the last block, the root of each store and the
-pairs that the block wrote.
+pairs that the block wrote. With `--home=DIR --snapshot-interval=N` it saves the
+state every N blocks, and keeps the last two. A later run can start there.
