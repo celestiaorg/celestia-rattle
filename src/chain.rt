@@ -112,11 +112,8 @@ impl Chain {
             }
             frame(&mut txs, raw);
         }
-        let ods = crate::builder::build(&txs, crate::builder::WIDEST, 64, "construct")?;
-        if proposal.n(9) != crate::square::dimensions(ods.len() / 512, 64)?.0
-            || proposal.b(10) != h.b(7)
-            || crate::square::header(&ods, true)? != h.b(7)
-        {
+        let root = crate::builder::root(&txs, crate::builder::WIDEST)?;
+        if proposal.b(10) != h.b(7) || !root.matches(proposal.n(9), h.b(7)) {
             return Err("wrong data root");
         }
         Ok(now)
@@ -431,7 +428,9 @@ pub fn requests(data: &[u8], chain: &[u8], genesis: &[u8]) -> Res<Vec<u8>> {
     let mut parent = &[][..];
     while !rd.rest.is_empty() {
         let record = Msg::parse(rd.bytes()?)?;
-        pair(&record, parent, &mut out)?;
+        for request in calls(&record, parent)? {
+            frame(&mut out, &request);
+        }
         parent = record.b(2);
     }
     Ok(out)
@@ -590,6 +589,21 @@ impl Chain {
         seen: &mut std::collections::BTreeSet<Vec<u8>>,
         pool: Option<&crate::mempool::Pool>,
     ) -> Res<Vec<u8>> {
+        let mut out = vec![];
+        for raw in self.proposal(app, q, history, seen, pool)? {
+            frame(&mut out, &raw);
+        }
+        Ok(out)
+    }
+    // The request to the application, its answer and the block.
+    pub fn proposal(
+        &self,
+        app: &mut App,
+        q: &Msg,
+        history: &[Msg],
+        seen: &mut std::collections::BTreeSet<Vec<u8>>,
+        pool: Option<&crate::mempool::Pool>,
+    ) -> Res<[Vec<u8>; 3]> {
         q.check_tags(&[10, 26], &[18, 34])?;
         if !self.current.contains(q.b(1)) {
             return Err("invalid proposer");
@@ -636,10 +650,12 @@ impl Chain {
             } else {
                 i64::try_from(budget + budget / 4).map_err(|_| "invalid reap size")?
             };
-            let selected = pool.reap(max_reap, limits.n(2) as i64);
-            let mut rd = Reader { rest: &selected };
-            while !rd.rest.is_empty() {
-                bytes(&mut req, 2, rd.bytes()?);
+            let _step = crate::timing::step("  reap");
+            let selected = pool.select(max_reap, limits.n(2) as i64);
+            // Copy the large part of the request once.
+            req.reserve(selected.iter().map(|tx| tx.len() + 8).sum::<usize>() + (1 << 16));
+            for tx in selected {
+                bytes(&mut req, 2, tx);
             }
         } else {
             for tx in q.many(2) {
@@ -664,13 +680,16 @@ impl Chain {
         bytes(&mut req, 7, &self.next.root());
         bytes(&mut req, 8, q.b(1));
         let request = message(16, &req);
+        let step = crate::timing::step("  prepare");
         let reply = app.handle(&request, None)?;
+        drop(step);
+        let _step = crate::timing::step("  assemble");
         let (tag, response) = Msg::parse(&reply)?.variant()?;
         if tag != 17 {
             return Err("proposal preparation failed");
         }
         let selected = Msg::parse(response)?;
-        let mut data = vec![];
+        let mut data = Vec::with_capacity(response.len() + 64);
         for tx in selected.many(1) {
             bytes(&mut data, 1, tx);
         }
@@ -696,7 +715,8 @@ impl Chain {
         bytes(&mut header, 12, &self.results);
         bytes(&mut header, 13, &evroot);
         bytes(&mut header, 14, q.b(1));
-        let mut block = message(1, &header);
+        let mut block = Vec::with_capacity(data.len() + header.len() + commit.len() + (1 << 16));
+        bytes(&mut block, 1, &header);
         bytes(&mut block, 2, &data);
         bytes(&mut block, 3, q.b(3));
         bytes(&mut block, 4, commit);
@@ -704,11 +724,7 @@ impl Chain {
             return Err("block exceeds byte limit");
         }
         self.validate_block(&Msg::parse(&message(1, &block))?, history, seen, now)?;
-        let mut out = vec![];
-        for raw in [&request, &reply, &block] {
-            frame(&mut out, raw);
-        }
-        Ok(out)
+        Ok([request, reply, block])
     }
 }
 
@@ -796,7 +812,8 @@ fn journal_record(
     Ok(())
 }
 
-fn pair(record: &Msg, parent: &[u8], out: &mut Vec<u8>) -> Res<()> {
+// The requests of the application for a block: 17 checks it, 20 executes it.
+fn calls(record: &Msg, parent: &[u8]) -> Res<[Vec<u8>; 2]> {
     let block = Msg::parse(record.b(1))?;
     let h = Msg::parse(block.b(1))?;
     let d = Msg::parse(block.b(2))?;
@@ -820,25 +837,36 @@ fn pair(record: &Msg, parent: &[u8], out: &mut Vec<u8>) -> Res<()> {
     bytes(&mut shared, 6, h.b(4));
     bytes(&mut shared, 7, h.b(9));
     bytes(&mut shared, 8, h.b(14));
-    for tag in [17, 20] {
-        let mut body = vec![];
-        for raw in d.many(1) {
-            let (inner, kind) = crate::txproof::inner(raw);
-            bytes(
-                &mut body,
-                1,
-                if tag == 20 && kind == 2 { inner } else { raw },
-            );
-        }
-        body.extend_from_slice(&shared);
+    let txs = d.many(1);
+    let build = |tag: usize, stripped: bool| -> Vec<u8> {
+        let mut tail = shared.clone();
         if tag == 17 {
-            integer(&mut body, 9, d.n(5));
-            bytes(&mut body, 10, d.b(6));
+            integer(&mut tail, 9, d.n(5));
+            bytes(&mut tail, 10, d.b(6));
         }
-        bytes(&mut body, 20, block.b(1));
-        frame(out, &message(tag, &body));
-    }
-    Ok(())
+        bytes(&mut tail, 20, block.b(1));
+        // Full blocks are large, so write the length first and copy once.
+        let mut list: Vec<(Vec<u8>, &[u8])> = vec![];
+        let mut size = tail.len();
+        for raw in &txs {
+            let (inner, kind) = crate::txproof::inner(raw);
+            let tx = if stripped && kind == 2 { inner } else { raw };
+            let mut head = vec![10];
+            crate::wire::number(&mut head, tx.len());
+            size += head.len() + tx.len();
+            list.push((head, tx));
+        }
+        let mut out = Vec::with_capacity(size + 16);
+        crate::wire::number(&mut out, tag * 8 + 2);
+        crate::wire::number(&mut out, size);
+        for (head, tx) in list {
+            out.extend_from_slice(&head);
+            out.extend_from_slice(tx);
+        }
+        out.extend_from_slice(&tail);
+        out
+    };
+    Ok([build(17, false), build(20, true)])
 }
 
 impl Chain {
@@ -1287,17 +1315,13 @@ impl Chain {
         past: &[Msg],
         seen: &mut std::collections::BTreeSet<Vec<u8>>,
     ) -> Res<Checked> {
-        let mut requests = vec![];
-        pair(r, parent, &mut requests)?;
-        let mut pair = Reader { rest: &requests };
-        let proposal = pair.bytes()?;
-        let request = pair.bytes()?;
-        let req = Msg::parse(Msg::parse(request)?.b(20))?;
-        let now = self.check(&req, &Msg::parse(Msg::parse(proposal)?.b(17))?)?;
+        let [proposal, request] = calls(r, parent)?;
+        let req = Msg::parse(Msg::parse(&request)?.b(20))?;
+        let now = self.check(&req, &Msg::parse(Msg::parse(&proposal)?.b(17))?)?;
         self.validate_block(r, past, seen, now)?;
         Ok(Checked {
-            proposal: proposal.to_vec(),
-            request: request.to_vec(),
+            proposal,
+            request,
             now,
         })
     }
@@ -2061,14 +2085,11 @@ impl Chain {
             return Err("vote time must follow block time");
         }
         let record = message(1, block);
-        let mut calls = vec![];
-        pair(&Msg::parse(&record)?, &ctx.parent, &mut calls)?;
-        let mut r = Reader { rest: &calls };
-        let process = r.bytes()?;
-        let req = Msg::parse(Msg::parse(r.bytes()?)?.b(20))?;
-        let now = self.check(&req, &Msg::parse(Msg::parse(process)?.b(17))?)?;
+        let [process, execute] = calls(&Msg::parse(&record)?, &ctx.parent)?;
+        let req = Msg::parse(Msg::parse(&execute)?.b(20))?;
+        let now = self.check(&req, &Msg::parse(Msg::parse(&process)?.b(17))?)?;
         self.validate_block(&Msg::parse(&record)?, &[], &mut ctx.seen.clone(), now)?;
-        if Msg::parse(Msg::parse(&app.handle(process, None)?)?.b(18))?.n(1) != 1 {
+        if Msg::parse(Msg::parse(&app.handle(&process, None)?)?.b(18))?.n(1) != 1 {
             return Err("rejected local proposal");
         }
         let mut q = vec![];
@@ -2625,19 +2646,16 @@ impl Chain {
         self.check_link(&b, &header, ctx)?;
         let record = message(1, block);
         let record = Msg::parse(&record)?;
-        let mut calls = vec![];
-        pair(&record, &ctx.parent, &mut calls)?;
-        let mut r = Reader { rest: &calls };
-        let process = r.bytes()?;
-        let req = Msg::parse(Msg::parse(r.bytes()?)?.b(20))?;
-        let now = self.check(&req, &Msg::parse(Msg::parse(process)?.b(17))?)?;
+        let [process, execute] = calls(&record, &ctx.parent)?;
+        let req = Msg::parse(Msg::parse(&execute)?.b(20))?;
+        let now = self.check(&req, &Msg::parse(Msg::parse(&process)?.b(17))?)?;
         let past = ctx
             .history
             .iter()
             .map(|row| Msg::parse(row))
             .collect::<Res<Vec<_>>>()?;
         self.validate_block(&record, &past, &mut ctx.seen.clone(), now)?;
-        if Msg::parse(Msg::parse(&app.handle(process, None)?)?.b(18))?.n(1) != 1 {
+        if Msg::parse(Msg::parse(&app.handle(&process, None)?)?.b(18))?.n(1) != 1 {
             return Err("rejected proposal");
         }
         let field = if stage == 32 { 4 } else { 4 + stage };

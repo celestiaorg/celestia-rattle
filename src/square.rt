@@ -3,7 +3,7 @@ use crate::sha256::hash;
 use crate::shares::{NS, SIZE};
 
 // Minimum namespace, maximum namespace and hash.
-const NODE: usize = 2 * NS + 32;
+pub const NODE: usize = 2 * NS + 32;
 
 // All counts are bounded by the 32-bit Celestia share index space.
 pub fn dimensions(n: usize, threshold: usize) -> Res<(usize, usize)> {
@@ -51,6 +51,30 @@ pub fn digest(prefix: u8, left: &[u8], right: &[u8]) -> Vec<u8> {
     hash(message)
 }
 
+// The leaf hashes of pieces of data in a Tendermint tree.
+pub fn leaves(data: &[u8], size: usize) -> Res<Vec<Vec<u8>>> {
+    let pieces: Vec<&[u8]> = data.chunks(size).collect();
+    let tasks = if data.len() < 1 << 20 {
+        1
+    } else {
+        crate::parallel::cores()
+    };
+    crate::parallel::map(pieces.len(), tasks, |i| {
+        let mut hasher = crate::sha256::Hasher::new();
+        hasher.update(&[0]);
+        hasher.update(pieces[i]);
+        hasher.finish()
+    })
+}
+// The root over leaf hashes.
+pub fn join(leaves: &[Vec<u8>]) -> Vec<u8> {
+    if leaves.len() == 1 {
+        return leaves[0].clone();
+    }
+    let mid = leaves.len().next_power_of_two() / 2;
+    digest(1, &join(&leaves[..mid]), &join(&leaves[mid..]))
+}
+
 // Every leaf of a blob belongs to the same namespace, so min == max.
 // NMT leaves commit to the namespace followed by the entire encoded share.
 fn subtree(raw: &[u8]) -> Vec<u8> {
@@ -77,6 +101,56 @@ pub fn merkle(roots: &[Vec<u8>]) -> Vec<u8> {
         mid *= 2;
     }
     digest(1, &merkle(&roots[..mid]), &merkle(&roots[mid..]))
+}
+
+// The commitment to the shares of a blob, without a copy of them.
+pub fn blob_commitment(blob: &crate::shares::Blob, threshold: usize) -> Res<Vec<u8>> {
+    let count = blob.count();
+    let (_, mut width) = dimensions(count, threshold)?;
+    let mut trees = Vec::new();
+    let mut pos = 0;
+    while pos < count {
+        while width > count - pos {
+            width /= 2;
+        }
+        trees.push((pos, width));
+        pos += width;
+    }
+    let tasks = if count < 1024 {
+        1
+    } else {
+        crate::parallel::cores()
+    };
+    let roots = crate::parallel::map(trees.len(), tasks, |i| {
+        let (first, width) = trees[i];
+        let mut message = Vec::with_capacity(4 * NS + SIZE);
+        let mut nodes = Vec::with_capacity(width * 32);
+        for index in first..first + width {
+            message.clear();
+            message.push(0);
+            message.extend_from_slice(&blob.ns);
+            message.resize(1 + NS + SIZE, 0);
+            blob.write(index, &mut message[1 + NS..]);
+            nodes.extend_from_slice(&crate::sha256::finish(&mut message));
+        }
+        // Every node has the namespace of the blob twice before its hash.
+        while nodes.len() > 32 {
+            let mut parents = Vec::with_capacity(nodes.len() / 2);
+            for pair in nodes.chunks_exact(64) {
+                message.clear();
+                message.push(1);
+                for child in pair.chunks_exact(32) {
+                    message.extend_from_slice(&blob.ns);
+                    message.extend_from_slice(&blob.ns);
+                    message.extend_from_slice(child);
+                }
+                parents.extend_from_slice(&crate::sha256::finish(&mut message));
+            }
+            nodes = parents;
+        }
+        [&blob.ns[..], &blob.ns[..], &nodes].concat()
+    })?;
+    Ok(merkle(&roots))
 }
 
 pub fn commitment(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
@@ -145,9 +219,8 @@ pub fn axis_root(eds: &[u8], base: usize, step: usize, count: usize, width: usiz
 }
 
 pub fn header(ods: &[u8], hash_only: bool) -> Res<Vec<u8>> {
-    let eds = crate::leopard::extend(ods)?;
-    let (width, _) = dimensions(eds.len() / SIZE, 64)?;
-    let roots = roots(&eds, width)?;
+    let roots = crate::leopard::roots(ods)?;
+    let width = roots.len() / 2;
     if hash_only {
         return Ok(merkle(&roots));
     }
@@ -160,27 +233,22 @@ pub fn header(ods: &[u8], hash_only: bool) -> Res<Vec<u8>> {
     Ok(proto)
 }
 
-// The namespaced root of one axis of an extended square. `quadrant` tells
-// whether the first half of the axis holds original shares.
-fn root(eds: &[u8], base: usize, step: usize, width: usize, quadrant: bool) -> Res<Vec<u8>> {
-    let parity = [255u8; NS];
-    let mut message = Vec::with_capacity(4 * NS + SIZE);
-    let mut nodes = Vec::with_capacity(width * NODE);
-    for i in 0..width {
-        let share = &eds[(base + i * step) * SIZE..][..SIZE];
-        let ns = if quadrant && i < width / 2 {
-            &share[..NS]
-        } else {
-            &parity[..]
-        };
-        message.clear();
-        message.push(0);
-        message.extend_from_slice(ns);
-        message.extend_from_slice(share);
-        nodes.extend_from_slice(ns);
-        nodes.extend_from_slice(ns);
-        nodes.extend_from_slice(&crate::sha256::finish(&mut message));
-    }
+// Add the leaf of a share. Without an original share it is parity.
+pub fn leaf(nodes: &mut Vec<u8>, original: Option<&[u8]>, share: &[u8]) {
+    let ns = original.map_or(&[255; NS][..], |share| &share[..NS]);
+    // Room for the padding of the hash.
+    let mut message = Vec::with_capacity(640);
+    message.push(0);
+    message.extend_from_slice(ns);
+    message.extend_from_slice(share);
+    nodes.extend_from_slice(ns);
+    nodes.extend_from_slice(ns);
+    nodes.extend_from_slice(&crate::sha256::finish(&mut message));
+}
+
+// The parents of the nodes of one level, until one is left.
+pub fn reduce(mut nodes: Vec<u8>) -> Res<Vec<u8>> {
+    let mut message = Vec::with_capacity(256);
     while nodes.len() > NODE {
         let mut parents = Vec::with_capacity(nodes.len() / 2);
         for pair in nodes.chunks_exact(2 * NODE) {
@@ -191,7 +259,11 @@ fn root(eds: &[u8], base: usize, step: usize, width: usize, quadrant: bool) -> R
             message.clear();
             message.push(1);
             message.extend_from_slice(pair);
-            let upper = if right[..NS] == parity { left } else { right };
+            let upper = if right[..NS] == [255; NS] {
+                left
+            } else {
+                right
+            };
             parents.extend_from_slice(&left[..NS]);
             parents.extend_from_slice(&upper[NS..2 * NS]);
             parents.extend_from_slice(&crate::sha256::finish(&mut message));
@@ -203,33 +275,36 @@ fn root(eds: &[u8], base: usize, step: usize, width: usize, quadrant: bool) -> R
 
 // The row roots, then the column roots.
 pub fn roots(eds: &[u8], width: usize) -> Res<Vec<Vec<u8>>> {
-    let some = |first: usize, last: usize| -> Res<Vec<Vec<u8>>> {
-        (first..last)
-            .map(|i| {
-                let quadrant = i % width < width / 2;
-                if i < width {
-                    root(eds, i * width, 1, width, quadrant)
-                } else {
-                    root(eds, i - width, width, width, quadrant)
-                }
-            })
-            .collect()
-    };
     let tasks = crate::leopard::threads(width / 2);
-    if tasks == 1 {
-        return some(0, 2 * width);
+    // A share has the same leaf in its row and in its column.
+    let rows = crate::parallel::map(width, tasks, |row| -> Res<(Vec<u8>, Vec<u8>)> {
+        let mut nodes = Vec::with_capacity(width * NODE);
+        for (i, share) in eds[row * width * SIZE..][..width * SIZE]
+            .chunks_exact(SIZE)
+            .enumerate()
+        {
+            let original = row < width / 2 && i < width / 2;
+            leaf(&mut nodes, original.then_some(share), share);
+        }
+        Ok((reduce(nodes.clone())?, nodes))
+    })?;
+    let mut roots = Vec::with_capacity(2 * width);
+    let mut leaves = Vec::with_capacity(width);
+    for row in rows {
+        let (root, nodes) = row?;
+        roots.push(root);
+        leaves.push(nodes);
     }
-    let share = (2 * width).div_ceil(tasks);
-    let some = &some;
-    std::thread::scope(|scope| {
-        let mut running = Vec::new();
-        for first in (0..2 * width).step_by(share) {
-            running.push(scope.spawn(move || some(first, (first + share).min(2 * width))));
+    let leaves = &leaves;
+    let columns = crate::parallel::map(width, tasks, |i| {
+        let mut nodes = Vec::with_capacity(width * NODE);
+        for row in leaves {
+            nodes.extend_from_slice(&row[i * NODE..][..NODE]);
         }
-        let mut roots = Vec::with_capacity(2 * width);
-        for thread in running {
-            roots.append(&mut thread.join().map_err(|_| "data root failed")??);
-        }
-        Ok(roots)
-    })
+        reduce(nodes)
+    })?;
+    for root in columns {
+        roots.push(root?);
+    }
+    Ok(roots)
 }

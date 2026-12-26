@@ -3319,8 +3319,8 @@ roots. Run `python tests/rpc_index.py` after building the RPC oracle to
 compare the index with Rust route definitions.
 Send GET requests such as `/abci_info` or POST JSON-RPC to `/` with
 Content-Length or HTTP/1.1 chunked encoding. The server loads the journal once, closes each ordinary HTTP connection
-after one request, limits headers to 16 KiB and bodies to 1,000,000
-decoded bytes, and serves plaintext on loopback. Oversized bodies return
+after one request, limits headers to 16 KiB and bodies to 16 MiB
+of decoded data, and serves plaintext on loopback. Oversized bodies return
 HTTP 400 with the celestia-rs JSON-RPC error. Run
 `python tests/rpc_http.py` for the three-chain HTTP replay.
 

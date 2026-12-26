@@ -71,9 +71,9 @@ def chunks(address):
         200,
         want,
     )
-    check(chunk(call.ljust(1000000)) + b"0\r\n\r\n", 200, want)
-    check(chunk(call) + b"F4240\r\n", expected=limit)
-    check(b"", expected=limit, headers=b"Content-Length: 1000001")
+    check(chunk(call.ljust(16 << 20)) + b"0\r\n\r\n", 200, want)
+    check(chunk(call) + b"1000000\r\n", expected=limit)
+    check(b"", expected=limit, headers=b"Content-Length: 16777217")
     for bad in (
         b"",
         b"-1\r\n",
