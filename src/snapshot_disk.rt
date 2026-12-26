@@ -1,14 +1,27 @@
 // The format-3 directory layout is shared with celestia-rs. A directory
 // without published metadata is never a snapshot. Only prune our own files.
-use crate::{Res, proto::Msg, sha256::hash};
+use crate::{
+    Res,
+    proto::{Msg, bytes, message},
+    sha256::{Hasher, hash},
+    snapshot_export::{CHUNK, Sums},
+};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
+
+// Metadata has 34 bytes for each chunk.
+const METADATA: usize = 1 << 20;
+// Snapshots that are being written or deleted. No reader looks at them.
+const HIDDEN: &str = ".rattle-";
 
 pub struct Directory {
     root: PathBuf,
+    chain: Vec<u8>,
 }
 
 fn regular(path: &Path, limit: usize) -> Option<Vec<u8>> {
@@ -18,106 +31,345 @@ fn regular(path: &Path, limit: usize) -> Option<Vec<u8>> {
     }
     fs::read(path).ok()
 }
-
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::File::create_new(path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
+fn sync(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+// The hash that metadata gives for one chunk.
+fn expected(meta: &[u8], index: usize) -> Option<Vec<u8>> {
+    let list = Msg::parse(meta).ok()?.b(5).to_vec();
+    let sums = Msg::parse(&list).ok()?.many(1);
+    sums.get(index).map(|sum| sum.to_vec())
+}
 
 impl Directory {
-    pub fn open(home: &str) -> Res<Self> {
+    pub fn open(home: &str, chain: &[u8]) -> Res<Self> {
         let root = Path::new(home).join("data").join("snapshots");
         fs::create_dir_all(&root).map_err(|_| "cannot open snapshot directory")?;
-        Ok(Self { root })
+        let directory = Self {
+            root,
+            chain: chain.to_vec(),
+        };
+        // A crash leaves these behind. A home has one owner at a time.
+        for name in directory.names()? {
+            if name.starts_with(HIDDEN) {
+                let _ = fs::remove_dir_all(directory.root.join(name));
+            }
+        }
+        Ok(directory)
     }
     fn path(&self, h: usize) -> PathBuf {
         self.root.join(h.to_string()).join("3")
     }
-    pub fn heights(&self) -> Res<Vec<usize>> {
-        let mut heights = vec![];
-        for entry in fs::read_dir(&self.root)
-            .map_err(|_| "cannot list snapshots")?
+    fn names(&self) -> Res<Vec<String>> {
+        let entries = fs::read_dir(&self.root).map_err(|_| "cannot list snapshots")?;
+        Ok(entries
             .flatten()
-        {
-            if !entry.file_type().is_ok_and(|f| f.is_dir()) {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if let Ok(h) = name.parse::<usize>()
-                && h > 0
-                && h.to_string() == name
-                && self.path(h).symlink_metadata().is_ok_and(|m| m.is_dir())
-            {
-                heights.push(h);
-            }
-        }
-        Ok(heights)
+            .filter(|e| e.file_type().is_ok_and(|f| f.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect())
     }
-    pub fn matches(&self, height: usize, meta: &[u8]) -> bool {
-        regular(&self.path(height).join("metadata"), meta.len()).as_deref() == Some(meta)
+    fn heights(&self) -> Res<Vec<usize>> {
+        let names = self.names()?;
+        let height = |name: &String| {
+            let h = name.parse::<usize>().ok()?;
+            let found = self.path(h).symlink_metadata().is_ok_and(|m| m.is_dir());
+            (h > 0 && h.to_string() == *name && found).then_some(h)
+        };
+        Ok(names.iter().filter_map(height).collect())
     }
-    pub fn chunk(&self, height: usize, index: usize, meta: &[u8]) -> Option<Vec<u8>> {
-        let s = Msg::parse(meta).ok()?;
-        let sums = Msg::parse(s.b(5)).ok()?.many(1);
-        let expected = sums.get(index)?;
-        let chunk = regular(
-            &self.path(height).join(index.to_string()),
-            crate::snapshot::CHUNK,
-        )?;
-        if hash(chunk.clone()).as_slice() != *expected {
+    // The mark is the hash of the metadata and then the chain ID.
+    fn mark(&self, meta: &[u8]) -> Vec<u8> {
+        [&hash(meta.to_vec())[..], &self.chain].concat()
+    }
+    // Whether we made this snapshot. Older versions did not write the chain.
+    fn ours(&self, path: &Path, meta: &[u8]) -> bool {
+        let mark = regular(&path.join(".rattle"), 32 + self.chain.len());
+        mark.is_some_and(|m| m == self.mark(meta) || m == self.mark(meta)[..32])
+    }
+    // Trust a snapshot whose files are all complete, and return its metadata.
+    fn verify(&self, height: usize) -> Option<Vec<u8>> {
+        let path = self.path(height);
+        let meta = regular(&path.join("metadata"), METADATA)?;
+        if path.join(".rattle").exists() && !self.ours(&path, &meta) {
             return None;
         }
-        Some(chunk)
+        let s = Msg::parse(&meta).ok()?;
+        let count = Msg::parse(s.b(5)).ok()?.many(1).len();
+        let complete = s.n(1) == height && s.n(2) == 3 && s.n(3) == count && count > 0;
+        (complete && (0..count).all(|i| self.chunk(height, i, &meta).is_some())).then_some(meta)
     }
-    pub fn publish(&self, height: usize, meta: &[u8], data: &[u8]) -> io::Result<()> {
-        let path = self.path(height);
-        let parent = self.root.join(height.to_string());
-        fs::create_dir_all(&parent)?;
-        if !parent.symlink_metadata()?.is_dir() || path.symlink_metadata().is_ok() {
-            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-        }
-        // Stage outside the numeric height tree so that concurrent readers
-        // never see a partially written snapshot, even across a restart.
-        let stage = self
-            .root
-            .join(format!(".rattle-{}-{height}", std::process::id()));
-        fs::create_dir(&stage)?;
-        let result = (|| {
-            for (i, chunk) in data.chunks(crate::snapshot::CHUNK).enumerate() {
-                write(&stage.join(i.to_string()), chunk)?;
-            }
-            write(&stage.join(".rattle"), &hash(meta.to_vec()))?;
-            write(&stage.join("metadata"), meta)?;
-            fs::File::open(&stage)?.sync_all()?;
-            fs::rename(&stage, &path)?;
-            fs::File::open(&parent)?.sync_all()
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(stage);
-        }
-        result
+    fn chunk(&self, height: usize, index: usize, meta: &[u8]) -> Option<Vec<u8>> {
+        let expected = expected(meta, index)?;
+        let chunk = regular(&self.path(height).join(index.to_string()), CHUNK)?;
+        let mut digest = Hasher::new();
+        digest.update(&chunk);
+        (digest.finish() == expected).then_some(chunk)
     }
-    pub fn prune(&self, height: usize, meta: &[u8]) -> io::Result<()> {
-        let path = self.path(height);
-        if !self.matches(height, meta)
-            || regular(&path.join(".rattle"), 32) != Some(hash(meta.to_vec()).to_vec())
-        {
-            return Ok(());
-        }
-        let count = Msg::parse(meta)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?
-            .n(3);
-        fs::remove_file(path.join("metadata"))?;
-        for i in 0..count {
-            fs::remove_file(path.join(i.to_string()))?;
-        }
-        fs::remove_file(path.join(".rattle"))?;
-        fs::remove_dir(&path)?;
+    // Move a snapshot out of sight before any of its files is deleted.
+    fn remove(&self, height: usize) -> io::Result<()> {
+        let hidden = self.root.join(format!("{HIDDEN}old-{height}"));
+        fs::rename(self.path(height), &hidden)?;
+        sync(&self.root.join(height.to_string()))?;
+        fs::remove_dir_all(hidden)?;
         let _ = fs::remove_dir(self.root.join(height.to_string()));
         Ok(())
+    }
+    pub fn stage(&self, height: usize) -> io::Result<Stage> {
+        // Stage outside the numeric height tree so that concurrent readers
+        // never see a partially written snapshot, even across a restart.
+        let path = self.root.join(format!("{HIDDEN}{height}"));
+        fs::create_dir(&path)?;
+        Ok(Stage {
+            path,
+            height,
+            sums: Sums::new(),
+            count: 0,
+            file: None,
+        })
+    }
+    pub fn publish(&self, mut stage: Stage) -> io::Result<Vec<u8>> {
+        let path = self.path(stage.height);
+        let parent = self.root.join(stage.height.to_string());
+        if let Some(file) = stage.file.take() {
+            file.sync_all()?;
+        }
+        let sums = std::mem::replace(&mut stage.sums, Sums::new());
+        let meta = sums.metadata(stage.height);
+        write(&stage.path.join(".rattle"), &self.mark(&meta))?;
+        write(&stage.path.join("metadata"), &meta)?;
+        sync(&stage.path)?;
+        fs::create_dir_all(&parent)?;
+        if !parent.symlink_metadata()?.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        if path.symlink_metadata().is_ok() {
+            // Only a damaged snapshot of our own is made again.
+            let old = regular(&path.join("metadata"), METADATA);
+            if !old.map_or(path.join(".rattle").exists(), |m| self.ours(&path, &m)) {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            self.remove(stage.height)?;
+            fs::create_dir_all(&parent)?;
+        }
+        fs::rename(&stage.path, &path)?;
+        sync(&parent)?;
+        sync(&self.root)?;
+        Ok(meta)
+    }
+}
+
+// A snapshot that is being written. It disappears unless it is published.
+pub struct Stage {
+    path: PathBuf,
+    pub height: usize,
+    sums: Sums,
+    count: usize,
+    file: Option<fs::File>,
+}
+impl Stage {
+    pub fn write(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let (part, rest) = data.split_at(data.len().min(self.sums.room()));
+            data = rest;
+            if self.file.is_none() {
+                let path = self.path.join(self.count.to_string());
+                self.file = Some(fs::File::create_new(path)?);
+                self.count += 1;
+            }
+            if let Some(file) = &mut self.file {
+                file.write_all(part)?;
+            }
+            if self.sums.add(part)
+                && let Some(file) = self.file.take()
+            {
+                file.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+// The published snapshots. Peers read them without the lock of the server.
+pub struct Shelf {
+    pub directory: Directory,
+    metadata: Mutex<BTreeMap<usize, Vec<u8>>>,
+}
+impl Shelf {
+    // Newer snapshots than the state belong to a history that is gone.
+    pub fn open(home: &str, chain: &[u8], tip: usize) -> Res<Self> {
+        let directory = Directory::open(home, chain)?;
+        let mut metadata = BTreeMap::new();
+        for height in directory.heights()? {
+            if height <= tip
+                && let Some(meta) = directory.verify(height)
+            {
+                metadata.insert(height, meta);
+            }
+        }
+        Ok(Self {
+            directory,
+            metadata: Mutex::new(metadata),
+        })
+    }
+    fn index(&self) -> MutexGuard<'_, BTreeMap<usize, Vec<u8>>> {
+        self.metadata.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn has(&self, height: usize) -> bool {
+        self.index().contains_key(&height)
+    }
+    pub fn publish(&self, stage: Stage) -> io::Result<()> {
+        let height = stage.height;
+        let meta = self.directory.publish(stage)?;
+        self.index().insert(height, meta);
+        Ok(())
+    }
+    pub fn prune(&self, keep: usize) {
+        while keep > 0 {
+            let mut list = self.index();
+            if list.len() <= keep {
+                break;
+            }
+            let Some((height, meta)) = list.pop_first() else {
+                break;
+            };
+            drop(list);
+            if !self.directory.ours(&self.directory.path(height), &meta) {
+                continue;
+            }
+            if let Err(e) = self.directory.remove(height) {
+                eprintln!("cannot prune snapshot at height {height}: {e}");
+            }
+        }
+    }
+    // The bodies of ResponseListSnapshots and ResponseLoadSnapshotChunk.
+    pub fn list(&self) -> Vec<u8> {
+        let mut out = vec![];
+        for meta in self.index().values().rev() {
+            bytes(&mut out, 1, meta);
+        }
+        out
+    }
+    pub fn load(&self, m: &Msg) -> Vec<u8> {
+        let meta = self.index().get(&m.n(1)).cloned();
+        meta.filter(|_| m.n(2) == 3)
+            .and_then(|meta| self.directory.chunk(m.n(1), m.n(3), &meta))
+            .map(|chunk| message(1, &chunk))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Home(String);
+    impl Home {
+        fn new(name: &str) -> Self {
+            let name = format!("snapshot-{name}-{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let _ = fs::remove_dir_all(&path);
+            Self(path.to_str().unwrap().into())
+        }
+        fn open(&self) -> Shelf {
+            Shelf::open(&self.0, b"chain", 100).unwrap()
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            Path::new(&self.0).join("data/snapshots").join(name)
+        }
+    }
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn publish(shelf: &Shelf, height: usize) -> io::Result<()> {
+        let mut stage = shelf.directory.stage(height)?;
+        for size in [3, CHUNK, 2] {
+            stage.write(&vec![height as u8; size])?;
+        }
+        shelf.publish(stage)
+    }
+    fn heights(shelf: &Shelf) -> Vec<usize> {
+        let raw = shelf.list();
+        let list = Msg::parse(&raw).unwrap().many(1);
+        list.iter().map(|m| Msg::parse(m).unwrap().n(1)).collect()
+    }
+    fn load(shelf: &Shelf, height: usize, index: usize) -> usize {
+        let mut raw = vec![];
+        for (tag, n) in [(1, height), (2, 3), (3, index)] {
+            crate::proto::integer(&mut raw, tag, n);
+        }
+        let reply = shelf.load(&Msg::parse(&raw).unwrap());
+        Msg::parse(&reply).unwrap().b(1).len()
+    }
+
+    #[test]
+    fn unfinished_snapshots_are_never_served() {
+        let home = Home::new("unfinished");
+        let shelf = home.open();
+        publish(&shelf, 5).unwrap();
+        let mut stage = shelf.directory.stage(10).unwrap();
+        stage.write(&vec![1; CHUNK + 1]).unwrap();
+        assert_eq!(heights(&shelf), [5]);
+        assert_eq!((load(&shelf, 5, 0), load(&shelf, 5, 1)), (CHUNK, 5));
+        assert_eq!((load(&shelf, 5, 2), load(&shelf, 10, 0)), (0, 0));
+        // A crash leaves the files, and the next start removes them.
+        std::mem::forget(stage);
+        assert!(home.path(".rattle-10/0").exists());
+        let shelf = home.open();
+        assert_eq!(heights(&shelf), [5]);
+        assert!(!home.path(".rattle-10").exists());
+        // An error removes them at once.
+        drop(shelf.directory.stage(10).unwrap());
+        publish(&shelf, 10).unwrap();
+        assert_eq!(heights(&shelf), [10, 5]);
+        assert!(publish(&shelf, 10).is_ok(), "the same snapshot again");
+    }
+
+    #[test]
+    fn a_restart_trusts_only_complete_snapshots() {
+        let home = Home::new("restart");
+        let shelf = home.open();
+        for height in [5, 10, 15, 20, 101] {
+            publish(&shelf, height).unwrap();
+        }
+        fs::write(home.path("5/3/1"), b"damaged").unwrap();
+        fs::remove_file(home.path("10/3/0")).unwrap();
+        fs::remove_file(home.path("15/3/metadata")).unwrap();
+        // The state is at height 100.
+        let shelf = home.open();
+        assert_eq!(heights(&shelf), [20]);
+        for height in [5, 15] {
+            publish(&shelf, height).unwrap();
+        }
+        assert_eq!(heights(&home.open()), [20, 15, 5]);
+        let other = Shelf::open(&home.0, b"other", 100).unwrap();
+        assert_eq!(heights(&other), []);
+        assert!(publish(&other, 20).is_err());
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_and_foreign_snapshots() {
+        let home = Home::new("prune");
+        let shelf = home.open();
+        for height in [5, 10, 15] {
+            publish(&shelf, height).unwrap();
+        }
+        fs::remove_file(home.path("5/3/.rattle")).unwrap();
+        shelf.prune(1);
+        assert_eq!(heights(&shelf), [15]);
+        assert!(home.path("5/3/metadata").exists());
+        assert!(!home.path("10").exists());
+        assert_eq!(heights(&home.open()), [15, 5]);
     }
 }
