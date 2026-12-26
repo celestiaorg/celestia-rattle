@@ -4,6 +4,7 @@ Usage: CELESTIA_APPD=... python3 tests/start_state_sync.py
 """
 
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 
 from go_node import go_node, wait
@@ -52,6 +53,21 @@ def main():
                     assert second > first
                     wait("catch up", lambda: b.height() >= a.height() - 1)
                     same_hashes(go, b, b.height() - 1, app_hash(b, go))
+            # A snapshot from a directory needs no peer that offers it.
+            kept = tmp / "go/data/snapshots"
+            third = max(int(p.name) for p in kept.iterdir() if p.name.isdigit())
+            wait("proof of the snapshot", lambda: go.height() >= third + 2)
+            local = tmp / "c"
+            local.mkdir()
+            copy = tmp / "copy"
+            copytree(kept / str(third) / "3", copy)
+            args = [*options(go), *trust(go, third), f"--snapshot-dir={copy}"]
+            with start(local, *args) as c:
+                wait("RPC", c.ready)
+                assert snapshot_height(local) == third
+                assert "looking for snapshots" not in (local / "node.log").read_text()
+                wait("catch up", lambda: c.height() >= go.height() - 1)
+                same_hashes(go, c, third + 1, app_hash(c, go))
             print(f"Restored height {first} from Go and {second} from Rattle")
 
 
