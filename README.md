@@ -222,7 +222,8 @@ Recovery alternates rows and columns with at least half their shares available.
 It stops with an error if no axis can advance. It does not correct bad shares.
 
 ```sh
-CELESTIA_RS=../celestia-rs tests/differential.sh
+CELESTIA_RS=../celestia-rs tests/leopard_oracle.sh
+python3 tests/recovery.py
 ```
 
 ## State storage
