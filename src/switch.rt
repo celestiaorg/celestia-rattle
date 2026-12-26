@@ -15,7 +15,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -145,12 +145,15 @@ impl Peer {
     pub fn flush_stop(&self) {
         self.conn.flush_close();
     }
-    // The address that the peer says it listens on. This may wait for DNS.
+    // The address that the peer says it listens on. As in Go, a host name
+    // stands for the address of the socket: a lookup could take long, and
+    // the name could be anyone's.
     pub fn listen_addr(&self) -> Res<NetAddr> {
         let node = Msg::parse(&self.node)?;
         let listen = std::str::from_utf8(node.b(3)).map_err(|_| "invalid listen address")?;
-        let socket = netaddr::resolve(netaddr::strip_protocol(listen))?;
-        NetAddr::new(&self.id, socket.ip(), socket.port())
+        let (host, port) = netaddr::split_port(netaddr::strip_protocol(listen))?;
+        let ip = host.parse().unwrap_or(self.socket.ip());
+        NetAddr::new(&self.id, ip.to_canonical(), port)
     }
 }
 
@@ -167,7 +170,9 @@ struct Registry {
     dialing: BTreeSet<String>,
     // Every open socket counts here, also during its handshake.
     ips: BTreeMap<IpAddr, usize>,
-    handshakes: usize,
+    // The sockets of inbound handshakes, the oldest first.
+    handshakes: BTreeMap<usize, TcpStream>,
+    count: usize,
 }
 
 pub struct Switch {
@@ -318,8 +323,16 @@ impl Switch {
         !self.stopped.load(Ordering::Acquire)
     }
 
+    pub fn info(&self) -> &[u8] {
+        &self.node
+    }
     pub fn id(&self) -> &str {
         &self.id
+    }
+    // ID@host:port, or only the ID if this node does not listen.
+    pub fn address(&self) -> String {
+        let listen = self.listen.map(|address| format!("@{address}"));
+        format!("{}{}", self.id, listen.unwrap_or_default())
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -402,20 +415,30 @@ impl Switch {
         let Ok(place) = self.place(address.ip()) else {
             return;
         };
-        {
+        let Ok(handle) = socket.try_clone() else {
+            return;
+        };
+        let number = {
             let mut registry = lock(&self.registry);
-            if registry.handshakes >= HANDSHAKES {
-                return;
+            // Real peers are done soon, so make room at the cost of the
+            // oldest. Closing its socket ends its thread.
+            if registry.handshakes.len() >= HANDSHAKES {
+                if let Some((_, oldest)) = registry.handshakes.pop_first() {
+                    let _ = oldest.shutdown(Shutdown::Both);
+                }
             }
-            registry.handshakes += 1;
-        }
+            registry.count += 1;
+            let number = registry.count;
+            registry.handshakes.insert(number, handle);
+            number
+        };
         let switch = self.clone();
         let started = spawn("p2p peer", move || {
             let session = socket
                 .set_nonblocking(false)
                 .map_err(|_| "peer socket setup")
                 .and_then(|_| switch.handshake(socket, None));
-            lock(&switch.registry).handshakes -= 1;
+            lock(&switch.registry).handshakes.remove(&number);
             // Scanners and full nodes fail here all the time. Do not log it.
             if let Ok((peer, reader, writer)) =
                 session.and_then(|session| switch.admit(session, address, false))
@@ -425,7 +448,7 @@ impl Switch {
             drop(place);
         });
         if started.is_err() {
-            lock(&self.registry).handshakes -= 1;
+            lock(&self.registry).handshakes.remove(&number);
         }
     }
     fn handshake(&self, socket: TcpStream, expected: Option<&str>) -> Res<Session> {
@@ -832,13 +855,30 @@ pub mod tests {
     fn silent_sockets_do_not_block_peers() {
         let hub = start(config());
         let target = address(&hub);
-        let silent = (0..HANDSHAKES - 1)
+        let silent = (0..2 * HANDSHAKES)
             .map(|_| TcpStream::connect(target.socket).unwrap())
             .collect::<Vec<_>>();
+        let begin = Instant::now();
         let peer = start(config());
         peer.dial(&target).unwrap();
         wait("peer", || hub.peers().len() == 1);
+        assert!(begin.elapsed() < Duration::from_secs(4));
         drop(silent);
+        peer.stop();
+        hub.stop();
+    }
+
+    // As Go does, never look up the name that a peer tells us.
+    #[test]
+    fn a_host_name_means_the_address_of_the_socket() {
+        let mut named = config();
+        named.external = "tcp://name.invalid:777".into();
+        let (hub, peer) = (start(config()), start(named));
+        peer.dial(&address(&hub)).unwrap();
+        wait("peer", || hub.peers().len() == 1);
+        let addr = hub.peers()[0].listen_addr().unwrap();
+        assert_eq!(addr.socket.to_string(), "127.0.0.1:777");
+        assert_eq!(addr.id, peer.id());
         peer.stop();
         hub.stop();
     }

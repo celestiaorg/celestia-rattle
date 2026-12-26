@@ -1,0 +1,233 @@
+// The start command: one node that follows the network.
+use crate::{
+    Res,
+    abci::App,
+    chain::Chain,
+    ledger::{self, Ledger, Origin},
+    mconn::lock,
+    p2p::{self, Feed},
+    peer_link::Shared,
+    proto::{Msg, integer, message},
+    rpc::Server,
+    state_sync,
+};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const WAIT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Options {
+    home: String,
+    genesis: Option<String>,
+    rpc_port: Option<String>,
+    rest_port: Option<String>,
+    grpc_port: Option<u16>,
+    minimum_gas_price: Option<u128>,
+    stop_height: Option<usize>,
+    // Make a snapshot for peers every this many blocks.
+    snapshot_interval: Option<usize>,
+    snapshot_keep: Option<usize>,
+    ledger: ledger::Options,
+    state_sync: Vec<(String, String)>,
+    p2p: Vec<String>,
+}
+
+fn number(value: &str) -> Res<usize> {
+    value.parse().map_err(|_| "invalid number in an option")
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Res<Self> {
+        let mut o = Self::default();
+        for argument in args {
+            let (name, value) = argument.split_once('=').ok_or("expected --option=value")?;
+            match name {
+                "--home" => o.home = value.into(),
+                "--genesis" => o.genesis = Some(value.into()),
+                "--rpc-port" => o.rpc_port = Some(value.into()),
+                "--rest-port" => o.rest_port = Some(value.into()),
+                "--grpc-port" => {
+                    o.grpc_port = Some(value.parse().map_err(|_| "invalid gRPC port")?)
+                }
+                "--minimum-gas-price" => {
+                    let price = crate::params::decimal(value.as_bytes())?;
+                    o.minimum_gas_price = Some(crate::mint::amount(&price)?);
+                }
+                "--stop-height" => o.stop_height = Some(number(value)?),
+                "--snapshot-interval" => o.snapshot_interval = Some(number(value)?.max(1)),
+                "--snapshot-keep-recent" => o.snapshot_keep = Some(number(value)?),
+                "--keep-versions" => o.ledger.versions = number(value)?.max(1),
+                "--min-retain-blocks" => o.ledger.retain_blocks = number(value)?,
+                "--rpc-blocks" => o.ledger.window = number(value)?.max(1),
+                "--rpc-bytes" => o.ledger.window_bytes = number(value)?,
+                "--state-log-bytes" => o.ledger.state_log = Some(number(value)?),
+                _ if crate::abci::STATE_SYNC_OPTIONS.contains(&name) => {
+                    o.state_sync.push((name.into(), value.into()))
+                }
+                _ if crate::abci::P2P_OPTIONS.contains(&name) => o.p2p.push(argument.clone()),
+                _ => return Err("unknown option of the start command"),
+            }
+        }
+        if o.home.is_empty() {
+            return Err("the start command needs --home");
+        }
+        Ok(o)
+    }
+}
+
+struct Node {
+    ledger: Ledger,
+    server: Shared,
+    feed: Feed,
+}
+
+// The server describes this node to its clients.
+fn describe(server: &mut Server, node: &[u8], catching_up: bool) -> Res<()> {
+    let mut config = message(1, node);
+    if catching_up {
+        integer(&mut config, 3, 1);
+    }
+    server.describe(config)
+}
+
+impl Node {
+    fn open(options: &Options) -> Res<Self> {
+        let home = Path::new(&options.home);
+        let peers = |chain: &[u8], version| {
+            p2p::Options::parse(home, chain, version, &options.p2p)
+        };
+        let mut feed = None;
+        let mut origin = None;
+        let mut document = None;
+        let chain;
+        if !options.state_sync.is_empty() {
+            let trust = state_sync::Options::parse(&options.state_sync)?;
+            chain = trust.chain.clone().into_bytes();
+            if !Ledger::adopted(home) {
+                let mut saved = state_sync::load(home)?;
+                if saved.is_none() {
+                    let open = Feed::open(peers(&chain, 0)?, true)?;
+                    state_sync::run(&trust, &open.snapshots, home)?;
+                    feed = Some(open);
+                    saved = state_sync::load(home)?;
+                }
+                let saved = saved.ok_or("missing state sync checkpoint")?;
+                let (state, commit) =
+                    crate::bootstrap::checkpoint(&saved.chain, &saved.pin, &saved.proof)?;
+                origin = Some(Origin::Snapshot {
+                    chain: saved.chain.into_bytes(),
+                    state,
+                    commit,
+                    directory: saved.state,
+                });
+            }
+        } else {
+            let path = options.genesis.clone().map(Into::into);
+            let path = path.unwrap_or_else(|| home.join("config/genesis.json"));
+            let raw = std::fs::read(path).map_err(|_| "cannot read genesis file")?;
+            let framed = crate::genesis_doc::request(&raw, &[])?;
+            let request = crate::wire::Reader { rest: &framed }.bytes()?.to_vec();
+            chain = Msg::parse(Msg::parse(&request)?.b(5))?.b(2).to_vec();
+            origin = Some(Origin::Genesis(request));
+            document = Some(raw);
+        }
+        let price = options.minimum_gas_price;
+        let serve = |mut app: App, chain: &Chain| {
+            app.node_price = price;
+            let pool = crate::mempool::Pool::new(&[])?;
+            let set = chain.validators();
+            Server::observer(app, pool, document.as_deref(), None, None, &set)
+        };
+        let (ledger, mut server) = Ledger::open(home, &chain, origin, options.ledger.clone(), serve)?;
+        let feed = match feed {
+            Some(open) => open,
+            None => Feed::open(peers(&chain, ledger.chain.version()?)?, false)?,
+        };
+        if options.snapshot_interval.is_some() {
+            let name = std::str::from_utf8(&chain).map_err(|_| "invalid chain ID")?;
+            let keep = options.snapshot_keep.unwrap_or(2);
+            let mut sync = crate::snapshot::Sync::new(name, options.snapshot_interval, keep);
+            sync.open_directory(&options.home, &server.app)?;
+            sync.backfill(&server.app);
+            server.snapshots = Some(sync);
+        }
+        eprintln!("state at height {}", ledger.height());
+        let server = Arc::new(Mutex::new(server));
+        feed.attach(&server);
+        feed.sync.archive(ledger.blocks.clone());
+        feed.sync.begin(ledger.chain.height());
+        describe(&mut lock(&server), &feed.info(), true)?;
+        Ok(Self {
+            ledger,
+            server,
+            feed,
+        })
+    }
+
+    // Wait for a block, check it and execute it. A bad one costs its senders
+    // their connection.
+    fn step(&mut self) -> Res<()> {
+        let Some(pair) = self.feed.sync.pair(WAIT) else {
+            return Ok(());
+        };
+        let (ready, record) = match self.ledger.vet(&pair.first, &pair.second) {
+            Ok(checked) => checked,
+            Err(reason) => {
+                self.feed.sync.reject(reason);
+                return Ok(());
+            }
+        };
+        let mut server = lock(&self.server);
+        if !self.ledger.process(&mut server.app, &ready)? {
+            drop(server);
+            self.feed.sync.reject("the application rejects the block");
+            return Ok(());
+        }
+        self.ledger.store(&record)?;
+        self.ledger.apply(&mut server, ready, record)?;
+        drop(server);
+        self.feed.sync.applied(&pair);
+        Ok(())
+    }
+
+    fn serve(&self, options: &Options) -> Res<()> {
+        if let Some(port) = &options.rpc_port {
+            eprint!("rpc ");
+            crate::http::observer(port, self.server.clone(), false)?;
+        }
+        if let Some(port) = &options.rest_port {
+            eprint!("rest ");
+            crate::http::observer(port, self.server.clone(), true)?;
+        }
+        if let Some(port) = options.grpc_port {
+            eprint!("grpc ");
+            crate::grpc::observer(port, self.server.clone())?;
+        }
+        Ok(())
+    }
+}
+
+pub fn run(args: &[String]) -> Res<()> {
+    let options = Options::parse(args)?;
+    let mut node = Node::open(&options)?;
+    let done = |node: &Node| options.stop_height.is_some_and(|h| node.ledger.height() >= h);
+    let mut serving = false;
+    let mut behind = true;
+    while !done(&node) {
+        // The server cannot describe a chain without a block.
+        if !serving && node.ledger.has_blocks() {
+            node.serve(&options)?;
+            serving = true;
+        }
+        node.step()?;
+        if behind == node.feed.sync.is_caught_up() {
+            behind = !behind;
+            describe(&mut lock(&node.server), &node.feed.info(), behind)?;
+        }
+    }
+    Ok(())
+}

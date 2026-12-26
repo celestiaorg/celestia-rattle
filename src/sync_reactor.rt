@@ -1,0 +1,361 @@
+// Block sync on channel 0x40. Peers' reader threads put blocks into the pool
+// and answer requests from a store of recent blocks. The one thread that owns
+// the application takes verified pairs from here, so no network thread ever
+// waits for the application.
+use crate::{
+    Res,
+    block_files::BlockFiles,
+    blocksync, channels,
+    mconn::{Channel, lock},
+    proto::{Msg, integer, message},
+    switch::{Peer, Reactor, Switch, spawn},
+    sync_pool::{Pair, Pool},
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Condvar, Mutex, Weak},
+    time::{Duration, Instant},
+};
+
+const TICK: Duration = Duration::from_millis(20);
+const STATUS: Duration = Duration::from_secs(10);
+// At the tip each new block has to be noticed first.
+const STATUS_AT_TIP: Duration = Duration::from_secs(1);
+// Messages from a peer that owes us no block are only a few bytes.
+const CONTROL: usize = 1024;
+const RECENT_BYTES: usize = 256 << 20;
+
+// The complete BlockResponse messages of applied blocks.
+#[derive(Default)]
+struct Recent {
+    blocks: BTreeMap<usize, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+impl Recent {
+    fn push(&mut self, height: usize, message: Arc<Vec<u8>>) {
+        self.bytes += message.len();
+        self.blocks.insert(height, message);
+        while self.bytes > RECENT_BYTES && self.blocks.len() > 1 {
+            if let Some((_, old)) = self.blocks.pop_first() {
+                self.bytes -= old.len();
+            }
+        }
+    }
+    fn range(&self) -> (usize, usize) {
+        let end = |entry: Option<(&usize, _)>| entry.map_or(0, |(h, _)| *h);
+        (
+            end(self.blocks.first_key_value()),
+            end(self.blocks.last_key_value()),
+        )
+    }
+}
+
+pub struct Sync {
+    pool: Mutex<Pool>,
+    recent: Mutex<Recent>,
+    // All stored blocks, for older requests.
+    archive: Mutex<Option<Arc<Mutex<BlockFiles>>>>,
+    // Signalled when a pair may be complete, and on stop.
+    arrived: Condvar,
+    switch: Mutex<Weak<Switch>>,
+    own: Mutex<Weak<Sync>>,
+    stopped: Mutex<bool>,
+}
+
+fn block_height(message: &Msg) -> Res<usize> {
+    let block = Msg::parse(Msg::parse(message.b(3))?.b(1))?;
+    Ok(Msg::parse(block.b(1))?.n(3))
+}
+fn response(block: &[u8], extended: &[u8]) -> Vec<u8> {
+    let mut body = message(1, block);
+    if !extended.is_empty() {
+        crate::proto::bytes(&mut body, 2, extended);
+    }
+    message(3, &body)
+}
+fn height_message(tag: usize, height: usize) -> Arc<Vec<u8>> {
+    let mut body = vec![];
+    integer(&mut body, 1, height);
+    Arc::new(message(tag, &body))
+}
+
+impl Sync {
+    // Fetches no blocks before `begin`.
+    pub fn new() -> Arc<Self> {
+        let sync = Arc::new(Self {
+            pool: Mutex::new(Pool::idle()),
+            recent: Mutex::new(Recent::default()),
+            archive: Mutex::new(None),
+            arrived: Condvar::new(),
+            switch: Mutex::new(Weak::new()),
+            own: Mutex::new(Weak::new()),
+            stopped: Mutex::new(false),
+        });
+        *lock(&sync.own) = Arc::downgrade(&sync);
+        sync
+    }
+    // Fetch blocks from `height` on.
+    pub fn begin(&self, height: usize) {
+        lock(&self.pool).begin(height);
+    }
+    // Serve a block that this node had before it started to sync. Blocks
+    // must come in the order of their heights.
+    pub fn serve(&self, height: usize, block: &[u8], extended: &[u8]) {
+        lock(&self.recent).push(height, Arc::new(response(block, extended)));
+    }
+    // Serve older blocks from files.
+    pub fn archive(&self, files: Arc<Mutex<BlockFiles>>) {
+        *lock(&self.archive) = Some(files);
+    }
+    pub fn is_caught_up(&self) -> bool {
+        lock(&self.pool).is_caught_up()
+    }
+    // The next height to apply and the best height among the peers.
+    pub fn progress(&self) -> (usize, usize) {
+        let pool = lock(&self.pool);
+        (pool.height(), pool.best())
+    }
+
+    // Wait for the next two blocks. None means that none came in time.
+    pub fn pair(&self, wait: Duration) -> Option<Pair> {
+        let pool = lock(&self.pool);
+        let waited = self
+            .arrived
+            .wait_timeout_while(pool, wait, |pool| pool.pair().is_none());
+        match waited {
+            Ok((pool, _)) => pool.pair(),
+            Err(poisoned) => poisoned.into_inner().0.pair(),
+        }
+    }
+    // The first block of the pair is committed. Serve it to others.
+    pub fn applied(&self, pair: &Pair) {
+        lock(&self.recent).push(pair.height, pair.first.clone());
+        lock(&self.pool).applied();
+    }
+    // The pair is invalid. Disconnect its senders and ask other peers.
+    pub fn reject(&self, reason: &'static str) {
+        let senders = lock(&self.pool).reject(Instant::now());
+        for id in senders {
+            eprintln!("peer {id} sent an invalid block: {reason}");
+            self.disconnect(&id, reason);
+        }
+    }
+
+    fn disconnect(&self, id: &str, reason: &'static str) {
+        let switch = lock(&self.switch).upgrade();
+        if let Some(peer) = switch.and_then(|s| s.peer(id)) {
+            peer.stop(reason);
+        }
+    }
+    fn status(&self) -> Arc<Vec<u8>> {
+        let (mut base, mut height) = lock(&self.recent).range();
+        if let Some(files) = &*lock(&self.archive) {
+            let files = lock(files);
+            (base, height) = (files.base(), files.tip());
+        }
+        let mut body = vec![];
+        integer(&mut body, 1, height);
+        integer(&mut body, 2, base);
+        Arc::new(message(5, &body))
+    }
+    fn run(self: Arc<Self>) {
+        let mut status = Instant::now();
+        loop {
+            {
+                let stopped = lock(&self.stopped);
+                if *stopped {
+                    return;
+                }
+            }
+            let Some(switch) = lock(&self.switch).upgrade() else {
+                return;
+            };
+            let now = Instant::now();
+            if now >= status {
+                switch.broadcast(channels::BLOCKSYNC.id, message(4, &[]));
+                let tip = self.is_caught_up();
+                status = now + if tip { STATUS_AT_TIP } else { STATUS };
+            }
+            let (silent, requests) = {
+                let mut pool = lock(&self.pool);
+                (pool.silent(now), pool.requests(now))
+            };
+            for id in silent {
+                self.disconnect(&id, "peer sends no blocks");
+            }
+            for (id, height) in requests {
+                let request = height_message(1, height);
+                let peer = switch.peer(&id);
+                if !peer.is_some_and(|p| p.try_send(channels::BLOCKSYNC.id, &request)) {
+                    lock(&self.pool).missing(&id, height, now);
+                }
+            }
+            drop(switch);
+            std::thread::sleep(TICK);
+        }
+    }
+    fn stored(&self, height: usize) -> Option<Arc<Vec<u8>>> {
+        let files = lock(&self.archive).clone()?;
+        // Read the file without the lock.
+        let place = lock(&files).place(height)?;
+        let raw = place.read().ok()?;
+        let record = Msg::parse(&raw).ok()?;
+        Some(Arc::new(response(record.b(1), record.b(6))))
+    }
+    fn reply(&self, peer: &Peer, height: usize) {
+        let block = lock(&self.recent).blocks.get(&height).cloned();
+        let block = block.or_else(|| self.stored(height));
+        let reply = block.unwrap_or_else(|| height_message(2, height));
+        // A peer that does not read its answers gets no more of them.
+        peer.try_send(channels::BLOCKSYNC.id, &reply);
+    }
+}
+
+impl Reactor for Sync {
+    fn channels(&self) -> Vec<Channel> {
+        vec![channels::BLOCKSYNC]
+    }
+    fn start(&self, switch: &Arc<Switch>) -> Res<()> {
+        *lock(&self.switch) = Arc::downgrade(switch);
+        let sync = lock(&self.own).upgrade().ok_or("block sync is gone")?;
+        spawn("block sync", move || sync.run())
+    }
+    fn stop(&self) {
+        *lock(&self.stopped) = true;
+        self.arrived.notify_all();
+    }
+    fn add_peer(&self, peer: &Arc<Peer>) {
+        peer.try_send(channels::BLOCKSYNC.id, &self.status());
+        peer.try_send(channels::BLOCKSYNC.id, &Arc::new(message(4, &[])));
+    }
+    fn remove_peer(&self, peer: &Arc<Peer>, _: &str) {
+        lock(&self.pool).remove(&peer.id, Instant::now());
+    }
+    fn recv_limit(&self, _: u8, peer: &Arc<Peer>) -> usize {
+        if lock(&self.pool).awaits(&peer.id) {
+            channels::BLOCKSYNC.capacity
+        } else {
+            CONTROL
+        }
+    }
+    fn receive(&self, _: u8, peer: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
+        blocksync::validate(&raw)?;
+        let now = Instant::now();
+        let m = Msg::parse(&raw)?;
+        let (tag, body) = m
+            .last_message(&[1, 2, 3, 4, 5])
+            .ok_or("missing or invalid sync message")?;
+        let height = || Msg::parse(body).map(|b| b.n(1));
+        match tag {
+            1 => self.reply(peer, height()?),
+            2 => lock(&self.pool).missing(&peer.id, height()?, now),
+            3 => {
+                let height = block_height(&m)?;
+                lock(&self.pool).add(&peer.id, height, raw, now)?;
+                self.arrived.notify_all();
+            }
+            4 => {
+                peer.try_send(channels::BLOCKSYNC.id, &self.status());
+            }
+            _ => {
+                let range = Msg::parse(body)?;
+                // Go bans such a peer from the pool but stays connected.
+                let _ = lock(&self.pool).set_range(&peer.id, range.n(2), range.n(1), now);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proto::bytes,
+        switch::tests::{Recorder, address, config, wait},
+    };
+
+    fn block(height: usize, size: usize) -> Vec<u8> {
+        let mut header = vec![];
+        integer(&mut header, 3, height);
+        let mut block = message(1, &header);
+        bytes(&mut block, 2, &message(1, &vec![height as u8; size]));
+        block
+    }
+    fn begin(height: usize) -> Arc<Sync> {
+        let sync = Sync::new();
+        sync.begin(height);
+        sync
+    }
+    fn source(heights: std::ops::RangeInclusive<usize>, size: usize) -> Arc<Switch> {
+        let sync = begin(heights.end() + 1);
+        for h in heights {
+            sync.serve(h, &block(h, size), &[]);
+        }
+        Switch::start(config(), vec![sync]).unwrap()
+    }
+
+    #[test]
+    fn blocks_come_from_several_peers_and_are_served_again() {
+        let sources = [source(1..=60, 3000), source(20..=61, 200_000)];
+        let sync = Sync::new();
+        let node = Switch::start(config(), vec![sync.clone()]).unwrap();
+        for s in &sources {
+            node.dial(&address(s)).unwrap();
+        }
+        // Nothing is requested before the start height is known.
+        assert!(sync.pair(Duration::from_millis(300)).is_none());
+        sync.begin(5);
+        let mut heights = vec![];
+        while sync.progress().0 < 61 {
+            let pair = sync.pair(Duration::from_secs(10)).expect("next blocks");
+            for (raw, h) in [(&pair.first, pair.height), (&pair.second, pair.height + 1)] {
+                let r = Msg::parse(raw).unwrap();
+                assert_eq!(block_height(&r), Ok(h));
+            }
+            heights.push(pair.height);
+            sync.applied(&pair);
+        }
+        assert_eq!(heights, (5..=60).collect::<Vec<_>>());
+        assert!(sync.is_caught_up() && sync.pair(Duration::ZERO).is_none());
+        assert_eq!(lock(&sync.recent).range(), (5, 60));
+        node.stop();
+        sources.iter().for_each(|s| s.stop());
+    }
+
+    #[test]
+    fn senders_of_invalid_blocks_are_disconnected() {
+        let bad = source(1..=9, 10);
+        let sync = begin(1);
+        let node = Switch::start(config(), vec![sync.clone()]).unwrap();
+        node.dial(&address(&bad)).unwrap();
+        assert!(sync.pair(Duration::from_secs(10)).is_some());
+        sync.reject("bad block");
+        wait("disconnect", || node.peers().is_empty());
+        // Another peer takes over.
+        let good = source(1..=9, 10);
+        node.dial(&address(&good)).unwrap();
+        assert!(sync.pair(Duration::from_secs(10)).is_some());
+        for s in [node, bad, good] {
+            s.stop();
+        }
+    }
+
+    #[test]
+    fn malformed_and_unrequested_messages_end_the_connection() {
+        let sync = begin(1);
+        let node = Switch::start(config(), vec![sync]).unwrap();
+        let unrequested = message(3, &message(1, &block(3, 10)));
+        let mut negative = vec![];
+        integer(&mut negative, 1, usize::MAX);
+        for raw in [unrequested, message(1, &negative), vec![1, 2, 3], vec![]] {
+            let rude = Recorder::on(channels::BLOCKSYNC);
+            let client = Switch::start(config(), vec![rude]).unwrap();
+            client.dial(&address(&node)).unwrap();
+            client.broadcast(channels::BLOCKSYNC.id, raw);
+            wait("disconnect", || client.peers().is_empty());
+            client.stop();
+        }
+        node.stop();
+    }
+}

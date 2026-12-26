@@ -46,16 +46,88 @@ fn evidence(item: &[u8]) -> Res<usize> {
     })?;
     Ok(1 + byzantine + signatures + validators)
 }
-pub fn precheck(raw: &[u8]) -> Res<()> {
+// Decoding takes 32 bytes for each field, which can be 16 times its size on
+// the wire. So count the fields of the messages that are decoded before a
+// commit proves the block. Transactions have their own limit.
+const FIELDS: usize = 250_000;
+struct Shape {
+    counted: bool,
+    parts: &'static [(usize, &'static Shape)],
+}
+const fn shape(parts: &'static [(usize, &'static Shape)]) -> Shape {
+    Shape {
+        counted: true,
+        parts,
+    }
+}
+static FLAT: Shape = shape(&[]);
+static TXS: Shape = Shape {
+    counted: false,
+    parts: &[],
+};
+static ID: Shape = shape(&[(2, &FLAT)]);
+static HEADER: Shape = shape(&[(1, &FLAT), (4, &FLAT), (5, &ID)]);
+static SIGNATURE: Shape = shape(&[(3, &FLAT)]);
+static COMMIT: Shape = shape(&[(3, &ID), (4, &SIGNATURE)]);
+static BLOCK: Shape = shape(&[(1, &HEADER), (2, &TXS), (3, &FLAT), (4, &COMMIT)]);
+static RESPONSE: Shape = shape(&[(1, &BLOCK), (2, &COMMIT)]);
+static MESSAGE: Shape = shape(&[
+    (1, &FLAT),
+    (2, &FLAT),
+    (3, &RESPONSE),
+    (4, &FLAT),
+    (5, &FLAT),
+]);
+
+fn fields(raw: &[u8], shape: &Shape, left: &mut usize) -> Res<()> {
+    let mut rd = Reader { rest: raw };
+    while !rd.rest.is_empty() {
+        let tag = rd.number()?;
+        // Only the transactions themselves are counted elsewhere.
+        if shape.counted || tag != 10 {
+            *left = left.checked_sub(1).ok_or("too many sync fields")?;
+        }
+        if tag & 7 != 2 {
+            rd.skip(tag)?;
+            continue;
+        }
+        let body = rd.bytes()?;
+        if let Some((_, part)) = shape.parts.iter().find(|(n, _)| *n == tag >> 3) {
+            fields(body, part, left)?;
+        }
+    }
+    Ok(())
+}
+
+// Before app version 11 only the block size limits the transactions. Each
+// has a signature of 64 bytes.
+pub const MOST_TXS: usize = 128 * 1024 * 1024 / 64 + 1;
+pub fn most_txs(app_version: usize) -> usize {
+    if app_version >= 11 { 1000 } else { MOST_TXS }
+}
+
+pub fn precheck(raw: &[u8], most_txs: usize) -> Res<()> {
     if raw.len() > 128 * 1024 * 1024 + 5 {
         return Err("oversized sync response");
     }
+    let mut left = FIELDS;
+    fields(raw, &MESSAGE, &mut left)?;
+    let mut txs = 0;
     let mut votes = 0;
     let mut extensions = 0;
     let mut total = 0;
     field(raw, 3, |r| {
         field(r, 2, |ext| count(ext, 4, &mut extensions))?;
         field(r, 1, |block| {
+            field(block, 2, |data| {
+                field(data, 1, |_| {
+                    txs += 1;
+                    if txs > most_txs {
+                        return Err("too many transactions in a block");
+                    }
+                    Ok(())
+                })
+            })?;
             field(block, 4, |commit| count(commit, 4, &mut votes))?;
             field(block, 3, |list| {
                 field(list, 1, |item| {
@@ -71,7 +143,7 @@ pub fn precheck(raw: &[u8]) -> Res<()> {
 }
 
 pub fn validate(packet: &[u8]) -> Res<()> {
-    precheck(packet)?;
+    precheck(packet, MOST_TXS)?;
     let mut rd = Reader { rest: packet };
     let mut valid = false;
     while !rd.rest.is_empty() {
@@ -120,4 +192,64 @@ pub fn check(data: &[u8]) -> Res<Vec<u8>> {
         frame(&mut out, &[validate(input.bytes()?).is_ok() as u8]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::message;
+
+    fn wrap(data: Vec<u8>, path: &[usize]) -> Vec<u8> {
+        path.iter()
+            .rev()
+            .fold(data, |inner, tag| message(*tag, &inner))
+    }
+
+    #[test]
+    fn tiny_fields_are_refused_at_every_level() {
+        let paths: [&[usize]; 11] = [
+            &[],
+            &[3],
+            &[3, 1],
+            &[3, 1, 1],
+            &[3, 1, 1, 5, 2],
+            &[3, 1, 2],
+            &[3, 1, 3],
+            &[3, 1, 4],
+            &[3, 1, 4, 4, 3],
+            &[3, 2, 4],
+            &[1],
+        ];
+        for path in paths {
+            let mut raw = wrap([0x50, 0].repeat(FIELDS + 1), path);
+            raw.extend(message(3, &[]));
+            assert_eq!(validate(&raw), Err("too many sync fields"), "{path:?}");
+        }
+    }
+
+    // As large as a validator set can make it.
+    #[test]
+    fn the_largest_commits_are_accepted() {
+        let mut signature = message(2, &[1; 20]);
+        signature.extend(message(3, &[8, 1, 16, 1]));
+        signature.extend(message(4, &[1; 64]));
+        signature.extend(message(5, &[1; 64]));
+        signature.extend(message(6, &[1; 64]));
+        signature.extend([8, 2]);
+        let commit = message(4, &signature).repeat(MAX);
+        let mut response = message(1, &message(4, &commit));
+        response.extend(message(2, &commit));
+        assert_eq!(validate(&message(3, &response)), Ok(()));
+        response.extend(message(2, &message(4, &signature)));
+        assert!(validate(&message(3, &response)).is_err());
+    }
+
+    #[test]
+    fn transactions_are_counted_for_the_app_version() {
+        let block = |n: usize| wrap(message(1, &[1]).repeat(n), &[3, 1, 2]);
+        assert_eq!(precheck(&block(1000), most_txs(11)), Ok(()));
+        assert!(precheck(&block(1001), most_txs(11)).is_err());
+        assert_eq!(precheck(&block(1001), most_txs(10)), Ok(()));
+        assert!(precheck(&block(MOST_TXS + 1), most_txs(10)).is_err());
+    }
 }

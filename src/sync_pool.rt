@@ -1,0 +1,649 @@
+// Which block to request from which peer during block sync. This is pure
+// bookkeeping: the caller passes the time in and sends the requests.
+//
+// Each height in a window above the next block has a slot. A slot asks one
+// peer at a time and moves on to another when the peer is too slow. Blocks
+// leave in order, always as a pair, because the second block's LastCommit
+// proves the first one.
+use crate::Res;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const SLOTS: usize = 40;
+// Blocks can have 128 MiB, so also limit the bytes that arrive and wait. A
+// block in flight counts as the largest recent one, and before the first one
+// as the largest possible.
+const WAITING_BYTES: usize = 256 << 20;
+const UNKNOWN: usize = crate::channels::BLOCKSYNC.capacity;
+const SIZES: usize = 70;
+const SMALL: usize = 1 << 10;
+const LARGE: usize = 20 << 20;
+const BAN: Duration = Duration::from_secs(60);
+const SILENT: Duration = Duration::from_secs(120);
+// Before a peer that just failed is asked for the same block again.
+const PAUSE: Duration = Duration::from_secs(1);
+const STRIKES: u32 = 4;
+
+struct Peer {
+    base: usize,
+    height: usize,
+    pending: BTreeSet<usize>,
+    // Since when a requested block is overdue from a peer that sends none.
+    waiting: Option<Instant>,
+    // Bytes per second, averaged over the latest blocks.
+    rate: usize,
+    // Failed requests minus delivered blocks. Such a peer is asked only when
+    // the others are busy, and for less.
+    strikes: u32,
+    // Counts all requests, to find the peer that was asked least recently.
+    last: usize,
+}
+impl Peer {
+    fn strike(&mut self) {
+        self.rate /= 2;
+        self.strikes = (self.strikes + 1).min(STRIKES);
+    }
+}
+#[derive(Default)]
+struct Slot {
+    asking: Option<(String, Instant)>,
+    asked: BTreeSet<String>,
+    // The peers that failed since every peer was asked, and the last time.
+    failed: BTreeSet<String>,
+    paused: Option<Instant>,
+    block: Option<(String, Arc<Vec<u8>>)>,
+}
+impl Slot {
+    fn fail(&mut self, id: String, now: Instant) {
+        self.asking = None;
+        self.failed.insert(id);
+        self.paused = Some(now);
+    }
+    fn is_asking(&self, id: &str) -> bool {
+        self.asking.as_ref().is_some_and(|(from, _)| from == id)
+    }
+}
+pub struct Pool {
+    idle: bool,
+    count: usize,
+    // The next height to apply.
+    height: usize,
+    start: usize,
+    peers: BTreeMap<String, Peer>,
+    banned: BTreeMap<String, Instant>,
+    slots: BTreeMap<usize, Slot>,
+    sizes: VecDeque<usize>,
+}
+
+// Scale from `low` at 1 KiB to `high` at 20 MiB blocks.
+fn scale(size: usize, low: usize, high: usize) -> usize {
+    let part = size.clamp(SMALL, LARGE) - SMALL;
+    if high > low {
+        low + (high - low) * part / (LARGE - SMALL)
+    } else {
+        low - (low - high) * part / (LARGE - SMALL)
+    }
+}
+
+pub struct Pair {
+    pub height: usize,
+    pub first: Arc<Vec<u8>>,
+    pub second: Arc<Vec<u8>>,
+}
+
+impl Pool {
+    pub fn new(height: usize) -> Self {
+        Self {
+            idle: false,
+            count: 0,
+            height,
+            start: height,
+            peers: BTreeMap::new(),
+            banned: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            sizes: VecDeque::new(),
+        }
+    }
+    // Requests nothing until `begin` sets the height.
+    pub fn idle() -> Self {
+        Self {
+            idle: true,
+            ..Self::new(0)
+        }
+    }
+    pub fn begin(&mut self, height: usize) {
+        (self.height, self.start) = (height, height);
+        self.idle = false;
+        self.slots.clear();
+        self.sizes.clear();
+    }
+    pub fn height(&self) -> usize {
+        self.height
+    }
+    pub fn peers(&self) -> usize {
+        self.peers.len()
+    }
+    // The highest block of the peers that also have our next one.
+    pub fn best(&self) -> usize {
+        let useful = self.peers.values().filter(|p| p.base <= self.height);
+        useful.map(|p| p.height).max().unwrap_or(0)
+    }
+    // Only a later block proves the last one, so stop one block early.
+    pub fn is_caught_up(&self) -> bool {
+        !self.idle && !self.peers.is_empty() && self.height + 1 >= self.best()
+    }
+    fn largest(&self) -> Option<usize> {
+        self.sizes.iter().max().copied()
+    }
+    fn per_peer(&self) -> usize {
+        self.largest().map_or(5, |size| scale(size, 10, 2))
+    }
+    fn patience(&self) -> Duration {
+        let seconds = self.largest().map_or(30, |size| scale(size, 5, 60));
+        Duration::from_secs(seconds as u64)
+    }
+
+    // A peer reported its blocks. An error means that it contradicts itself.
+    pub fn set_range(&mut self, id: &str, base: usize, height: usize, now: Instant) -> Res<()> {
+        let prior = self.peers.get(id);
+        if base > height || prior.is_some_and(|p| base < p.base || height < p.height) {
+            self.ban(id, now);
+            return Err("peer reported a lower block range");
+        }
+        if self.is_banned(id, now) {
+            return Ok(());
+        }
+        let peer = self.peers.entry(id.into()).or_insert(Peer {
+            base,
+            height,
+            pending: BTreeSet::new(),
+            waiting: None,
+            rate: 0,
+            strikes: 0,
+            last: 0,
+        });
+        (peer.base, peer.height) = (base, height);
+        Ok(())
+    }
+    fn is_banned(&self, id: &str, now: Instant) -> bool {
+        let since = self.banned.get(id);
+        since.is_some_and(|at| now.saturating_duration_since(*at) < BAN)
+    }
+    fn ban(&mut self, id: &str, now: Instant) {
+        self.remove(id, now);
+        self.banned
+            .retain(|_, at| now.saturating_duration_since(*at) < BAN);
+        self.banned.insert(id.into(), now);
+    }
+    // Forget a peer and everything that it sent.
+    pub fn remove(&mut self, id: &str, now: Instant) {
+        self.peers.remove(id);
+        for slot in self.slots.values_mut() {
+            if slot.block.as_ref().is_some_and(|(from, _)| from == id) {
+                slot.block = None;
+            }
+            if slot.is_asking(id) {
+                slot.fail(id.into(), now);
+            }
+            slot.asked.remove(id);
+        }
+    }
+
+    // Whether a large message from this peer can be a block that we want.
+    pub fn awaits(&self, id: &str) -> bool {
+        let mut slots = self.slots.values();
+        self.peers.get(id).is_some_and(|p| !p.pending.is_empty())
+            || slots.any(|s| s.block.is_none() && s.asked.contains(id))
+    }
+    pub fn add(&mut self, id: &str, height: usize, block: Vec<u8>, now: Instant) -> Res<()> {
+        let size = block.len();
+        let requested = match self.slots.get(&height) {
+            Some(slot) => slot.asked.contains(id),
+            // An answer to an old request may arrive after another peer's.
+            None => (self.start..self.height).contains(&height),
+        };
+        if !requested {
+            if self.is_banned(id, now) {
+                return Ok(());
+            }
+            return Err("peer sent a block that we did not request");
+        }
+        if let Some(peer) = self.peers.get_mut(id) {
+            peer.pending.remove(&height);
+            peer.strikes = peer.strikes.saturating_sub(1);
+            if let Some(since) = peer.waiting {
+                let ms = now.saturating_duration_since(since).as_millis() as usize;
+                let rate = size.saturating_mul(1000) / ms.max(1);
+                peer.rate = if peer.rate == 0 {
+                    rate
+                } else {
+                    (peer.rate * 3 + rate) / 4
+                };
+            }
+            peer.waiting = (!peer.pending.is_empty()).then_some(now);
+        }
+        let Some(slot) = self.slots.get_mut(&height) else {
+            return Ok(());
+        };
+        if slot.is_asking(id) {
+            slot.asking = None;
+        }
+        if slot.block.is_none() {
+            slot.block = Some((id.into(), Arc::new(block)));
+            if self.sizes.len() == SIZES {
+                self.sizes.pop_front();
+            }
+            self.sizes.push_back(size);
+        }
+        Ok(())
+    }
+    // The peer answered that it does not have the block.
+    pub fn missing(&mut self, id: &str, height: usize, now: Instant) {
+        if let Some(slot) = self.slots.get_mut(&height) {
+            if slot.is_asking(id) {
+                slot.fail(id.into(), now);
+            }
+        }
+        if let Some(peer) = self.peers.get_mut(id) {
+            peer.strike();
+            peer.pending.remove(&height);
+            peer.waiting = peer.waiting.filter(|_| !peer.pending.is_empty());
+        }
+    }
+
+    // The peers that sent nothing for too long. The caller disconnects them.
+    pub fn silent(&mut self, now: Instant) -> Vec<String> {
+        let late = |p: &Peer| {
+            let since = p.waiting;
+            since.is_some_and(|at| now.saturating_duration_since(at) > SILENT)
+        };
+        let ids = self.peers.iter().filter(|(_, p)| late(p));
+        let ids = ids.map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        for id in &ids {
+            self.remove(id, now);
+        }
+        ids
+    }
+    // The requests to send now, as a peer and a height.
+    pub fn requests(&mut self, now: Instant) -> Vec<(String, usize)> {
+        if self.idle {
+            return vec![];
+        }
+        let patience = self.patience();
+        let mut waiting = 0;
+        for slot in self.slots.values_mut() {
+            waiting += slot.block.as_ref().map_or(0, |(_, b)| b.len());
+            // The slow peer may still answer, and keeps the request on its
+            // own account until it does.
+            let late = slot
+                .asking
+                .take_if(|(_, at)| now.saturating_duration_since(*at) > patience);
+            if let Some((id, _)) = late {
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.strike();
+                }
+                slot.fail(id, now);
+            }
+        }
+        let expected = self.largest().unwrap_or(UNKNOWN);
+        let asking = self.slots.values().filter(|s| s.asking.is_some());
+        waiting += expected * asking.count();
+        let best = self.best();
+        let mut next = self.height + self.slots.len();
+        while next <= best && self.slots.len() < SLOTS {
+            self.slots.insert(next, Slot::default());
+            next += 1;
+        }
+        let mut out = vec![];
+        let mut previous: Option<String> = None;
+        for height in self.slots.keys().copied().collect::<Vec<_>>() {
+            self.forgive(height, now);
+            let Some(slot) = self.slots.get(&height) else {
+                continue;
+            };
+            // Two blocks are always needed to make progress.
+            let room = waiting < WAITING_BYTES || height < self.height + 2;
+            if room && slot.block.is_none() && slot.asking.is_none() {
+                if let Some(id) = self.pick(height, slot, previous.as_deref()) {
+                    self.assign(&id, height, now);
+                    waiting += expected;
+                    out.push((id, height));
+                }
+            }
+            previous = self.slots.get(&height).and_then(|slot| {
+                let sender = slot.block.as_ref().map(|(id, _)| id);
+                sender.or(slot.asking.as_ref().map(|(id, _)| id)).cloned()
+            });
+        }
+        out
+    }
+    // Start again when all peers that should have the block failed.
+    fn forgive(&mut self, height: usize, now: Instant) {
+        let Some(slot) = self.slots.get_mut(&height) else {
+            return;
+        };
+        let mut able = self
+            .peers
+            .iter()
+            .filter(|(_, p)| (p.base..=p.height).contains(&height));
+        let since = |at: Instant| now.saturating_duration_since(at);
+        if slot.paused.is_some_and(|at| since(at) >= PAUSE)
+            && able.all(|(id, _)| slot.failed.contains(id))
+        {
+            slot.failed.clear();
+        }
+    }
+    fn assign(&mut self, id: &str, height: usize, now: Instant) {
+        self.count += 1;
+        if let Some(peer) = self.peers.get_mut(id) {
+            peer.last = self.count;
+            peer.pending.insert(height);
+            peer.waiting.get_or_insert(now);
+        }
+        if let Some(slot) = self.slots.get_mut(&height) {
+            slot.asking = Some((id.into(), now));
+            slot.asked.insert(id.into());
+        }
+    }
+    // Prefer the fastest peer, but another one than for the block before:
+    // then one peer cannot supply both halves of a bad pair. Never decide by
+    // the ID, because a peer can choose its own.
+    fn pick(&self, height: usize, slot: &Slot, before: Option<&str>) -> Option<String> {
+        let most = self.per_peer();
+        let able = self.peers.iter().filter(|(id, p)| {
+            p.pending.len() < (most >> p.strikes).max(1)
+                && (p.base..=p.height).contains(&height)
+                && !slot.failed.contains(*id)
+        });
+        able.max_by_key(|(id, p)| {
+            let other = Some(id.as_str()) != before;
+            (p.strikes == 0, other, p.rate, Reverse(p.last))
+        })
+        .map(|(id, _)| id.clone())
+    }
+
+    // The next two blocks, when both have arrived.
+    pub fn pair(&self) -> Option<Pair> {
+        let block = |h| self.slots.get(&h)?.block.as_ref().map(|(_, b)| b.clone());
+        Some(Pair {
+            height: self.height,
+            first: block(self.height)?,
+            second: block(self.height + 1)?,
+        })
+    }
+    // The first block of the pair is applied.
+    pub fn applied(&mut self) {
+        self.slots.remove(&self.height);
+        self.height += 1;
+    }
+    // The pair does not verify. Either sender can be at fault, so ban both.
+    pub fn reject(&mut self, now: Instant) -> Vec<String> {
+        let mut ids = vec![];
+        for height in [self.height, self.height + 1] {
+            let slot = self.slots.get(&height);
+            if let Some((id, _)) = slot.and_then(|s| s.block.as_ref()) {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        for id in &ids {
+            self.ban(id, now);
+        }
+        ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after(start: Instant, seconds: u64) -> Instant {
+        start + Duration::from_secs(seconds)
+    }
+    fn block(h: usize) -> Vec<u8> {
+        vec![h as u8; 2000]
+    }
+
+    // Peers fail in every way at random. Blocks still arrive in order.
+    #[test]
+    fn unreliable_peers_deliver_everything_in_order() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut pool = Pool::new(5);
+        let mut seed = 7u64;
+        let mut flight: Vec<(String, usize)> = vec![];
+        let mut order = vec![];
+        for round in 0..20_000 {
+            now += Duration::from_millis(100);
+            if round % 50 == 0 {
+                for i in 0..6 {
+                    let _ = pool.set_range(&format!("p{i}"), 1 + i, 300 + i, now);
+                }
+            }
+            flight.extend(pool.requests(now));
+            assert!(pool.slots.len() <= SLOTS);
+            for p in pool.peers.values() {
+                assert!(p.pending.len() <= 10);
+            }
+            for _ in 0..3 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if flight.is_empty() {
+                    break;
+                }
+                let (id, h) = flight.swap_remove((seed >> 33) as usize % flight.len());
+                match seed >> 60 {
+                    0 => pool.remove(&id, now),
+                    1 => pool.missing(&id, h, now),
+                    2 | 3 => {}
+                    _ => {
+                        let _ = pool.add(&id, h, block(h), now);
+                    }
+                }
+            }
+            pool.silent(now);
+            while let Some(pair) = pool.pair() {
+                assert_eq!(
+                    (pair.first[0], pair.second[0]),
+                    (pair.height as u8, (pair.height + 1) as u8)
+                );
+                order.push(pair.height);
+                pool.applied();
+            }
+        }
+        assert_eq!(order, (5..305).collect::<Vec<_>>());
+        assert!(pool.is_caught_up());
+    }
+
+    #[test]
+    fn both_senders_of_a_bad_pair_are_banned() {
+        let now = Instant::now();
+        let mut pool = Pool::new(1);
+        for id in ["a", "b", "c"] {
+            pool.set_range(id, 1, 2, now).unwrap();
+        }
+        let requests = pool.requests(now);
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0].0, requests[1].0);
+        for (id, h) in &requests {
+            assert!(pool.awaits(id));
+            pool.add(id, *h, block(*h), now).unwrap();
+        }
+        assert!(pool.pair().is_some());
+        let mut bad = pool.reject(now);
+        bad.sort();
+        let mut senders = vec![requests[0].0.clone(), requests[1].0.clone()];
+        senders.sort();
+        assert_eq!(bad, senders);
+        assert!(pool.pair().is_none());
+        assert_eq!(pool.peers(), 1);
+        // A banned peer may come back after a minute.
+        pool.set_range(&bad[0], 1, 2, after(now, 59)).unwrap();
+        assert_eq!(pool.peers(), 1);
+        pool.set_range(&bad[0], 1, 2, after(now, 61)).unwrap();
+        assert_eq!(pool.peers(), 2);
+    }
+
+    #[test]
+    fn slow_peers_lose_requests_and_then_their_place() {
+        let now = Instant::now();
+        let mut pool = Pool::new(1);
+        pool.set_range("slow", 1, 2, now).unwrap();
+        assert_eq!(pool.requests(now).len(), 2);
+        pool.set_range("fast", 1, 2, now).unwrap();
+        assert!(pool.requests(after(now, 29)).is_empty());
+        let again = pool.requests(after(now, 31));
+        assert_eq!(again, [("fast".into(), 1), ("fast".into(), 2)]);
+        pool.add("fast", 1, block(1), after(now, 32)).unwrap();
+        // A late answer is still welcome.
+        pool.add("slow", 2, block(2), after(now, 33)).unwrap();
+        assert!(pool.pair().is_some());
+        assert!(pool.silent(after(now, 100)).is_empty());
+        assert_eq!(pool.silent(after(now, 154)), ["fast", "slow"]);
+    }
+
+    #[test]
+    fn unrequested_blocks_and_shrinking_ranges_are_errors() {
+        let now = Instant::now();
+        let mut pool = Pool::new(3);
+        pool.set_range("a", 1, 9, now).unwrap();
+        pool.requests(now);
+        assert!(!pool.awaits("b"));
+        for (id, h) in [("a", 2), ("a", 50), ("b", 3)] {
+            assert!(pool.add(id, h, block(1), now).is_err(), "{id} {h}");
+        }
+        assert!(pool.set_range("a", 1, 8, now).is_err());
+        assert!(pool.set_range("b", 9, 8, now).is_err());
+        assert_eq!(pool.peers(), 0);
+        assert!(!pool.is_caught_up() && pool.best() == 0);
+    }
+
+    #[test]
+    fn large_blocks_bound_the_window() {
+        let now = Instant::now();
+        let mut pool = Pool::new(1);
+        for i in 0..40 {
+            pool.set_range(&i.to_string(), 1, 1000, now).unwrap();
+        }
+        let first = pool.requests(now);
+        assert_eq!(first.len(), 2);
+        let mut more = first[1..].to_vec();
+        let mut heights = 1;
+        while !more.is_empty() {
+            for (id, h) in more {
+                heights += 1;
+                pool.add(&id, h, vec![0; 32 << 20], now).unwrap();
+            }
+            more = pool.requests(now);
+        }
+        assert_eq!(heights, WAITING_BYTES >> 25);
+        assert_eq!((pool.per_peer(), pool.patience().as_secs()), (2, 60));
+        // Only the missing block itself may still be requested.
+        assert_eq!(pool.requests(now).len(), 0);
+        let retry = pool.requests(after(now, 61));
+        assert_eq!((retry.len(), retry[0].1), (1, 1));
+    }
+
+    #[test]
+    fn a_status_before_the_start_does_not_matter() {
+        let now = Instant::now();
+        let mut pool = Pool::idle();
+        pool.set_range("a", 1, i64::MAX as usize, now).unwrap();
+        assert!(pool.requests(now).is_empty());
+        pool.begin(5);
+        let heights = pool.requests(now).iter().map(|r| r.1).collect::<Vec<_>>();
+        assert_eq!(heights, [5, 6]);
+        assert!(pool.add("a", 5, block(5), now).is_ok());
+    }
+
+    #[test]
+    fn a_block_is_asked_from_every_peer_before_any_is_asked_again() {
+        let mut now = Instant::now();
+        let mut pool = Pool::new(1);
+        for id in ["a", "b", "c", "d", "e"] {
+            pool.set_range(id, 1, 1, now).unwrap();
+        }
+        for _ in 0..3 {
+            let mut asked = BTreeSet::new();
+            for _ in 0..5 {
+                let requests = pool.requests(now);
+                assert_eq!(requests.len(), 1);
+                pool.missing(&requests[0].0, 1, now);
+                asked.insert(requests[0].0.clone());
+            }
+            assert_eq!(asked.len(), 5);
+            assert!(pool.requests(now).is_empty());
+            now += PAUSE;
+        }
+    }
+
+    #[test]
+    fn equal_peers_share_the_requests_whatever_their_names() {
+        let now = Instant::now();
+        let mut pool = Pool::new(1);
+        for id in ["a", "b", "c", "d"] {
+            pool.set_range(id, 1, 2000, now).unwrap();
+        }
+        pool.sizes.push_back(2000);
+        let mut count = BTreeMap::new();
+        for (id, _) in pool.requests(now) {
+            *count.entry(id).or_insert(0) += 1;
+        }
+        assert!(count.len() == 4 && count.values().all(|n| *n == 10));
+        // The next peer is the one that waits longest.
+        let mut pool = Pool::new(1);
+        for id in ["a", "z"] {
+            pool.set_range(id, 1, 1, now).unwrap();
+        }
+        let first = pool.requests(now)[0].0.clone();
+        pool.missing(&first, 1, now);
+        assert_ne!(pool.requests(now)[0].0, first);
+    }
+
+    // One honest peer needs 50 ms for a block. The others answer at once
+    // for the first heights and later say that they have no block.
+    #[test]
+    fn lying_peers_do_not_stop_the_sync() {
+        for (liars, hold) in [(1, 20), (2, 4900), (5, 20), (5, 4900), (20, 4900)] {
+            let start = Instant::now();
+            let mut pool = Pool::new(1);
+            let mut answers: Vec<(u64, String, usize)> = vec![];
+            for ms in (0..300_000).step_by(20) {
+                let now = start + Duration::from_millis(ms);
+                if ms % 10_000 == 0 {
+                    pool.set_range("0good", 1, 1000, now).unwrap();
+                    for i in 0..liars {
+                        pool.set_range(&format!("liar{i}"), 1, 1000, now).unwrap();
+                    }
+                }
+                pool.silent(now);
+                for (id, h) in pool.requests(now) {
+                    let wait = match id.as_str() {
+                        "0good" => 50,
+                        _ if h <= 60 => 0,
+                        _ => hold,
+                    };
+                    answers.push((ms + wait, id, h));
+                }
+                let (due, later) = answers.into_iter().partition(|a| a.0 <= ms);
+                answers = later;
+                for (_, id, h) in due {
+                    if id == "0good" || h <= 60 {
+                        pool.add(&id, h, block(h), now).unwrap();
+                    } else {
+                        pool.missing(&id, h, now);
+                    }
+                }
+                while pool.pair().is_some() {
+                    pool.applied();
+                }
+            }
+            println!("{liars} liars, {hold} ms: height {}", pool.height());
+            assert!(pool.height() >= 1000);
+        }
+    }
+}

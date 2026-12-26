@@ -133,9 +133,72 @@ pub fn serve(mut link: Link, source: &Source) -> Res<()> {
     }
 }
 
-fn apply(sync: &mut Sync, app: &mut App, id: usize, data: &[u8]) -> Res<usize> {
-    let reply = sync.request(app, id, &Msg::parse(data)?)?;
-    Ok(Msg::parse(&reply)?.n(1))
+// A snapshot that is being restored into an application of its own.
+pub struct Restore {
+    app: App,
+    sync: Sync,
+}
+impl Restore {
+    // `keep` retains the compressed snapshot, which a journal needs. Only
+    // without it can the snapshot be larger than 128 MiB.
+    pub fn offer(chain: &str, meta: &[u8], hash: &[u8], keep: bool) -> Res<Self> {
+        let mut restore = Self {
+            app: App::sync_node(),
+            sync: Sync::new(chain, None, 0),
+        };
+        restore.sync.keep_data = keep;
+        let mut offer = message(1, meta);
+        bytes(&mut offer, 2, hash);
+        if restore.apply(13, &offer)? != 1 {
+            return Err("rejected snapshot offer");
+        }
+        Ok(restore)
+    }
+    fn apply(&mut self, id: usize, data: &[u8]) -> Res<usize> {
+        let reply = self.sync.request(&mut self.app, id, &Msg::parse(data)?)?;
+        Ok(Msg::parse(&reply)?.n(1))
+    }
+    // False means that the chunk does not match its hash.
+    pub fn chunk(&mut self, index: usize, chunk: &[u8]) -> Res<bool> {
+        let mut q = vec![];
+        integer(&mut q, 1, index);
+        bytes(&mut q, 2, chunk);
+        match self.apply(15, &q)? {
+            1 => Ok(true),
+            3 => Ok(false),
+            _ => Err("snapshot restore failed"),
+        }
+    }
+    // Check the entire state. Return it and the compressed snapshot.
+    pub fn finish(
+        mut self,
+        height: usize,
+        hash: &[u8],
+        params: Option<&[u8]>,
+    ) -> Res<(App, Vec<u8>)> {
+        let (restored, data) = self.sync.completed.take().ok_or("incomplete snapshot")?;
+        if restored != height || self.app.committed != hash {
+            return Err("restored app hash mismatch");
+        }
+        if let Some(params) = params {
+            let params_now = Msg::parse(self.app.consensus(true))?;
+            if crate::params::apply(&params_now, &Msg::parse(&[])?) != params {
+                return Err("restored consensus parameters differ from checkpoint");
+            }
+        }
+        Ok((self.app, data))
+    }
+}
+
+// The snapshots of an observer, for the state sync reactor.
+impl crate::snapshot_reactor::Source for Source {
+    fn list(&self) -> Res<Vec<Vec<u8>>> {
+        Source::list(self)
+    }
+    fn chunk(&self, height: usize, format: usize, index: usize) -> Res<Vec<u8>> {
+        let raw = position(height, format, index);
+        Source::chunk(self, &Msg::parse(&raw)?, &raw)
+    }
 }
 
 pub fn fetch(chain: &str, peer: &str, height: &str, hash: &str, path: &str) -> Res<()> {
@@ -156,13 +219,10 @@ pub fn restore(
     if height == 0 || height >= i64::MAX as usize || hash.len() != 32 || chain.is_empty() {
         return Err("expected trusted height, chain ID and 32-byte app hash");
     }
-    let mut app = App::sync_node();
-    let mut sync = Sync::new(chain, None, 0);
-    sync.keep_data = true;
     let mut link = crate::peer_link::dial(peer, chain.as_bytes(), CHANNELS)?;
     link.channel(LIST, &message(1, &[]))?;
     let mut announcements = 0;
-    let chunks = loop {
+    let (chunks, mut restore) = loop {
         let (channel, packet) = link.read_channel(4100000)?;
         let envelope = Msg::parse(&packet)?;
         envelope.check_tags(&[18], &[])?;
@@ -179,12 +239,7 @@ pub fn restore(
         }
         announcements += 1;
         if s.n(1) == height && s.n(2) == 3 {
-            let mut offer = message(1, meta);
-            bytes(&mut offer, 2, hash);
-            if apply(&mut sync, &mut app, 13, &offer)? != 1 {
-                return Err("rejected snapshot offer");
-            }
-            break s.n(3);
+            break (s.n(3), Restore::offer(chain, meta, hash, true)?);
         }
         if s.n(1) < height || announcements == RECENT {
             return Err("requested snapshot unavailable");
@@ -222,27 +277,15 @@ pub fn restore(
             {
                 return Err("missing or unexpected snapshot chunk");
             }
-            let mut q = vec![];
-            integer(&mut q, 1, i);
-            bytes(&mut q, 2, part.b(4));
-            match apply(&mut sync, &mut app, 15, &q)? {
-                1 => break,
-                3 if retries < 2 => retries += 1,
+            match restore.chunk(i, part.b(4))? {
+                true => break,
+                false if retries < 2 => retries += 1,
                 _ => return Err("snapshot restore failed"),
             }
         }
     }
-    let (restored, data) = sync.completed.take().ok_or("incomplete snapshot")?;
-    if restored != height || app.committed != hash {
-        return Err("restored app hash mismatch");
-    }
-    if let Some(params) = params {
-        let actual = crate::params::apply(&Msg::parse(app.consensus(true))?, &Msg::parse(&[])?);
-        if actual != params {
-            return Err("restored consensus parameters differ from checkpoint");
-        }
-    }
     // Open the journal only after the entire state has been verified.
+    let (_, data) = restore.finish(height, hash, params)?;
     let mut current = App::sync_node();
     let mut journal = Journal::open(path, &mut current, Some(chain))?;
     if !current.vacant() {

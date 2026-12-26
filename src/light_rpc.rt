@@ -1,0 +1,316 @@
+// Follow the validator set from one trusted header to a later height, with
+// light blocks from CometBFT RPC servers. Only the header hash that the user
+// supplies is trusted. The servers can withhold blocks but not forge them.
+use crate::{
+    Res, checkpoint_rpc, consensus,
+    light::header_hash,
+    light_verify,
+    proto::{Msg, bytes, integer, message},
+};
+use std::collections::BTreeMap;
+
+pub const DRIFT_NS: usize = 10_000_000_000;
+// Each step at least halves a gap, so honest servers need far fewer.
+const MAX_FETCHES: usize = 1000;
+// Go's part of the way to the next height to try.
+const PIVOT: (usize, usize) = (9, 16);
+
+pub struct Trust {
+    pub chain: String,
+    // At least two servers, as HOST:PORT.
+    pub servers: Vec<String>,
+    pub height: usize,
+    pub hash: Vec<u8>,
+    pub period_ns: usize,
+}
+
+type Fetch<'a> = dyn FnMut(&str, usize) -> Res<Vec<u8>> + 'a;
+
+pub fn fetch(server: &str, height: usize) -> Res<Vec<u8>> {
+    let raw = crate::http::checkpoint_get(server, "signed_block", height)?;
+    checkpoint_rpc::light(&raw, height)
+}
+fn hash(block: &[u8]) -> Res<Vec<u8>> {
+    let block = Msg::parse(block)?;
+    Ok(header_hash(&light_verify::header(&block)?))
+}
+fn height(block: &[u8]) -> Res<usize> {
+    let block = Msg::parse(block)?;
+    Ok(light_verify::header(&block)?.n(3))
+}
+
+impl Trust {
+    pub fn check(&self) -> Res<()> {
+        if self.servers.len() < 2 {
+            return Err("expected at least two RPC servers");
+        }
+        for (i, server) in self.servers.iter().enumerate() {
+            crate::netaddr::split_port(server)?;
+            if self.servers[..i].contains(server) {
+                return Err("expected distinct RPC servers");
+            }
+        }
+        let max = i64::MAX as usize;
+        if self.chain.is_empty() || self.height == 0 || self.height > max - 2 {
+            return Err("invalid trusted chain or height");
+        }
+        if self.hash.len() != 32 || self.period_ns == 0 || self.period_ns > max {
+            return Err("invalid trusted hash or trust period");
+        }
+        Ok(())
+    }
+    // The block at the trusted height, checked against the trusted hash.
+    fn anchor(&self, block: &[u8]) -> Res<()> {
+        let block = Msg::parse(block)?;
+        let header = light_verify::header(&block)?;
+        let commit = Msg::parse(Msg::parse(block.b(1))?.b(2))?;
+        let vals = Msg::parse(block.b(2))?;
+        if header_hash(&header) != self.hash
+            || header.b(2) != self.chain.as_bytes()
+            || header.n(3) != self.height
+            || consensus::set_root(&vals)? != header.b(8)
+            || Msg::parse(commit.b(3))?.b(1) != self.hash
+        {
+            return Err("RPC server has another block at the trusted height");
+        }
+        consensus::commit(&commit)?;
+        consensus::quorum(&vals, &commit, self.chain.as_bytes(), None, false, false)
+    }
+    fn step(&self, old: &[u8], new: &[u8]) -> Res<()> {
+        let mut q = message(2, old);
+        bytes(&mut q, 3, new);
+        bytes(&mut q, 4, Msg::parse(old)?.b(2));
+        integer(&mut q, 5, self.period_ns);
+        bytes(&mut q, 6, &checkpoint_rpc::clock()?);
+        integer(&mut q, 7, DRIFT_NS);
+        integer(&mut q, 8, 1);
+        integer(&mut q, 9, 3);
+        light_verify::verify(&Msg::parse(&q)?, Some(&hash(old)?))?;
+        Ok(())
+    }
+
+    // The verified light block at `target`, by the word of one server.
+    fn follow(&self, server: &str, target: usize, fetch: &mut Fetch) -> Res<Vec<u8>> {
+        if target < self.height {
+            return Err("height is below the trusted one");
+        }
+        let mut trusted = fetch(server, self.height)?;
+        self.anchor(&trusted)?;
+        // Blocks that were too far ahead to verify are kept for later.
+        let mut ahead: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut next = target;
+        for _ in 0..MAX_FETCHES {
+            let low = height(&trusted)?;
+            if low == target {
+                return Ok(trusted);
+            }
+            let block = match ahead.remove(&next) {
+                Some(block) => block,
+                None => fetch(server, next)?,
+            };
+            if height(&block)? != next {
+                return Err("RPC server sent another height");
+            }
+            match self.step(&trusted, &block) {
+                Ok(()) => {
+                    trusted = block;
+                    next = ahead.keys().next().copied().unwrap_or(target);
+                }
+                Err("insufficient overlap") if next > low + 1 => {
+                    ahead.insert(next, block);
+                    let part = (next - low) / PIVOT.1 * PIVOT.0
+                        + (next - low) % PIVOT.1 * PIVOT.0 / PIVOT.1;
+                    next = low + part.max(1);
+                }
+                Err(why) => return Err(why),
+            }
+        }
+        Err("too many steps to the target height")
+    }
+
+    // The header hash at `target`, and two servers that agree on it. Servers
+    // that do not answer are skipped, but a contradiction is an error.
+    pub fn header(&self, target: usize, fetch: &mut Fetch) -> Res<(Vec<u8>, [&str; 2])> {
+        let mut found: Option<(&str, Vec<u8>)> = None;
+        let mut failure = "no RPC server answers";
+        for server in &self.servers {
+            let result = match &found {
+                None => self.follow(server, target, fetch),
+                Some(_) => fetch(server, target),
+            };
+            let block = match result.and_then(|block| hash(&block)) {
+                Ok(block) => block,
+                Err(why) => {
+                    eprintln!("RPC server {server}: {why}");
+                    failure = why;
+                    continue;
+                }
+            };
+            match &found {
+                None => found = Some((server, block)),
+                Some((first, known)) if *known == block => {
+                    return Ok((block, [first, server]));
+                }
+                Some(_) => return Err("RPC servers disagree about a header"),
+            }
+        }
+        Err(if found.is_some() {
+            "no second RPC server confirms the header"
+        } else {
+            failure
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::privval::{consensus_public, consensus_sign};
+
+    const SPAN: usize = 5;
+    fn pair(seed: u8) -> [u8; 64] {
+        let mut pair = [seed; 64];
+        assert!(consensus_public(&[seed; 32], &mut pair[32..]));
+        pair
+    }
+    // One of ten validators is replaced every five heights.
+    fn keys(height: usize) -> Vec<[u8; 64]> {
+        let first = height / SPAN;
+        (first..first + 10).map(|i| pair(i as u8 + 1)).collect()
+    }
+    fn set(height: usize) -> Vec<u8> {
+        let mut out = vec![];
+        let mut members = vec![];
+        for key in keys(height) {
+            let mut v = message(1, &crate::sha256::hash(key[32..].to_vec())[..20]);
+            bytes(&mut v, 2, &message(1, &key[32..]));
+            integer(&mut v, 3, 10);
+            members.push(v);
+        }
+        members.iter().for_each(|v| bytes(&mut out, 1, v));
+        bytes(&mut out, 2, &members[0]);
+        out
+    }
+    // `salt` makes another valid chain with the same validators.
+    fn block(height: usize, salt: u8) -> Vec<u8> {
+        let root = |h| consensus::set_root(&Msg::parse(&set(h)).unwrap()).unwrap();
+        let now = checkpoint_rpc::clock().unwrap();
+        let mut time = vec![];
+        integer(&mut time, 1, Msg::parse(&now).unwrap().n(1) - 5000 + height);
+        let mut version = vec![];
+        integer(&mut version, 1, 11);
+        let mut h = message(1, &version);
+        bytes(&mut h, 2, b"chain");
+        integer(&mut h, 3, height);
+        bytes(&mut h, 4, &time);
+        for tag in [6, 7, 10, 11, 12, 13] {
+            crate::wire::field(&mut h, tag * 8 + 2, &[salt; 32]);
+        }
+        bytes(&mut h, 8, &root(height));
+        bytes(&mut h, 9, &root(height + 1));
+        bytes(&mut h, 14, &[1; 20]);
+        let mut parts = vec![];
+        integer(&mut parts, 1, 1);
+        bytes(&mut parts, 2, &[3; 32]);
+        let mut id = message(1, &header_hash(&Msg::parse(&h).unwrap()));
+        bytes(&mut id, 2, &parts);
+        let mut commit = vec![];
+        integer(&mut commit, 1, height);
+        bytes(&mut commit, 3, &id);
+        for key in keys(height) {
+            let mut sig = vec![];
+            integer(&mut sig, 1, 2);
+            bytes(&mut sig, 2, &crate::sha256::hash(key[32..].to_vec())[..20]);
+            bytes(&mut sig, 3, &time);
+            let doc = crate::light::vote(
+                &Msg::parse(&commit).unwrap(),
+                &Msg::parse(&sig).unwrap(),
+                b"chain",
+            );
+            let mut raw = vec![0; 64];
+            assert!(consensus_sign(&key, &doc.unwrap(), &mut raw));
+            bytes(&mut sig, 4, &raw);
+            bytes(&mut commit, 4, &sig);
+        }
+        let mut signed = message(1, &h);
+        bytes(&mut signed, 2, &commit);
+        let mut light = message(1, &signed);
+        bytes(&mut light, 2, &set(height));
+        light
+    }
+    fn trust() -> Trust {
+        Trust {
+            chain: "chain".into(),
+            servers: ["a:1", "b:1", "c:1"].map(String::from).to_vec(),
+            height: 3,
+            hash: hash(&block(3, 0)).unwrap(),
+            period_ns: 1_000_000_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_distant_header_is_reached_through_smaller_steps() {
+        let trust = trust();
+        trust.check().unwrap();
+        let mut calls = vec![];
+        let (root, servers) = trust
+            .header(200, &mut |server, h| {
+                calls.push((server.to_string(), h));
+                Ok(block(h, 0))
+            })
+            .unwrap();
+        assert!(root == hash(&block(200, 0)).unwrap() && servers == ["a:1", "b:1"]);
+        assert_eq!(calls[..2], [("a:1".into(), 3), ("a:1".into(), 200)]);
+        assert_eq!(calls.last(), Some(&("b:1".into(), 200)));
+        // At least one step for every 35 heights, and few in vain.
+        assert!((7..30).contains(&calls.len()), "{calls:?}");
+    }
+
+    #[test]
+    fn unavailable_and_dishonest_servers_are_noticed() {
+        let run = |sources: [Option<u8>; 3]| {
+            let trust = trust();
+            let result = trust.header(20, &mut |server, h| {
+                let i = (server.as_bytes()[0] - b'a') as usize;
+                sources[i].map(|salt| block(h, salt)).ok_or("offline")
+            });
+            result.map(|(_, servers)| servers.map(str::to_owned))
+        };
+        assert_eq!(run([None, Some(0), Some(0)]).unwrap(), ["b:1", "c:1"]);
+        // The first two servers fork after the trusted height or before.
+        assert_eq!(run([Some(1), Some(0), Some(0)]).unwrap(), ["b:1", "c:1"]);
+        assert!(run([Some(0), Some(1), Some(0)]).is_err());
+        assert!(run([Some(0), None, None]).is_err());
+        assert_eq!(run([None; 3]), Err("offline"));
+    }
+
+    #[test]
+    fn forged_blocks_are_refused() {
+        let trust = trust();
+        let edit = |tag: usize, value: &[u8]| {
+            let raw = block(9, 0);
+            let light = Msg::parse(&raw).unwrap();
+            let signed = Msg::parse(light.b(1)).unwrap();
+            let mut header = signed.b(1).to_vec();
+            bytes(&mut header, tag, value);
+            let mut forged = message(1, &header);
+            bytes(&mut forged, 2, signed.b(2));
+            let mut out = message(1, &forged);
+            bytes(&mut out, 2, light.b(2));
+            out
+        };
+        let old = block(3, 0);
+        assert!(trust.step(&old, &block(9, 0)).is_ok());
+        assert!(trust.step(&old, &edit(11, &[9; 32])).is_err());
+        assert!(trust.step(&old, &edit(2, b"other")).is_err());
+        let raw = block(9, 0);
+        for cut in (0..raw.len()).step_by(7) {
+            assert!(trust.step(&old, &raw[..cut]).is_err());
+        }
+        let expired = Trust {
+            period_ns: 1_000_000_000,
+            ..trust
+        };
+        assert_eq!(expired.step(&old, &raw), Err("expired trust anchor"));
+    }
+}

@@ -7,6 +7,7 @@ is stopped at the end of the context.
 from contextlib import contextmanager
 from os import environ
 from pathlib import Path
+from shutil import copy
 from time import monotonic, sleep
 from urllib.request import urlopen
 import json, re, socket, subprocess
@@ -90,16 +91,24 @@ def wait(what, test, seconds=60):
 
 
 @contextmanager
-def go_node(home, p2p_options=None, app_options=None, env=None, height=1, args=()):
+def go_node(home, p2p_options=None, app_options=None, env=None, height=1, args=(),
+            genesis=None, sync_options=None):
+    """Run a new validator, or a full node of the chain with the given genesis."""
     home = Path(home)
     if not (home / "config/genesis.json").exists():
-        create(home)
-    p2p, rpc, grpc = ports(3)
+        if genesis:
+            run(home, "init", "follower", "--chain-id", CHAIN)
+            copy(genesis, home / "config/genesis.json")
+        else:
+            create(home)
+    p2p, rpc, grpc, signer = ports(4)
     config, app = home / "config/config.toml", home / "config/app.toml"
     options = dict(
         laddr=f"tcp://127.0.0.1:{p2p}", addr_book_strict=False, allow_duplicate_ip=True
     )
+    configure(config, "", priv_validator_grpc_laddr=f"127.0.0.1:{signer}")
     configure(config, "p2p", **{**options, **(p2p_options or {})})
+    configure(config, "statesync", **(sync_options or {}))
     configure(config, "rpc", laddr=f"tcp://127.0.0.1:{rpc}", pprof_laddr="",
               grpc_laddr="")
     configure(app, "grpc", address=f"127.0.0.1:{grpc}")
