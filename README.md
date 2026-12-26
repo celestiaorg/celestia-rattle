@@ -6,18 +6,16 @@ to Anthropic's [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb756
 The executable uses Rattle's Rust dialect. The build skips proofs. Use trusted
 inputs only. The compiler is a research preview and the code is unaudited.
 
-The signed executable runs an ABCI++ application over stdio or loopback TCP,
-including genesis, transaction execution, versioned commits and state sync.
-It also provides offline consensus, evidence, block propagation and light
-client checks. The smaller executable includes data availability tools and
-an unsigned simulator. Loopback peers support authenticated block sync and
-CAT transaction gossip. Networked validators follow staking changes,
-rotate past absent proposers and repropose locked blocks with verified
-prevote certificates. Validators can rejoin a running relay or a reconnecting mesh and
-synchronize missed decisions. Peer exchange supports pinned loopback seeds.
-Validators can exchange proposals and votes directly in a loopback mesh
-or through a relay. Both modes use synchronized phases.
-Asynchronous consensus gossip and some SDK message routes remain incomplete.
+`target/celestia-signed start` is a consensus node for app versions 9 to 11.
+It gets its state from peers, follows Mainnet, and can validate next to Go
+nodes. See [Run a node or a validator](#run-a-node-or-a-validator). Where
+celestia-rs and Go differ, the Go releases v9.0.8, v10.6.0 and v11.0.3 are the
+authority. The node stops at the upgrade to v12.
+
+The other commands are tools for tests: an ABCI++ application over stdio or
+loopback TCP, offline checks of consensus, evidence and light clients, and
+loopback peers and validators with synchronized phases. The smaller executable
+has data availability tools and an unsigned simulator.
 
 ## Build
 
@@ -104,16 +102,14 @@ MsgSend bank accesses and blob shares. The gas boundary suite compares
 fees and sequence changes but roll back messages. The gas step test
 resubmits transfers, multisends and blob payments at each successive
 failure's gasUsed, comparing the full replies including exact operation
-descriptors and rollback roots with v9 and v10. Error logs, gas used
-on some failures and CheckTx-specific reads remain incomplete. The
+descriptors and rollback roots with v9 and v10. The
 staking suite checks twelve transactions at, above and below the gas
 limit, including repeated withdrawals in a single transaction. Unsigned simulations skip SDK gas accounting.
 
 Signed journals have a distinct format. Only use trusted genesis and
-isolated test inputs. This experiment lacks the full Cosmos ante chain,
-full gas metering, some signing modes and complete transaction
-validation. The ordinary abci-sim commands continue to accept unsigned
-transactions. Neither executable is suitable for a validator.
+isolated test inputs. The ordinary abci-sim commands accept unsigned
+transactions. The code is unaudited, so do not use it with a validator key
+that holds real stake.
 
 ### Start from genesis JSON
 
@@ -803,8 +799,8 @@ Run `python tests/gov_payouts.py --delegated` for 37 signed v9 histories,
 including signed IBC handshakes, ICA packet delivery, blob declarations and
 evidence errors.
 Run `python tests/gov_payouts.py` and `python tests/gov_actions.py` for
-v9 and v10 comparisons. Unsupported passed messages can halt
-the application. Block-level events and arbitrary SDK routing remain incomplete.
+v9 and v10 comparisons. The application stops at a passed message that it
+cannot execute as Go does, because a wrong result would fork the chain.
 Run `python3 tests/test_gov.py` for 44 historical v9 and v10 queries.
 
 ### Validator registration and edits
@@ -1066,8 +1062,7 @@ metadata error acknowledgements. `tests/forward_retry.py` compares timeout
 and timeout-on-close callbacks for malformed memos, insufficient escrow,
 refund amounts and recovery after a failed transfer. `tests/forward_refund.py`
 checks final refunds, recovery addresses, channel capabilities and voucher
-traces for error acknowledgements and timeouts. Arbitrary memo escapes and full
-error handling are incomplete. This runtime is experimental.
+traces for error acknowledgements and timeouts.
 
 
 Governance can recover frozen or expired Tendermint clients using a higher
@@ -2315,6 +2310,17 @@ Go validator. `tests/start_validator.py` runs a chain with one Rattle validator
 and a Go follower, then a chain with two validators of each kind where the
 Rattle ones crash again and again. `tests/start_snapshot.py` compares
 snapshots with those of Go.
+
+Known limits:
+
+- By hash, in searches and for share proofs, the RPC server finds only the
+  blocks in memory. An RPC request can have 16 MiB, and 432 MiB in Go.
+- The largest tested blocks have squares of 512. A block of 128 MiB is untested.
+- Keep `--snapshot-interval` times `--snapshot-keep-recent` below
+  `--min-retain-blocks`. Else a node that restores a snapshot lacks blocks.
+- `CheckTx` can refuse a transaction with another code or text than Go.
+- Early v10 releases (v10.4 and v10.5) accept other recovery IDs in signatures.
+  This code follows v10.6.0.
 
 ### Loopback peer exchange
 
