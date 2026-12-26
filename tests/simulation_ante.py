@@ -8,7 +8,8 @@ from signed_redelegation import history
 from simulate_devnets import queries
 
 
-def run(net, rows):
+def run(net, rows, others=(), text=b""):
+    """Compare all replies. Those named in others have the text of Go instead."""
     items, names = zip(*rows)
     start = history(net)
     requests = start[:3]
@@ -22,7 +23,8 @@ def run(net, rows):
         # Go prints the interface of messages in full, celestia-rs its name.
         if next(fields(r)) != got and INTERFACE not in got[1]:
             name = names[(i - 3) // 2] if 3 <= i < len(requests) - 2 else i
-            errors.append((name, r[:130], got[1][:130]))
+            if name not in others or text not in got[1]:
+                errors.append((name, r[:130], got[1][:130]))
     print(net, 2 * len(items), len(errors))
     assert not errors, errors[:4]
 

@@ -17,6 +17,7 @@ from signed_redelegation import history, values
 RECORDED = [
     "bridge_basic",
     "channel_conditions",
+    "client_headers",
     "client_trust",
     "controller_validation",
     "exec_coins",
