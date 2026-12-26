@@ -8,7 +8,8 @@ The executable uses Rattle's Rust dialect. The build skips the
 inputs only. The compiler is a research preview and the code is unaudited.
 
 `target/celestia-signed start` is a consensus node for app versions 9 to 11. It
-follows the chain through app versions 5 to 8 too.
+follows the chain through app versions 5 to 8 too. `segment` executes blocks of
+all versions from 1 to 11 (see [Older app versions](#older-app-versions)).
 It gets its state from peers, follows Mainnet, and can validate next to Go
 nodes. See [Run a node or a validator](#run-a-node-or-a-validator). Where
 celestia-rs and Go differ, the Go releases v9.0.8, v10.6.0 and v11.0.3 are the
@@ -4011,16 +4012,25 @@ retention heights and journal recovery against celestia-rs.
 
 `src/release.rt` holds the rules that depend on the app version,
 `src/v046_to_v4.rt` the upgrade to version 4, and `src/upgrades.rt` the upgrades
-to versions 5, 6, 8 and 9. The node executes
-blocks of app versions 5 to 11. For versions before 9 it only follows the
-chain: it does not propose blocks or check proposals like the old releases.
+to versions 5, 6, 8 and 9. For versions before 9 the program only executes
+blocks: it does not propose blocks or check proposals like the old releases.
+
+App versions 1 to 3 used cosmos-sdk v0.46. `src/v046_app.rt` executes their
+blocks with modules of their own (`src/v046_*.rt`) and presents them as
+FinalizeBlock. It answers no module queries of that SDK, and CheckTx rejects
+every transaction. State sync takes the snapshots of those versions (format
+2) too. The first version 2 height is not in the state: the program knows it
+for the public networks.
 
 Run `python3 tests/go_replay.py` to execute recorded Go blocks of versions 1
 to 11, with each upgrade, and compare the results, events, validator updates,
 parameters and the content of every store. Set `CELESTIA_REPLAYS` to a
 checkout of celestia-rs. The recordings that go back to a genesis also compare
 the root of each store and the app hash. The others start from the pairs of a
-state, whose trees do not have the shape of the trees in Go.
+state, whose trees do not have the shape of the trees in Go. A name with `@5`
+starts from the snapshot that Go wrote at height 5, and `--restart` starts a new
+application from the database after each block. `python3 tests/old_state.py`
+kills the application at random moments instead, from version 1 to 5.
 
 `segment` executes a range of blocks from Mainnet without a network. It takes
 a Go snapshot or a genesis file, and reads the chain state and block sync
