@@ -1,0 +1,407 @@
+// The solo machine client of ibc-go v6 (ibc.lightclients.solomachine.v2). Its
+// messages differ from the v3 messages of later releases.
+use crate::{
+    ibc::{SOLO_CONS, Validation, consensus_error, solo_consensus},
+    proto::{Msg, bytes, integer, message},
+    solo,
+    txdecode::{go_string, gogo},
+    v046_ctx::{Ctx, Go, Stop, any, fail, plain, sdk, sdk_stop},
+    v046_ibc_client::{self as client, Client, Height, Kind, Proven, checked, stop},
+};
+
+pub const STATE: &[u8] = b"/ibc.lightclients.solomachine.v2.ClientState";
+pub const CONSENSUS: &[u8] = b"/ibc.lightclients.solomachine.v2.ConsensusState";
+pub const HEADER: &[u8] = b"/ibc.lightclients.solomachine.v2.Header";
+pub const EVIDENCE: &[u8] = b"/ibc.lightclients.solomachine.v2.Misbehaviour";
+const SPACE: &[u8] = b"solo machine";
+
+// A message type that is in no table here.
+const ANY: usize = usize::MAX;
+const SIGNED: usize = 4;
+const TYPES: [(&str, &[solo::Known]); 5] = [
+    (
+        "ClientState",
+        &[
+            ("Sequence", 1, 0, 0),
+            ("IsFrozen", 2, 0, 0),
+            ("ConsensusState", 3, 2, 1),
+            ("AllowUpdateAfterProposal", 4, 0, 0),
+        ],
+    ),
+    (
+        "ConsensusState",
+        &[
+            ("PublicKey", 1, 2, ANY),
+            ("Diversifier", 2, 2, 0),
+            ("Timestamp", 3, 0, 0),
+        ],
+    ),
+    (
+        "Header",
+        &[
+            ("Sequence", 1, 0, 0),
+            ("Timestamp", 2, 0, 0),
+            ("Signature", 3, 2, 0),
+            ("NewPublicKey", 4, 2, ANY),
+            ("NewDiversifier", 5, 2, 0),
+        ],
+    ),
+    (
+        "Misbehaviour",
+        &[
+            ("ClientId", 1, 2, 0),
+            ("Sequence", 2, 0, 0),
+            ("SignatureOne", 3, 2, SIGNED),
+            ("SignatureTwo", 4, 2, SIGNED),
+        ],
+    ),
+    (
+        "SignatureAndData",
+        &[
+            ("Signature", 1, 2, 0),
+            ("DataType", 2, 0, 0),
+            ("Data", 3, 2, 0),
+            ("Timestamp", 4, 0, 0),
+        ],
+    ),
+];
+
+// Decode a message as Go does and encode it again.
+fn canonical(raw: &[u8], ty: usize) -> Result<Vec<u8>, String> {
+    let (name, known) = TYPES[ty];
+    let fields = solo::known(raw, name, known)?;
+    let mut out = vec![];
+    for &(label, id, wire, child) in known {
+        let found: Vec<_> = fields.iter().filter(|f| f.id == id).collect();
+        let Some(last) = found.last() else {
+            continue;
+        };
+        if wire == 0 {
+            let n = match label {
+                "IsFrozen" | "AllowUpdateAfterProposal" => (last.n != 0) as usize,
+                "DataType" => last.n as i32 as usize,
+                _ => last.n,
+            };
+            integer(&mut out, id, n);
+        } else if child == 0 {
+            if !last.data.is_empty() {
+                bytes(&mut out, id, last.data);
+            }
+        } else {
+            let whole = found.iter().map(|f| f.data).collect::<Vec<_>>().concat();
+            let value = match child {
+                ANY => gogo(&whole, "google.protobuf.Any")?,
+                _ => canonical(&whole, child)?,
+            };
+            bytes(&mut out, id, &value);
+        }
+    }
+    Ok(out)
+}
+
+// The type of a solo machine message in an Any, and its value.
+pub fn decode(url: &[u8], raw: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    let ty = [STATE, CONSENSUS, HEADER, EVIDENCE]
+        .iter()
+        .position(|u| *u == url)?;
+    Some(canonical(raw, ty))
+}
+
+pub fn state_error(c: &Msg) -> crate::Res<Validation> {
+    if c.n(1) == 0 {
+        let why = "sequence cannot be 0: light client is invalid";
+        return Ok(Some((3, b"client", why.into())));
+    }
+    if c.many(3).is_empty() {
+        return Ok(consensus_error("consensus state cannot be nil"));
+    }
+    solo_consensus(&Msg::parse(c.b(3))?)
+}
+
+pub fn validate_header(h: &Msg) -> Go<()> {
+    let bad = |why: &str| fail(12, b"client", format!("{why}: invalid client header"));
+    if h.n(1) == 0 {
+        return bad("sequence number cannot be zero");
+    }
+    if h.n(2) == 0 {
+        return bad("timestamp cannot be zero");
+    }
+    if !h.b(5).is_empty() && go_string(h.b(5)).trim().is_empty() {
+        return bad("diversifier cannot contain only spaces");
+    }
+    if h.b(3).is_empty() {
+        return bad("signature cannot be empty");
+    }
+    if solo::empty_key(h.b(4)).map_err(stop)? {
+        return bad("new public key cannot be empty");
+    }
+    Ok(())
+}
+
+pub fn validate_evidence(m: &Msg) -> Go<()> {
+    if let Some(why) = crate::ibc::bad_id(&go_string(m.b(1)), 9, 64) {
+        let log = format!("invalid client identifier for solo machine: {why}");
+        return fail(2, b"host", log);
+    }
+    let bad = |why: &str| {
+        let log = format!("{why}: invalid light client misbehaviour");
+        fail(13, b"client", log)
+    };
+    if m.n(2) == 0 {
+        return bad("sequence cannot be 0");
+    }
+    let mut parts = vec![];
+    for (tag, which) in [(3, "one"), (4, "two")] {
+        if m.many(tag).is_empty() {
+            return Err(client::nil_pointer());
+        }
+        let s = Msg::parse(m.b(tag))?;
+        let why = if s.b(1).is_empty() {
+            "signature cannot be empty"
+        } else if s.b(3).is_empty() {
+            "data for signature cannot be empty"
+        } else if s.n(2) == 0 {
+            "data type cannot be UNSPECIFIED"
+        } else if s.n(4) == 0 {
+            "timestamp cannot be 0"
+        } else {
+            parts.push(s);
+            continue;
+        };
+        let log = format!(
+            "signature {which} failed basic validation: {why}: invalid signature and data"
+        );
+        return fail(4, SPACE, log);
+    }
+    if parts[0].b(1) == parts[1].b(1) {
+        return bad("misbehaviour signatures cannot be equal");
+    }
+    if parts[0].b(3) == parts[1].b(3) {
+        return bad("misbehaviour signature data must be signed over different messages");
+    }
+    Ok(())
+}
+
+fn encode_state(sequence: usize, frozen: bool, consensus: &[u8], allow: usize) -> Client {
+    let mut raw = vec![];
+    integer(&mut raw, 1, sequence);
+    integer(&mut raw, 2, frozen as usize);
+    bytes(&mut raw, 3, consensus);
+    integer(&mut raw, 4, allow);
+    Client {
+        kind: Kind::Solo,
+        value: raw,
+    }
+}
+fn encode_consensus(key: &[u8], diversifier: &[u8], time: usize) -> Vec<u8> {
+    let mut raw = message(1, key);
+    if !diversifier.is_empty() {
+        bytes(&mut raw, 2, diversifier);
+    }
+    integer(&mut raw, 3, time);
+    raw
+}
+
+// The document that a solo machine signs.
+fn document(sequence: usize, time: usize, diversifier: &[u8], ty: usize, data: &[u8]) -> Vec<u8> {
+    let mut raw = vec![];
+    integer(&mut raw, 1, sequence);
+    integer(&mut raw, 2, time);
+    if !diversifier.is_empty() {
+        bytes(&mut raw, 3, diversifier);
+    }
+    integer(&mut raw, 4, ty);
+    if !data.is_empty() {
+        bytes(&mut raw, 5, data);
+    }
+    raw
+}
+
+// The initial consensus state must be the one in the client state.
+pub fn initialize(c: &Msg, consensus: &[u8]) -> Go<()> {
+    if c.b(3) == consensus {
+        return Ok(());
+    }
+    let text = |raw| go_string(&crate::compact::render(SOLO_CONS, raw, false));
+    let log = format!(
+        "consensus state in initial client does not equal initial consensus state. expected: {}, got: {}: invalid consensus state",
+        text(c.b(3)),
+        text(consensus)
+    );
+    fail(8, b"client", log)
+}
+
+// CheckHeaderAndUpdateState: the new client state and consensus state.
+pub fn update(c: &Msg, h: &Msg) -> Go<(Client, Vec<u8>)> {
+    let cons = Msg::parse(c.b(3))?;
+    let bad = |why: String| fail(12, b"client", format!("{why}: invalid client header"));
+    if h.n(1) != c.n(1) {
+        return bad(format!(
+            "header sequence does not match the client state sequence ({} != {})",
+            h.n(1),
+            c.n(1)
+        ));
+    }
+    if h.n(2) < cons.n(3) {
+        return bad(format!(
+            "header timestamp is less than to the consensus state timestamp ({} < {})",
+            h.n(2),
+            cons.n(3)
+        ));
+    }
+    let mut data = message(1, h.b(4));
+    if !h.b(5).is_empty() {
+        bytes(&mut data, 2, h.b(5));
+    }
+    let doc = document(h.n(1), h.n(2), h.b(5), 9, &data);
+    let signature = solo::decode(h.b(3)).map_err(stop)?;
+    if let Err(failure) = solo::verify(cons.b(1), &doc, signature) {
+        return Err(match stop(failure) {
+            Stop::Error(.., log) => Stop::Error(2, SPACE, format!("{log}: invalid header")),
+            other => other,
+        });
+    }
+    let next = encode_consensus(h.b(4), h.b(5), h.n(2));
+    let state = encode_state(c.n(1).wrapping_add(1), c.n(2) != 0, &next, c.n(4));
+    Ok((state, any(CONSENSUS, &next)))
+}
+
+// Whether the data has the type that it claims.
+fn check_data(ty: usize, data: &[u8]) -> Go<()> {
+    let fields: &[solo::Known] = match ty {
+        1 => &[("Path", 1, 2, 0), ("ClientState", 2, 2, 0)],
+        2 => &[("Path", 1, 2, 0), ("ConsensusState", 2, 2, 0)],
+        3 => &[("Path", 1, 2, 0), ("Connection", 2, 2, 0)],
+        4 => &[("Path", 1, 2, 0), ("Channel", 2, 2, 0)],
+        5 => &[("Path", 1, 2, 0), ("Commitment", 2, 2, 0)],
+        6 => &[("Path", 1, 2, 0), ("Acknowledgement", 2, 2, 0)],
+        7 => &[("Path", 1, 2, 0)],
+        8 => &[("Path", 1, 2, 0), ("NextSeqRecv", 2, 0, 0)],
+        _ => {
+            let log = "unsupported data type types.DataType: invalid data type";
+            return fail(7, SPACE, log);
+        }
+    };
+    let name = match ty {
+        1 => "ClientStateData",
+        2 => "ConsensusStateData",
+        3 => "ConnectionStateData",
+        4 => "ChannelStateData",
+        5 => "PacketCommitmentData",
+        6 => "PacketAcknowledgementData",
+        7 => "PacketReceiptAbsenceData",
+        _ => "NextSequenceRecvData",
+    };
+    let found = solo::known(data, name, fields).or_else(plain)?;
+    let parts: Vec<_> = found.iter().filter(|f| f.id == 2).map(|f| f.data).collect();
+    let part = (!parts.is_empty()).then(|| parts.concat());
+    match (ty, &part) {
+        (1, _) => _ = client::unpack_state(part.as_deref())?,
+        (2, _) => _ = client::unpack_consensus(part.as_deref())?,
+        (3, Some(raw)) => _ = gogo(raw, "ibc.core.connection.v1.ConnectionEnd").or_else(plain)?,
+        (4, Some(raw)) => _ = gogo(raw, "ibc.core.channel.v1.Channel").or_else(plain)?,
+        _ => (),
+    }
+    Ok(())
+}
+
+// CheckMisbehaviourAndUpdateState: the frozen client.
+pub fn misbehaviour(c: &Msg, m: &Msg) -> Go<Client> {
+    let cons = Msg::parse(c.b(3))?;
+    for (tag, which) in [(3, "one"), (4, "two")] {
+        let s = Msg::parse(m.b(tag))?;
+        let check = || -> Go<()> {
+            check_data(s.n(2), s.b(3))?;
+            let doc = document(m.n(2), s.n(4), cons.b(2), s.n(2), s.b(3));
+            let signature = solo::decode(s.b(1)).map_err(stop)?;
+            solo::verify(cons.b(1), &doc, signature).map_err(stop)
+        };
+        check().map_err(|e| e.wrap(&format!("failed to verify signature {which}")))?;
+    }
+    Ok(encode_state(c.n(1), true, c.b(3), c.n(4)))
+}
+
+// Verify a proof, which is a signature, and count it in the client state.
+pub fn verify(
+    ctx: &mut Ctx,
+    id: &[u8],
+    c: &Msg,
+    height: Height,
+    prefix: &[u8],
+    proof: &[u8],
+    path: &[u8],
+    value: &Proven,
+) -> Go<()> {
+    let (ty, data) = match value {
+        Proven::Client(raw) => (1, Some(*raw)),
+        Proven::Consensus(raw) => (2, Some(*raw)),
+        Proven::Connection(raw) => (3, Some(*raw)),
+        Proven::Channel(raw) => (4, Some(*raw)),
+        Proven::Commitment(raw) => (5, Some(*raw)),
+        Proven::Acknowledgement(raw) => (6, Some(*raw)),
+        Proven::Absence => (7, None),
+        Proven::NextReceive(_) => (8, None),
+    };
+    // The proofs of a connection handshake follow each other in one message.
+    let later = if ty < 3 { ty } else { 0 };
+    let sequence = height.1.wrapping_add(later);
+    if height.0 != 0 {
+        let log = format!(
+            "revision must be 0 for solomachine, got revision-number: {}",
+            height.0
+        );
+        return sdk(26, log);
+    }
+    let (signature, time) = solo::signed(proof, "*types").map_err(stop)?;
+    if c.many(3).is_empty() {
+        return checked(consensus_error("consensus state cannot be empty"));
+    }
+    let cons = Msg::parse(c.b(3))?;
+    if c.n(1) != sequence {
+        return Err(sdk_stop(
+            26,
+            format!(
+                "client state sequence != proof sequence ({} != {sequence})",
+                c.n(1)
+            ),
+        ));
+    }
+    solo::check_time(cons.n(3), time).map_err(stop)?;
+    let full = client::prefixed(prefix, path)?;
+    let mut raw = message(1, client::path_text(&full).as_bytes());
+    match (value, data) {
+        (Proven::NextReceive(n), _) => integer(&mut raw, 2, *n),
+        (_, Some(v)) if ty < 5 || !v.is_empty() => bytes(&mut raw, 2, v),
+        _ => (),
+    }
+    let doc = document(sequence, time, cons.b(2), ty, &raw);
+    solo::verify(cons.b(1), &doc, signature).map_err(stop)?;
+    let next = encode_consensus(cons.b(1), cons.b(2), time);
+    let state = encode_state(sequence.wrapping_add(1), c.n(2) != 0, &next, c.n(4));
+    client::write(ctx, id, &state)
+}
+
+// CheckSubstituteAndUpdateState of a client update proposal.
+pub fn substitute(c: &Msg, other: &Client) -> Go<Client> {
+    if c.n(4) == 0 {
+        let log = "solo machine client is not allowed to updated with a proposal: unable to update light client";
+        return fail(23, b"client", log);
+    }
+    if other.kind != Kind::Solo {
+        let log = format!(
+            "substitute client state type {}, expected  *types.ClientState: invalid client type",
+            other.kind.go_type()
+        );
+        return fail(10, b"client", log);
+    }
+    let next = Msg::parse(&other.value)?;
+    let key = |c: &Msg| -> Go<Vec<u8>> {
+        let any = Msg::parse(c.b(3))?.b(1).to_vec();
+        Ok(crate::txdecode::held_key(&any)?)
+    };
+    if key(c)? == key(&next)? {
+        let log = "subject and substitute have the same public key: invalid client header";
+        return fail(12, b"client", log);
+    }
+    Ok(encode_state(next.n(1), false, next.b(3), c.n(4)))
+}

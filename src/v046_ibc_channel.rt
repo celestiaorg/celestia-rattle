@@ -1,0 +1,574 @@
+// 04-channel handshakes of ibc-go v6, and the capabilities that route a port
+// or a channel to its application.
+use crate::{
+    ibc,
+    proto::{Msg, bytes, integer, message},
+    txdecode::go_string,
+    v046_cap as cap,
+    v046_ctx::{Ctx, Go, Stop, fail, panic},
+    v046_ibc_client::{Proven, STORE, checked, number, read_height, signer, verify},
+    v046_ibc_connection::{self as connection, proof, some_height, state_name},
+    v046_ibc_host as host, v046_ibc_transfer as transfer,
+};
+
+pub const SPACE: &[u8] = b"channel";
+const NEXT: &[u8] = b"nextChannelSequence";
+pub const UNORDERED: usize = 1;
+pub const ORDERED: usize = 2;
+pub const INIT: usize = 1;
+const TRYOPEN: usize = 2;
+pub const OPEN: usize = 3;
+pub const CLOSED: usize = 4;
+
+pub fn order_name(n: usize) -> String {
+    match n {
+        0 => "ORDER_NONE_UNSPECIFIED".into(),
+        UNORDERED => "ORDER_UNORDERED".into(),
+        ORDERED => "ORDER_ORDERED".into(),
+        _ => (n as i32).to_string(),
+    }
+}
+pub fn channel_state(n: usize) -> String {
+    match n {
+        CLOSED => "STATE_CLOSED".into(),
+        _ => state_name(n),
+    }
+}
+
+// A channel end. The channel names the port and channel of the other chain.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Channel {
+    pub state: usize,
+    pub order: usize,
+    pub port: Vec<u8>,
+    pub id: Vec<u8>,
+    pub hops: Vec<Vec<u8>>,
+    pub version: Vec<u8>,
+}
+impl Channel {
+    pub fn decode(raw: &[u8]) -> Go<Self> {
+        let m = Msg::parse(raw)?;
+        let other = Msg::parse(m.b(3))?;
+        Ok(Self {
+            state: m.n(1),
+            order: m.n(2),
+            port: other.b(1).to_vec(),
+            id: other.b(2).to_vec(),
+            hops: m.many(4).iter().map(|h| h.to_vec()).collect(),
+            version: m.b(5).to_vec(),
+        })
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut other = vec![];
+        optional(&mut other, 1, &self.port);
+        optional(&mut other, 2, &self.id);
+        let mut raw = vec![];
+        integer(&mut raw, 1, self.state);
+        integer(&mut raw, 2, self.order);
+        bytes(&mut raw, 3, &other);
+        for hop in &self.hops {
+            bytes(&mut raw, 4, hop);
+        }
+        optional(&mut raw, 5, &self.version);
+        raw
+    }
+    pub fn hop(&self) -> Go<&[u8]> {
+        match self.hops.first() {
+            Some(hop) => Ok(hop),
+            None => panic("runtime error: index out of range [0] with length 0"),
+        }
+    }
+}
+fn optional(out: &mut Vec<u8>, field: usize, value: &[u8]) {
+    if !value.is_empty() {
+        bytes(out, field, value);
+    }
+}
+
+// The path of something below a channel.
+pub fn path(kind: &str, port: &[u8], id: &[u8]) -> Vec<u8> {
+    [kind.as_bytes(), b"/ports/", port, b"/channels/", id].concat()
+}
+pub fn key(port: &[u8], id: &[u8]) -> Vec<u8> {
+    path("channelEnds", port, id)
+}
+pub fn read(ctx: &mut Ctx, port: &[u8], id: &[u8]) -> Go<Option<Channel>> {
+    match ctx.get(STORE, &key(port, id))? {
+        Some(raw) => Ok(Some(Channel::decode(&raw)?)),
+        None => Ok(None),
+    }
+}
+pub fn write(ctx: &mut Ctx, port: &[u8], id: &[u8], channel: &Channel) -> Go<()> {
+    ctx.set(STORE, &key(port, id), &channel.encode())
+}
+pub fn sequence(ctx: &mut Ctx, kind: &str, port: &[u8], id: &[u8]) -> Go<Option<usize>> {
+    match ctx.get(STORE, &path(kind, port, id))? {
+        Some(raw) => Ok(Some(number(&raw)?)),
+        None => Ok(None),
+    }
+}
+pub fn set_sequence(ctx: &mut Ctx, kind: &str, port: &[u8], id: &[u8], n: usize) -> Go<()> {
+    ctx.set(STORE, &path(kind, port, id), &(n as u64).to_be_bytes())
+}
+
+// The names of capabilities.
+pub fn port_name(port: &[u8]) -> Vec<u8> {
+    [b"ports/", port].concat()
+}
+pub fn name(port: &[u8], id: &[u8]) -> Vec<u8> {
+    path("capabilities", port, id)
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum App {
+    Transfer,
+    Host,
+}
+// The application that owns a capability together with the ibc module.
+pub fn route(ctx: &mut Ctx, name: &[u8]) -> Go<(App, usize)> {
+    let (owners, index) = cap::lookup(ctx, "ibc", name)
+        .map_err(|e| e.wrap("could not retrieve module from port-id"))?;
+    let module = match owners.as_slice() {
+        [a, b] if a == b"ibc" => b,
+        [a, _] => a,
+        _ => {
+            let list: Vec<_> = owners.iter().map(|o| go_string(o)).collect();
+            return panic(format!(
+                "capability should only be owned by port or channel owner and ibc module, multiple owners currently not supported, owners: [{}]",
+                list.join(" ")
+            ));
+        }
+    };
+    match module.as_slice() {
+        b"transfer" => Ok((App::Transfer, index)),
+        b"icahost" => Ok((App::Host, index)),
+        _ => fail(
+            5,
+            b"port",
+            format!("route not found to module: {}: route not found", go_string(module)),
+        ),
+    }
+}
+// Bind a port and return its capability.
+pub fn bind(ctx: &mut Ctx, port: &[u8]) -> Go<usize> {
+    let name = port_name(port);
+    if cap::get(ctx, "ibc", &name)?.is_some() {
+        return panic(format!("port {} is already bound", go_string(port)));
+    }
+    cap::new(ctx, "ibc", &name)
+}
+
+fn port_id(m: &Msg) -> Go<()> {
+    checked(ibc::host_error(m.b(1), 2, "port")?)
+}
+fn own_id(m: &Msg) -> Go<()> {
+    port_id(m)?;
+    if ibc::numbered_id(&go_string(m.b(2)), "channel-") {
+        return Ok(());
+    }
+    fail(18, SPACE, "invalid channel identifier")
+}
+fn validate_channel(raw: &[u8], state: usize, what: &str, who: &[u8]) -> Go<()> {
+    let c = Channel::decode(raw)?;
+    let want = &channel_state(state)[6..];
+    if c.state != state {
+        let got = channel_state(c.state);
+        let log = format!(
+            "channel state must be {want} in {what}. expected: STATE_{want}, got: {got}: invalid channel state"
+        );
+        return fail(5, SPACE, log);
+    }
+    if state == INIT && !c.id.is_empty() {
+        let log = "counterparty channel identifier must be empty: invalid counterparty channel";
+        return fail(7, SPACE, log);
+    }
+    if state != INIT {
+        checked(ibc::host_error(&c.id, 8, "counterparty channel")?)?;
+    }
+    signer(who)?;
+    if let Some((code, log)) = ibc::channel_fields_error(c.order, c.hops.len()) {
+        return fail(code, SPACE, log);
+    }
+    checked(ibc::host_error(c.hop()?, 10, "connection hop")?)?;
+    checked(ibc::host_error(&c.port, 2, "counterparty port")?)
+}
+pub fn validate_init(m: &Msg) -> Go<()> {
+    port_id(m)?;
+    validate_channel(m.b(2), INIT, "MsgChannelOpenInit", m.b(3))
+}
+pub fn validate_try(m: &Msg) -> Go<()> {
+    port_id(m)?;
+    if !m.b(2).is_empty() {
+        let log = "previous channel identifier must be empty, this field has been deprecated as crossing hellos are no longer supported: invalid channel identifier";
+        return fail(18, SPACE, log);
+    }
+    proof(m.b(5), "cannot submit an empty proof init")?;
+    some_height(m.b(6), "proof")?;
+    validate_channel(m.b(3), TRYOPEN, "MsgChannelOpenTry", m.b(7))
+}
+pub fn validate_ack(m: &Msg) -> Go<()> {
+    own_id(m)?;
+    checked(ibc::host_error(m.b(3), 8, "counterparty channel")?)?;
+    proof(m.b(5), "cannot submit an empty proof try")?;
+    some_height(m.b(6), "proof")?;
+    signer(m.b(7))
+}
+pub fn validate_confirm(m: &Msg) -> Go<()> {
+    own_id(m)?;
+    proof(m.b(3), "cannot submit an empty proof ack")?;
+    some_height(m.b(4), "proof")?;
+    signer(m.b(5))
+}
+pub fn validate_close(m: &Msg) -> Go<()> {
+    own_id(m)?;
+    signer(m.b(3))
+}
+pub fn validate_close_confirm(m: &Msg) -> Go<()> {
+    own_id(m)?;
+    proof(m.b(3), "cannot submit an empty proof init")?;
+    some_height(m.b(4), "proof")?;
+    signer(m.b(5))
+}
+
+pub fn bad_state<T>(why: String) -> Go<T> {
+    fail(5, SPACE, format!("{why}: invalid channel state"))
+}
+pub fn both_ids(port: &[u8], id: &[u8]) -> String {
+    format!("port ID ({}) channel ID ({})", go_string(port), go_string(id))
+}
+pub fn existing(ctx: &mut Ctx, port: &[u8], id: &[u8], log: String) -> Go<Channel> {
+    match read(ctx, port, id)? {
+        Some(channel) => Ok(channel),
+        None => fail(3, SPACE, format!("{log}: channel not found")),
+    }
+}
+pub fn not_owned<T>(log: String) -> Go<T> {
+    fail(9, SPACE, format!("{log}: channel capability not found"))
+}
+fn authenticate(ctx: &mut Ctx, index: usize, port: &[u8], id: &[u8]) -> Go<()> {
+    if cap::authenticate(ctx, "ibc", index, &name(port, id))? {
+        return Ok(());
+    }
+    not_owned(format!(
+        "caller does not own capability for channel, {}",
+        both_ids(port, id)
+    ))
+}
+pub fn find_connection(ctx: &mut Ctx, id: &[u8]) -> Go<Vec<u8>> {
+    match connection::read(ctx, id)? {
+        Some(raw) => Ok(raw),
+        None => fail(
+            3,
+            b"connection",
+            format!("{}: connection not found", go_string(id)),
+        ),
+    }
+}
+pub fn open_connection(ctx: &mut Ctx, id: &[u8]) -> Go<Vec<u8>> {
+    let raw = find_connection(ctx, id)?;
+    let state = Msg::parse(&raw)?.n(3);
+    if state != 3 {
+        let log = format!(
+            "connection state is not OPEN (got {}): invalid connection state",
+            state_name(state)
+        );
+        return fail(6, b"connection", log);
+    }
+    Ok(raw)
+}
+fn negotiated(end: &[u8], order: usize) -> Go<()> {
+    let end = Msg::parse(end)?;
+    let versions = end.many(2);
+    let [version] = versions[..] else {
+        return fail(9, b"connection", ibc::single_version(&versions));
+    };
+    let order = order_name(order);
+    if !Msg::parse(version)?.many(2).contains(&order.as_bytes()) {
+        let log = format!(
+            "connection version {} does not support channel ordering: {order}: invalid connection version",
+            ibc::version_text(version)
+        );
+        return fail(9, b"connection", log);
+    }
+    Ok(())
+}
+// The connection of the other chain.
+pub fn other_hops(end: &[u8]) -> Go<Vec<Vec<u8>>> {
+    let end = Msg::parse(end)?;
+    Ok(vec![Msg::parse(end.b(4))?.b(2).to_vec()])
+}
+fn next_id(ctx: &mut Ctx) -> Go<Vec<u8>> {
+    let raw = ctx.get(STORE, NEXT)?;
+    let raw = raw.ok_or(Stop::Panic("next channel sequence is nil".into()))?;
+    let next = number(&raw)?;
+    ctx.set(STORE, NEXT, &(next.wrapping_add(1) as u64).to_be_bytes())?;
+    Ok(format!("channel-{next}").into_bytes())
+}
+fn authenticate_port(ctx: &mut Ctx, index: usize, port: &[u8]) -> Go<()> {
+    if cap::authenticate(ctx, "ibc", index, &port_name(port))? {
+        return Ok(());
+    }
+    let port = go_string(port);
+    let log = format!("caller does not own port capability for port ID {port}: invalid port");
+    fail(4, b"port", log)
+}
+fn new_capability(ctx: &mut Ctx, port: &[u8], id: &[u8]) -> Go<usize> {
+    cap::new(ctx, "ibc", &name(port, id)).map_err(|e| {
+        e.wrap(&format!(
+            "could not create channel capability for port ID {} and channel ID {}",
+            go_string(port),
+            go_string(id)
+        ))
+    })
+}
+fn start_sequences(ctx: &mut Ctx, port: &[u8], id: &[u8]) -> Go<()> {
+    for kind in ["nextSequenceSend", "nextSequenceRecv", "nextSequenceAck"] {
+        set_sequence(ctx, kind, port, id, 1)?;
+    }
+    Ok(())
+}
+fn event(ctx: &mut Ctx, kind: &str, port: &[u8], id: &[u8], c: &Channel, version: bool) -> Go<()> {
+    let mut attrs: Vec<(&[u8], &[u8])> = vec![
+        (b"port_id", port),
+        (b"channel_id", id),
+        (b"counterparty_port_id", &c.port),
+        (b"counterparty_channel_id", &c.id),
+        (b"connection_id", c.hop()?),
+    ];
+    if version {
+        attrs.push((b"version", &c.version));
+    }
+    ctx.emit(kind.as_bytes(), &attrs);
+    message_event(ctx);
+    Ok(())
+}
+pub fn message_event(ctx: &mut Ctx) {
+    ctx.emit(b"message", &[(b"module", b"ibc_channel")]);
+}
+
+// What an application learns about a channel that opens.
+pub struct Opening<'a> {
+    pub order: usize,
+    pub hop: &'a [u8],
+    pub port: &'a [u8],
+    pub id: &'a [u8],
+    pub capability: usize,
+    pub other_port: &'a [u8],
+    pub version: &'a [u8],
+}
+fn callback(what: &str, port: &[u8], id: &[u8]) -> impl Fn(Stop) -> Stop {
+    let (port, id) = (go_string(port), go_string(id));
+    let log = format!("channel {what} callback failed for port ID: {port}, channel ID: {id}");
+    move |e| e.wrap(&log)
+}
+
+pub fn init(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
+    let port = m.b(1);
+    let (app, index) = route(ctx, &port_name(port))?;
+    let mut c = Channel::decode(m.b(2))?;
+    let (id, capability) = open_init(ctx, port, index, &c)
+        .map_err(|e| e.wrap("channel handshake open init failed"))?;
+    let opening = Opening {
+        order: c.order,
+        hop: c.hop()?,
+        port,
+        id: &id,
+        capability,
+        other_port: &c.port,
+        version: &c.version,
+    };
+    let version = match app {
+        App::Transfer => transfer::open_init(ctx, &opening),
+        App::Host => host::refuse(),
+    }
+    .map_err(callback("open init", port, &id))?;
+    c.version = version;
+    write(ctx, port, &id, &c)?;
+    start_sequences(ctx, port, &id)?;
+    event(ctx, "channel_open_init", port, &id, &c, true)?;
+    let mut response = message(1, &id);
+    optional(&mut response, 2, &c.version);
+    Ok(response)
+}
+fn open_init(ctx: &mut Ctx, port: &[u8], index: usize, c: &Channel) -> Go<(Vec<u8>, usize)> {
+    let end = find_connection(ctx, c.hop()?)?;
+    negotiated(&end, c.order)?;
+    authenticate_port(ctx, index, port)?;
+    let id = next_id(ctx)?;
+    let capability = new_capability(ctx, port, &id)?;
+    Ok((id, capability))
+}
+
+pub fn open_try(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
+    let port = m.b(1);
+    let (app, index) = route(ctx, &port_name(port))?;
+    let mut c = Channel::decode(m.b(3))?;
+    let (id, capability) = try_open(ctx, m, port, index, &c)
+        .map_err(|e| e.wrap("channel handshake open try failed"))?;
+    let opening = Opening {
+        order: c.order,
+        hop: c.hop()?,
+        port,
+        id: &id,
+        capability,
+        other_port: &c.port,
+        version: m.b(4),
+    };
+    let version = match app {
+        App::Transfer => transfer::open_try(ctx, &opening),
+        App::Host => host::open_try(ctx, &opening),
+    }
+    .map_err(callback("open try", port, &id))?;
+    start_sequences(ctx, port, &id)?;
+    c.version = version;
+    write(ctx, port, &id, &c)?;
+    event(ctx, "channel_open_try", port, &id, &c, true)?;
+    let mut response = vec![];
+    optional(&mut response, 1, &c.version);
+    Ok(response)
+}
+fn try_open(
+    ctx: &mut Ctx,
+    m: &Msg,
+    port: &[u8],
+    index: usize,
+    c: &Channel,
+) -> Go<(Vec<u8>, usize)> {
+    let id = next_id(ctx)?;
+    authenticate_port(ctx, index, port)?;
+    let end = open_connection(ctx, c.hop()?)?;
+    negotiated(&end, c.order)?;
+    let expected = Channel {
+        state: INIT,
+        order: c.order,
+        port: port.to_vec(),
+        id: vec![],
+        hops: other_hops(&end)?,
+        version: m.b(4).to_vec(),
+    };
+    prove(ctx, &end, m.b(6), m.b(5), &c.port, &c.id, &expected)?;
+    let capability = new_capability(ctx, port, &id)?;
+    Ok((id, capability))
+}
+// The other chain has this channel end.
+pub fn prove(
+    ctx: &mut Ctx,
+    end: &[u8],
+    height: &[u8],
+    proof: &[u8],
+    port: &[u8],
+    id: &[u8],
+    expected: &Channel,
+) -> Go<()> {
+    let value = Proven::Channel(&expected.encode()[..]);
+    verify(ctx, end, read_height(height)?, proof, &key(port, id), &value)
+}
+
+pub fn ack(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
+    let (port, id, version) = (m.b(1), m.b(2), m.b(4));
+    let (app, index) = route(ctx, &name(port, id))?;
+    open_ack(ctx, m, index).map_err(|e| e.wrap("channel handshake open ack failed"))?;
+    match app {
+        App::Transfer => transfer::open_ack(version),
+        App::Host => host::refuse(),
+    }
+    .map_err(callback("open ack", port, id))?;
+    let Some(mut c) = read(ctx, port, id)? else {
+        return Err(Stop::Broken("missing channel"));
+    };
+    c.state = OPEN;
+    c.version = version.to_vec();
+    c.id = m.b(3).to_vec();
+    write(ctx, port, id, &c)?;
+    event(ctx, "channel_open_ack", port, id, &c, false)?;
+    Ok(vec![])
+}
+fn open_ack(ctx: &mut Ctx, m: &Msg, index: usize) -> Go<()> {
+    let (port, id) = (m.b(1), m.b(2));
+    let c = existing(ctx, port, id, both_ids(port, id))?;
+    if c.state != INIT {
+        let state = channel_state(c.state);
+        return bad_state(format!("channel state should be INIT (got {state})"));
+    }
+    authenticate(ctx, index, port, id)?;
+    let end = open_connection(ctx, c.hop()?)?;
+    let expected = Channel {
+        state: TRYOPEN,
+        order: c.order,
+        port: port.to_vec(),
+        id: id.to_vec(),
+        hops: other_hops(&end)?,
+        version: m.b(4).to_vec(),
+    };
+    prove(ctx, &end, m.b(6), m.b(5), &c.port, m.b(3), &expected)
+}
+
+// The other end of a channel in a state.
+pub fn mirror(end: &[u8], port: &[u8], id: &[u8], c: &Channel, state: usize) -> Go<Channel> {
+    Ok(Channel {
+        state,
+        order: c.order,
+        port: port.to_vec(),
+        id: id.to_vec(),
+        hops: other_hops(end)?,
+        version: c.version.clone(),
+    })
+}
+pub fn confirm(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
+    let (port, id) = (m.b(1), m.b(2));
+    let (app, index) = route(ctx, &name(port, id))?;
+    open_confirm(ctx, m, index).map_err(|e| e.wrap("channel handshake open confirm failed"))?;
+    if app == App::Host {
+        host::open_confirm(ctx, port, id).map_err(callback("open confirm", port, id))?;
+    }
+    let Some(mut c) = read(ctx, port, id)? else {
+        return Err(Stop::Broken("missing channel"));
+    };
+    c.state = OPEN;
+    write(ctx, port, id, &c)?;
+    event(ctx, "channel_open_confirm", port, id, &c, false)?;
+    Ok(vec![])
+}
+fn open_confirm(ctx: &mut Ctx, m: &Msg, index: usize) -> Go<()> {
+    let (port, id) = (m.b(1), m.b(2));
+    let c = existing(ctx, port, id, both_ids(port, id))?;
+    if c.state != TRYOPEN {
+        let state = channel_state(c.state);
+        return bad_state(format!("channel state is not TRYOPEN (got {state})"));
+    }
+    authenticate(ctx, index, port, id)?;
+    let end = open_connection(ctx, c.hop()?)?;
+    let expected = mirror(&end, port, id, &c, OPEN)?;
+    prove(ctx, &end, m.b(4), m.b(3), &c.port, &c.id, &expected)
+}
+
+// Neither application lets a user close a channel.
+pub fn close_init(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
+    let (port, id) = (m.b(1), m.b(2));
+    route(ctx, &name(port, id))?;
+    crate::v046_ctx::sdk(18, "user cannot close channel")
+        .map_err(callback("close init", port, id))
+}
+pub fn close_confirm(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
+    let (port, id) = (m.b(1), m.b(2));
+    let (_, index) = route(ctx, &name(port, id))?;
+    close(ctx, m, index).map_err(|e| e.wrap("channel handshake close confirm failed"))?;
+    Ok(vec![])
+}
+fn close(ctx: &mut Ctx, m: &Msg, index: usize) -> Go<()> {
+    let (port, id) = (m.b(1), m.b(2));
+    if !cap::authenticate(ctx, "ibc", index, &name(port, id))? {
+        return not_owned(
+            "caller does not own capability for channel, port ID (%s) channel ID (%s)".into(),
+        );
+    }
+    let mut c = existing(ctx, port, id, both_ids(port, id))?;
+    if c.state == CLOSED {
+        return bad_state("channel is already CLOSED".into());
+    }
+    let end = open_connection(ctx, c.hop()?)?;
+    let expected = mirror(&end, port, id, &c, CLOSED)?;
+    prove(ctx, &end, m.b(4), m.b(3), &c.port, &c.id, &expected)?;
+    c.state = CLOSED;
+    write(ctx, port, id, &c)?;
+    event(ctx, "channel_close_confirm", port, id, &c, false)
+}

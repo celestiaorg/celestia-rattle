@@ -1,0 +1,486 @@
+// ICS-20 transfers of ibc-go v6: the messages, the packets and the traces of
+// denominations.
+use crate::{
+    address,
+    amino::quote,
+    ibc,
+    proto::{Msg, bytes, integer},
+    sdk_math::Value,
+    txdecode::{canonical_number, go_string},
+    v046_auth as auth, v046_bank as bank, v046_cap as cap,
+    v046_coins::{self as coins, Coin, Coins},
+    v046_ctx::{Ctx, Go, Stop, fail, panic, sdk},
+    v046_ibc_channel::{self as channel, Opening, UNORDERED, both_ids, existing, order_name},
+    v046_ibc_client::checked,
+    v046_ibc_packet::{self as packet, Ack},
+    v046_params as params,
+};
+
+pub const NAME: &str = "transfer";
+const STORE: &[u8] = b"transfer";
+const VERSION: &[u8] = b"ics20-1";
+const PORT: &[u8] = &[1];
+
+fn error<T>(code: usize, why: &str) -> Go<T> {
+    let name = match code {
+        3 => "invalid denomination for cross-chain transfer",
+        4 => "invalid ICS20 version",
+        5 => "invalid token amount",
+        6 => "denomination trace not found",
+        7 => "fungible token transfers from this chain are disabled",
+        8 => "fungible token transfers to this chain are disabled",
+        _ => "max transfer channels",
+    };
+    let log = match why {
+        "" => name.into(),
+        _ => format!("{why}: {name}"),
+    };
+    fail(code, STORE, log)
+}
+
+// The channel handshake.
+fn check_channel(ctx: &mut Ctx, o: &Opening) -> Go<()> {
+    let id = go_string(o.id);
+    let number = id.strip_prefix("channel-").and_then(|n| n.parse::<u64>().ok());
+    let number = number.ok_or("invalid channel identifier")?;
+    if number > u32::MAX as u64 {
+        let max = u32::MAX;
+        let why = format!(
+            "channel sequence {number} is greater than max allowed transfer channels {max}"
+        );
+        return error(9, &why);
+    }
+    if o.order != UNORDERED {
+        let log = format!(
+            "expected ORDER_UNORDERED channel, got {} : invalid channel ordering",
+            order_name(o.order)
+        );
+        return fail(6, channel::SPACE, log);
+    }
+    let bound = ctx.get(STORE, PORT)?.unwrap_or_default();
+    if bound != o.port {
+        let (port, bound) = (go_string(o.port), go_string(&bound));
+        let log = format!("invalid port: {port}, expected {bound}: invalid port");
+        return fail(4, b"port", log);
+    }
+    Ok(())
+}
+fn claim(ctx: &mut Ctx, o: &Opening) -> Go<Vec<u8>> {
+    cap::claim(ctx, NAME, o.capability, &channel::name(o.port, o.id))?;
+    Ok(VERSION.to_vec())
+}
+pub fn open_init(ctx: &mut Ctx, o: &Opening) -> Go<Vec<u8>> {
+    check_channel(ctx, o)?;
+    let version = go_string(o.version);
+    if !version.trim().is_empty() && o.version != VERSION {
+        return error(4, &format!("got {version}, expected ics20-1"));
+    }
+    claim(ctx, o)
+}
+pub fn open_try(ctx: &mut Ctx, o: &Opening) -> Go<Vec<u8>> {
+    check_channel(ctx, o)?;
+    if o.version != VERSION {
+        let got = go_string(o.version);
+        let why = format!("invalid counterparty version: got: {got}, expected ics20-1");
+        return error(4, &why);
+    }
+    claim(ctx, o)
+}
+pub fn open_ack(version: &[u8]) -> Go<()> {
+    if version != VERSION {
+        let got = go_string(version);
+        let why = format!("invalid counterparty version: {got}, expected ics20-1");
+        return error(4, &why);
+    }
+    Ok(())
+}
+
+// MsgTransfer
+pub fn validate(m: &Msg) -> Go<()> {
+    checked(ibc::host_error(m.b(1), 2, "source port")?)?;
+    checked(ibc::host_error(m.b(2), 8, "source channel")?)?;
+    let token = Coin::read(m.b(3))?;
+    if !coins::valid_denom(&token.denom) || token.amount.negative() {
+        return sdk(10, token.text());
+    }
+    if !token.amount.positive() {
+        return sdk(5, token.text());
+    }
+    auth::check(auth::account(m.b(4)), "string could not be parsed as address")?;
+    if go_string(m.b(5)).trim().is_empty() {
+        return sdk(7, "missing recipient address");
+    }
+    validate_denom(&go_string(&token.denom))
+}
+fn validate_denom(denom: &str) -> Go<()> {
+    let hash = match denom {
+        "ibc" => "",
+        _ => match denom.strip_prefix("ibc/") {
+            Some(hash) => hash,
+            None => return Ok(()),
+        },
+    };
+    if hash.trim().is_empty() {
+        let why = format!(
+            "denomination should be prefixed with the format 'ibc/{{hash(trace + \"/\" + {denom})}}'"
+        );
+        return error(3, &why);
+    }
+    match ibc::hash_error(hash) {
+        Some(why) => crate::v046_ctx::plain(format!("invalid denom trace hash {hash}: {why}")),
+        None => Ok(()),
+    }
+}
+pub fn execute(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
+    let mut response = vec![];
+    integer(&mut response, 1, transfer(ctx, m)?);
+    Ok(response)
+}
+// Transfer tokens to another chain and return the sequence of the packet.
+pub fn transfer(ctx: &mut Ctx, m: &Msg) -> Go<usize> {
+    if !params::get_bool(ctx, NAME, "SendEnabled")? {
+        return error(7, "");
+    }
+    let sender = auth::account(m.b(4))?;
+    let token = Coin::read(m.b(3))?;
+    if !bank::denom_enabled(ctx, &token.denom)? {
+        let denom = go_string(&token.denom);
+        return error(7, &format!("{denom} transfers are currently disabled"));
+    }
+    if auth::blocked(&sender) {
+        let who = go_string(&address::encode(&sender));
+        return sdk(4, format!("{who} is not allowed to send funds"));
+    }
+    let sequence = send(ctx, m, &sender, token)?;
+    ctx.emit(b"ibc_transfer", &[(b"sender", m.b(4)), (b"receiver", m.b(5))]);
+    ctx.emit(b"message", &[(b"module", STORE)]);
+    Ok(sequence)
+}
+fn send(ctx: &mut Ctx, m: &Msg, sender: &[u8], token: Coin) -> Go<usize> {
+    let (port, id) = (m.b(1), m.b(2));
+    existing(ctx, port, id, both_ids(port, id))?;
+    let Some(index) = cap::get(ctx, NAME, &channel::name(port, id))? else {
+        return channel::not_owned("module does not own channel capability".into());
+    };
+    let full = full_denom(ctx, &token.denom)?;
+    let amount = token.amount.text(false);
+    let list = coins::sanitize(vec![token])?;
+    if own(port, id, &full) {
+        bank::send(ctx, sender, &ibc::port_escrow(port, id), &list)?;
+    } else {
+        bank::account_to_module(ctx, sender, NAME, &list)?;
+        burn(ctx, &list, "a successful send to a module account")?;
+    }
+    // The fields without a value are absent.
+    let from = address::encode(sender);
+    let fields = [
+        ("amount", amount.as_bytes()),
+        ("denom", &full),
+        ("memo", m.b(8)),
+        ("receiver", m.b(5)),
+        ("sender", &from),
+    ];
+    let fields: Vec<_> = fields
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| format!("\"{name}\":{}", quote(value)))
+        .collect();
+    let data = format!("{{{}}}", fields.join(","));
+    packet::send(ctx, index, port, id, (m.b(6), m.n(7)), data.as_bytes())
+}
+// Burn coins that the module account received just now.
+pub fn burn(ctx: &mut Ctx, list: &[Coin], after: &str) -> Go<()> {
+    match bank::burn(ctx, NAME, list) {
+        Err(Stop::Error(_, _, why)) => panic(format!("cannot burn coins after {after}: {why}")),
+        other => other,
+    }
+}
+
+// Denominations. A token that came through this channel has its prefix.
+pub fn prefixed<'a>(port: &[u8], id: &[u8], denom: &'a [u8]) -> Option<&'a [u8]> {
+    denom.strip_prefix([port, b"/", id, b"/"].concat().as_slice())
+}
+// This chain is the source of the token that leaves by this channel.
+pub fn own(port: &[u8], id: &[u8], denom: &[u8]) -> bool {
+    prefixed(port, id, denom).is_none()
+}
+// The name in the bank module of a full denomination.
+pub fn local_denom(full: &[u8]) -> Vec<u8> {
+    match ibc::split_trace(&go_string(full)) {
+        ("", _) => full.to_vec(),
+        _ => ibc::voucher(full),
+    }
+}
+fn trace_key(voucher: &[u8]) -> Go<Vec<u8>> {
+    let hex = go_string(&voucher[4..]);
+    match crate::wire::hex(&hex) {
+        Ok(hash) => Ok([&[2], hash.as_slice()].concat()),
+        Err(_) => error(3, &ibc::hash_error(&hex).unwrap_or_default()),
+    }
+}
+// The full name of a denomination, by its trace.
+pub fn full_denom(ctx: &mut Ctx, denom: &[u8]) -> Go<Vec<u8>> {
+    if !denom.starts_with(b"ibc/") {
+        return Ok(denom.to_vec());
+    }
+    let hex = go_string(&denom[4..]);
+    if let Some(why) = ibc::hash_error(&hex) {
+        return error(3, &why);
+    }
+    let Some(raw) = ctx.get(STORE, &trace_key(denom)?)? else {
+        return error(6, &hex);
+    };
+    let trace = Msg::parse(&raw)?;
+    Ok(match trace.b(1) {
+        b"" => trace.b(2).to_vec(),
+        path => [path, b"/", trace.b(2)].concat(),
+    })
+}
+fn set_trace(ctx: &mut Ctx, path: &[u8], base: &[u8], voucher: &[u8]) -> Go<()> {
+    let mut raw = vec![];
+    for (tag, value) in [(1, path), (2, base)] {
+        if !value.is_empty() {
+            bytes(&mut raw, tag, value);
+        }
+    }
+    ctx.set(STORE, &trace_key(voucher)?, &raw)
+}
+// The denominations of a packet have pairs of a port and a channel in front.
+fn validate_prefixed(denom: &str) -> Go<()> {
+    if !denom.contains('/') && !denom.trim().is_empty() {
+        return Ok(());
+    }
+    if denom.rsplit('/').next().unwrap_or("").trim().is_empty() {
+        return error(3, "base denomination cannot be blank");
+    }
+    let path = ibc::split_trace(denom).0;
+    if path.is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    for (i, pair) in parts.chunks(2).enumerate() {
+        for (id, min, what) in [(0, 2, "port"), (1, 8, "channel")] {
+            let id = pair.get(id).unwrap_or(&"");
+            checked(ibc::host_error(id.as_bytes(), min, what)?)
+                .map_err(|e| e.wrap(&format!("invalid {what} ID at position {}", 2 * i)))?;
+        }
+    }
+    Ok(())
+}
+
+// sdk.NewCoins(sdk.NewCoin(denom, amount))
+pub fn new_coins(denom: &[u8], amount: Value) -> Go<Coins> {
+    if !coins::valid_denom(denom) {
+        return panic(format!("invalid denom: {}", go_string(denom)));
+    }
+    if amount.negative() {
+        return panic(format!("negative coin amount: {}", amount.text(false)));
+    }
+    coins::sanitize(vec![Coin::new(denom, amount)])
+}
+pub fn number(text: &[u8]) -> Option<Value> {
+    Value::digits(&canonical_number(text, false).ok()?, false).ok()
+}
+fn amount(text: &[u8]) -> Go<Value> {
+    if let Some(n) = number(text) {
+        return Ok(n);
+    }
+    let text = go_string(text);
+    error(5, &format!("unable to parse transfer amount ({text}) into math.Int"))
+}
+
+// The data of a packet.
+#[derive(Clone, Debug, Default)]
+pub struct Data {
+    pub denom: Vec<u8>,
+    pub amount: Vec<u8>,
+    pub sender: Vec<u8>,
+    pub receiver: Vec<u8>,
+    pub memo: Vec<u8>,
+}
+impl Data {
+    pub fn read(raw: &[u8]) -> Result<Self, String> {
+        let ([denom, amount, sender, receiver, memo], found) = ibc::transfer_fields(raw);
+        found.map(|_| Self {
+            denom,
+            amount,
+            sender,
+            receiver,
+            memo,
+        })
+    }
+    fn validate(&self) -> Go<()> {
+        if !amount(&self.amount)?.positive() {
+            return error(5, "amount must be strictly positive");
+        }
+        for (who, what) in [(&self.sender, "sender"), (&self.receiver, "receiver")] {
+            if go_string(who).trim().is_empty() {
+                return sdk(7, format!("{what} address cannot be blank"));
+            }
+        }
+        validate_prefixed(&go_string(&self.denom))
+    }
+    fn event<'a>(&'a self) -> Vec<(&'a [u8], &'a [u8])> {
+        vec![
+            (b"module", STORE),
+            (b"sender", &self.sender),
+            (b"receiver", &self.receiver),
+            (b"denom", &self.denom),
+            (b"amount", &self.amount),
+            (b"memo", &self.memo),
+        ]
+    }
+}
+const PACKET: &[u8] = b"fungible_token_packet";
+
+// Receive tokens. The caller drops the writes and the events of a refusal, so
+// a refusal has no event.
+pub fn receive(ctx: &mut Ctx, p: &Msg, data: Result<Data, String>) -> Go<Ack> {
+    let Ok(data) = data else {
+        return Ok(Ack::refusal(29));
+    };
+    match credit(ctx, p, &data) {
+        Err(Stop::Error(code, _, _)) => return Ok(Ack::refusal(code)),
+        other => other?,
+    }
+    let mut attrs = data.event();
+    attrs.push((b"success", b"true"));
+    ctx.emit(PACKET, &attrs);
+    Ok(Ack::result(&[1]))
+}
+fn credit(ctx: &mut Ctx, p: &Msg, data: &Data) -> Go<()> {
+    data.validate()?;
+    if !params::get_bool(ctx, NAME, "ReceiveEnabled")? {
+        return error(8, "");
+    }
+    let to = auth::account(&data.receiver)?;
+    let n = amount(&data.amount)?;
+    if let Some(rest) = prefixed(p.b(2), p.b(3), &data.denom) {
+        let list = new_coins(&local_denom(rest), n)?;
+        if auth::blocked(&to) {
+            return bank::not_allowed(&address::encode(&to));
+        }
+        return release(ctx, p.b(4), p.b(5), &to, &list);
+    }
+    let full = [p.b(4), b"/", p.b(5), b"/", &data.denom].concat();
+    let text = go_string(&full);
+    let (path, base) = ibc::split_trace(&text);
+    let voucher = ibc::voucher(&full);
+    if !ctx.has(STORE, &trace_key(&voucher)?)? {
+        set_trace(ctx, path.as_bytes(), base.as_bytes(), &voucher)?;
+    }
+    ctx.emit(
+        b"denomination_trace",
+        &[(b"trace_hash", &voucher[4..]), (b"denom", &voucher)],
+    );
+    let list = new_coins(&voucher, n)?;
+    bank::mint(ctx, NAME, &list)?;
+    bank::module_to_account(ctx, NAME, &to, &list)
+}
+// Pay out of the escrow account of a channel.
+fn release(ctx: &mut Ctx, port: &[u8], id: &[u8], to: &[u8], list: &[Coin]) -> Go<()> {
+    bank::send(ctx, &ibc::port_escrow(port, id), to, list).map_err(|e| {
+        e.wrap("unable to unescrow tokens, this may be caused by a malicious counterparty module or a bug: please open an issue on counterparty module")
+    })
+}
+fn refund(ctx: &mut Ctx, p: &Msg, data: &Data) -> Go<()> {
+    let n = amount(&data.amount)?;
+    let list = new_coins(&local_denom(&data.denom), n)?;
+    let to = auth::account(&data.sender)?;
+    if own(p.b(2), p.b(3), &data.denom) {
+        return release(ctx, p.b(2), p.b(3), &to, &list);
+    }
+    bank::mint(ctx, NAME, &list)?;
+    match bank::module_to_account(ctx, NAME, &to, &list) {
+        Err(Stop::Error(_, _, why)) => panic(format!(
+            "unable to send coins from module to account despite previously minting coins to module account: {why}"
+        )),
+        other => other,
+    }
+}
+pub fn unknown_ack(why: &str) -> Stop {
+    let log = format!("cannot unmarshal ICS-20 transfer packet acknowledgement: {why}");
+    crate::v046_ctx::sdk_stop(6, log)
+}
+fn unknown_data(why: &str) -> Stop {
+    let log = format!("cannot unmarshal ICS-20 transfer packet data: {why}");
+    crate::v046_ctx::sdk_stop(6, log)
+}
+pub fn acknowledge(ctx: &mut Ctx, p: &Msg, raw: &[u8]) -> Go<()> {
+    let ack = ibc::decode_ack(raw).map_err(|why| unknown_ack(&why))?;
+    let data = Data::read(p.b(6)).map_err(|why| unknown_data(&why))?;
+    let (kind, key, value): (&str, &[u8], _) = match ack {
+        ibc::Ack::Result(value) => ("result", b"success", value),
+        ibc::Ack::Error(value) => ("error", b"error", value),
+        // The channel refuses these before.
+        _ => return Err(Stop::Broken("unexpected acknowledgement")),
+    };
+    if kind == "error" {
+        refund(ctx, p, &data)?;
+    }
+    let mut label = format!("{kind}:").into_bytes();
+    crate::compact::quoted(&mut label, &value);
+    label.push(b' ');
+    let mut attrs = data.event();
+    attrs.push((b"acknowledgement", &label));
+    ctx.emit(PACKET, &attrs);
+    ctx.emit(PACKET, &[(key, &value)]);
+    Ok(())
+}
+pub fn timeout(ctx: &mut Ctx, p: &Msg) -> Go<()> {
+    let data = Data::read(p.b(6)).map_err(|why| unknown_data(&why))?;
+    refund(ctx, p, &data)?;
+    ctx.emit(
+        b"timeout",
+        &[
+            (b"module", STORE),
+            (b"refund_receiver", &data.sender),
+            (b"refund_denom", &data.denom),
+            (b"refund_amount", &data.amount),
+            (b"memo", &data.memo),
+        ],
+    );
+    Ok(())
+}
+
+pub fn genesis(ctx: &mut Ctx, state: &[u8]) -> Go<()> {
+    let port = params::member_text(state, "port_id")?;
+    ctx.set(STORE, PORT, &port)?;
+    for trace in params::rows(&params::member(state, "denom_traces")?.unwrap_or(b"[]".to_vec()))? {
+        let path = params::member_text(trace, "path")?;
+        let base = params::member_text(trace, "base_denom")?;
+        let full = match path.as_slice() {
+            b"" => base.clone(),
+            _ => [path.as_slice(), b"/", &base].concat(),
+        };
+        set_trace(ctx, &path, &base, &ibc::voucher(&full))?;
+    }
+    let name = channel::port_name(&port);
+    if cap::get(ctx, NAME, &name)?.is_none() {
+        let index = channel::bind(ctx, &port)?;
+        cap::claim(ctx, NAME, index, &name)?;
+    }
+    let values = params::member(state, "params")?.unwrap_or(b"{}".to_vec());
+    for (key, name) in [("SendEnabled", "send_enabled"), ("ReceiveEnabled", "receive_enabled")] {
+        let on = params::member(&values, name)?.unwrap_or(b"false".to_vec());
+        params::set_raw(ctx, NAME, key, &on)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denominations_follow_their_traces() {
+        assert_eq!(local_denom(b"utia"), b"utia");
+        assert_eq!(local_denom(b"gamm/pool/1"), b"gamm/pool/1");
+        assert!(local_denom(b"transfer/channel-0/utia").starts_with(b"ibc/"));
+        assert!(!own(b"transfer", b"channel-0", b"transfer/channel-0/utia"));
+        assert!(own(b"transfer", b"channel-0", b"transfer/channel-01/utia"));
+        assert!(validate_prefixed("transfer/channel-0/").is_err());
+        assert!(validate_prefixed("t/channel-0/utia").is_err());
+        assert!(validate_prefixed("gamm/pool/1").is_ok());
+    }
+}

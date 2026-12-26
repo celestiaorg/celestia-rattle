@@ -1,0 +1,289 @@
+// What celestia-app puts around the transfers: the token filter, which refuses
+// tokens of other chains, and from app version 2 packet-forward-middleware v6,
+// which sends received tokens on to the next chain.
+use crate::{
+    address,
+    ibc::{self, ForwardMemo, ForwardMetadata, PFM},
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    txdecode::go_string,
+    v046_auth as auth, v046_bank as bank,
+    v046_coins::{Coin, int},
+    v046_ctx::{Ctx, Go, Stop, fail, plain, sdk_stop},
+    v046_distribution as distribution,
+    v046_ibc_client::{nil_pointer, read_height, text},
+    v046_ibc_packet::{self as packet, Ack},
+    v046_ibc_transfer::{self as transfer, Data, NAME, local_denom, new_coins, own, prefixed},
+    v046_params as params,
+};
+
+const SPACE: &str = "packetfowardmiddleware";
+const FEE: &str = "FeePercentage";
+const TIMEOUT: usize = 600_000_000_000;
+
+fn forwards(ctx: &Ctx) -> bool {
+    ctx.version >= 2
+}
+fn refuse(why: &str) -> Ack {
+    Ack::error(&format!("packet-forward-middleware error: {why}"))
+}
+
+// Receive a packet. A packet that goes on has no acknowledgement yet.
+pub fn receive(ctx: &mut Ctx, p: &Msg) -> Go<Option<Ack>> {
+    let data = Data::read(p.b(6));
+    let Ok(d) = &data else {
+        return Ok(Some(transfer::receive(ctx, p, data)?));
+    };
+    if prefixed(p.b(2), p.b(3), &d.denom).is_none() {
+        return Ok(Some(Ack::refusal(29)));
+    }
+    if !forwards(ctx) {
+        return Ok(Some(transfer::receive(ctx, p, data)?));
+    }
+    let metadata = match ibc::forward_metadata(&d.memo) {
+        Ok(ForwardMemo::Plain) => return Ok(Some(transfer::receive(ctx, p, data)?)),
+        Ok(ForwardMemo::Forward(metadata)) => metadata,
+        Ok(ForwardMemo::Nil) => return Err(nil_pointer()),
+        Err(why) => return Ok(Some(refuse(&why))),
+    };
+    if let Some(why) = ibc::metadata_error(&metadata)? {
+        return Ok(Some(refuse(&why)));
+    }
+    let mut seed = hash(PFM.to_vec()).to_vec();
+    seed.extend_from_slice(&[p.b(5), b"/", &d.sender].concat());
+    let holder = address::encode(&hash(seed)[..20]);
+    let held = Data {
+        receiver: holder.clone(),
+        memo: vec![],
+        ..d.clone()
+    };
+    let ack = transfer::receive(ctx, p, Ok(held))?;
+    if !ack.ok {
+        let why = String::from_utf8_lossy(&ack.raw);
+        return Ok(Some(refuse(&format!("error receiving packet: ack error: {why}"))));
+    }
+    let denom = match prefixed(p.b(2), p.b(3), &d.denom) {
+        Some(rest) => local_denom(rest),
+        None => local_denom(&[p.b(4), b"/", p.b(5), b"/", &d.denom].concat()),
+    };
+    let Some(amount) = transfer::number(&d.amount) else {
+        let amount = go_string(&d.amount);
+        return Ok(Some(refuse(&format!("error parsing amount for forward: {amount}"))));
+    };
+    let timeout = match metadata.timeout {
+        0 => TIMEOUT,
+        n => n,
+    };
+    // The packet to answer when the next chain answers.
+    let mut flight = vec![];
+    let height = text(read_height(p.b(7))?);
+    for (tag, value) in [(1, &d.sender[..]), (2, p.b(5)), (3, p.b(4)), (4, p.b(3)), (5, p.b(2))] {
+        if !value.is_empty() {
+            bytes(&mut flight, tag, value);
+        }
+    }
+    integer(&mut flight, 6, p.n(8));
+    bytes(&mut flight, 7, height.as_bytes());
+    bytes(&mut flight, 8, p.b(6));
+    integer(&mut flight, 9, p.n(1));
+    integer(&mut flight, 10, metadata.retries);
+    integer(&mut flight, 11, timeout);
+    let token = Coin::new(&denom, amount);
+    match forward(ctx, &flight, &holder, &metadata, token, timeout) {
+        Ok(()) => Ok(None),
+        Err(Stop::Error(_, _, why)) => Ok(Some(refuse(&why))),
+        Err(other) => Err(other),
+    }
+}
+
+// Send the tokens on and remember the packet that brought them.
+fn forward(
+    ctx: &mut Ctx,
+    flight: &[u8],
+    from: &[u8],
+    to: &ForwardMetadata,
+    token: Coin,
+    timeout: usize,
+) -> Go<()> {
+    let poor = |e: Stop| match e {
+        Stop::Error(_, _, why) => sdk_stop(5, why),
+        other => other,
+    };
+    let rate = params::get_dec(ctx, SPACE, FEE)?;
+    let fee = int(token.amount.to_dec().dec_product(&rate))?.rounded();
+    let rest = int(token.amount.int_difference(&fee))?;
+    let paid = new_coins(&token.denom, fee.clone())?;
+    new_coins(&token.denom, rest.clone())?;
+    if fee.positive() {
+        let who = auth::account(from)?;
+        distribution::fund(ctx, &who, &paid).map_err(poor)?;
+    }
+    let memo = match &to.next {
+        Some(next) => ibc::next_memo(next).or_else(|why| fail(16, b"sdk", why))?,
+        None => String::new(),
+    };
+    let end = (ctx.header.unix_nanos() as u64).wrapping_add(timeout as u64) as usize;
+    let mut m = message(1, &to.port);
+    bytes(&mut m, 2, &to.channel);
+    bytes(&mut m, 3, &Coin::new(&token.denom, rest).encode());
+    bytes(&mut m, 4, from);
+    bytes(&mut m, 5, &to.receiver);
+    integer(&mut m, 7, end);
+    if !memo.is_empty() {
+        bytes(&mut m, 8, memo.as_bytes());
+    }
+    let sequence = transfer::transfer(ctx, &Msg::parse(&m)?).map_err(poor)?;
+    ctx.set(PFM, &key(&to.channel, &to.port, sequence), flight)
+}
+fn key(id: &[u8], port: &[u8], sequence: usize) -> Vec<u8> {
+    [id, b"/", port, format!("/{sequence}").as_bytes()].concat()
+}
+fn sent_key(p: &Msg) -> Vec<u8> {
+    key(p.b(3), p.b(2), p.n(1))
+}
+
+pub fn acknowledge(ctx: &mut Ctx, p: &Msg, raw: &[u8]) -> Go<()> {
+    let data = Data::read(p.b(6));
+    let (true, Ok(data)) = (forwards(ctx), data) else {
+        return transfer::acknowledge(ctx, p, raw);
+    };
+    let ack = ibc::decode_ack(raw).map_err(|why| transfer::unknown_ack(&why))?;
+    let key = sent_key(p);
+    if !ctx.has(PFM, &key)? {
+        return transfer::acknowledge(ctx, p, raw);
+    }
+    let flight = ctx.get(PFM, &key)?.unwrap_or_default();
+    ctx.delete(PFM, &key)?;
+    let ack = Ack {
+        ok: !matches!(ack, ibc::Ack::Error(_)),
+        raw: raw.to_vec(),
+    };
+    answer(ctx, p, &data, &flight, &ack)
+}
+pub fn timeout(ctx: &mut Ctx, p: &Msg) -> Go<()> {
+    let data = Data::read(p.b(6));
+    let (true, Ok(data)) = (forwards(ctx), data) else {
+        return transfer::timeout(ctx, p);
+    };
+    let key = sent_key(p);
+    if !ctx.has(PFM, &key)? {
+        return transfer::timeout(ctx, p);
+    }
+    let flight = ctx.get(PFM, &key)?.unwrap_or_default();
+    let f = Msg::parse(&flight)?;
+    let left = f.n(10) as i32;
+    if left <= 0 {
+        if ctx.has(PFM, &key)? {
+            ctx.delete(PFM, &key)?;
+        }
+        let why = format!(
+            "giving up on packet on channel ({}) port ({}) after max retries",
+            go_string(f.b(2)),
+            go_string(f.b(3))
+        );
+        return answer(ctx, p, &data, &flight, &refuse(&why));
+    }
+    transfer::timeout(ctx, p)?;
+    // Try again with one retry less.
+    let next = match data.memo.as_slice() {
+        b"" => None,
+        memo => match crate::json_compact::scan(memo) {
+            Ok(doc) => Some(doc.raw(0).to_vec()),
+            Err(why) => return plain(format!("error unmarshaling memo json: {why}")),
+        },
+    };
+    let Some(amount) = transfer::number(&data.amount) else {
+        let amount = go_string(&data.amount);
+        return plain(format!(
+            "error parsing amount from string for packetforward retry: {amount}"
+        ));
+    };
+    let mut again = vec![];
+    for tag in 1..=12 {
+        match tag {
+            6 | 9 | 11 | 12 => integer(&mut again, tag, f.n(tag)),
+            10 => integer(&mut again, tag, left as usize - 1),
+            _ if f.b(tag).is_empty() => {}
+            _ => bytes(&mut again, tag, f.b(tag)),
+        }
+    }
+    let to = ForwardMetadata {
+        receiver: data.receiver.clone(),
+        port: p.b(2).to_vec(),
+        channel: p.b(3).to_vec(),
+        next,
+        ..ForwardMetadata::default()
+    };
+    let token = Coin::new(&local_denom(&data.denom), amount);
+    forward(ctx, &again, &data.sender, &to, token, f.n(11))
+}
+
+// Answer the packet that brought the tokens. Tokens that did not arrive go
+// back to the escrow account of its channel.
+fn answer(ctx: &mut Ctx, p: &Msg, data: &Data, flight: &[u8], ack: &Ack) -> Go<()> {
+    let f = Msg::parse(flight)?;
+    let (port, id) = (f.b(3), f.b(2));
+    let index = packet::lookup(ctx, port, id)?;
+    let back = packet::restore(flight)?;
+    let back = Msg::parse(&back)?;
+    if ack.ok {
+        return packet::write_ack(ctx, index, &back, ack);
+    }
+    if f.n(12) != 0 {
+        let why = ibc::decode_ack(&ack.raw).unwrap_or(ibc::Ack::Empty);
+        let ibc::Ack::Error(why) = why else {
+            return Err(Stop::Broken("unexpected acknowledgement"));
+        };
+        let why = [b"packet forward failed after point of no return: ".as_slice(), &why].concat();
+        return packet::write_ack(ctx, index, &back, &Ack::result(&why));
+    }
+    let full = transfer::full_denom(ctx, &data.denom)?;
+    let Some(amount) = transfer::number(&data.amount) else {
+        let amount = go_string(&data.amount);
+        return plain(format!(
+            "failed to parse amount from packet data for forward refund: {amount}"
+        ));
+    };
+    let list = new_coins(&local_denom(&full), amount)?;
+    let escrow = ibc::port_escrow(p.b(2), p.b(3));
+    let refund = ibc::port_escrow(port, id);
+    if !own(p.b(2), p.b(3), &full) {
+        bank::mint(ctx, NAME, &list)
+            .map_err(named("cannot mint coins to the transfer module account"))?;
+        let who = go_string(&address::encode(&refund));
+        let why = format!("cannot send coins from the transfer module to the escrow account {who}");
+        bank::module_to_account(ctx, NAME, &refund, &list).map_err(named(&why))?;
+    } else if own(port, id, &full) {
+        let why = "failed to send coins from escrow account to refund escrow account";
+        bank::send(ctx, &escrow, &refund, &list).map_err(|e| e.wrap(why))?;
+    } else {
+        let why = "failed to send coins from escrow to module account for burn";
+        bank::account_to_module(ctx, &escrow, NAME, &list).map_err(|e| e.wrap(why))?;
+        let after = "a successful send from escrow account to module account";
+        transfer::burn(ctx, &list, after)?;
+    }
+    packet::write_ack(ctx, index, &back, ack)
+}
+// A new error with the text of another.
+fn named(what: &str) -> impl Fn(Stop) -> Stop {
+    move |e| match e {
+        Stop::Error(_, _, why) => Stop::Error(1, b"undefined", format!("{what}: {why}")),
+        other => other,
+    }
+}
+
+pub fn genesis(ctx: &mut Ctx, state: &[u8]) -> Go<()> {
+    let flights = params::member(state, "in_flight_packets")?;
+    if flights.is_some_and(|raw| !crate::json::raw_entries(&raw).is_ok_and(|e| e.is_empty())) {
+        return Err(Stop::Broken("unsupported packets in the genesis"));
+    }
+    let values = params::member(state, "params")?.unwrap_or(b"{}".to_vec());
+    let fee = params::member_text(&values, "fee_percentage")?;
+    set_fee(ctx, &go_string(&fee))
+}
+pub fn default_genesis(ctx: &mut Ctx) -> Go<()> {
+    set_fee(ctx, "0.000000000000000000")
+}
+fn set_fee(ctx: &mut Ctx, rate: &str) -> Go<()> {
+    params::set_raw(ctx, SPACE, FEE, params::quoted(rate).as_bytes())
+}
