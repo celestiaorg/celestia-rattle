@@ -1,0 +1,1683 @@
+// The staking keeper of cosmos-sdk v0.46.
+use crate::{
+    Res, address,
+    proto::{Msg, bytes, integer, message},
+    sdk_math::Value,
+    txdecode::go_string,
+    v046_auth as auth, v046_bank as bank,
+    v046_coins::{self as coins, Coin, Coins, NIL, int},
+    v046_ctx::{
+        Ctx, Go, SECOND, Stop, fail, panic, plain, read_time, rfc3339, sdk, sortable,
+        timestamp,
+    },
+    v046_distribution as distribution, v046_params as params, v046_qgb as qgb,
+    v046_slashing as slashing,
+};
+
+const STORE: &[u8] = b"staking";
+const SPACE: &str = "staking";
+const BONDED_POOL: &str = "bonded_tokens_pool";
+const FREE_POOL: &str = "not_bonded_tokens_pool";
+const DAY: i128 = 86_400 * SECOND;
+
+pub const UNBONDED: usize = 1;
+pub const UNBONDING: usize = 2;
+pub const BONDED: usize = 3;
+
+pub fn error<T>(code: usize) -> Go<T> {
+    let log = match code {
+        3 => "validator does not exist",
+        4 => {
+            "validator already exist for this operator address; must use new validator operator address"
+        }
+        5 => "validator already exist for this pubkey; must use new validator pubkey",
+        6 => "validator pubkey type is not supported",
+        7 => "validator for this address is currently jailed",
+        9 => "commission must be positive",
+        10 => "commission cannot be more than 100%",
+        11 => "commission cannot be more than the max rate",
+        12 => "commission cannot be changed more than once in 24h",
+        13 => "commission change rate must be positive",
+        14 => "commission change rate cannot be more than the max rate",
+        15 => "commission cannot be changed more than max change rate",
+        16 => "validator's self delegation must be greater than their minimum self delegation",
+        17 => "minimum self delegation cannot be decrease",
+        19 => "no delegation for (address, validator) tuple",
+        21 => "delegator does not contain delegation",
+        22 => "insufficient delegation shares",
+        24 => "not enough delegation shares",
+        26 => "no unbonding delegation found",
+        27 => "too many unbonding delegation entries for (delegator, validator) tuple",
+        28 => "no redelegation found",
+        29 => "cannot redelegate to the same validator",
+        30 => "too few tokens to redelegate (truncates to zero tokens)",
+        31 => "redelegation destination validator not found",
+        32 => {
+            "redelegation to this validator already in progress; first redelegation to this validator must complete before next redelegation"
+        }
+        33 => "too many redelegation entries for (delegator, src-validator, dst-validator) tuple",
+        34 => "cannot delegate to validators with invalid (zero) ex-rate",
+        39 => "empty validator public key",
+        40 => "commission cannot be less than min rate",
+        _ => "staking error",
+    };
+    fail(code, b"staking", log)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Validator {
+    pub operator: Vec<u8>,
+    pub key: Vec<u8>,
+    pub jailed: bool,
+    pub status: usize,
+    pub tokens: Value,
+    pub shares: Value,
+    // cosmos.staking.v1beta1.Description
+    pub description: Vec<u8>,
+    pub height: i64,
+    pub time: i128,
+    // The rate, its maximum and its maximum change.
+    pub rates: [Value; 3],
+    pub changed: i128,
+    pub min_self: Value,
+}
+fn number(raw: &[u8]) -> Go<Value> {
+    Ok(Value::digits(raw, false)?)
+}
+fn decimal(raw: &[u8]) -> Go<Value> {
+    Ok(Value::digits(raw, true)?)
+}
+fn rates(raw: &[u8]) -> Go<[Value; 3]> {
+    let m = Msg::parse(raw)?;
+    Ok([decimal(m.b(1))?, decimal(m.b(2))?, decimal(m.b(3))?])
+}
+impl Validator {
+    pub fn decode(raw: &[u8]) -> Go<Self> {
+        let m = Msg::parse(raw)?;
+        let commission = Msg::parse(m.b(10))?;
+        Ok(Self {
+            operator: m.b(1).to_vec(),
+            key: m.b(2).to_vec(),
+            jailed: m.n(3) != 0,
+            status: m.n(4),
+            tokens: number(m.b(5))?,
+            shares: decimal(m.b(6))?,
+            description: m.b(7).to_vec(),
+            height: m.n(8) as i64,
+            time: read_time(m.b(9))?,
+            rates: rates(commission.b(1))?,
+            changed: read_time(commission.b(2))?,
+            min_self: number(m.b(11))?,
+        })
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![];
+        bytes(&mut out, 1, &self.operator);
+        bytes(&mut out, 2, &self.key);
+        integer(&mut out, 3, self.jailed as usize);
+        integer(&mut out, 4, self.status);
+        bytes(&mut out, 5, &self.tokens.encode());
+        bytes(&mut out, 6, &self.shares.encode());
+        bytes(&mut out, 7, &self.description);
+        integer(&mut out, 8, self.height as usize);
+        bytes(&mut out, 9, &timestamp(self.time));
+        let mut rates = vec![];
+        for (i, rate) in self.rates.iter().enumerate() {
+            bytes(&mut rates, i + 1, &rate.encode());
+        }
+        let mut commission = message(1, &rates);
+        bytes(&mut commission, 2, &timestamp(self.changed));
+        bytes(&mut out, 10, &commission);
+        bytes(&mut out, 11, &self.min_self.encode());
+        out
+    }
+    pub fn address(&self) -> Go<Vec<u8>> {
+        auth::operator(&self.operator).map_err(|_| Stop::Broken("invalid operator address"))
+    }
+    pub fn consensus(&self) -> Go<Vec<u8>> {
+        Ok(crate::staking::consensus_address(&self.key)?)
+    }
+    // The power that the tokens give, bonded or not.
+    fn potential(&self) -> Go<i64> {
+        let power = int(self.tokens.int_quotient(&Value::from_i128(1_000_000)))?;
+        match power.to_i64() {
+            Some(n) => Ok(n),
+            None => panic("Int64() out of bound"),
+        }
+    }
+    fn power(&self) -> Go<i64> {
+        match self.status {
+            BONDED => self.potential(),
+            _ => Ok(0),
+        }
+    }
+    fn invalid_rate(&self) -> bool {
+        self.tokens.zero() && self.shares.positive()
+    }
+    pub fn tokens_from_shares(&self, shares: &Value, truncate: bool) -> Go<Value> {
+        if self.shares.zero() {
+            return panic("division by zero");
+        }
+        int(int(shares.fixed_integer(&self.tokens))?.quotient(&self.shares, truncate))
+    }
+    fn shares_from_tokens(&self, amount: &Value, truncate: bool) -> Go<Value> {
+        if self.tokens.zero() {
+            return error(22);
+        }
+        let all = int(self.shares.fixed_integer(amount))?;
+        match truncate {
+            true => int(all.quotient(&self.tokens.to_dec(), true)),
+            false => int(all.int_quotient(&self.tokens)),
+        }
+    }
+    // An ABCI validator update.
+    fn update(&self, power: i64) -> Go<Vec<u8>> {
+        let any = Msg::parse(&self.key)?;
+        let field = match any.b(1) {
+            crate::auth::ED25519 => 1,
+            _ => 2,
+        };
+        let mut out = message(1, &message(field, Msg::parse(any.b(2))?.b(1)));
+        integer(&mut out, 2, power as usize);
+        Ok(out)
+    }
+    fn power_key(&self) -> Go<Vec<u8>> {
+        let mut key = vec![0x23];
+        key.extend_from_slice(&(self.potential()? as u64).to_be_bytes());
+        let address = self.address()?;
+        key.push(address.len() as u8);
+        key.extend(address.iter().map(|b| !b));
+        Ok(key)
+    }
+}
+
+pub fn key1(prefix: u8, a: &[u8]) -> Vec<u8> {
+    let mut key = vec![prefix, a.len() as u8];
+    key.extend_from_slice(a);
+    key
+}
+pub fn key2(prefix: u8, a: &[u8], b: &[u8]) -> Vec<u8> {
+    crate::unbond::pair_key(prefix, a, b)
+}
+fn key3(prefix: u8, a: &[u8], b: &[u8], c: &[u8]) -> Vec<u8> {
+    let mut key = key2(prefix, a, b);
+    key.push(c.len() as u8);
+    key.extend_from_slice(c);
+    key
+}
+// The parts of a key that each have their length in front.
+pub fn parts(key: &[u8]) -> Res<Vec<Vec<u8>>> {
+    let mut rest = key.get(1..).ok_or("short key")?;
+    let mut out = vec![];
+    while let Some((n, tail)) = rest.split_first() {
+        let n = *n as usize;
+        out.push(tail.get(..n).ok_or("short key")?.to_vec());
+        rest = &tail[n..];
+    }
+    Ok(out)
+}
+
+pub struct Params {
+    pub unbonding: i128,
+    pub validators: usize,
+    pub denom: Vec<u8>,
+}
+pub fn get_params(ctx: &mut Ctx) -> Go<Params> {
+    let unbonding = unbonding_time(ctx)?;
+    let validators = params::get_u32(ctx, SPACE, "MaxValidators")?;
+    params::get_u32(ctx, SPACE, "MaxEntries")?;
+    params::get_u32(ctx, SPACE, "HistoricalEntries")?;
+    let denom = bond_denom(ctx)?;
+    min_rate(ctx)?;
+    Ok(Params {
+        unbonding,
+        validators,
+        denom,
+    })
+}
+pub fn unbonding_time(ctx: &mut Ctx) -> Go<i128> {
+    Ok(params::get_i64(ctx, SPACE, "UnbondingTime")? as i128)
+}
+pub fn bond_denom(ctx: &mut Ctx) -> Go<Vec<u8>> {
+    params::get_text(ctx, SPACE, "BondDenom")
+}
+fn min_rate(ctx: &mut Ctx) -> Go<Value> {
+    params::get_dec(ctx, SPACE, "MinCommissionRate")
+}
+
+pub fn get(ctx: &mut Ctx, op: &[u8]) -> Go<Option<Validator>> {
+    match ctx.get(STORE, &key1(0x21, op))? {
+        Some(raw) => Ok(Some(Validator::decode(&raw)?)),
+        None => Ok(None),
+    }
+}
+fn known(ctx: &mut Ctx, op: &[u8]) -> Go<Validator> {
+    match get(ctx, op)? {
+        Some(v) => Ok(v),
+        None => panic(format!(
+            "validator record not found for address: {}\n",
+            crate::block::hex(op)
+        )),
+    }
+}
+pub fn by_consensus(ctx: &mut Ctx, cons: &[u8]) -> Go<Option<Validator>> {
+    match ctx.get(STORE, &key1(0x22, cons))? {
+        Some(op) => get(ctx, &op),
+        None => Ok(None),
+    }
+}
+fn set(ctx: &mut Ctx, v: &Validator) -> Go<()> {
+    ctx.set(STORE, &key1(0x21, &v.address()?), &v.encode())
+}
+fn set_rank(ctx: &mut Ctx, v: &Validator) -> Go<()> {
+    if v.jailed {
+        return Ok(());
+    }
+    ctx.set(STORE, &v.power_key()?, &v.address()?)
+}
+fn delete_rank(ctx: &mut Ctx, v: &Validator) -> Go<()> {
+    ctx.delete(STORE, &v.power_key()?)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delegation {
+    pub delegator: Vec<u8>,
+    pub operator: Vec<u8>,
+    pub shares: Value,
+}
+fn read_delegation(raw: &[u8]) -> Go<Delegation> {
+    let m = Msg::parse(raw)?;
+    Ok(Delegation {
+        delegator: auth::account(m.b(1))?,
+        operator: auth::operator(m.b(2))?,
+        shares: decimal(m.b(3))?,
+    })
+}
+pub fn delegation(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<Option<Delegation>> {
+    match ctx.get(STORE, &key2(0x31, del, op))? {
+        Some(raw) => Ok(Some(read_delegation(&raw)?)),
+        None => Ok(None),
+    }
+}
+fn set_delegation(ctx: &mut Ctx, d: &Delegation) -> Go<()> {
+    let mut raw = message(1, &address::encode(&d.delegator));
+    bytes(&mut raw, 2, &valoper(&d.operator));
+    bytes(&mut raw, 3, &d.shares.encode());
+    ctx.set(STORE, &key2(0x31, &d.delegator, &d.operator), &raw)
+}
+// All delegations, or those of one account.
+pub fn delegations(ctx: &mut Ctx, del: Option<&[u8]>) -> Go<Vec<Delegation>> {
+    let prefix = del.map_or(vec![0x31], |d| key1(0x31, d));
+    let mut out = vec![];
+    for (_, raw) in ctx.pairs(STORE, &prefix)? {
+        out.push(read_delegation(&raw)?);
+    }
+    Ok(out)
+}
+pub fn valoper(raw: &[u8]) -> Vec<u8> {
+    address::prefixed(raw, b"celestiavaloper")
+}
+pub fn valcons(raw: &[u8]) -> Vec<u8> {
+    address::prefixed(raw, b"celestiavalcons")
+}
+
+// The staking hooks: distribution, slashing, then the bridge to Ethereum.
+fn after_created(ctx: &mut Ctx, op: &[u8]) -> Go<()> {
+    distribution::validator_created(ctx, op)?;
+    slashing::validator_created(ctx, op)?;
+    qgb::validator_created(ctx, op)
+}
+fn after_removed(ctx: &mut Ctx, cons: &[u8], op: &[u8]) -> Go<()> {
+    distribution::validator_removed(ctx, op)?;
+    slashing::validator_removed(ctx, cons)
+}
+fn before_modified(ctx: &mut Ctx, found: bool, del: &[u8], op: &[u8]) -> Go<()> {
+    match found {
+        true => distribution::before_shares(ctx, del, op),
+        false => distribution::before_delegation(ctx, op),
+    }
+}
+// Most keepers of this release drop the errors of the hooks.
+fn quiet(done: Go<()>) -> Go<()> {
+    match done {
+        Err(Stop::Error(..)) => Ok(()),
+        other => other,
+    }
+}
+
+fn bond(ctx: &mut Ctx, amount: Value) -> Go<Coins> {
+    let denom = bond_denom(ctx)?;
+    coin(&denom, amount)
+}
+// sdk.NewCoins of one coin.
+fn coin(denom: &[u8], amount: Value) -> Go<Coins> {
+    if amount.negative() {
+        return panic(format!("negative coin amount: {}", amount.text(false)));
+    }
+    if !coins::valid_denom(denom) {
+        return panic(format!("invalid denom: {}", go_string(denom)));
+    }
+    coins::sanitize(coins::one(denom, amount))
+}
+fn must<T>(done: Go<T>) -> Go<T> {
+    done.or_else(|why| match why {
+        Stop::Error(_, _, log) => panic(log),
+        other => Err(other),
+    })
+}
+fn move_pool(ctx: &mut Ctx, bonded: bool, amount: Value) -> Go<()> {
+    let amount = bond(ctx, amount)?;
+    let (from, to) = match bonded {
+        true => (FREE_POOL, BONDED_POOL),
+        false => (BONDED_POOL, FREE_POOL),
+    };
+    must(bank::module_to_module(ctx, from, to, &amount))
+}
+fn burn(ctx: &mut Ctx, pool: &str, amount: &Value) -> Go<()> {
+    if !amount.positive() {
+        return Ok(());
+    }
+    let amount = bond(ctx, amount.clone())?;
+    must(bank::burn(ctx, pool, &amount))
+}
+
+pub fn delegate(
+    ctx: &mut Ctx,
+    del: &[u8],
+    amount: &Value,
+    source: usize,
+    v: &Validator,
+    pay: bool,
+) -> Go<Value> {
+    if v.invalid_rate() {
+        return error(34);
+    }
+    let op = v.address()?;
+    let found = delegation(ctx, del, &op)?;
+    before_modified(ctx, found.is_some(), del, &op)?;
+    let mut d = found.unwrap_or(Delegation {
+        delegator: del.to_vec(),
+        operator: op.clone(),
+        shares: Value::default(),
+    });
+    let bonded = v.status == BONDED;
+    if pay {
+        let amount = bond(ctx, amount.clone())?;
+        let pool = if bonded { BONDED_POOL } else { FREE_POOL };
+        bank::delegate(ctx, del, pool, &amount)?;
+    } else if (source == BONDED) != bonded {
+        move_pool(ctx, bonded, amount.clone())?;
+    }
+    delete_rank(ctx, v)?;
+    let mut v = v.clone();
+    let issued = match v.shares.zero() {
+        true => amount.to_dec(),
+        false => must(v.shares_from_tokens(amount, false))?,
+    };
+    v.tokens = int(v.tokens.int_sum(amount))?;
+    v.shares = int(v.shares.plus(&issued))?;
+    set(ctx, &v)?;
+    set_rank(ctx, &v)?;
+    d.shares = int(d.shares.plus(&issued))?;
+    set_delegation(ctx, &d)?;
+    distribution::after_delegation(ctx, del, &op)?;
+    Ok(issued)
+}
+
+fn unbond(ctx: &mut Ctx, del: &[u8], op: &[u8], shares: &Value) -> Go<Value> {
+    let Some(mut d) = delegation(ctx, del, op)? else {
+        return error(21);
+    };
+    distribution::before_shares(ctx, del, op)?;
+    if d.shares.less(shares) {
+        let text = d.shares.text(true);
+        return fail(
+            24,
+            b"staking",
+            format!("{text}: not enough delegation shares"),
+        );
+    }
+    let Some(mut v) = get(ctx, op)? else {
+        return error(3);
+    };
+    d.shares = int(d.shares.difference(shares))?;
+    if del == op && !v.jailed {
+        let left = v.tokens_from_shares(&d.shares, false)?.whole();
+        if left.less(&v.min_self) {
+            jail_validator(ctx, &v)?;
+            v = known(ctx, op)?;
+        }
+    }
+    if d.shares.zero() {
+        ctx.delete(STORE, &key2(0x31, del, op))?;
+    } else {
+        set_delegation(ctx, &d)?;
+        distribution::after_delegation(ctx, del, op)?;
+    }
+    delete_rank(ctx, &v)?;
+    let rest = int(v.shares.difference(shares))?;
+    let amount = match rest.zero() {
+        true => v.tokens.clone(),
+        false => v.tokens_from_shares(shares, false)?.whole(),
+    };
+    v.tokens = int(v.tokens.int_difference(&amount))?;
+    if v.tokens.negative() {
+        return panic("attempting to remove more tokens than available in validator");
+    }
+    v.shares = rest;
+    set(ctx, &v)?;
+    set_rank(ctx, &v)?;
+    if v.shares.zero() && v.status == UNBONDED {
+        remove(ctx, op)?;
+    }
+    Ok(amount)
+}
+fn remove(ctx: &mut Ctx, op: &[u8]) -> Go<()> {
+    let Some(v) = get(ctx, op)? else {
+        return Ok(());
+    };
+    if v.status != UNBONDED {
+        return panic("cannot call RemoveValidator on bonded or unbonding validators");
+    }
+    if v.tokens.positive() {
+        return panic("attempting to remove a validator which still contains tokens");
+    }
+    let cons = v.consensus()?;
+    ctx.delete(STORE, &key1(0x21, op))?;
+    ctx.delete(STORE, &key1(0x22, &cons))?;
+    delete_rank(ctx, &v)?;
+    quiet(after_removed(ctx, &cons, op))
+}
+
+// An unbonding delegation or a redelegation, with one validator or two.
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    height: i64,
+    time: i128,
+    initial: Value,
+    // The balance that is left, or the shares at the destination.
+    rest: Value,
+}
+#[derive(Clone, Debug, PartialEq)]
+struct Moving {
+    delegator: Vec<u8>,
+    validators: Vec<Vec<u8>>,
+    entries: Vec<Entry>,
+}
+impl Moving {
+    fn new(del: &[u8], validators: &[&[u8]]) -> Self {
+        Self {
+            delegator: del.to_vec(),
+            validators: validators.iter().map(|v| v.to_vec()).collect(),
+            entries: vec![],
+        }
+    }
+    fn decode(raw: &[u8], count: usize) -> Go<Self> {
+        let m = Msg::parse(raw)?;
+        let mut out = Self::new(&auth::account(m.b(1))?, &[]);
+        for i in 0..count {
+            out.validators.push(auth::operator(m.b(2 + i))?);
+        }
+        for raw in m.many(2 + count) {
+            let e = Msg::parse(raw)?;
+            out.entries.push(Entry {
+                height: e.n(1) as i64,
+                time: read_time(e.b(2))?,
+                initial: number(e.b(3))?,
+                rest: Value::digits(e.b(4), count == 2)?,
+            });
+        }
+        Ok(out)
+    }
+    fn names(&self) -> Vec<u8> {
+        let mut out = message(1, &address::encode(&self.delegator));
+        for (i, v) in self.validators.iter().enumerate() {
+            bytes(&mut out, 2 + i, &valoper(v));
+        }
+        out
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.names();
+        for e in &self.entries {
+            let mut raw = vec![];
+            integer(&mut raw, 1, e.height as usize);
+            bytes(&mut raw, 2, &timestamp(e.time));
+            bytes(&mut raw, 3, &e.initial.encode());
+            bytes(&mut raw, 4, &e.rest.encode());
+            bytes(&mut out, 2 + self.validators.len(), &raw);
+        }
+        out
+    }
+    // The key of the record and those of its indexes.
+    fn keys(&self) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (del, vals) = (&self.delegator, &self.validators);
+        match vals.as_slice() {
+            [src, dst] => (
+                key3(0x34, del, src, dst),
+                vec![key3(0x35, src, del, dst), key3(0x36, dst, del, src)],
+            ),
+            _ => (key2(0x32, del, &vals[0]), vec![key2(0x33, &vals[0], del)]),
+        }
+    }
+    fn load(self, ctx: &mut Ctx) -> Go<Option<Self>> {
+        match ctx.get(STORE, &self.keys().0)? {
+            Some(raw) => Ok(Some(Self::decode(&raw, self.validators.len())?)),
+            None => Ok(None),
+        }
+    }
+    fn store(&self, ctx: &mut Ctx) -> Go<()> {
+        let (key, indexes) = self.keys();
+        ctx.set(STORE, &key, &self.encode())?;
+        for index in indexes {
+            ctx.set(STORE, &index, b"")?;
+        }
+        Ok(())
+    }
+    // Store what is left, or delete an empty record.
+    fn settle(&self, ctx: &mut Ctx) -> Go<()> {
+        if !self.entries.is_empty() {
+            return self.store(ctx);
+        }
+        let (key, indexes) = self.keys();
+        ctx.delete(STORE, &key)?;
+        for index in indexes {
+            ctx.delete(STORE, &index)?;
+        }
+        Ok(())
+    }
+    fn full(self, ctx: &mut Ctx) -> Go<bool> {
+        match self.load(ctx)? {
+            Some(found) => Ok(found.entries.len() >= params::get_u32(ctx, SPACE, "MaxEntries")?),
+            None => Ok(false),
+        }
+    }
+    fn push(self, ctx: &mut Ctx, entry: Entry) -> Go<()> {
+        let time = entry.time;
+        let mut record = self.clone().load(ctx)?.unwrap_or(self);
+        record.entries.push(entry);
+        record.store(ctx)?;
+        record.enqueue(ctx, time)
+    }
+    fn enqueue(&self, ctx: &mut Ctx, time: i128) -> Go<()> {
+        let prefix = if self.validators.len() == 2 { 0x42 } else { 0x41 };
+        let key = [vec![prefix], sortable(time)?].concat();
+        let mut raw = ctx.get(STORE, &key)?.unwrap_or_default();
+        bytes(&mut raw, 1, &self.names());
+        ctx.set(STORE, &key, &raw)
+    }
+}
+// Take the queue entries up to now.
+fn dequeue(ctx: &mut Ctx, prefix: u8, count: usize) -> Go<Vec<Moving>> {
+    let mut end = [vec![prefix], sortable(ctx.header.unix_nanos())?].concat();
+    end.push(0);
+    let mut iter = ctx.range(STORE, &[prefix], Some(&end), false)?;
+    let mut out = vec![];
+    while let Some((key, raw)) = iter.next(ctx)? {
+        for row in Msg::parse(&raw)?.many(1) {
+            out.push(Moving::decode(row, count)?);
+        }
+        ctx.delete(STORE, &key)?;
+    }
+    Ok(out)
+}
+
+fn undelegate(ctx: &mut Ctx, del: &[u8], op: &[u8], shares: &Value) -> Go<i128> {
+    let Some(v) = get(ctx, op)? else {
+        return error(21);
+    };
+    if Moving::new(del, &[op]).full(ctx)? {
+        return error(27);
+    }
+    let amount = unbond(ctx, del, op, shares)?;
+    if v.status == BONDED {
+        move_pool(ctx, false, amount.clone())?;
+    }
+    let time = ctx.header.unix_nanos() + unbonding_time(ctx)?;
+    let entry = Entry {
+        height: ctx.header.height as i64,
+        time,
+        initial: amount.clone(),
+        rest: amount,
+    };
+    Moving::new(del, &[op]).push(ctx, entry)?;
+    Ok(time)
+}
+// The time at which a redelegation ends, or no time if it is over at once.
+fn redelegate(ctx: &mut Ctx, del: &[u8], src: &[u8], dst: &[u8], shares: &Value) -> Go<i128> {
+    if src == dst {
+        return error(29);
+    }
+    let Some(to) = get(ctx, dst)? else {
+        return error(31);
+    };
+    let Some(from) = get(ctx, src)? else {
+        return error(31);
+    };
+    if ctx.iter(STORE, &key2(0x36, src, del))?.valid() {
+        return error(32);
+    }
+    if Moving::new(del, &[src, dst]).full(ctx)? {
+        return error(33);
+    }
+    let amount = unbond(ctx, del, src, shares)?;
+    if amount.zero() {
+        return error(30);
+    }
+    let created = delegate(ctx, del, &amount, from.status, &to, false)?;
+    let (time, height) = match get(ctx, src)? {
+        Some(v) if v.status == UNBONDED => return Ok(NEVER),
+        Some(v) if v.status == UNBONDING => (v.time, v.height),
+        _ => (
+            ctx.header.unix_nanos() + unbonding_time(ctx)?,
+            ctx.header.height as i64,
+        ),
+    };
+    let entry = Entry {
+        height,
+        time,
+        initial: amount,
+        rest: created,
+    };
+    Moving::new(del, &[src, dst]).push(ctx, entry)?;
+    Ok(time)
+}
+// The zero time of Go.
+pub const NEVER: i128 = -62_135_596_800 * SECOND;
+
+fn complete_unbonding(ctx: &mut Ctx, row: Moving) -> Go<Coins> {
+    let Some(mut record) = row.load(ctx)? else {
+        return error(26);
+    };
+    let denom = get_params(ctx)?.denom;
+    let now = ctx.header.unix_nanos();
+    let mut total = vec![];
+    for e in std::mem::take(&mut record.entries) {
+        if e.time > now {
+            record.entries.push(e);
+        } else if !e.rest.zero() {
+            let amount = coin(&denom, e.rest)?;
+            bank::undelegate(ctx, FREE_POOL, &record.delegator, &amount)?;
+            total = coins::add(&total, &amount)?;
+        }
+    }
+    record.settle(ctx)?;
+    Ok(total)
+}
+fn complete_redelegation(ctx: &mut Ctx, row: Moving) -> Go<Coins> {
+    let Some(mut record) = row.load(ctx)? else {
+        return error(28);
+    };
+    let denom = get_params(ctx)?.denom;
+    let now = ctx.header.unix_nanos();
+    let mut total = vec![];
+    for e in std::mem::take(&mut record.entries) {
+        if e.time > now {
+            record.entries.push(e);
+        } else if !e.initial.zero() {
+            total = coins::add(&total, &coins::one(&denom, e.initial))?;
+        }
+    }
+    record.settle(ctx)?;
+    Ok(total)
+}
+fn unbond_shares(ctx: &mut Ctx, del: &[u8], op: &[u8], amount: &Value) -> Go<Value> {
+    let Some(v) = get(ctx, op)? else {
+        return error(3);
+    };
+    let Some(d) = delegation(ctx, del, op)? else {
+        return error(19);
+    };
+    let shares = v.shares_from_tokens(amount, false)?;
+    if d.shares.less(&v.shares_from_tokens(amount, true)?) {
+        return sdk(18, "invalid shares amount");
+    }
+    Ok(if d.shares.less(&shares) {
+        d.shares
+    } else {
+        shares
+    })
+}
+
+fn jail_validator(ctx: &mut Ctx, v: &Validator) -> Go<()> {
+    if v.jailed {
+        return panic("cannot jail already jailed validator");
+    }
+    let mut v = v.clone();
+    v.jailed = true;
+    set(ctx, &v)?;
+    delete_rank(ctx, &v)
+}
+fn known_consensus(ctx: &mut Ctx, cons: &[u8]) -> Go<Validator> {
+    match by_consensus(ctx, cons)? {
+        Some(v) => Ok(v),
+        None => panic(format!(
+            "validator with consensus-Address {} not found",
+            go_string(&valcons(cons))
+        )),
+    }
+}
+pub fn jail(ctx: &mut Ctx, cons: &[u8]) -> Go<()> {
+    let v = known_consensus(ctx, cons)?;
+    jail_validator(ctx, &v)
+}
+pub fn unjail(ctx: &mut Ctx, cons: &[u8]) -> Go<()> {
+    let mut v = known_consensus(ctx, cons)?;
+    if !v.jailed {
+        return panic("cannot unjail already unjailed validator");
+    }
+    v.jailed = false;
+    set(ctx, &v)?;
+    set_rank(ctx, &v)
+}
+
+// Burn a part of the tokens that a validator had at the time of a fault.
+pub fn slash(ctx: &mut Ctx, cons: &[u8], height: i64, power: i64, factor: &Value) -> Go<Value> {
+    if factor.negative() {
+        return panic(format!(
+            "attempted to slash with a negative slash factor: {}",
+            factor.text(true)
+        ));
+    }
+    let tokens = Value::from_i128(power as i128 * 1_000_000).to_dec();
+    let amount = int(tokens.dec_product(factor))?.whole();
+    let Some(mut v) = by_consensus(ctx, cons)? else {
+        return Ok(Value::default());
+    };
+    let op = v.address()?;
+    if v.status == UNBONDED {
+        return panic(format!(
+            "should not be slashing unbonded validator: {}",
+            go_string(&v.operator)
+        ));
+    }
+    let now = ctx.header.height as i64;
+    if height > now {
+        return panic(format!(
+            "impossible attempt to slash future infraction at height {height} but we are at height {now}"
+        ));
+    }
+    let mut left = amount;
+    if height < now {
+        let mut records = vec![];
+        for (index, _) in ctx.pairs(STORE, &key1(0x33, &op))? {
+            let p = parts(&index)?;
+            let raw = ctx.get(STORE, &key2(0x32, &p[1], &p[0]))?;
+            let raw = raw.ok_or("missing unbonding delegation")?;
+            records.push(Moving::decode(&raw, 1)?);
+        }
+        for record in records {
+            left = int(left.int_difference(&slash_unbonding(ctx, record, height, factor)?))?;
+        }
+        let mut records = vec![];
+        for (index, _) in ctx.pairs(STORE, &key1(0x35, &op))? {
+            let p = parts(&index)?;
+            let raw = ctx.get(STORE, &key3(0x34, &p[1], &p[0], &p[2]))?;
+            records.push(Moving::decode(&raw.ok_or("missing redelegation")?, 2)?);
+        }
+        for record in records {
+            left = int(left.int_difference(&slash_moved(ctx, record, height, factor)?))?;
+        }
+    }
+    let burnt = if v.tokens.less(&left) {
+        v.tokens.clone()
+    } else {
+        left
+    };
+    let burnt = burnt.max(Value::default());
+    if v.tokens.positive() {
+        let part = int(burnt.to_dec().quotient_up(&v.tokens.to_dec()))?;
+        let one = Value::from_i128(1).to_dec();
+        let part = if one.less(&part) { one } else { part };
+        quiet(distribution::before_slashed(ctx, &op, &part))?;
+    }
+    delete_rank(ctx, &v)?;
+    v.tokens = int(v.tokens.int_difference(&burnt))?;
+    set(ctx, &v)?;
+    set_rank(ctx, &v)?;
+    let pool = if v.status == BONDED {
+        BONDED_POOL
+    } else {
+        FREE_POOL
+    };
+    burn(ctx, pool, &burnt)?;
+    Ok(burnt)
+}
+fn slash_unbonding(ctx: &mut Ctx, mut r: Moving, height: i64, factor: &Value) -> Go<Value> {
+    let now = ctx.header.unix_nanos();
+    let (mut total, mut burnt) = (Value::default(), Value::default());
+    for i in 0..r.entries.len() {
+        let e = &r.entries[i];
+        if e.height < height || e.time <= now {
+            continue;
+        }
+        let amount = int(factor.fixed_integer(&e.initial))?.whole();
+        total = int(total.int_sum(&amount))?;
+        let part = if e.rest.less(&amount) {
+            e.rest.clone()
+        } else {
+            amount
+        };
+        if part.zero() {
+            continue;
+        }
+        burnt = int(burnt.int_sum(&part))?;
+        r.entries[i].rest = int(e.rest.int_difference(&part))?;
+        r.store(ctx)?;
+    }
+    burn(ctx, FREE_POOL, &burnt)?;
+    Ok(total)
+}
+fn slash_moved(ctx: &mut Ctx, r: Moving, height: i64, factor: &Value) -> Go<Value> {
+    let now = ctx.header.unix_nanos();
+    let mut total = Value::default();
+    let (mut bonded, mut free) = (Value::default(), Value::default());
+    let dst = &r.validators[1];
+    for e in &r.entries {
+        if e.height < height || e.time <= now {
+            continue;
+        }
+        let amount = int(factor.fixed_integer(&e.initial))?.whole();
+        total = int(total.int_sum(&amount))?;
+        let mut shares = int(factor.dec_product(&e.rest))?;
+        if shares.zero() {
+            continue;
+        }
+        let Some(d) = delegation(ctx, &r.delegator, dst)? else {
+            continue;
+        };
+        if d.shares.less(&shares) {
+            shares = d.shares;
+        }
+        let burnt = match unbond(ctx, &r.delegator, dst, &shares) {
+            Err(Stop::Error(_, _, log)) => {
+                return panic(format!("error unbonding delegator: {log}"));
+            }
+            other => other?,
+        };
+        match get(ctx, dst)? {
+            None => return panic("destination validator not found"),
+            Some(v) if v.status == BONDED => bonded = int(bonded.int_sum(&burnt))?,
+            Some(_) => free = int(free.int_sum(&burnt))?,
+        }
+    }
+    burn(ctx, BONDED_POOL, &bonded)?;
+    burn(ctx, FREE_POOL, &free)?;
+    Ok(total)
+}
+
+fn queue_key(time: i128, height: i64) -> Go<Vec<u8>> {
+    let time = sortable(time)?;
+    let mut key = vec![0x43];
+    key.extend_from_slice(&(time.len() as u64).to_be_bytes());
+    key.extend_from_slice(&time);
+    key.extend_from_slice(&(height as u64).to_be_bytes());
+    Ok(key)
+}
+// The addresses in the queue of the validators that unbond.
+fn queued(ctx: &mut Ctx, key: &[u8]) -> Go<Vec<Vec<u8>>> {
+    let raw = ctx.get(STORE, key)?.unwrap_or_default();
+    Ok(Msg::parse(&raw)?.many(1).iter().map(|a| a.to_vec()).collect())
+}
+fn set_queued(ctx: &mut Ctx, key: &[u8], list: &[Vec<u8>]) -> Go<()> {
+    let mut raw = vec![];
+    for a in list {
+        bytes(&mut raw, 1, a);
+    }
+    ctx.set(STORE, key, &raw)
+}
+fn enqueue(ctx: &mut Ctx, v: &Validator) -> Go<()> {
+    let key = queue_key(v.time, v.height)?;
+    let mut list = queued(ctx, &key)?;
+    list.push(v.operator.clone());
+    set_queued(ctx, &key, &list)
+}
+
+fn bond_validator(ctx: &mut Ctx, v: &mut Validator) -> Go<()> {
+    delete_rank(ctx, v)?;
+    v.status = BONDED;
+    set(ctx, v)?;
+    set_rank(ctx, v)?;
+    let key = queue_key(v.time, v.height)?;
+    let mut list = queued(ctx, &key)?;
+    list.retain(|a| *a != v.operator);
+    match list.is_empty() {
+        true => ctx.delete(STORE, &key)?,
+        false => set_queued(ctx, &key, &list)?,
+    }
+    let cons = v.consensus()?;
+    quiet(slashing::validator_bonded(ctx, &cons))
+}
+fn begin_unbonding(ctx: &mut Ctx, v: &mut Validator) -> Go<()> {
+    let unbonding = get_params(ctx)?.unbonding;
+    delete_rank(ctx, v)?;
+    if v.status != BONDED {
+        return panic("should not already be unbonded or unbonding");
+    }
+    v.status = UNBONDING;
+    v.time = ctx.header.unix_nanos() + unbonding;
+    v.height = ctx.header.height as i64;
+    set(ctx, v)?;
+    set_rank(ctx, v)?;
+    enqueue(ctx, v)?;
+    quiet(qgb::begin_unbonding(ctx))
+}
+
+fn power_value(power: i64) -> Vec<u8> {
+    let mut out = vec![];
+    integer(&mut out, 1, power as usize);
+    out
+}
+pub fn last_power(ctx: &mut Ctx, op: &[u8]) -> Go<i64> {
+    match ctx.get(STORE, &key1(0x11, op))? {
+        Some(raw) => Ok(Msg::parse(&raw)?.n(1) as i64),
+        None => Ok(0),
+    }
+}
+// ApplyAndReturnValidatorSetUpdates
+pub fn updates(ctx: &mut Ctx) -> Go<Vec<Vec<u8>>> {
+    let most = get_params(ctx)?.validators;
+    let mut last = std::collections::BTreeMap::new();
+    for (key, power) in ctx.pairs(STORE, &[0x11])? {
+        last.insert(key[2..].to_vec(), power);
+    }
+    let (mut total, mut joined, mut left) = (0i128, Value::default(), Value::default());
+    let mut out = vec![];
+    let mut iter = ctx.iter_back(STORE, &[0x23])?;
+    let mut count = 0;
+    while count < most {
+        let Some((_, op)) = iter.next(ctx)? else {
+            break;
+        };
+        let mut v = known(ctx, &op)?;
+        if v.jailed {
+            return panic("should never retrieve a jailed validator from the power store");
+        }
+        if v.potential()? == 0 {
+            break;
+        }
+        if v.status != BONDED {
+            bond_validator(ctx, &mut v)?;
+            joined = int(joined.int_sum(&v.tokens))?;
+        }
+        let power = v.power()?;
+        let raw = power_value(power);
+        if last.remove(&op).as_ref() != Some(&raw) {
+            out.push(v.update(power)?);
+            ctx.set(STORE, &key1(0x11, &op), &raw)?;
+        }
+        count += 1;
+        total += power as i128;
+    }
+    for op in last.into_keys() {
+        let mut v = known(ctx, &op)?;
+        begin_unbonding(ctx, &mut v)?;
+        left = int(left.int_sum(&v.tokens))?;
+        ctx.delete(STORE, &key1(0x11, &op))?;
+        out.push(v.update(0)?);
+    }
+    if left.less(&joined) {
+        move_pool(ctx, true, int(joined.int_difference(&left))?)?;
+    } else if joined.less(&left) {
+        move_pool(ctx, false, int(left.int_difference(&joined))?)?;
+    }
+    if !out.is_empty() {
+        set_total(ctx, total)?;
+    }
+    Ok(out)
+}
+fn set_total(ctx: &mut Ctx, total: i128) -> Go<()> {
+    let total = Value::from_i128(total).encode();
+    ctx.set(STORE, &[0x12], &message(1, &total))
+}
+pub fn total_power(ctx: &mut Ctx) -> Go<Value> {
+    match ctx.get(STORE, &[0x12])? {
+        Some(raw) => number(Msg::parse(&raw)?.b(1)),
+        None => Ok(Value::default()),
+    }
+}
+
+// Bonded validators, with the highest power first.
+pub fn bonded(ctx: &mut Ctx) -> Go<Vec<Validator>> {
+    let most = params::get_u32(ctx, SPACE, "MaxValidators")?;
+    let mut iter = ctx.iter_back(STORE, &[0x23])?;
+    let mut out = vec![];
+    while let Some((_, op)) = iter.next(ctx)? {
+        if out.len() >= most {
+            break;
+        }
+        let v = known(ctx, &op)?;
+        if v.status == BONDED {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+pub fn all(ctx: &mut Ctx) -> Go<Vec<Validator>> {
+    let mut out = vec![];
+    for (_, raw) in ctx.pairs(STORE, &[0x21])? {
+        out.push(Validator::decode(&raw)?);
+    }
+    Ok(out)
+}
+
+fn unbond_mature(ctx: &mut Ctx) -> Go<()> {
+    let mut end = queue_key(ctx.header.unix_nanos(), ctx.header.height as i64)?;
+    end.push(0);
+    let mut iter = ctx.range(STORE, &[0x43], Some(&end), false)?;
+    while let Some((key, raw)) = iter.next(ctx)? {
+        let height = key.last_chunk::<8>().ok_or("validator queue key")?;
+        // A key orders by time, so a later height can come before its time.
+        if u64::from_be_bytes(*height) as usize > ctx.header.height {
+            continue;
+        }
+        for text in Msg::parse(&raw)?.many(1) {
+            let op = auth::operator(text)?;
+            let Some(mut v) = get(ctx, &op)? else {
+                return panic("validator in the unbonding queue was not found");
+            };
+            if v.status != UNBONDING {
+                return panic(
+                    "unexpected validator in unbonding queue; status was not unbonding",
+                );
+            }
+            v.status = UNBONDED;
+            set(ctx, &v)?;
+            if v.shares.zero() {
+                remove(ctx, &op)?;
+            }
+        }
+        ctx.delete(STORE, &key)?;
+    }
+    Ok(())
+}
+pub fn end_block(ctx: &mut Ctx) -> Go<Vec<Vec<u8>>> {
+    let out = must(updates(ctx))?;
+    unbond_mature(ctx)?;
+    for row in dequeue(ctx, 0x41, 1)? {
+        let (del, op) = (address::encode(&row.delegator), valoper(&row.validators[0]));
+        match complete_unbonding(ctx, row) {
+            Err(Stop::Error(..)) => continue,
+            done => {
+                let amount = coins::text(&done?);
+                ctx.emit(
+                    b"complete_unbonding",
+                    &[
+                        (b"amount", amount.as_bytes()),
+                        (b"validator", &op),
+                        (b"delegator", &del),
+                    ],
+                );
+            }
+        }
+    }
+    for row in dequeue(ctx, 0x42, 2)? {
+        let del = address::encode(&row.delegator);
+        let (src, dst) = (valoper(&row.validators[0]), valoper(&row.validators[1]));
+        match complete_redelegation(ctx, row) {
+            Err(Stop::Error(..)) => continue,
+            done => {
+                let amount = coins::text(&done?);
+                ctx.emit(
+                    b"complete_redelegation",
+                    &[
+                        (b"amount", amount.as_bytes()),
+                        (b"delegator", &del),
+                        (b"source_validator", &src),
+                        (b"destination_validator", &dst),
+                    ],
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn historical_key(height: i64) -> Vec<u8> {
+    let mut key = vec![0x50];
+    key.extend_from_slice(height.to_string().as_bytes());
+    key
+}
+// Keep the header and the validators of recent blocks for IBC.
+pub fn begin_block(ctx: &mut Ctx) -> Go<()> {
+    let entries = params::get_u32(ctx, SPACE, "HistoricalEntries")?;
+    let height = ctx.header.height as i64;
+    let mut old = height - entries as i64;
+    while old >= 0 && ctx.get(STORE, &historical_key(old))?.is_some() {
+        ctx.delete(STORE, &historical_key(old))?;
+        old -= 1;
+    }
+    if entries == 0 {
+        return Ok(());
+    }
+    let most = params::get_u32(ctx, SPACE, "MaxValidators")?;
+    let mut rows = vec![];
+    let mut iter = ctx.iter(STORE, &[0x11])?;
+    while let Some((key, _)) = iter.next(ctx)? {
+        if rows.len() >= most {
+            return panic("more validators than maxValidators found");
+        }
+        let v = known(ctx, &key[2..])?;
+        rows.push((std::cmp::Reverse(v.power()?), v.consensus()?, v.encode()));
+    }
+    rows.sort();
+    let mut raw = message(1, &ctx.header.raw);
+    for (_, _, v) in &rows {
+        bytes(&mut raw, 2, v);
+    }
+    ctx.set(STORE, &historical_key(height), &raw)
+}
+
+// The transactions of the module.
+const URL: &[u8] = b"/cosmos.staking.v1beta1.";
+pub fn message_name(url: &[u8]) -> Option<&[u8]> {
+    let name = url.strip_prefix(URL)?;
+    let known: &[&[u8]] = &[
+        b"MsgCreateValidator",
+        b"MsgEditValidator",
+        b"MsgDelegate",
+        b"MsgBeginRedelegate",
+        b"MsgUndelegate",
+        b"MsgCancelUnbondingDelegation",
+    ];
+    known.contains(&name).then_some(name)
+}
+// A coin that must be valid and positive.
+fn check_coin(raw: &[u8], text: &str) -> Go<Coin> {
+    let m = Msg::parse(raw)?;
+    if !coins::valid_denom(m.b(1)) {
+        return sdk(18, text);
+    }
+    let amount = coins::sent(&[raw])?.remove(0);
+    match amount.amount.positive() {
+        true => Ok(amount),
+        false => sdk(18, text),
+    }
+}
+fn nonnil(raw: &[u8]) -> Go<&[u8]> {
+    match raw.is_empty() {
+        true => panic(NIL),
+        false => Ok(raw),
+    }
+}
+fn check_rates(r: &[Value; 3]) -> Go<()> {
+    let one = Value::from_i128(1).to_dec();
+    let code = if r[1].negative() || (!one.less(&r[1]) && r[0].negative()) {
+        9
+    } else if one.less(&r[1]) {
+        10
+    } else if r[1].less(&r[0]) {
+        11
+    } else if r[2].negative() {
+        13
+    } else if r[1].less(&r[2]) {
+        14
+    } else {
+        return Ok(());
+    };
+    error(code)
+}
+fn empty_description(raw: &[u8]) -> Go<bool> {
+    let m = Msg::parse(raw)?;
+    Ok((1..=5).all(|i| m.b(i).is_empty()))
+}
+pub fn validate(name: &[u8], raw: &[u8]) -> Go<()> {
+    let m = Msg::parse(raw)?;
+    let delegator = |text| auth::check(auth::account(text), "invalid delegator address");
+    let operator = |text| auth::check(auth::operator(text), "invalid validator address");
+    let few = "minimum self delegation must be a positive integer";
+    match name {
+        b"MsgCreateValidator" => {
+            let del = delegator(m.b(4))?;
+            if operator(m.b(5))? != del {
+                return sdk(18, "validator address is invalid");
+            }
+            if m.last_message(&[6]).is_none() {
+                return error(39);
+            }
+            let value = check_coin(m.b(7), "invalid delegation amount")?;
+            if empty_description(&m.merged(1))? {
+                return sdk(18, "empty description");
+            }
+            let rate = m.merged(2);
+            let r = Msg::parse(&rate)?;
+            if (1..=3).all(|i| r.b(i).is_empty()) {
+                return sdk(18, "empty commission");
+            }
+            for i in [2, 1, 3] {
+                nonnil(r.b(i))?;
+            }
+            check_rates(&rates(&rate)?)?;
+            let least = number(nonnil(m.b(3))?)?;
+            if !least.positive() {
+                return sdk(18, few);
+            }
+            if value.amount.less(&least) {
+                return error(16);
+            }
+            Ok(())
+        }
+        b"MsgEditValidator" => {
+            operator(m.b(2))?;
+            if empty_description(&m.merged(1))? {
+                return sdk(18, "empty description");
+            }
+            if let Some((_, raw)) = m.last_message(&[4]) {
+                if !number(nonnil(raw)?)?.positive() {
+                    return sdk(18, few);
+                }
+            }
+            if let Some((_, raw)) = m.last_message(&[3]) {
+                let rate = decimal(nonnil(raw)?)?;
+                if rate.negative() || Value::from_i128(1).to_dec().less(&rate) {
+                    return sdk(18, "commission rate must be between 0 and 1 (inclusive)");
+                }
+            }
+            Ok(())
+        }
+        b"MsgBeginRedelegate" => {
+            delegator(m.b(1))?;
+            auth::check(
+                auth::operator(m.b(2)),
+                "invalid source validator address",
+            )?;
+            auth::check(
+                auth::operator(m.b(3)),
+                "invalid destination validator address",
+            )?;
+            check_coin(m.b(4), "invalid shares amount").map(|_| ())
+        }
+        _ => {
+            delegator(m.b(1))?;
+            operator(m.b(2))?;
+            let text = match name {
+                b"MsgDelegate" => "invalid delegation amount",
+                b"MsgUndelegate" => "invalid shares amount",
+                _ => "invalid amount",
+            };
+            check_coin(m.b(3), text)?;
+            if name == b"MsgCancelUnbondingDelegation" && m.n(4) as i64 <= 0 {
+                return sdk(18, "invalid height");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn emit_message(ctx: &mut Ctx, sender: &[u8]) {
+    ctx.emit(b"message", &[(b"module", b"staking"), (b"sender", sender)]);
+}
+fn check_denom(ctx: &mut Ctx, c: &Coin) -> Go<()> {
+    let denom = bond_denom(ctx)?;
+    if c.denom != denom {
+        let (got, denom) = (go_string(&c.denom), go_string(&denom));
+        return sdk(
+            18,
+            format!("invalid coin denomination: got {got}, expected {denom}"),
+        );
+    }
+    Ok(())
+}
+const LENGTHS: [(&str, usize); 5] = [
+    ("moniker", 70),
+    ("identity", 3000),
+    ("website", 140),
+    ("security contact", 140),
+    ("details", 280),
+];
+// A description with the old text where the new one asks for that.
+fn describe(old: Option<&[u8]>, new: &[u8]) -> Go<Vec<u8>> {
+    let (edit, new) = (old.is_some(), Msg::parse(new)?);
+    let old = Msg::parse(old.unwrap_or_default())?;
+    let mut out = vec![];
+    for (i, (name, most)) in LENGTHS.iter().enumerate() {
+        let mut text = new.b(i + 1);
+        if edit && text == b"[do-not-modify]" {
+            text = old.b(i + 1);
+        }
+        if text.len() > *most {
+            let got = text.len();
+            return sdk(
+                18,
+                format!("invalid {name} length; got: {got}, max: {most}"),
+            );
+        }
+        if !text.is_empty() {
+            bytes(&mut out, i + 1, text);
+        }
+    }
+    Ok(out)
+}
+// Commission.String, which is YAML.
+fn commission_text(v: &Validator) -> Go<String> {
+    let [rate, max, change] = [0, 1, 2].map(|i| v.rates[i].text(true));
+    let time = String::from_utf8(sortable(v.changed)?).map_err(|_| "time")?;
+    let time = time.trim_end_matches('0').trim_end_matches('.');
+    Ok(format!(
+        "commission_rates:\n  max_change_rate: \"{change}\"\n  max_rate: \"{max}\"\n  rate: \"{rate}\"\nupdate_time: \"{time}Z\"\n"
+    ))
+}
+
+pub fn execute(ctx: &mut Ctx, name: &[u8], raw: &[u8]) -> Go<Vec<u8>> {
+    let m = Msg::parse(raw)?;
+    match name {
+        b"MsgCreateValidator" => create(ctx, &m)?,
+        b"MsgEditValidator" => edit(ctx, &m)?,
+        b"MsgDelegate" => {
+            let op = auth::operator(m.b(2))?;
+            let Some(v) = get(ctx, &op)? else {
+                return error(3);
+            };
+            let del = auth::account(m.b(1))?;
+            let c = Coin::read(m.b(3))?;
+            check_denom(ctx, &c)?;
+            let shares = delegate(ctx, &del, &c.amount, UNBONDED, &v, true)?.text(true);
+            ctx.emit(
+                b"delegate",
+                &[
+                    (b"validator", m.b(2)),
+                    (b"amount", c.text().as_bytes()),
+                    (b"new_shares", shares.as_bytes()),
+                ],
+            );
+            emit_message(ctx, m.b(1));
+        }
+        b"MsgBeginRedelegate" => {
+            let src = auth::operator(m.b(2))?;
+            let del = auth::account(m.b(1))?;
+            let c = Coin::read(m.b(4))?;
+            let shares = unbond_shares(ctx, &del, &src, &c.amount)?;
+            check_denom(ctx, &c)?;
+            let dst = auth::operator(m.b(3))?;
+            let time = redelegate(ctx, &del, &src, &dst, &shares)?;
+            ctx.emit(
+                b"redelegate",
+                &[
+                    (b"source_validator", m.b(2)),
+                    (b"destination_validator", m.b(3)),
+                    (b"amount", c.text().as_bytes()),
+                    (b"completion_time", &rfc3339(time)?),
+                ],
+            );
+            emit_message(ctx, m.b(1));
+            return Ok(message(1, &timestamp(time)));
+        }
+        b"MsgUndelegate" => {
+            let op = auth::operator(m.b(2))?;
+            let del = auth::account(m.b(1))?;
+            let c = Coin::read(m.b(3))?;
+            let shares = unbond_shares(ctx, &del, &op, &c.amount)?;
+            check_denom(ctx, &c)?;
+            let time = undelegate(ctx, &del, &op, &shares)?;
+            ctx.emit(
+                b"unbond",
+                &[
+                    (b"validator", m.b(2)),
+                    (b"amount", c.text().as_bytes()),
+                    (b"completion_time", &rfc3339(time)?),
+                ],
+            );
+            emit_message(ctx, m.b(1));
+            return Ok(message(1, &timestamp(time)));
+        }
+        _ => cancel(ctx, &m)?,
+    }
+    Ok(vec![])
+}
+fn create(ctx: &mut Ctx, m: &Msg) -> Go<()> {
+    let op = auth::operator(m.b(5))?;
+    let rates = rates(&m.merged(2))?;
+    if rates[0].less(&min_rate(ctx)?) {
+        let least = min_rate(ctx)?.text(true);
+        return fail(
+            40,
+            b"staking",
+            format!(
+                "cannot set validator commission to less than minimum rate of {least}: commission cannot be less than min rate"
+            ),
+        );
+    }
+    if get(ctx, &op)?.is_some() {
+        return error(4);
+    }
+    let (cons, kind) = match crate::staking::requested_key(m.b(6))? {
+        Ok(found) => found,
+        Err(why) => return panic(why),
+    };
+    if by_consensus(ctx, &cons)?.is_some() {
+        return error(5);
+    }
+    let c = Coin::read(m.b(7))?;
+    check_denom(ctx, &c)?;
+    let description = describe(None, &m.merged(1))?;
+    if let Some(types) = ctx.key_types()? {
+        if !types.iter().any(|t| t == kind.as_bytes()) {
+            let list: Vec<_> = types.iter().map(|t| go_string(t)).collect();
+            let list = list.join(" ");
+            return fail(
+                6,
+                b"staking",
+                format!(
+                    "got: {kind}, expected: [{list}]: validator pubkey type is not supported"
+                ),
+            );
+        }
+    }
+    check_rates(&rates)?;
+    let del = auth::account(m.b(4))?;
+    let v = Validator {
+        operator: valoper(&op),
+        key: m.b(6).to_vec(),
+        jailed: false,
+        status: UNBONDED,
+        tokens: Value::default(),
+        shares: Value::default(),
+        description,
+        height: 0,
+        time: 0,
+        rates,
+        changed: ctx.header.unix_nanos(),
+        min_self: number(m.b(3))?,
+    };
+    set(ctx, &v)?;
+    ctx.set(STORE, &key1(0x22, &cons), &op)?;
+    set_rank(ctx, &v)?;
+    after_created(ctx, &op)?;
+    delegate(ctx, &del, &c.amount, UNBONDED, &v, true)?;
+    ctx.emit(
+        b"create_validator",
+        &[(b"validator", m.b(5)), (b"amount", c.text().as_bytes())],
+    );
+    emit_message(ctx, m.b(4));
+    Ok(())
+}
+fn edit(ctx: &mut Ctx, m: &Msg) -> Go<()> {
+    let op = auth::operator(m.b(2))?;
+    let Some(mut v) = get(ctx, &op)? else {
+        return error(3);
+    };
+    v.description = describe(Some(&v.description), &m.merged(1))?;
+    if let Some((_, raw)) = m.last_message(&[3]) {
+        let rate = decimal(raw)?;
+        let now = ctx.header.unix_nanos();
+        if now - v.changed < DAY {
+            return error(12);
+        }
+        if rate.negative() {
+            return error(9);
+        }
+        if v.rates[1].less(&rate) {
+            return error(11);
+        }
+        if v.rates[2].less(&int(rate.difference(&v.rates[0]))?) {
+            return error(15);
+        }
+        if rate.less(&min_rate(ctx)?) {
+            let least = min_rate(ctx)?.text(true);
+            return plain(format!(
+                "cannot set validator commission to less than minimum rate of {least}"
+            ));
+        }
+        v.rates[0] = rate;
+        v.changed = now;
+    }
+    if let Some((_, raw)) = m.last_message(&[4]) {
+        let least = number(raw)?;
+        if !v.min_self.less(&least) {
+            return error(17);
+        }
+        if v.tokens.less(&least) {
+            return error(16);
+        }
+        v.min_self = least;
+    }
+    set(ctx, &v)?;
+    let text = commission_text(&v)?;
+    let least = v.min_self.text(false);
+    ctx.emit(
+        b"edit_validator",
+        &[
+            (b"commission_rate", text.as_bytes()),
+            (b"min_self_delegation", least.as_bytes()),
+        ],
+    );
+    emit_message(ctx, m.b(2));
+    Ok(())
+}
+fn cancel(ctx: &mut Ctx, m: &Msg) -> Go<()> {
+    let op = auth::operator(m.b(2))?;
+    let del = auth::account(m.b(1))?;
+    let c = Coin::read(m.b(3))?;
+    check_denom(ctx, &c)?;
+    let Some(v) = get(ctx, &op)? else {
+        return error(3);
+    };
+    if v.invalid_rate() {
+        return error(34);
+    }
+    if v.jailed {
+        return error(7);
+    }
+    let Some(mut record) = Moving::new(&del, &[&op]).load(ctx)? else {
+        let (del, op) = (go_string(m.b(1)), go_string(m.b(2)));
+        return plain(format!(
+            "rpc error: code = NotFound desc = unbonding delegation with delegator {del} not found for validator {op}"
+        ));
+    };
+    let height = m.n(4) as i64;
+    let Some(i) = record.entries.iter().position(|e| e.height == height) else {
+        return sdk(
+            38,
+            format!("unbonding delegation entry is not found at block height {height}"),
+        );
+    };
+    let e = &record.entries[i];
+    if e.rest.less(&c.amount) {
+        return sdk(18, "amount is greater than the unbonding delegation entry balance");
+    }
+    if e.time < ctx.header.unix_nanos() {
+        return sdk(18, "unbonding delegation is already processed");
+    }
+    delegate(ctx, &del, &c.amount, UNBONDING, &v, false)?;
+    let rest = int(record.entries[i].rest.int_difference(&c.amount))?;
+    if rest.zero() {
+        record.entries.remove(i);
+    } else {
+        let e = &mut record.entries[i];
+        e.rest = rest;
+        e.initial = int(e.initial.int_difference(&c.amount))?;
+    }
+    record.settle(ctx)?;
+    ctx.emit(
+        b"cancel_unbonding_delegation",
+        &[
+            (b"amount", c.text().as_bytes()),
+            (b"validator", m.b(2)),
+            (b"delegator", m.b(1)),
+            (b"creation_height", height.to_string().as_bytes()),
+        ],
+    );
+    Ok(())
+}
+
+// InitGenesis, after the parameters.
+pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<Vec<Vec<u8>>> {
+    let g = Msg::parse(raw)?;
+    let exported = g.n(8) != 0;
+    let mut total = vec![];
+    bytes(&mut total, 1, if g.b(2).is_empty() { b"0" } else { g.b(2) });
+    ctx.set(STORE, &[0x12], &total)?;
+    let (mut inside, mut outside) = (Value::default(), Value::default());
+    for raw in g.many(4) {
+        let v = Validator::decode(raw)?;
+        let op = v.address()?;
+        set(ctx, &v)?;
+        ctx.set(STORE, &key1(0x22, &v.consensus()?), &op)?;
+        set_rank(ctx, &v)?;
+        if !exported {
+            must(after_created(ctx, &op))?;
+        }
+        if v.status == UNBONDING {
+            enqueue(ctx, &v)?;
+        }
+        match v.status {
+            BONDED => inside = int(inside.int_sum(&v.tokens))?,
+            UNBONDING | UNBONDED => outside = int(outside.int_sum(&v.tokens))?,
+            _ => return panic("invalid validator status"),
+        }
+    }
+    for raw in g.many(5) {
+        let d = read_delegation(raw)?;
+        if !exported {
+            distribution::before_delegation(ctx, &d.operator)?;
+        }
+        set_delegation(ctx, &d)?;
+        if !exported {
+            distribution::after_delegation(ctx, &d.delegator, &d.operator)?;
+        }
+    }
+    for (field, count) in [(6, 1), (7, 2)] {
+        for raw in g.many(field) {
+            let record = Moving::decode(raw, count)?;
+            record.store(ctx)?;
+            for e in &record.entries {
+                record.enqueue(ctx, e.time)?;
+                if count == 1 {
+                    outside = int(outside.int_sum(&e.rest))?;
+                }
+            }
+        }
+    }
+    let denom = bond_denom(ctx)?;
+    for (pool, name, sum) in [
+        (BONDED_POOL, "bonded", inside),
+        (FREE_POOL, "not bonded", outside),
+    ] {
+        let sum = coin(&denom, sum)?;
+        let acc = auth::module(ctx, pool)?.ok_or("pool account")?;
+        let held = bank::balances(ctx, &auth::module_address(pool))?;
+        if held.is_empty() {
+            auth::set(ctx, &acc)?;
+        }
+        if held != sum {
+            let (held, sum) = (coins::text(&held), coins::text(&sum));
+            return panic(format!(
+                "{name} pool balance is different from {name} coins: {held} <-> {sum}"
+            ));
+        }
+    }
+    if !exported {
+        return must(updates(ctx));
+    }
+    let mut out = vec![];
+    for raw in g.many(3) {
+        let m = Msg::parse(raw)?;
+        let op = auth::operator(m.b(1))?;
+        let power = m.n(2) as i64;
+        ctx.set(STORE, &key1(0x11, &op), &power_value(power))?;
+        let Some(v) = get(ctx, &op)? else {
+            return panic(format!("validator {} not found", go_string(m.b(1))));
+        };
+        out.push(v.update(power)?);
+    }
+    Ok(out)
+}

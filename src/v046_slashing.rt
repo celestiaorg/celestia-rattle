@@ -1,0 +1,371 @@
+// The slashing and evidence keepers of cosmos-sdk v0.46.
+use crate::{
+    address,
+    proto::{Msg, bytes, integer},
+    sdk_math::Value,
+    sha256::hash,
+    txdecode::go_string,
+    v046_auth as auth,
+    v046_coins::{NIL, int},
+    v046_ctx::{Ctx, Go, SECOND, any, fail, go_time, panic, plain, read_time, timestamp},
+    v046_distribution::Vote,
+    v046_params as params,
+    v046_staking::{self as staking, Validator, key1, valcons},
+};
+
+const STORE: &[u8] = b"slashing";
+const SPACE: &str = "slashing";
+const EVIDENCE: &[u8] = b"evidence";
+const EQUIVOCATION: &[u8] = b"/cosmos.evidence.v1beta1.Equivocation";
+// 9999-12-31T23:59:59Z
+const FOREVER: i128 = 253_402_300_799 * SECOND;
+
+fn error<T>(code: usize) -> Go<T> {
+    let log = match code {
+        2 => "address is not associated with any known validator",
+        4 => "validator still jailed; cannot be unjailed",
+        5 => "validator not jailed; cannot be unjailed",
+        6 => "validator has no self-delegation; cannot be unjailed",
+        _ => "validator's self delegation less than minimum; cannot be unjailed",
+    };
+    fail(code, b"slashing", log)
+}
+
+struct Info {
+    address: Vec<u8>,
+    start: i64,
+    offset: i64,
+    until: i128,
+    tombstoned: bool,
+    missed: i64,
+}
+fn info(ctx: &mut Ctx, cons: &[u8]) -> Go<Option<Info>> {
+    let Some(raw) = ctx.get(STORE, &key1(1, cons))? else {
+        return Ok(None);
+    };
+    let m = Msg::parse(&raw)?;
+    Ok(Some(Info {
+        address: m.b(1).to_vec(),
+        start: m.n(2) as i64,
+        offset: m.n(3) as i64,
+        until: read_time(m.b(4))?,
+        tombstoned: m.n(5) != 0,
+        missed: m.n(6) as i64,
+    }))
+}
+fn set_info(ctx: &mut Ctx, cons: &[u8], info: &Info) -> Go<()> {
+    let mut raw = vec![];
+    if !info.address.is_empty() {
+        bytes(&mut raw, 1, &info.address);
+    }
+    integer(&mut raw, 2, info.start as usize);
+    integer(&mut raw, 3, info.offset as usize);
+    bytes(&mut raw, 4, &timestamp(info.until));
+    integer(&mut raw, 5, info.tombstoned as usize);
+    integer(&mut raw, 6, info.missed as usize);
+    ctx.set(STORE, &key1(1, cons), &raw)
+}
+fn bit_key(cons: &[u8], index: i64) -> Vec<u8> {
+    let mut key = key1(2, cons);
+    key.extend_from_slice(&index.to_le_bytes());
+    key
+}
+fn set_bit(ctx: &mut Ctx, cons: &[u8], index: i64, missed: bool) -> Go<()> {
+    let mut raw = vec![];
+    integer(&mut raw, 1, missed as usize);
+    ctx.set(STORE, &bit_key(cons, index), &raw)
+}
+fn known_key(ctx: &mut Ctx, cons: &[u8]) -> Go<bool> {
+    Ok(ctx.get(STORE, &key1(3, cons))?.is_some())
+}
+fn add_key(ctx: &mut Ctx, v: &Validator) -> Go<()> {
+    let cons = v.consensus()?;
+    ctx.set(STORE, &key1(3, &cons), &v.key)
+}
+
+// The staking hooks of the module.
+pub fn validator_created(ctx: &mut Ctx, op: &[u8]) -> Go<()> {
+    match staking::get(ctx, op)? {
+        Some(v) => add_key(ctx, &v),
+        None => panic(NIL),
+    }
+}
+pub fn validator_removed(ctx: &mut Ctx, cons: &[u8]) -> Go<()> {
+    ctx.delete(STORE, &key1(3, cons))
+}
+pub fn validator_bonded(ctx: &mut Ctx, cons: &[u8]) -> Go<()> {
+    let height = ctx.header.height as i64;
+    let info = match info(ctx, cons)? {
+        Some(info) => Info {
+            start: height,
+            ..info
+        },
+        None => Info {
+            address: valcons(cons),
+            start: height,
+            offset: 0,
+            until: 0,
+            tombstoned: false,
+            missed: 0,
+        },
+    };
+    set_info(ctx, cons, &info)
+}
+
+fn window(ctx: &mut Ctx) -> Go<i64> {
+    params::get_i64(ctx, SPACE, "SignedBlocksWindow")
+}
+// Count the blocks that a validator missed.
+fn count_vote(ctx: &mut Ctx, vote: &Vote) -> Go<()> {
+    let height = ctx.header.height as i64;
+    let cons = &vote.address;
+    let who = valcons(cons);
+    if !known_key(ctx, cons)? {
+        let who = go_string(&who);
+        return panic(format!("Validator consensus-address {who} not found"));
+    }
+    let Some(mut info) = info(ctx, cons)? else {
+        let who = go_string(&who);
+        return panic(format!(
+            "Expected signing info for validator {who} but not found"
+        ));
+    };
+    let window = window(ctx)?;
+    let Some(index) = info.offset.checked_rem(window) else {
+        return panic("runtime error: integer divide by zero");
+    };
+    info.offset += 1;
+    let before = match ctx.get(STORE, &bit_key(cons, index))? {
+        Some(raw) => Msg::parse(&raw)?.n(1) != 0,
+        None => false,
+    };
+    let missed = !vote.signed;
+    if before != missed {
+        set_bit(ctx, cons, index, missed)?;
+        info.missed += if missed { 1 } else { -1 };
+    }
+    let least = params::get_dec(ctx, SPACE, "MinSignedPerWindow")?;
+    let least = int(least.fixed_integer(&Value::from_i128(window as i128)))?;
+    let Some(least) = least.rounded().to_i64() else {
+        return panic("Int64() out of bound");
+    };
+    if missed {
+        ctx.emit(
+            b"liveness",
+            &[
+                (b"address", &who),
+                (b"missed_blocks", info.missed.to_string().as_bytes()),
+                (b"height", height.to_string().as_bytes()),
+            ],
+        );
+    }
+    if height > info.start.saturating_add(window) && info.missed > window - least {
+        let found = staking::by_consensus(ctx, cons)?;
+        if found.is_some_and(|v| !v.jailed) {
+            let factor = params::get_dec(ctx, SPACE, "SlashFractionDowntime")?;
+            let burnt = staking::slash(ctx, cons, height - 2, vote.power, &factor)?;
+            ctx.emit(
+                b"slash",
+                &[
+                    (b"address", &who),
+                    (b"power", vote.power.to_string().as_bytes()),
+                    (b"reason", b"missing_signature"),
+                    (b"jailed", &who),
+                    (b"burned_coins", burnt.text(false).as_bytes()),
+                ],
+            );
+            staking::jail(ctx, cons)?;
+            let length = params::get_i64(ctx, SPACE, "DowntimeJailDuration")?;
+            info.until = ctx.header.unix_nanos() + length as i128;
+            info.missed = 0;
+            info.offset = 0;
+            let mut iter = ctx.iter(STORE, &key1(2, cons))?;
+            while let Some((key, _)) = iter.next(ctx)? {
+                ctx.delete(STORE, &key)?;
+            }
+        }
+    }
+    set_info(ctx, cons, &info)
+}
+pub fn begin_block(ctx: &mut Ctx, votes: &[Vote]) -> Go<()> {
+    for vote in votes {
+        count_vote(ctx, vote)?;
+    }
+    Ok(())
+}
+
+pub fn message_name(url: &[u8]) -> bool {
+    url == b"/cosmos.slashing.v1beta1.MsgUnjail"
+}
+pub fn validate(raw: &[u8]) -> Go<()> {
+    let found = auth::operator(Msg::parse(raw)?.b(1));
+    auth::check(found, "validator input address").map(|_| ())
+}
+pub fn execute(ctx: &mut Ctx, raw: &[u8]) -> Go<Vec<u8>> {
+    let m = Msg::parse(raw)?;
+    let op = auth::operator(m.b(1))?;
+    let Some(v) = staking::get(ctx, &op)? else {
+        return error(2);
+    };
+    let Some(d) = staking::delegation(ctx, &op, &op)? else {
+        return error(6);
+    };
+    let tokens = v.tokens_from_shares(&d.shares, false)?.whole();
+    if tokens.less(&v.min_self) {
+        let (tokens, least) = (tokens.text(false), v.min_self.text(false));
+        return error(7).map_err(|e: crate::v046_ctx::Stop| {
+            e.wrap(&format!("{tokens} less than {least}"))
+        });
+    }
+    if !v.jailed {
+        return error(5);
+    }
+    let cons = v.consensus()?;
+    if let Some(info) = info(ctx, &cons)? {
+        if info.tombstoned || ctx.header.unix_nanos() < info.until {
+            return error(4);
+        }
+    }
+    staking::unjail(ctx, &cons)?;
+    ctx.emit(b"message", &[(b"module", b"slashing"), (b"sender", m.b(1))]);
+    Ok(vec![])
+}
+
+// InitGenesis. The caller sets the parameters after it.
+pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
+    let g = Msg::parse(raw)?;
+    let consensus = |text| address::prefixed_by(text, b"celestiavalcons");
+    for v in staking::all(ctx)? {
+        add_key(ctx, &v)?;
+    }
+    for raw in g.many(2) {
+        let m = Msg::parse(raw)?;
+        ctx.set(STORE, &key1(1, &consensus(m.b(1))?), m.b(2))?;
+    }
+    for raw in g.many(3) {
+        let m = Msg::parse(raw)?;
+        let cons = consensus(m.b(1))?;
+        for row in m.many(2) {
+            let row = Msg::parse(row)?;
+            set_bit(ctx, &cons, row.n(1) as i64, row.n(2) != 0)?;
+        }
+    }
+    Ok(())
+}
+
+// A validator that signed two blocks of one height.
+pub struct Fault {
+    pub address: Vec<u8>,
+    pub power: i64,
+    pub height: i64,
+    pub time: i128,
+}
+fn evidence_key(value: &[u8]) -> Vec<u8> {
+    let mut key = vec![0];
+    key.extend_from_slice(&hash(value.to_vec()));
+    key
+}
+fn too_old(ctx: &Ctx, fault: &Fault) -> Go<bool> {
+    let Some((_, raw)) = Msg::parse(&ctx.consensus)?.last_message(&[2]) else {
+        return Ok(false);
+    };
+    let m = Msg::parse(raw)?;
+    let most = crate::params::duration_nanos(&Msg::parse(m.b(2))?);
+    let age = ctx.header.unix_nanos() - fault.time;
+    let blocks = ctx.header.height as i64 - fault.height;
+    Ok(age > most as i128 && blocks > m.n(1) as i64)
+}
+pub fn punish(ctx: &mut Ctx, fault: &Fault) -> Go<()> {
+    let cons = &fault.address;
+    if !known_key(ctx, cons)? || too_old(ctx, fault)? {
+        return Ok(());
+    }
+    let v = match staking::by_consensus(ctx, cons)? {
+        Some(v) if v.status != staking::UNBONDED => v,
+        _ => return Ok(()),
+    };
+    let who = valcons(cons);
+    let Some(mut info) = info(ctx, cons)? else {
+        let who = go_string(&who);
+        return panic(format!(
+            "expected signing info for validator {who} but not found"
+        ));
+    };
+    if info.tombstoned {
+        return Ok(());
+    }
+    let factor = params::get_dec(ctx, SPACE, "SlashFractionDoubleSign")?;
+    let burnt = staking::slash(ctx, cons, fault.height - 1, fault.power, &factor)?;
+    ctx.emit(
+        b"slash",
+        &[
+            (b"address", &who),
+            (b"power", fault.power.to_string().as_bytes()),
+            (b"reason", b"double_sign"),
+            (b"burned_coins", burnt.text(false).as_bytes()),
+        ],
+    );
+    if !v.jailed {
+        staking::jail(ctx, cons)?;
+        ctx.emit(b"slash", &[(b"jailed", &who)]);
+    }
+    info.until = FOREVER;
+    info.tombstoned = true;
+    set_info(ctx, cons, &info)?;
+    let mut raw = vec![];
+    integer(&mut raw, 1, fault.height as usize);
+    bytes(&mut raw, 2, &timestamp(fault.time));
+    integer(&mut raw, 3, fault.power as usize);
+    bytes(&mut raw, 4, &who);
+    ctx.set(EVIDENCE, &evidence_key(&raw), &any(EQUIVOCATION, &raw))
+}
+
+pub const SUBMIT: &[u8] = b"/cosmos.evidence.v1beta1.MsgSubmitEvidence";
+fn valid_evidence(raw: &[u8]) -> Go<()> {
+    let m = Msg::parse(raw)?;
+    let time = match m.last_message(&[2]) {
+        Some((_, raw)) => read_time(raw)?,
+        None => staking::NEVER,
+    };
+    if time < SECOND {
+        let time = go_time(time)?;
+        return plain(format!("invalid equivocation time: {time}"));
+    }
+    if (m.n(1) as i64) < 1 {
+        return plain(format!("invalid equivocation height: {}", m.n(1) as i64));
+    }
+    if (m.n(3) as i64) < 1 {
+        let power = m.n(3) as i64;
+        return plain(format!("invalid equivocation validator power: {power}"));
+    }
+    if m.b(4).is_empty() {
+        return plain("invalid equivocation validator consensus address: ");
+    }
+    Ok(())
+}
+pub fn validate_evidence(raw: &[u8]) -> Go<()> {
+    let m = Msg::parse(raw)?;
+    auth::check(auth::account(m.b(1)), "invalid submitter address")?;
+    match m.last_message(&[2]) {
+        None => panic(NIL),
+        Some((_, any)) => valid_evidence(Msg::parse(any)?.b(2)),
+    }
+}
+// The chain has no handlers for evidence in a transaction.
+pub fn execute_evidence(ctx: &mut Ctx, raw: &[u8]) -> Go<Vec<u8>> {
+    let any = Msg::parse(raw)?.merged(2);
+    let key = evidence_key(Msg::parse(&any)?.b(2));
+    if ctx.get(EVIDENCE, &key)?.is_some() {
+        let name = crate::block::hex(&key[1..]);
+        return fail(5, EVIDENCE, format!("{name}: evidence already exists"));
+    }
+    panic(NIL)
+}
+pub fn genesis_evidence(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
+    for row in Msg::parse(raw)?.many(1) {
+        let value = Msg::parse(row)?.b(2);
+        valid_evidence(value)?;
+        ctx.set(EVIDENCE, &evidence_key(value), row)?;
+    }
+    Ok(())
+}
