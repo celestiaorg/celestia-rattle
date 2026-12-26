@@ -8,8 +8,8 @@ The executable uses Rattle's Rust dialect. The build skips the
 inputs only. The compiler is a research preview and the code is unaudited.
 
 `target/celestia-signed start` is a consensus node for app versions 9 to 11. It
-follows the chain through app versions 5 to 8 too. `segment` executes blocks of
-all versions from 1 to 11 (see [Older app versions](#older-app-versions)).
+executes the blocks of app versions 1 to 8 too, so it can sync from the first
+block of a network (see [Older app versions](#older-app-versions)).
 It gets its state from peers, follows Mainnet, and can validate next to Go
 nodes. See [Run a node or a validator](#run-a-node-or-a-validator). Where
 celestia-rs and Go differ, the Go releases v9.0.8, v10.6.0 and v11.0.3 are the
