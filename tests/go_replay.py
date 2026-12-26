@@ -1,6 +1,6 @@
 """Execute recorded blocks of old app versions and compare each one with Go.
 
-Usage: go_replay.py [NAME[:HEIGHT[-HEIGHT]]...] [--each]
+Usage: go_replay.py [NAME[@SNAPSHOT][:HEIGHT[-HEIGHT]]...] [--each]
 
 A recording in celestia-rs holds the state after one block as key and value
 pairs, and the later blocks with their results and store changes. The trees
@@ -29,7 +29,9 @@ FIXTURES = ROOT / "conformance/fixtures/synthetic"
 # The recordings that this program must match, some without the first block.
 NAMES = """
 v1-v3 failures-v1-v3 gov-v1-v3 staking-v1-v3 amino-v1-v3 v3-rich
-ibc-v2 ibc-v2-tm solomachine-v1 v3-ibc
+ibc-v2 ibc-v2-tm solomachine-v1 v3-ibc consensus/v1-v3
+v1-v3@3 v1-v3@5 v1-v3@7 v1-v3@12 staking-v1-v3@9 staking-v1-v3@13 staking-v1-v3@27
+ibc-v2@39 ibc-v2@72 ibc-v2@100 ibc-v2@120
 v3-ibc-v4:16-19 v3-rich-v4:15-18 v3-history-v4:1007-1010
 v4:17-20 v4-tm:17-25 v4-to-v5:17-25 v4-probes:17-34 v4-evidence:17-25
 v5 v5-tm v5-to-v6 v5-probes v5-evidence
@@ -308,8 +310,11 @@ def compare_store(name, got, want):
 
 
 class Recording:
-    def __init__(self, name):
+    def __init__(self, name, snapshot=0):
         folder = FIXTURES / name
+        # The height of a state that Go wrote for state sync.
+        self.snapshot = snapshot
+        self.chunks = FIXTURES / f"{name}-snapshots/{snapshot}/2"
         roots = json.loads((folder / "store-roots.json").read_text())
         self.second = roots.get("upgrade_height_v2", 0)
         self.roots = {h["height"]: h for h in roots["heights"]}
@@ -356,6 +361,11 @@ class Recording:
                        + b"".join(msg(2, msg(1, k) + opt(2, v)) for k, v in sorted(kv.items())))
         return msg(1, out)
 
+    def restore(self):
+        state = msg(1, str(self.chunks).encode()) + num(2, self.snapshot) + msg(3, b"test")
+        state += msg(4, bytes.fromhex(self.roots[self.snapshot]["app_hash"]))
+        return msg(5, state) + num(4, self.second)
+
     def init_chain(self):
         g = self.genesis
         p = g["consensus_params"]
@@ -387,7 +397,9 @@ class Recording:
         """Yield the differences of each block."""
         plan = []
         for height in range(first, last + 1):
-            if height == 1:
+            if self.snapshot and height == first:
+                plan.append(self.restore())
+            elif height == 1:
                 plan.append(self.init_chain())
             elif each or height == first:
                 plan.append(self.seed(height - 1))
@@ -422,7 +434,7 @@ class Recording:
                 name = one(s, 1).decode()
                 kv = [fields(p) for p in s.get(2, [])]
                 state[name] = {one(p, 1): one(p, 2) for p in kv}
-            if self.genesis and first == 1 and not each:
+            if self.genesis and (first == 1 or self.snapshot) and not each:
                 out += self.compare_roots(height, answer)
             names = self.names(height)
             if one(answer, 5, 0) != len(names):
@@ -445,9 +457,10 @@ def main():
     failed = 0
     for spec in args.names:
         name, _, span = spec.partition(":")
-        recording = Recording(name)
+        base, _, snapshot = name.partition("@")
+        recording = Recording(base, int(snapshot or 0))
         first, _, last = span.partition("-")
-        first = int(first) if first else recording.first + 1
+        first = int(first) if first else (recording.snapshot or recording.first) + 1
         last = int(last) if last else first if span else max(recording.results)
         for height, found in recording.run(first, last, args.each):
             print(f"{name} {height}: {'ok' if not found else f'{len(found)} differences'}")
