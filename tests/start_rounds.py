@@ -110,9 +110,12 @@ def stable(state):
 
 def rounds(net):
     ids = {a.split("@")[0]: a for a in net.book}
+    # Few samples of any node have a claimed majority for the last commit, so
+    # compare the claims of the nodes that have one.
+    claims = None
     for path in ("consensus_state", "dump_consensus_state"):
         shapes = [None] * len(net.nodes)
-        # A node can lack a rare value, such as a claimed majority, in one series.
+        # A node can lack a rare value in one series.
         for _ in range(8):
             with ThreadPoolExecutor(4) as pool:
                 samples = list(pool.map(lambda n: sample(n, path, 150), net.nodes))
@@ -122,7 +125,8 @@ def rounds(net):
                     last = item["round_state"].get("last_commit")
                     if last:
                         assert set(last["peer_maj_23s"]) <= set(ids), last["peer_maj_23s"]
-                        last["peer_maj_23s"] = list(last["peer_maj_23s"].values())
+                        claims = merge(claims, shape(list(last["peer_maj_23s"].values())))
+                        last["peer_maj_23s"] = {}
                     shapes[i] = merge(shapes[i], shape(item))
             for other in shapes[1:]:
                 merge(shapes[0], other)
@@ -136,8 +140,11 @@ def rounds(net):
     # The last samples are whole states.
     def place(state):
         state = state["round_state"]
+        # Go stays in the prevote step for a delay after two thirds voted for
+        # the block, so this step has a part before and a part after that.
+        voted = state["step"] == 4 and state["valid_round"]
         return (state["height"], state["round"], state["step"],
-                bool(state["proposal"]), bool(state["proposal_block"]))
+                bool(state["proposal"]), bool(state["proposal_block"]), voted)
 
     def describe(found):
         return {place(s): stable(s) for s in found if s["round_state"]["step"] in (1, 4, 6)}
