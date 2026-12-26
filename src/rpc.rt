@@ -277,6 +277,21 @@ impl Call {
             quote(t.as_bytes())
         ))
     }
+    // The height of a call that needs only one block and its neighbours.
+    fn old_height(&self) -> Option<usize> {
+        let one = matches!(
+            self.method.as_slice(),
+            b"block"
+                | b"header"
+                | b"commit"
+                | b"block_results"
+                | b"validators"
+                | b"consensus_params"
+                | b"signed_block"
+        );
+        let height = self.signed_number("height").ok()??;
+        usize::try_from(height).ok().filter(|_| one)
+    }
     fn prove(&self) -> Result<bool, String> {
         if self.args.contains_key(b"prove".as_slice())
             && !self.unquoted.contains(b"prove".as_slice())
@@ -883,6 +898,8 @@ pub struct Server {
     pub requests: crate::cat::Requests,
     // How many blocks, and bytes of blocks, stay in memory. None keeps all.
     pub window: Option<(usize, usize)>,
+    // Where older blocks are.
+    pub past: Option<std::sync::Arc<crate::past::Past>>,
     live: bool,
     initial_status: Vec<u8>,
     config: Vec<u8>,
@@ -1080,6 +1097,7 @@ impl Server {
             waiters: Default::default(),
             requests: Default::default(),
             window: None,
+            past: None,
             live: false,
             snapshots: None,
             initial_status: vec![],
@@ -1156,6 +1174,7 @@ impl Server {
             waiters: Default::default(),
             requests: Default::default(),
             window: None,
+            past: None,
             live: true,
             config,
             blocks: None,
@@ -1187,6 +1206,34 @@ impl Server {
         });
         self.config = config;
         Ok(())
+    }
+    // The files, if they have a height that is not in memory.
+    fn older(&self, height: usize) -> Option<std::sync::Arc<crate::past::Past>> {
+        let base = self.blocks.as_ref()?.base().ok()?;
+        self.past.clone().filter(|_| 0 < height && height < base)
+    }
+    // Reads old blocks without the lock of the server, so that consensus does
+    // not wait for them.
+    fn history(server: &std::sync::Mutex<Self>, height: usize) -> Option<(Store, Archive)> {
+        let past = server.lock().ok()?.older(height)?;
+        past.around(height).ok()
+    }
+    pub fn grpc_shared(server: &std::sync::Mutex<Self>, input: &[u8]) -> Res<Vec<u8>> {
+        let req = Msg::parse(input)?;
+        let by_height = matches!(
+            req.b(1),
+            b"/tendermint.rpc.grpc.BlockAPI/BlockByHeight"
+                | b"/tendermint.rpc.grpc.BlockAPI/Commit"
+                | b"/tendermint.rpc.grpc.BlockAPI/ValidatorSet"
+        );
+        if by_height {
+            let height = Msg::parse(req.b(2)).map_or(0, |q| q.n(1));
+            if let Some((blocks, archive)) = Self::history(server, height) {
+                let reply = crate::block_api::call(&blocks, &archive.db, &req);
+                return Ok(reply.unwrap_or_else(|why| crate::node_services::failure(2, &why)));
+            }
+        }
+        server.lock().map_err(|_| "observer lock")?.grpc(input)
     }
     pub fn grpc(&mut self, input: &[u8]) -> Res<Vec<u8>> {
         if self.blocks.is_none()
@@ -1285,6 +1332,7 @@ impl Server {
         let indexed = guard.blocks.is_some();
         drop(guard);
         reply_with(raw, indexed, |c| {
+            let old = c.old_height().and_then(|h| Self::history(server, h));
             let Ok(mut s) = server.lock() else {
                 return error("", -32603, "Internal error", "observer unavailable");
             };
@@ -1304,10 +1352,14 @@ impl Server {
                 docs,
                 ..
             } = &mut *s;
+            let (blocks, state) = match &old {
+                Some((blocks, state)) => (Some(blocks), Some(state)),
+                None => (blocks.as_ref(), state.as_ref()),
+            };
             dispatch(
                 app,
-                blocks.as_ref(),
-                state.as_ref(),
+                blocks,
+                state,
                 pool.as_mut(),
                 Some(docs),
                 c,

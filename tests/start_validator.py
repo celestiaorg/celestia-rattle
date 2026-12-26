@@ -166,8 +166,7 @@ def together(tmp, seconds):
             everyone = [*goes, *live.values()]
             for node in everyone:
                 wait("last height", lambda: node.height() > height)
-            # The hash of a block covers all blocks before it.
-            equal(everyone, max(begin, height - 12), height)
+            equal(everyone, begin, height)
             # Every validator proposes and signs, also after its crashes.
             for home in homes:
                 signed = [h for h in range(height - 7, height) if address(home) in signers(goes[0], h)]
