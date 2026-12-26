@@ -150,7 +150,25 @@ fn precommit(c: &Msg, s: &Msg, chain: &[u8]) -> Res<Vec<u8>> {
     validator::canonical(&vote, chain, false)
 }
 
+// The parts of the last request that this thread verified. Block sync checks
+// each commit twice: to accept the block, and as part of the next block.
+type Request = ([Vec<u8>; 5], usize);
+thread_local! {
+    static VERIFIED: std::cell::RefCell<Option<Request>> = const { std::cell::RefCell::new(None) };
+}
+fn known(req: &Msg, chain: &[u8], trusted: &[u8]) -> bool {
+    let parts = [req.b(1), req.b(2), req.b(4), chain, trusted];
+    VERIFIED.with_borrow(|last| {
+        last.as_ref().is_some_and(|(seen, height)| {
+            *height == req.n(3) && seen.iter().zip(parts).all(|(a, b)| a == b)
+        })
+    })
+}
+
 pub fn verify(req: &Msg, chain: &[u8], trusted: &[u8]) -> Res<Vec<u8>> {
+    if known(req, chain, trusted) {
+        return commit(&Msg::parse(req.b(2))?);
+    }
     let set = Msg::parse(req.b(1))?;
     if chain.is_empty() || set_root(&set)? != trusted {
         return Err("unexpected validator root");
@@ -161,6 +179,8 @@ pub fn verify(req: &Msg, chain: &[u8], trusted: &[u8]) -> Res<Vec<u8>> {
         return Err("unexpected commit target");
     }
     quorum(&set, &c, chain, None, true, true)?;
+    let parts = [req.b(1), req.b(2), req.b(4), chain, trusted].map(<[u8]>::to_vec);
+    VERIFIED.set(Some((parts, req.n(3))));
     Ok(root)
 }
 
@@ -226,7 +246,7 @@ pub fn run(args: &[String], data: &[u8]) -> Res<Vec<u8>> {
                 metadata(&m)?
             } else if args[1] == "parts" {
                 crate::propagation::parts(&m)?
-            } else if args[1]=="evidence-json"{
+            } else if args[1] == "evidence-json" {
                 crate::block_rpc::evidence(&m)?.into_bytes()
             } else if args[1] == "evidence" {
                 crate::evidence::report(&m)?
@@ -383,54 +403,66 @@ pub fn quorum(
         .ok_or("invalid trust fraction")?;
     let mut tally = 0i64;
     let mut seen = vec![];
-    let mut checked = 0;
-    for (i, raw) in sigs.iter().enumerate() {
-        let sig = Msg::parse(raw)?;
-        let flag = sig.n(1);
-        if flag == 1 || !full && flag != 2 {
-            continue;
-        }
-        if !matches!(flag, 2 | 3) {
-            return Err("invalid commit flag");
-        }
-        // Single verification checks shape even for validators outside the trusted set.
-        if !batch && (sig.b(2).len() != 20 || !(1..=64).contains(&sig.b(4).len())) {
-            return Err("invalid commit signature");
-        }
-        let member = if trust.is_none() {
-            &members[i]
-        } else {
-            let Some(v) = members.iter().find(|v| v.b(1) == sig.b(2)) else {
+    let mut signed = vec![];
+    let mut collect = || {
+        for (i, raw) in sigs.iter().enumerate() {
+            let sig = Msg::parse(raw)?;
+            let flag = sig.n(1);
+            if flag == 1 || !full && flag != 2 {
                 continue;
-            };
-            if seen.contains(&sig.b(2)) {
-                return Err("duplicate signer");
             }
-            seen.push(sig.b(2));
-            v
-        };
-        if member.b(1) != sig.b(2) {
-            return Err("address mismatch");
+            if !matches!(flag, 2 | 3) {
+                return Err("invalid commit flag");
+            }
+            // Single verification checks shape even for validators outside the trusted set.
+            if !batch && (sig.b(2).len() != 20 || !(1..=64).contains(&sig.b(4).len())) {
+                return Err("invalid commit signature");
+            }
+            let member = if trust.is_none() {
+                &members[i]
+            } else {
+                let Some(v) = members.iter().find(|v| v.b(1) == sig.b(2)) else {
+                    continue;
+                };
+                if seen.contains(&sig.b(2)) {
+                    return Err("duplicate signer");
+                }
+                seen.push(sig.b(2));
+                v
+            };
+            if member.b(1) != sig.b(2) {
+                return Err("address mismatch");
+            }
+            signed.push((member, precommit(c, &sig, chain)?, sig.b(4)));
+            if flag == 2 {
+                tally += member.n(3) as i64;
+            }
+            if !all && tally > needed {
+                break;
+            }
         }
+        Ok(())
+    };
+    // The signatures take most of the time, so check them together. The first
+    // error still counts: a wrong signature comes before what stopped us.
+    let stopped = collect();
+    let tasks = crate::parallel::cores().min(signed.len() / 8);
+    let valid = crate::parallel::map(signed.len(), tasks, |i| {
+        let (member, doc, signature) = &signed[i];
         let key = Msg::parse(member.b(2))?;
-        let doc = precommit(c, &sig, chain)?;
-        let valid = if !key.b(1).is_empty() {
-            crate::validator_signature(key.b(1), &doc, sig.b(4))
+        Ok(if !key.b(1).is_empty() {
+            crate::validator_signature(key.b(1), doc, signature)
         } else {
-            crate::verify_cosmos_direct(key.b(2), member.b(1), &doc, sig.b(4))
-        };
-        if !valid {
+            crate::verify_cosmos_direct(key.b(2), member.b(1), doc, signature)
+        })
+    })?;
+    for valid in valid {
+        if !valid? {
             return Err("invalid precommit");
         }
-        checked += 1;
-        if flag == 2 {
-            tally += member.n(3) as i64;
-        }
-        if !all && tally > needed {
-            break;
-        }
     }
-    if tally <= needed || batch && checked == 0 {
+    stopped?;
+    if tally <= needed || batch && signed.is_empty() {
         return Err("insufficient voting power");
     }
     Ok(())
@@ -655,4 +687,100 @@ fn metadata(q: &Msg) -> Res<Vec<u8>> {
         _ => return Err("unknown metadata request"),
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::privval::{consensus_public, consensus_sign};
+
+    // A set of validators and their commit for height 7. `wrong` signs
+    // another chain, and the commit names another address for `other`.
+    fn signed(count: usize, wrong: Option<usize>, other: Option<usize>) -> (Vec<u8>, Vec<u8>) {
+        let mut parts = vec![];
+        integer(&mut parts, 1, 1);
+        bytes(&mut parts, 2, &[2; 32]);
+        let mut block = message(1, &[1; 32]);
+        bytes(&mut block, 2, &parts);
+        let mut commit = vec![];
+        integer(&mut commit, 1, 7);
+        bytes(&mut commit, 3, &block);
+        let mut set = vec![];
+        for i in 0..count {
+            let mut pair = [i as u8 + 1; 64];
+            let mut public = [0; 32];
+            assert!(consensus_public(&pair[..32], &mut public));
+            pair[32..].copy_from_slice(&public);
+            let mut address = hash(public.to_vec())[..20].to_vec();
+            let mut member = message(1, &address);
+            bytes(&mut member, 2, &message(1, &public));
+            integer(&mut member, 3, 10);
+            bytes(&mut set, 1, &member);
+            if i + 1 == count {
+                bytes(&mut set, 2, &member);
+            }
+            if other == Some(i) {
+                address = vec![9; 20];
+            }
+            let mut sig = vec![];
+            integer(&mut sig, 1, 2);
+            bytes(&mut sig, 2, &address);
+            bytes(&mut sig, 3, &[]);
+            let chain: &[u8] = if wrong == Some(i) { b"b" } else { b"a" };
+            let c = Msg::parse(&commit).unwrap();
+            let doc = precommit(&c, &Msg::parse(&sig).unwrap(), chain).unwrap();
+            let mut signature = [0; 64];
+            assert!(consensus_sign(&pair, &doc, &mut signature));
+            bytes(&mut sig, 4, &signature);
+            bytes(&mut commit, 4, &sig);
+        }
+        (set, commit)
+    }
+    fn request(set: &[u8], commit: &[u8]) -> Vec<u8> {
+        let mut req = message(1, set);
+        bytes(&mut req, 2, commit);
+        integer(&mut req, 3, 7);
+        bytes(&mut req, 4, Msg::parse(commit).unwrap().b(3));
+        req
+    }
+
+    #[test]
+    fn the_first_wrong_signature_decides() {
+        for count in [3, 40] {
+            let check = |wrong, other| {
+                let (set, commit) = signed(count, wrong, other);
+                let (set, commit) = (Msg::parse(&set).unwrap(), Msg::parse(&commit).unwrap());
+                quorum(&set, &commit, b"a", None, true, true)
+            };
+            assert_eq!(check(None, None), Ok(()));
+            assert_eq!(check(Some(1), None), Err("invalid precommit"));
+            assert_eq!(check(None, Some(1)), Err("address mismatch"));
+            assert_eq!(check(Some(1), Some(2)), Err("invalid precommit"));
+            assert_eq!(check(Some(2), Some(1)), Err("address mismatch"));
+        }
+    }
+
+    // The next block carries the commit again.
+    #[test]
+    fn a_commit_is_known_only_after_it_was_verified() {
+        let (set, commit) = signed(4, None, None);
+        let root = set_root(&Msg::parse(&set).unwrap()).unwrap();
+        let good = request(&set, &commit);
+        let good = Msg::parse(&good).unwrap();
+        assert!(!known(&good, b"a", &root));
+        assert!(verify(&good, b"b", &root).is_err());
+        assert!(!known(&good, b"b", &root));
+        let hashed = verify(&good, b"a", &root).unwrap();
+        assert!(known(&good, b"a", &root));
+        assert_eq!(verify(&good, b"a", &root), Ok(hashed));
+        // Each part of the request counts.
+        assert!(!known(&good, b"b", &root));
+        assert!(!known(&good, b"a", &[0; 32]));
+        let (_, bad) = signed(4, Some(3), None);
+        let bad = request(&set, &bad);
+        let bad = Msg::parse(&bad).unwrap();
+        assert!(!known(&bad, b"a", &root));
+        assert_eq!(verify(&bad, b"a", &root), Err("invalid precommit"));
+        assert!(known(&good, b"a", &root));
+    }
 }
