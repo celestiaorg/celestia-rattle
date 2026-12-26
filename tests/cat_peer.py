@@ -2,12 +2,13 @@
 
 from pathlib import Path
 from subprocess import check_output, Popen, PIPE
+import json
 from select import select
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from contextlib import contextmanager
-from follow_peer import node
+from follow_peer import node, rpc
 from observer_stream import exchange, receive
 from protocol import fields, frame, frames, msg
 from solo import check
@@ -24,6 +25,10 @@ def pending(proc):
     return [v for k, v in fields(dict(fields(block))[2]) if k == 1]
 
 
+def connected(proc):
+    return int(json.loads(rpc(proc.http, None, "/net_info"))["result"]["n_peers"])
+
+
 def wait(proc, want):
     deadline = monotonic() + 10
     while True:
@@ -37,10 +42,11 @@ def wait(proc, want):
 @contextmanager
 def start(log, init, first, *args):
     log.write_bytes(frame(init) + frame(first))
-    with node(log, init, "--cat-port=0", *args) as (server, _):
+    with node(log, init, "--cat-port=0", *args) as (server, http):
         addr = server.stderr.readline().strip().decode()
         assert "@127.0.0.1:" in addr, addr
         receive(server)
+        server.http = http[0].split(":")
         yield server, addr
 
 
@@ -97,6 +103,11 @@ def sticky(path, init, first, chain, wire, notices, a, b):
                 peer_id = proc.stdout.readline().strip()
                 assert len(peer_id) == 40
                 peers[proc] = peer_id
+            # A peer has its ID before the node has registered the peer.
+            deadline = monotonic() + 10
+            while (count := connected(node)) != 16:
+                assert monotonic() < deadline, count
+                sleep(0.05)
             for proc in peers:
                 proc.stdin.write(wire + frame(signer))
                 proc.stdin.close()
