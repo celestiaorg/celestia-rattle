@@ -1,0 +1,248 @@
+// How app versions 1 to 3 end: x/signal, and the last step of each block, which
+// sets the next app version and changes the stores.
+use crate::{
+    proto::{Msg, bytes, integer, message},
+    sdk_math::Value,
+    state::{Store, Tree},
+    v046_auth as auth, v046_cap as cap,
+    v046_coins::int,
+    v046_ctx::{Ctx, Go, fail, sdk, timestamp},
+    v046_params as params, v046_staking as staking,
+};
+
+const STORE: &[u8] = b"signal";
+const UPGRADE: &[u8] = &[0];
+const VERSION: &[u8] = b"/celestia.signal.v1.MsgSignalVersion";
+const TRY: &[u8] = b"/celestia.signal.v1.MsgTryUpgrade";
+
+pub fn supports(url: &[u8]) -> bool {
+    url == VERSION || url == TRY
+}
+pub fn validate(url: &[u8], raw: &[u8]) -> Go<()> {
+    let m = Msg::parse(raw)?;
+    match url == VERSION {
+        true => auth::operator(m.b(1))?,
+        false => auth::account(m.b(1))?,
+    };
+    Ok(())
+}
+
+// The app version and the height of a pending upgrade.
+fn pending(ctx: &mut Ctx) -> Go<Option<(usize, usize)>> {
+    match ctx.get(STORE, UPGRADE)? {
+        None => Ok(None),
+        Some(raw) => {
+            let m = Msg::parse(&raw)?;
+            Ok(Some((m.n(1), m.n(2))))
+        }
+    }
+}
+fn delay(ctx: &Ctx) -> usize {
+    match (ctx.header.chain.as_slice(), ctx.version) {
+        (b"test", _) => 3,
+        (_, 1) => 50_400,
+        (b"arabica-11", 2) => 100_800,
+        (_, 2) => 50_400,
+        (b"arabica-11", 3) => 14_400,
+        (b"mocha-4", 3) => 28_800,
+        _ => 100_800,
+    }
+}
+// The first version with 5/6 of the voting power.
+fn tally(ctx: &mut Ctx) -> Go<Option<usize>> {
+    let five = Value::from_i128(5).to_dec();
+    let part = int(five.quotient(&Value::from_i128(6).to_dec(), false))?;
+    let total = staking::total_power(ctx)?;
+    let threshold = int(part.fixed_integer(&total))?.ceiling().whole();
+    let threshold = threshold.to_i64().ok_or("voting power overflow")?;
+    let mut powers: Vec<(usize, i64)> = vec![];
+    let mut it = ctx.iter(STORE, &[])?;
+    while let Some((op, raw)) = it.next(ctx)? {
+        if op == UPGRADE {
+            continue;
+        }
+        let version = u64::from_be_bytes(raw[..].try_into().map_err(|_| "invalid signal")?);
+        match staking::get(ctx, &op)? {
+            None => {
+                ctx.delete(STORE, &op)?;
+                continue;
+            }
+            Some(v) if v.status != staking::BONDED => continue,
+            Some(_) => {}
+        }
+        let power = staking::last_power(ctx, &op)?;
+        let version = version as usize;
+        let sum = match powers.iter_mut().find(|p| p.0 == version) {
+            Some(p) => {
+                p.1 = p.1.wrapping_add(power);
+                p.1
+            }
+            None => {
+                powers.push((version, power));
+                power
+            }
+        };
+        if sum >= threshold {
+            return Ok(Some(version));
+        }
+    }
+    Ok(None)
+}
+pub fn execute(ctx: &mut Ctx, url: &[u8], raw: &[u8]) -> Go<Vec<u8>> {
+    let m = Msg::parse(raw)?;
+    let signals = url == VERSION;
+    if pending(ctx)?.is_some() {
+        let what = if signals {
+            "signal version"
+        } else {
+            "try upgrade"
+        };
+        return fail(
+            2,
+            b"signal",
+            format!("can not {what}: upgrade is already pending"),
+        );
+    }
+    let current = ctx.version;
+    if !signals {
+        if let Some(version) = tally(ctx)? {
+            if version <= current {
+                return fail(
+                    3,
+                    b"signal",
+                    format!("can not upgrade to version {version} because it is less than or equal to current version {current}: invalid upgrade version"),
+                );
+            }
+            let mut upgrade = vec![];
+            integer(&mut upgrade, 1, version);
+            integer(&mut upgrade, 2, ctx.header.height + delay(ctx));
+            ctx.set(STORE, UPGRADE, &upgrade)?;
+        }
+        ctx.emit(
+            b"signal_try_upgrade",
+            &[
+                (b"signer", m.b(1)),
+                (b"action", b"/celestia.signal.v1.Msg/TryUpgrade"),
+            ],
+        );
+        return Ok(vec![]);
+    }
+    let op = auth::operator(m.b(1))?;
+    let version = m.n(2);
+    if version < current {
+        return fail(
+            1,
+            b"signal",
+            format!("signalled version {version}, current version {current}: invalid signal version because signal version can not be less than the current version"),
+        );
+    }
+    if staking::get(ctx, &op)?.is_none() {
+        return staking::error(3);
+    }
+    ctx.set(STORE, &op, &(version as u64).to_be_bytes())?;
+    ctx.emit(
+        b"signal_version",
+        &[
+            (b"validator_address", m.b(1)),
+            (b"action", b"/celestia.signal.v1.Msg/SignalVersion"),
+        ],
+    );
+    Ok(vec![])
+}
+
+// The height of the first block of version 2.
+fn second(chain: &[u8]) -> Option<usize> {
+    match chain {
+        b"celestia" => Some(2_371_495),
+        b"mocha-4" => Some(2_585_031),
+        b"arabica-11" => Some(1_751_707),
+        _ => crate::release::second_version_height(),
+    }
+}
+// The upgrade plan that starts version 4 with the SDK of that release.
+fn schedule(ctx: &mut Ctx, version: usize, height: usize) -> Go<()> {
+    let name = format!("v{version}");
+    let done = [&[1], name.as_bytes()].concat();
+    if height < ctx.header.height {
+        return sdk(18, "upgrade cannot be scheduled in the past");
+    }
+    if ctx.get(b"upgrade", &done)?.is_some() {
+        return sdk(
+            18,
+            format!("upgrade with name {name} has already been completed"),
+        );
+    }
+    if let Some(old) = ctx.get(b"upgrade", &[0])? {
+        let height = Msg::parse(&old)?.n(3);
+        for state in ["upgradedClient", "upgradedConsState"] {
+            let key = format!("upgradedIBCState/{height}/{state}");
+            ctx.delete(b"upgrade", key.as_bytes())?;
+        }
+    }
+    let mut plan = message(1, name.as_bytes());
+    bytes(&mut plan, 2, &timestamp(-62_135_596_800 * 1_000_000_000));
+    integer(&mut plan, 3, height);
+    ctx.set(b"upgrade", &[0], &plan)
+}
+// Returns the version of the next block if it changes.
+pub fn end_block(ctx: &mut Ctx) -> Go<Option<usize>> {
+    let current = ctx.version;
+    if current == 1 {
+        if second(&ctx.header.chain) != Some(ctx.header.height + 1) {
+            return Ok(None);
+        }
+        // Go stores the first version and then the next one.
+        params::set_version(ctx, 2)?;
+        params::set_version(ctx, 2)?;
+        return Ok(Some(2));
+    }
+    let Some((version, height)) = pending(ctx)? else {
+        return Ok(None);
+    };
+    if ctx.header.height < height || version <= current {
+        return Ok(None);
+    }
+    if current == 3 {
+        schedule(ctx, version, height + 1)?;
+    }
+    params::set_version(ctx, version)?;
+    for (key, _) in ctx.pairs(STORE, &[])? {
+        ctx.delete(STORE, &key)?;
+    }
+    Ok(Some(version))
+}
+
+// The stores and module states that a new version brings.
+pub fn stores(stores: &mut Vec<Store>, next: usize) {
+    if next != 2 {
+        return;
+    }
+    stores.retain(|s| s.name != b"qgb");
+    for name in [&b"icahost"[..], b"packetfowardmiddleware", b"signal"] {
+        if !stores.iter().any(|s| s.name == name) {
+            let store = Store {
+                name: name.to_vec(),
+                tree: Tree::new(),
+            };
+            stores.push(store);
+        }
+    }
+    stores.sort_by(|a, b| a.name.cmp(&b.name));
+}
+pub fn migrate(ctx: &mut Ctx, next: usize) -> Go<()> {
+    if next != 2 {
+        return Ok(());
+    }
+    let port = b"ports/icahost";
+    if cap::get(ctx, "icahost", port)?.is_none() {
+        ctx.set(b"icahost", b"port/icahost", &[1])?;
+        let id = cap::new(ctx, "ibc", port)?;
+        cap::claim(ctx, "icahost", id, port)?;
+    }
+    params::set_raw(ctx, "icahost", "HostEnabled", b"true")?;
+    params::set_raw(ctx, "icahost", "AllowMessages", b"[\"*\"]")?;
+    let price = b"\"0.000001000000000000\"";
+    params::set_raw(ctx, "minfee", "NetworkMinGasPrice", price)?;
+    let fee = b"\"0.000000000000000000\"";
+    params::set_raw(ctx, "packetfowardmiddleware", "FeePercentage", fee)
+}
