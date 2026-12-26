@@ -30,6 +30,7 @@ FIXTURES = ROOT / "conformance/fixtures/synthetic"
 NAMES = """
 v1-v3 failures-v1-v3 gov-v1-v3 staking-v1-v3 amino-v1-v3 v3-rich
 ibc-v2 ibc-v2-tm solomachine-v1 v3-ibc
+ibc-v2 ibc-v2-tm
 v3-ibc-v4:16-19 v3-rich-v4:15-18 v3-history-v4:1007-1010
 v4:17-20 v4-tm:17-25 v4-to-v5:17-25 v4-probes:17-34 v4-evidence:17-25
 v5 v5-tm v5-to-v6 v5-probes v5-evidence
@@ -161,6 +162,9 @@ def updated(powers, result):
 
 def commit(block, signers):
     last = block["last_commit"]
+    if not last["signatures"]:
+        # The recorder of the IBC blocks sent no commit to the application.
+        return b""
     assert len(last["signatures"]) == len(signers), "last commit size"
     out = num(1, int(last["round"]))
     for sig, (address, power) in zip(last["signatures"], ordered(signers)):
