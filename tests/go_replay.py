@@ -23,6 +23,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("CELESTIA_REPLAYS", os.getenv("CELESTIA_RS", "../celestia-rs")))
@@ -310,6 +311,12 @@ def compare_store(name, got, want):
     return out
 
 
+def items(folder):
+    """The uncompressed content of a snapshot."""
+    chunks = sorted(folder.glob("[0-9]*"), key=lambda p: int(p.name))
+    return zlib.decompressobj().decompress(b"".join(p.read_bytes() for p in chunks))
+
+
 class Recording:
     def __init__(self, name, snapshot=0):
         folder = FIXTURES / name
@@ -404,7 +411,9 @@ class Recording:
                 plan.append(self.init_chain())
             elif each or height == first:
                 plan.append(self.seed(height - 1))
-            plan.append(msg(2, finalize(self.blocks[height], self.signers[height - 1])))
+            copy = folder and (self.chunks.parent.parent / str(height)).is_dir()
+            plan.append(msg(2, finalize(self.blocks[height], self.signers[height - 1]))
+                        + num(6, int(bool(copy))))
         run = subprocess.run([HERE.parent / "target/celestia-signed", "kv-replay",
                               *([folder] if folder else [])],
                              input=b"".join(uint(len(p)) + p for p in plan),
@@ -438,6 +447,10 @@ class Recording:
                 state[name] = {one(p, 1): one(p, 2) for p in kv}
             if self.genesis and (first == 1 or self.snapshot) and not each:
                 out += self.compare_roots(height, answer)
+            ours = Path(folder or ".") / f"data/snapshots/{height}/3"
+            theirs = self.chunks.parent.parent / f"{height}/2"
+            if folder and theirs.is_dir() and items(ours) != items(theirs):
+                out.append("the snapshot has other items")
             names = self.names(height)
             if one(answer, 5, 0) != len(names):
                 out.append(f"{one(answer, 5, 0)} stores, go {len(names)}")
