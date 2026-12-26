@@ -1,0 +1,219 @@
+// The upgrade handlers of celestia-app v5, v6, v8 and v9. The first block of
+// each version runs its handler before the modules. Version 7 has no handler
+// here, because no public network ran it.
+use crate::{
+    Res,
+    cache::Cache,
+    proto::{Msg, bytes, integer, message},
+    state::{Store, Tree},
+    wire,
+};
+
+// The messages that an interchain account may execute.
+const ALLOWED: [&str; 12] = [
+    "/ibc.applications.transfer.v1.MsgTransfer",
+    "/cosmos.bank.v1beta1.MsgSend",
+    "/cosmos.staking.v1beta1.MsgDelegate",
+    "/cosmos.staking.v1beta1.MsgBeginRedelegate",
+    "/cosmos.staking.v1beta1.MsgUndelegate",
+    "/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation",
+    "/cosmos.distribution.v1beta1.MsgSetWithdrawAddress",
+    "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
+    "/cosmos.distribution.v1beta1.MsgFundCommunityPool",
+    "/cosmos.gov.v1.MsgVote",
+    "/cosmos.feegrant.v1beta1.MsgGrantAllowance",
+    "/cosmos.feegrant.v1beta1.MsgRevokeAllowance",
+];
+const PERCENT: u128 = 10_000_000_000_000_000;
+const UNBONDING_SECONDS: usize = 337 * 3600;
+
+// One or more encoded fields that take the place of a field in a message.
+pub fn edit(raw: &[u8], field: usize, value: &[u8]) -> Res<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() + value.len());
+    let mut rest = wire::Reader { rest: raw };
+    let mut placed = false;
+    while !rest.rest.is_empty() {
+        let before = rest.rest;
+        let tag = rest.number()?;
+        match tag & 7 {
+            0 => {
+                rest.number()?;
+            }
+            2 => {
+                rest.bytes()?;
+            }
+            _ => return Err("unexpected field in state"),
+        }
+        if !placed && tag >> 3 >= field {
+            out.extend_from_slice(value);
+            placed = true;
+        }
+        if tag >> 3 != field {
+            out.extend_from_slice(&before[..before.len() - rest.rest.len()]);
+        }
+    }
+    if !placed {
+        out.extend_from_slice(value);
+    }
+    Ok(out)
+}
+fn number(field: usize, n: usize) -> Vec<u8> {
+    let mut out = vec![];
+    integer(&mut out, field, n);
+    out
+}
+
+fn tree<'a>(stores: &'a mut [Store], name: &[u8]) -> Res<&'a mut Tree> {
+    let store = stores.iter_mut().find(|s| s.name == name);
+    Ok(&mut store.ok_or("missing store")?.tree)
+}
+// Change one value in a store.
+fn update(
+    stores: &mut [Store],
+    name: &[u8],
+    key: &[u8],
+    version: usize,
+    change: impl Fn(&[u8]) -> Res<Vec<u8>>,
+) -> Res<()> {
+    let tree = tree(stores, name)?;
+    let new = change(tree.at(tree.root, key).ok_or("missing parameters")?)?;
+    tree.write(key, Some(&new), version)
+}
+
+// Raise the commission of each validator to the new minimum, and its highest
+// commission to `most`.
+fn commissions(
+    stores: &mut [Store],
+    least: u128,
+    most: u128,
+    time: &[u8],
+    version: usize,
+) -> Res<()> {
+    let least = least * PERCENT;
+    let most = most * PERCENT;
+    update(stores, b"staking", &[0x51], version, |raw| {
+        edit(raw, 6, &message(6, least.to_string().as_bytes()))
+    })?;
+    let tree = tree(stores, b"staking")?;
+    let mut changed = Cache::new();
+    for (key, raw) in tree.prefix(tree.root, &[0x21]) {
+        let commission = Msg::parse(raw)?.b(10);
+        let commission = Msg::parse(commission)?;
+        let rates = Msg::parse(commission.b(1))?;
+        let rate = crate::mint::amount(rates.b(1))?;
+        let limit = crate::mint::amount(rates.b(2))?;
+        if rate >= least && limit >= most {
+            continue;
+        }
+        let mut new = message(1, rate.max(least).to_string().as_bytes());
+        bytes(&mut new, 2, limit.max(most).to_string().as_bytes());
+        bytes(&mut new, 3, rates.b(3));
+        let mut commission = message(1, &new);
+        bytes(&mut commission, 2, &crate::params::time(time)?);
+        changed.set(
+            key.to_vec(),
+            Some(edit(raw, 10, &message(10, &commission))?),
+        );
+    }
+    changed.flush(tree, version)
+}
+
+// Go gives a new ICA host module its default genesis. The port has had its
+// capability since app version 2.
+fn interchain_accounts(stores: &mut [Store], version: usize) -> Res<()> {
+    let owned = tree(stores, b"capability")?;
+    let mut bound = false;
+    for (_, owners) in owned.prefix(owned.root, b"capability_index") {
+        for owner in Msg::parse(owners)?.many(1) {
+            let owner = Msg::parse(owner)?;
+            bound |= owner.b(1) == b"icahost" && owner.b(2) == b"ports/icahost";
+        }
+    }
+    if !bound {
+        return Err("missing capability of the ICA host port");
+    }
+    let mut params = number(1, 1);
+    for url in ALLOWED {
+        bytes(&mut params, 2, url.as_bytes());
+    }
+    let mut writes = Cache::new();
+    writes.set(b"port/icahost".to_vec(), Some(vec![1]));
+    writes.set(b"params".to_vec(), Some(params));
+    writes.flush(tree(stores, b"icahost")?, version)
+}
+
+// Run the handler with this name, if this file has it. The result says which
+// modules are new.
+pub fn run(
+    stores: &mut Vec<Store>,
+    name: &[u8],
+    time: &[u8],
+    version: usize,
+) -> Res<Option<&'static [(&'static str, usize)]>> {
+    match name {
+        b"v5" => Ok(Some(&[])),
+        b"v6" => {
+            let age = message(2, &number(1, UNBONDING_SECONDS));
+            update(stores, b"staking", &[0x51], version, |raw| {
+                edit(raw, 1, &message(1, &number(1, UNBONDING_SECONDS)))
+            })?;
+            update(stores, b"consensus", b"Consensus", version, |raw| {
+                let evidence = edit(Msg::parse(raw)?.b(2), 1, &number(1, 242_640))?;
+                edit(raw, 2, &message(2, &edit(&evidence, 2, &age)?))
+            })?;
+            commissions(stores, 10, 10, time, version)?;
+            interchain_accounts(stores, version)?;
+            Ok(Some(&[("interchainaccounts", 3)]))
+        }
+        b"v8" => {
+            commissions(stores, 20, 60, time, version)?;
+            if !stores.iter().any(|s| s.name == b"zkism") {
+                stores.push(Store {
+                    name: b"zkism".to_vec(),
+                    tree: Tree::new(),
+                });
+            }
+            Ok(Some(&[("forwarding", 1), ("zkism", 1)]))
+        }
+        b"v9" => {
+            update(stores, b"consensus", b"Consensus", version, |raw| {
+                let block = edit(Msg::parse(raw)?.b(1), 1, &number(1, 32 << 20))?;
+                let evidence = edit(Msg::parse(raw)?.b(2), 1, &number(1, 559_940))?;
+                let raw = edit(raw, 1, &message(1, &block))?;
+                edit(&raw, 2, &message(2, &evidence))
+            })?;
+            update(stores, b"blob", b"params", version, |raw| {
+                edit(raw, 2, &number(2, 256))
+            })?;
+            update(stores, b"ibc", b"connectionParams", version, |_| {
+                Ok(number(1, 13_000_000_000))
+            })?;
+            Ok(Some(&[]))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_fields_keep_their_order() {
+        let mut raw = number(1, 300);
+        bytes(&mut raw, 3, b"old");
+        integer(&mut raw, 5, 7);
+        let mut want = number(1, 300);
+        bytes(&mut want, 3, b"new");
+        integer(&mut want, 5, 7);
+        assert_eq!(edit(&raw, 3, &message(3, b"new")).unwrap(), want);
+        assert_eq!(
+            edit(&raw, 3, &[]).unwrap(),
+            [number(1, 300), number(5, 7)].concat()
+        );
+        assert_eq!(edit(&[], 2, &number(2, 9)).unwrap(), number(2, 9));
+        let after = edit(&raw, 9, &number(9, 1)).unwrap();
+        assert_eq!(after, [raw, number(9, 1)].concat());
+        assert!(edit(&[13, 0, 0, 0, 0], 1, &[]).is_err());
+    }
+}
