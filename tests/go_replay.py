@@ -25,8 +25,15 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("CELESTIA_REPLAYS", os.getenv("CELESTIA_RS", "../celestia-rs")))
 FIXTURES = ROOT / "conformance/fixtures/synthetic"
-# The recordings that this program must match.
-NAMES = ["v9:58-61", "v9-tm:58-66"]
+# The recordings that this program must match, some without the first block.
+NAMES = """
+v3-ibc-v4:16-19 v3-rich-v4:15-18 v3-history-v4:1007-1010
+v4:17-20 v4-tm:17-25 v4-to-v5:17-25 v4-probes:17-34 v4-evidence:17-25
+v5 v5-tm v5-to-v6 v5-probes v5-evidence
+v6 v6-tm v6-to-v8 v6-probes
+v8 v8-tm v8-to-v9 v8-probes v8-evidence
+v9 v9-tm v9-to-v10 v9-probes v9-evidence v10-to-v11 v11
+""".split()
 
 # A Go string with bytes that are not UTF-8 has one U+FFFD for each in JSON.
 codecs.register_error("go", lambda e: ("\ufffd", e.start + 1))
