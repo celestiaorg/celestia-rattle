@@ -9,7 +9,8 @@ mkdir -p target
 work=$(mktemp -d target/rustc.XXXXXXXX)
 trap 'rm -rf "$root/$work"' EXIT
 ./rust-source.sh "$work"
-flags=(--edition 2024 -A warnings -C opt-level="${OPT_LEVEL:-2}" -C codegen-units=16)
+read -ra extra <<<"${EXTRA_FLAGS-}"
+flags=(--edition 2024 -A warnings "${extra[@]}" -C opt-level="${OPT_LEVEL:-2}" -C codegen-units=16)
 # Both Rust standard libraries define the same runtime symbols.
 rustc "${flags[@]}" -C link-arg=-Wl,--allow-multiple-definition "$work/signed.rs" \
     -L target/verify/release -l static=celestia_verifier -o "$work/signed" &

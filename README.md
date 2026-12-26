@@ -53,6 +53,13 @@ python3 tests/run_all.py
 
 `.github/workflows/ci.yml` names the tested commits.
 
+`tests/coverage.sh` builds with counters, runs all tests and prints which
+share of the lines ran: 94.0% on 26 December 2026. The largest single gap
+is `byzantine.rt`, the attacker of `tests/byzantine.py`, which has a CI job of
+its own. `tests/coverage_report.py --lines ledger target/coverage/*.lcov`
+prints the lines of one module that no test runs. The counted build is slow.
+On it, `start_snapshot.py` can reach its time limit.
+
 ## Proofs
 
 `prove.sh` asks Rattle for a verdict on the sources. It needs a Rattle

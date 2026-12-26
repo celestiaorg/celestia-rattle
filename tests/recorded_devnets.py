@@ -22,7 +22,10 @@ def run(net):
     checked = invoke([exe, mode, *options], input=raw, capture_output=True, check=False)
     assert checked.returncode == 0, checked.stderr
     exceptions = [261, 481, 487, 501] if options else []
-    assert checked.stderr == b"".join(
+    # A slow machine also gets warnings about the time of a step.
+    lines = checked.stderr.splitlines(keepends=True)
+    notes = b"".join(line for line in lines if not line.startswith(b"slow:"))
+    assert notes == b"".join(
         f"exchange {i} matched after Go diagnostic text normalization\n".encode()
         for i in exceptions
     )
