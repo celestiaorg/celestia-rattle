@@ -1,0 +1,430 @@
+// The feegrant keeper of cosmos-sdk v0.46.
+use crate::{
+    address,
+    proto::{Msg, bytes, message},
+    v046_auth as auth,
+    v046_coins::{self as coins, Coin, Coins, NIL},
+    v046_ctx::{Ctx, Go, SECOND, any, fail, panic, read_time, sdk, sortable, timestamp},
+    v046_staking::{key1, parts},
+};
+
+const STORE: &[u8] = b"feegrant";
+const GRANT: &[u8] = b"/cosmos.feegrant.v1beta1.MsgGrantAllowance";
+const REVOKE: &[u8] = b"/cosmos.feegrant.v1beta1.MsgRevokeAllowance";
+const BASIC: &[u8] = b"/cosmos.feegrant.v1beta1.BasicAllowance";
+const PERIODIC: &[u8] = b"/cosmos.feegrant.v1beta1.PeriodicAllowance";
+const FILTERED: &[u8] = b"/cosmos.feegrant.v1beta1.AllowedMsgAllowance";
+
+pub fn supports(url: &[u8]) -> bool {
+    url == GRANT || url == REVOKE
+}
+fn error<T>(code: usize, text: &str) -> Go<T> {
+    let name = match code {
+        2 => "fee limit exceeded",
+        3 => "fee allowance expired",
+        4 => "invalid duration",
+        5 => "no allowance",
+        6 => "allowed messages are empty",
+        _ => "message not allowed",
+    };
+    fail(code, STORE, format!("{text}: {name}"))
+}
+
+#[derive(Clone, Default)]
+struct Basic {
+    // Go tells an absent limit from a used one only by its length.
+    limit: Coins,
+    expires: Option<i128>,
+}
+enum Allowance {
+    Basic(Basic),
+    // The basic limits, the period, its limit, what is left of it, and its end.
+    Periodic(Basic, i128, Coins, Coins, i128),
+    Filtered(Box<Allowance>, Vec<Vec<u8>>),
+    // An Any without a type or a filter without an allowance.
+    Empty,
+    Missing,
+}
+use Allowance::{Empty, Filtered, Missing, Periodic};
+
+impl Basic {
+    fn decode(raw: &[u8]) -> Go<Self> {
+        let m = Msg::parse(raw)?;
+        Ok(Self {
+            limit: coins::sent(&m.many(1))?,
+            expires: match m.last_message(&[2]) {
+                Some((_, raw)) => Some(read_time(raw)?),
+                None => None,
+            },
+        })
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![];
+        coins::write(&mut out, 1, &self.limit);
+        if let Some(time) = self.expires {
+            bytes(&mut out, 2, &timestamp(time));
+        }
+        out
+    }
+    fn validate(&self) -> Go<()> {
+        if !self.limit.is_empty() && !coins::valid(&self.limit) {
+            let text = coins::text(&self.limit);
+            return sdk(10, format!("send amount is invalid: {text}"));
+        }
+        if self.expires.is_some_and(|t| t.div_euclid(SECOND) < 0) {
+            return error(4, "expiration time cannot be negative");
+        }
+        Ok(())
+    }
+}
+fn subtract(limit: &[Coin], fee: &[Coin]) -> Go<(Coins, bool)> {
+    coins::difference(limit, &coins::sanitize(fee.to_vec())?)
+}
+impl Allowance {
+    fn decode(raw: Option<&[u8]>) -> Go<Self> {
+        let Some(raw) = raw else {
+            return Ok(Missing);
+        };
+        let outer = Msg::parse(raw)?;
+        let m = Msg::parse(outer.b(2))?;
+        Ok(match outer.b(1) {
+            BASIC => Allowance::Basic(Basic::decode(outer.b(2))?),
+            PERIODIC => {
+                let period = Msg::parse(m.b(2))?;
+                let seconds = period.n(1) as i64 as i128 * SECOND;
+                let nanos = period.n(2) as i32 as i128;
+                Periodic(
+                    Basic::decode(m.b(1))?,
+                    seconds + nanos,
+                    coins::sent(&m.many(3))?,
+                    coins::sent(&m.many(4))?,
+                    read_time(m.b(5))?,
+                )
+            }
+            FILTERED => {
+                let inner = m.last_message(&[1]).map(|v| v.1);
+                let list = m.many(2).iter().map(|u| u.to_vec()).collect();
+                Filtered(Box::new(Self::decode(inner)?), list)
+            }
+            _ => Empty,
+        })
+    }
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Allowance::Basic(b) => any(BASIC, &b.encode()),
+            Periodic(basic, period, limit, left, reset) => {
+                let mut out = message(1, &basic.encode());
+                bytes(&mut out, 2, &timestamp(*period));
+                coins::write(&mut out, 3, limit);
+                coins::write(&mut out, 4, left);
+                bytes(&mut out, 5, &timestamp(*reset));
+                any(PERIODIC, &out)
+            }
+            Filtered(inner, list) => {
+                let mut out = message(1, &inner.encode());
+                for url in list {
+                    bytes(&mut out, 2, url);
+                }
+                any(FILTERED, &out)
+            }
+            Empty | Missing => vec![],
+        }
+    }
+    fn validate(&self) -> Go<()> {
+        match self {
+            Allowance::Basic(b) => b.validate(),
+            Periodic(basic, period, limit, left, _) => {
+                basic.validate()?;
+                let bad = |what: &str, list: &[Coin]| {
+                    sdk(
+                        10,
+                        format!("{what} amount is invalid: {}", coins::text(list)),
+                    )
+                };
+                if !coins::valid(limit) {
+                    return bad("spend", limit);
+                }
+                if limit.is_empty() {
+                    return sdk(10, "spend limit must be positive");
+                }
+                if !coins::valid(left) {
+                    return bad("can spend", left);
+                }
+                let all = &basic.limit;
+                let covered = |c: &Coin| !coins::amount_of(all, &c.denom).zero();
+                if !all.is_empty() && (limit.len() > all.len() || !limit.iter().all(covered)) {
+                    return sdk(
+                        10,
+                        "period spend limit has different currency than basic spend limit",
+                    );
+                }
+                if *period < 0 {
+                    return error(4, "negative clock step");
+                }
+                Ok(())
+            }
+            Filtered(inner, list) => {
+                if matches!(**inner, Missing) {
+                    return error(5, "allowance should not be empty");
+                }
+                if list.is_empty() {
+                    return error(6, "allowed messages shouldn't be empty");
+                }
+                inner.validate()
+            }
+            Missing => panic(NIL),
+            Empty => error(5, "failed to get allowance"),
+        }
+    }
+    fn expires(&self) -> Go<Option<i128>> {
+        match self {
+            Allowance::Basic(b) | Periodic(b, ..) => Ok(b.expires),
+            Filtered(inner, _) => inner.expires(),
+            Missing => panic(NIL),
+            Empty => error(5, "failed to get allowance"),
+        }
+    }
+    // If the allowance is used up, and an error or nothing.
+    fn accept(&mut self, ctx: &mut Ctx, fee: &[Coin], urls: &[Vec<u8>]) -> (bool, Go<()>) {
+        let now = ctx.header.unix_nanos();
+        match self {
+            Allowance::Basic(b) => {
+                if b.expires.is_some_and(|t| t < now) {
+                    return (true, error(3, "basic allowance"));
+                }
+                if b.limit.is_empty() {
+                    return (false, Ok(()));
+                }
+                match subtract(&b.limit, fee) {
+                    Err(why) => (false, Err(why)),
+                    Ok((_, true)) => (false, error(2, "basic allowance")),
+                    Ok((left, false)) => {
+                        b.limit = left;
+                        (b.limit.is_empty(), Ok(()))
+                    }
+                }
+            }
+            Periodic(basic, period, limit, left, reset) => {
+                if basic.expires.is_some_and(|t| t < now) {
+                    return (true, error(3, "absolute limit"));
+                }
+                let mut run = || -> Go<bool> {
+                    if now >= *reset {
+                        let (_, below) = subtract(&basic.limit, limit)?;
+                        *left = match below && !basic.limit.is_empty() {
+                            true => basic.limit.clone(),
+                            false => limit.clone(),
+                        };
+                        *reset += *period;
+                        if now > *reset {
+                            *reset = now + *period;
+                        }
+                    }
+                    let (rest, below) = subtract(left, fee)?;
+                    if below {
+                        return error(2, "period limit");
+                    }
+                    *left = rest;
+                    if basic.limit.is_empty() {
+                        return Ok(false);
+                    }
+                    let (rest, below) = subtract(&basic.limit, fee)?;
+                    if below {
+                        return error(2, "absolute limit");
+                    }
+                    basic.limit = rest;
+                    Ok(basic.limit.is_empty())
+                };
+                match run() {
+                    Ok(used) => (used, Ok(())),
+                    Err(why) => (false, Err(why)),
+                }
+            }
+            Filtered(inner, list) => {
+                let mut check = || -> Go<()> {
+                    for _ in list.iter() {
+                        ctx.gas.charge(10, "check msg")?;
+                    }
+                    for url in urls {
+                        ctx.gas.charge(10, "check msg")?;
+                        if !list.contains(url) {
+                            return error(7, "message does not exist in allowed messages");
+                        }
+                    }
+                    Ok(())
+                };
+                match check() {
+                    Ok(()) => inner.accept(ctx, fee, urls),
+                    Err(why) => (false, Err(why)),
+                }
+            }
+            Missing => (false, panic(NIL)),
+            Empty => (false, error(5, "failed to get allowance")),
+        }
+    }
+}
+
+// The key of a grant after its prefix, which also ends the key in the queue.
+fn pair(granter: &[u8], grantee: &[u8]) -> Vec<u8> {
+    let mut key = key1(0, grantee);
+    key.extend(crate::v046_bank::sized(granter));
+    key
+}
+fn queue_key(time: i128, pair: &[u8]) -> Go<Vec<u8>> {
+    let mut key = vec![1];
+    key.extend(sortable(time)?);
+    key.extend_from_slice(&pair[1..]);
+    Ok(key)
+}
+fn load(ctx: &mut Ctx, granter: &[u8], grantee: &[u8]) -> Go<Option<Allowance>> {
+    let raw = ctx.get(STORE, &pair(granter, grantee))?;
+    let Some(raw) = raw.filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    let m = Msg::parse(&raw)?;
+    let found = m.last_message(&[3]).map(|v| v.1);
+    Ok(Some(Allowance::decode(found)?))
+}
+fn emit(ctx: &mut Ctx, kind: &[u8], granter: &[u8], grantee: &[u8]) {
+    ctx.emit(
+        kind,
+        &[
+            (b"granter", &address::encode(granter)),
+            (b"grantee", &address::encode(grantee)),
+        ],
+    );
+}
+fn save(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], allowance: &[u8]) -> Go<()> {
+    let mut raw = message(1, &address::encode(granter));
+    bytes(&mut raw, 2, &address::encode(grantee));
+    bytes(&mut raw, 3, allowance);
+    ctx.set(STORE, &pair(granter, grantee), &raw)
+}
+fn grant(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], raw: Option<&[u8]>) -> Go<()> {
+    let allowance = Allowance::decode(raw)?;
+    if auth::get(ctx, grantee)?.is_none() {
+        let acc = auth::create(ctx, grantee)?;
+        auth::set(ctx, &acc)?;
+    }
+    let key = pair(granter, grantee);
+    let old = match load(ctx, granter, grantee)? {
+        Some(found) => found.expires()?,
+        None => None,
+    };
+    let new = allowance.expires()?;
+    if new.is_some_and(|t| t < ctx.header.unix_nanos()) {
+        return sdk(18, "expiration is before current block time");
+    }
+    if old != new {
+        if let Some(time) = old {
+            ctx.delete(STORE, &queue_key(time, &key)?)?;
+        }
+        if let Some(time) = new {
+            ctx.set(STORE, &queue_key(time, &key)?, &[])?;
+        }
+    }
+    let packed = crate::v046_msgs::packed(raw.unwrap_or_default())?;
+    save(ctx, granter, grantee, &packed)?;
+    emit(ctx, b"set_feegrant", granter, grantee);
+    Ok(())
+}
+fn revoke(ctx: &mut Ctx, granter: &[u8], grantee: &[u8]) -> Go<()> {
+    if load(ctx, granter, grantee)?.is_none() {
+        return sdk(38, "fee-grant not found");
+    }
+    ctx.delete(STORE, &pair(granter, grantee))?;
+    emit(ctx, b"revoke_feegrant", granter, grantee);
+    Ok(())
+}
+// Pay a fee for the messages with these URLs from an allowance.
+pub fn use_fee(
+    ctx: &mut Ctx,
+    granter: &[u8],
+    grantee: &[u8],
+    fee: &[Coin],
+    urls: &[Vec<u8>],
+) -> Go<()> {
+    let Some(mut allowance) = load(ctx, granter, grantee)? else {
+        return sdk(38, "fee-grant not found");
+    };
+    let (used, outcome) = allowance.accept(ctx, fee, urls);
+    if !used || matches!(&outcome, Err(why) if !why.is_error()) {
+        outcome.clone()?;
+    }
+    if used {
+        // Go does not look at the error of the removal.
+        if let Err(why) = revoke(ctx, granter, grantee)
+            && !why.is_error()
+        {
+            return Err(why);
+        }
+        outcome?;
+        emit(ctx, b"use_feegrant", granter, grantee);
+        return Ok(());
+    }
+    emit(ctx, b"use_feegrant", granter, grantee);
+    if load(ctx, granter, grantee)?.is_none() {
+        return sdk(38, "fee-grant not found");
+    }
+    save(ctx, granter, grantee, &allowance.encode())?;
+    emit(ctx, b"update_feegrant", granter, grantee);
+    Ok(())
+}
+pub fn end_block(ctx: &mut Ctx) -> Go<()> {
+    let mut end = vec![1];
+    end.extend(sortable(ctx.header.unix_nanos())?);
+    // The end is inclusive, and the keys go on after the time.
+    end.push(0);
+    let mut it = ctx.range(STORE, &[1], Some(&end), false)?;
+    while let Some((key, _)) = it.next(ctx)? {
+        ctx.delete(STORE, &key)?;
+        let time = 1 + sortable(0)?.len();
+        let names = [&[0], &key[time..]].concat();
+        let [grantee, granter] = parts(&names)?
+            .try_into()
+            .map_err(|_| "invalid allowance queue")?;
+        ctx.delete(STORE, &pair(&granter, &grantee))?;
+    }
+    Ok(())
+}
+
+pub fn validate(url: &[u8], raw: &[u8]) -> Go<()> {
+    let m = Msg::parse(raw)?;
+    auth::check(auth::account(m.b(1)), "invalid granter address")?;
+    auth::check(auth::account(m.b(2)), "invalid grantee address")?;
+    let same = m.b(1) == m.b(2);
+    if url == REVOKE {
+        return match same {
+            true => sdk(7, "addresses must be different"),
+            false => Ok(()),
+        };
+    }
+    if same {
+        return sdk(7, "cannot self-grant fee authorization");
+    }
+    Allowance::decode(m.last_message(&[3]).map(|v| v.1))?.validate()
+}
+pub fn execute(ctx: &mut Ctx, url: &[u8], raw: &[u8]) -> Go<()> {
+    let m = Msg::parse(raw)?;
+    let grantee = auth::account(m.b(2))?;
+    let granter = auth::account(m.b(1))?;
+    if url == REVOKE {
+        return revoke(ctx, &granter, &grantee);
+    }
+    if load(ctx, &granter, &grantee)?.is_some() {
+        return sdk(18, "fee allowance already exists");
+    }
+    let raw = m.last_message(&[3]).map(|v| v.1);
+    if matches!(Allowance::decode(raw)?, Empty) {
+        return error(5, "failed to get allowance");
+    }
+    grant(ctx, &granter, &grantee, raw)
+}
+pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
+    for raw in Msg::parse(raw)?.many(1) {
+        let m = Msg::parse(raw)?;
+        let (granter, grantee) = (auth::account(m.b(1))?, auth::account(m.b(2))?);
+        grant(ctx, &granter, &grantee, m.last_message(&[3]).map(|v| v.1))?;
+    }
+    Ok(())
+}

@@ -1,11 +1,15 @@
 // Execute recorded blocks on states given as key and value pairs, for the
 // tests that compare old releases with Go. The input has length-prefixed
-// messages: a state (field 1) or an ABCI request (field 2). The program
-// answers a state with an empty message or an error. It commits each
-// FinalizeBlock request and answers with the response and each changed store.
+// messages: a state (field 1), an ABCI request (field 2), or an InitChain request
+// (field 3) or a snapshot directory (field 5), both with the first height of
+// version 2 (field 4). The program answers a state with an empty message or an error. It commits each FinalizeBlock request
+// and answers with the response, each changed store and all roots. With a
+// directory it stops after each block and starts again from its database. It
+// writes a snapshot there for a request with a field 6.
 use crate::{
     Res,
     abci::{self, App},
+    database::Database,
     proto::{Msg, bytes, integer, message},
     state::{Store, Tree, app_hash},
 };
@@ -34,6 +38,14 @@ fn open(raw: &[u8]) -> Res<App> {
     Ok(app)
 }
 
+// The directory, height, chain ID and app hash of a snapshot.
+fn copy(m: &Msg) -> Res<App> {
+    let path = std::str::from_utf8(m.b(1)).map_err(|_| "invalid path")?;
+    let mut app = crate::snapshot::directory(path, m.n(2), m.b(3), m.b(4))?;
+    app.keep(1);
+    Ok(app)
+}
+
 fn contents(store: &Store) -> Vec<u8> {
     let mut out = message(1, &store.name);
     for (key, value) in store.tree.prefix(store.tree.root, b"") {
@@ -48,8 +60,11 @@ fn step(app: &mut App, request: &[u8]) -> Res<Vec<u8>> {
     // Keepers store the app hash of the header, and derive addresses from it.
     let body = Msg::parse(Msg::parse(request)?.b(20))?;
     app.set_header_hash(Msg::parse(body.b(20))?.b(11));
-    let before: Vec<(Vec<u8>, usize)> =
-        app.stores().iter().map(|s| (s.name.clone(), s.tree.root)).collect();
+    let before: Vec<(Vec<u8>, usize)> = app
+        .stores()
+        .iter()
+        .map(|s| (s.name.clone(), s.tree.root))
+        .collect();
     let mut out = vec![];
     match app.handle(request, None) {
         Ok(response) => bytes(&mut out, 1, &response),
@@ -58,31 +73,85 @@ fn step(app: &mut App, request: &[u8]) -> Res<Vec<u8>> {
             return Ok(out);
         }
     }
-    app.handle(&message(11, &[]), None)?;
+    if let Err(why) = app.handle(&message(11, &[]), None) {
+        bytes(
+            &mut out,
+            4,
+            format!("commit: {why}: {}", app.detail()).as_bytes(),
+        );
+        return Ok(out);
+    }
     for store in app.stores() {
-        let same = |(name, root): &(Vec<u8>, usize)| *name == store.name && *root == store.tree.root;
+        let same =
+            |(name, root): &(Vec<u8>, usize)| *name == store.name && *root == store.tree.root;
         if !before.iter().any(same) {
             bytes(&mut out, 3, &contents(store));
         }
+        let mut root = message(1, &store.name);
+        bytes(&mut root, 2, store.tree.node(store.tree.root).digest());
+        bytes(&mut out, 6, &root);
     }
     integer(&mut out, 5, app.stores().len());
     Ok(out)
 }
 
-pub fn run() -> Res<()> {
+// Keep the state on the disk, and continue with what a new process finds.
+fn restart(app: &App, path: &str, db: Option<Database>) -> Res<(App, Option<Database>)> {
+    let mut db = match db {
+        Some(db) => db,
+        None => Database::open(path, &app.chain, 2)?.0,
+    };
+    db.commit(app)?;
+    drop(db);
+    let (db, saved) = Database::open(path, &app.chain, 2)?;
+    let mut next = App::recover(saved.ok_or("no saved state")?)?;
+    next.keep(2);
+    // The next block goes into a log, as long as the process runs.
+    let mut db = db;
+    db.begin(&next)?;
+    Ok((next, Some(db)))
+}
+
+pub fn run(directory: Option<&str>) -> Res<()> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    let mut app = None;
+    let (mut app, mut db) = (None, None);
     while let Some(raw) = abci::receive(&mut input)? {
         let m = Msg::parse(&raw)?;
         let mut out = vec![];
-        if m.b(2).is_empty() {
+        if !m.b(3).is_empty() || !m.b(5).is_empty() {
+            crate::release::set_second_version_height(m.n(4));
+        }
+        if !m.b(5).is_empty() {
+            match copy(&Msg::parse(m.b(5))?) {
+                Ok(state) => app = Some(state),
+                Err(why) => bytes(&mut out, 4, why.as_bytes()),
+            }
+        } else if !m.b(3).is_empty() {
+            let mut new = App::sync_node();
+            match new.handle(m.b(3), None) {
+                Ok(response) => bytes(&mut out, 1, &response),
+                Err(why) => bytes(&mut out, 4, format!("{why}: {}", new.detail()).as_bytes()),
+            }
+            app = Some(new);
+        } else if m.b(2).is_empty() {
             match open(m.b(1)) {
                 Ok(state) => app = Some(state),
                 Err(why) => bytes(&mut out, 4, why.as_bytes()),
             }
         } else {
             out = step(app.as_mut().ok_or("missing state")?, m.b(2))?;
+            if let (1, Some(path), Some(app)) = (m.n(6), directory, &app)
+                && let Err(why) = crate::snapshot::save(app, path, 0)
+            {
+                bytes(&mut out, 4, why.as_bytes());
+            }
+            if let (Some(path), Some(old)) = (directory, &app) {
+                match restart(old, path, db.take()) {
+                    Ok(next) => (app, db) = (Some(next.0), next.1),
+                    Err(why) => bytes(&mut out, 4, format!("restart: {why}").as_bytes()),
+                }
+            }
         }
         let mut framed = vec![];
         crate::wire::frame(&mut framed, &out);

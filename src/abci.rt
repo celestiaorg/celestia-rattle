@@ -203,7 +203,7 @@ pub struct App {
     exception_detail: String,
     exception_bytes: Vec<u8>,
     genesis: Vec<u8>,
-    chain: Vec<u8>,
+    pub chain: Vec<u8>,
     height: usize,
     pub node_price: Option<u128>,
     check_height: usize,
@@ -219,8 +219,11 @@ pub struct App {
     times: Vec<usize>,
     node_status: Vec<Vec<u8>>,
     keep_recent: usize,
+    // Executes app versions 1 to 3.
+    old: Option<crate::v046_app::Engine>,
 }
 
+const OLD_VERSION: &str = "app versions 1 to 3 only execute blocks";
 fn app_version(params: &[u8]) -> Res<usize> {
     Ok(Msg::parse(Msg::parse(params)?.b(4))?.n(1))
 }
@@ -315,6 +318,7 @@ impl App {
             times: Vec::new(),
             node_status: Vec::new(),
             keep_recent: 0,
+            old: None,
         }
     }
 
@@ -4080,10 +4084,18 @@ impl App {
             v,
             req.b(6),
         )?;
-        // An upgrade can change the staking parameters.
-        if let Some(set) = self.validators.as_mut() {
-            if let Some(store) = self.stores.iter().find(|s| s.name == b"staking") {
+        if self.stores.iter().any(|s| s.tree.has_batch()) {
+            for store in &mut self.stores {
+                store.tree.adopt_batch(v);
+            }
+        }
+        // An upgrade can change the staking parameters. The one to version 4
+        // stores them where this driver reads them.
+        if let Some(store) = self.stores.iter().find(|s| s.name == b"staking") {
+            if let Some(set) = self.validators.as_mut() {
                 set.reload(&store.tree)?;
+            } else if store.tree.at(store.tree.root, &[0x51]).is_some() {
+                self.validators = Some(crate::staking::Set::restore(&store.tree)?);
             }
         }
         let params = self.consensus(false).to_vec();
@@ -4200,6 +4212,7 @@ impl App {
                         penalties.push((item, std::mem::take(&mut liveness)));
                     }
                 }
+                crate::lazy::slashing(&mut cache, &self.stores[i].tree);
                 set.signing = cache;
             }
             set.queue.begin(h, req.b(6))?;
@@ -4255,6 +4268,7 @@ impl App {
                 );
             }
             out.extend_from_slice(&liveness);
+            crate::lazy::staking(&mut stake, tree);
             set.history(&mut stake, tree, &self.chain, &self.committed, req, &[])?;
         }
         // A second InitChain can request v10 on a v9 multistore.
@@ -4513,6 +4527,100 @@ impl App {
         Ok(())
     }
 
+    // InitChain of app versions 1 to 3, which run in their own engine.
+    fn old_init(&mut self, req: &Msg) -> Res<Vec<u8>> {
+        let (engine, stores, updates) =
+            crate::v046_app::Engine::init(req, &mut self.exception_detail)?;
+        let mut out = vec![];
+        for update in updates {
+            bytes(&mut out, 2, &update);
+        }
+        let mut out = request_validators(out, req, &mut self.exception_detail)?;
+        let time = Msg::parse(req.b(1))?;
+        (self.now, self.now_nanos) = (time.n(1), time.n(2));
+        self.chain = req.b(2).to_vec();
+        self.genesis = req.b(1).to_vec();
+        self.params = engine.params.clone();
+        self.stores = stores;
+        self.old = Some(engine);
+        self.initialized = true;
+        bytes(&mut out, 3, &self.committed);
+        Ok(out)
+    }
+    fn old_finalize(&mut self, req: &Msg) -> Res<Vec<u8>> {
+        if !self.initialized || !self.pending.is_empty() || req.n(5) != self.height + 1 {
+            return Err("unexpected FinalizeBlock");
+        }
+        let before: Vec<usize> = self.stores.iter().map(|s| s.tree.root).collect();
+        let mut engine = self
+            .old
+            .take()
+            .ok_or("missing engine of the old versions")?;
+        self.exception_detail.clear();
+        let version = crate::release::version();
+        let done = engine.finalize(
+            &mut self.stores,
+            req,
+            &self.chain,
+            version,
+            &mut self.exception_detail,
+        );
+        self.old = Some(engine);
+        let block = match done {
+            Ok(block) => block,
+            Err(why) => {
+                self.stores.truncate(before.len());
+                for (store, root) in self.stores.iter_mut().zip(before) {
+                    store.tree.root = root;
+                }
+                return Err(why);
+            }
+        };
+        for name in block.removed {
+            if let Some(i) = self.stores.iter().position(|s| s.name == name) {
+                self.stores.remove(i);
+                // Each version has the roots in the order of the stores.
+                for roots in &mut self.history {
+                    if i < roots.len() {
+                        roots.remove(i);
+                    }
+                }
+            }
+        }
+        for store in &mut self.stores {
+            store.tree.genesis_flushed = true;
+        }
+        let time = Msg::parse(req.b(6))?;
+        self.pending_header = (time.n(1), time.n(2), req.n(5));
+        self.pending_reset = block.next.is_some();
+        self.node_status.push(if self.pending_reset {
+            Self::reset_header(self.height + 1)
+        } else {
+            Self::node_header(self.height + 1, req.b(6), &self.committed, req.b(7))
+        });
+        self.pending = app_hash(&mut self.stores);
+        let mut out = block.response;
+        bytes(&mut out, 5, &self.pending);
+        bytes(&mut out, 6, &timeouts());
+        Ok(out)
+    }
+    // The part of Commit that later versions do not have.
+    fn old_commit(&mut self) -> Res<()> {
+        let Some(engine) = &self.old else {
+            return Ok(());
+        };
+        if engine.params.is_empty() {
+            return Err("commit without finalized block");
+        }
+        self.params = engine.params.clone();
+        if !crate::release::is_v046(app_version(&self.params)?) {
+            // The first block of version 4 moves the parameters that the
+            // validator set needs.
+            self.old = None;
+        }
+        Ok(())
+    }
+
     fn finalize(&mut self, req: &Msg, delta: Option<&[u8]>) -> Res<Vec<u8>> {
         if (!self.initialized || self.missing_minter)
             && self.simulation
@@ -4576,8 +4684,12 @@ impl App {
             self.stores.truncate(before.len());
             for (i, s) in self.stores.iter_mut().enumerate() {
                 s.tree.root = before[i];
+                s.tree.drop_batch();
             }
             return Err(err);
+        }
+        for store in &mut self.stores {
+            store.tree.settle();
         }
         if self.height == 0 && !self.simulation && crate::verifier().is_some() {
             // Establish the same fixed keeper slots as the standalone runner
@@ -4724,6 +4836,13 @@ impl App {
                     return Err("chain already initialized");
                 }
                 let consensus = Msg::parse(req.b(3))?;
+                let version = Msg::parse(consensus.b(4))?.n(1);
+                if crate::release::is_v046(version) && crate::verifier().is_some() {
+                    crate::release::enter(version);
+                    self.exception_detail.clear();
+                    self.exception_bytes.clear();
+                    return Ok(message(6, &self.old_init(&req)?));
+                }
                 let genesis_seconds = Msg::parse(req.b(1))?.n(1);
                 self.exception_detail.clear();
                 self.exception_bytes.clear();
@@ -4948,6 +5067,11 @@ impl App {
                 bytes(&mut out, 4, &timeouts());
             }
             6 => out = self.query(&req)?,
+            // No network runs these versions now, so they only execute blocks.
+            8 if crate::release::is_v046(version) => {
+                return Ok(message(9, &check_error(1, b"app", OLD_VERSION, 0, 0)));
+            }
+            16 | 17 if crate::release::is_v046(version) => return Err(OLD_VERSION),
             8 => {
                 if req.b(1).is_empty() && crate::verifier().is_none() {
                     return Err("tx bytes are empty");
@@ -5075,6 +5199,7 @@ impl App {
                 if self.pending.is_empty() {
                     self.stage_genesis()?;
                 }
+                self.old_commit()?;
                 self.committed = std::mem::take(&mut self.pending);
                 self.height += 1;
                 (self.now, self.now_nanos, self.check_height) = self.pending_header;
@@ -5169,6 +5294,7 @@ impl App {
                 }
             }
             18 | 19 => return crate::vote_requests::unsupported(id, &req),
+            20 if crate::release::is_v046(version) => out = self.old_finalize(&req)?,
             20 => out = self.finalize(&req, effects)?,
             21 => {
                 if self.simulation && self.has_auth() {
@@ -5581,6 +5707,8 @@ impl NodeOptions {
                 }
                 "--state" if !value.is_empty() => node.state = Some(value.to_string()),
                 "--state-log-bytes" => node.state_log = Some(number()?),
+                // The option of celestia-app v3 for a chain that is not public.
+                "--v2-upgrade-height" => crate::release::set_second_version_height(number()?),
                 "--home" if !value.is_empty() => node.home = Some(value.to_string()),
                 _ => return Err("unknown ABCI node option"),
             }
@@ -6881,19 +7009,39 @@ impl App {
             .find(|s| s.name == b"staking")
             .ok_or("missing staking")?
             .tree;
-        if let Some(history) = stake.at(stake.root, &crate::staking::historical_key(height)) {
+        // The version of the last block.
+        let mut made = None;
+        let early = crate::state::has_memory_store(&stores);
+        let key = match early {
+            true => format!("P{height}").into_bytes(),
+            false => crate::staking::historical_key(height),
+        };
+        if let Some(history) = stake.at(stake.root, &key) {
             let header = Msg::parse(Msg::parse(history)?.b(1))?;
             if header.b(2) != chain || header.n(3) != height || header.b(4) != raw.b(4) {
                 return Err("snapshot header mismatch");
             }
+            made = Some(Msg::parse(header.b(1))?.n(2));
         }
-        app.validators = Some(crate::staking::Set::restore(stake)?);
+        // These parameters are in x/params before version 4.
+        if early {
+            app.params = crate::v046_app::parameters(&stores)?;
+            let next = app_version(&app.params)?;
+            if crate::release::is_v046(next) {
+                let first = made.is_some_and(|version| version != next);
+                app.old = Some(crate::v046_app::Engine::new(app.params.clone(), first));
+            }
+        } else {
+            app.validators = Some(crate::staking::Set::restore(stake)?);
+        }
         app.height = height;
         app.reset_check_header();
         app.chain = chain.to_vec();
         app.committed = commitment;
         app.stores = stores;
-        app.params = app.consensus(false).to_vec();
+        if !early {
+            app.params = app.consensus(false).to_vec();
+        }
         let actual = Msg::parse(Msg::parse(&app.params)?.b(4))?.n(1);
         if version != 0 && version != actual {
             return Err("snapshot version mismatch");

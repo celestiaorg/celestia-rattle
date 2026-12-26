@@ -1,0 +1,625 @@
+// The checks and costs of a transaction before its messages run, in the order
+// of the ante handler of celestia-app v3.13.0.
+use crate::{
+    address, auth as signing, multisig,
+    proto::{Msg, bytes, integer, message},
+    sdk_math::Value,
+    txdecode::go_string,
+    v046_auth as auth, v046_bank as bank,
+    v046_coins::{self as coins, Coin, Coins, int},
+    v046_ctx::{Ctx, Go, Meter, Stop, fail, panic, plain, sdk},
+    v046_feegrant as feegrant, v046_msgs as msgs, v046_params as params,
+};
+
+const SPACE: &str = "auth";
+const FEE_DENOM: &[u8] = b"utia";
+const MULTISIG: &[u8] = multisig::URL;
+const SECP: &[u8] = b"/cosmos.crypto.secp256k1.PubKey";
+const P256: &[u8] = b"/cosmos.crypto.secp256r1.PubKey";
+// More than the decoder lets through.
+const DEEPEST: usize = 600;
+const MAX_GAS: usize = i64::MAX as usize;
+
+// The parts of a decoded transaction.
+pub struct Tx<'a> {
+    pub raw: Msg<'a>,
+    pub body: Msg<'a>,
+    pub auth: Msg<'a>,
+    pub fee: Msg<'a>,
+    // The type URL and the value of each message.
+    pub msgs: Vec<(&'a [u8], &'a [u8])>,
+}
+impl<'a> Tx<'a> {
+    pub fn parse(raw: &'a [u8]) -> Go<Self> {
+        let raw = Msg::parse(raw)?;
+        let body = Msg::parse(raw.b(1))?;
+        let auth = Msg::parse(raw.b(2))?;
+        let fee = Msg::parse(auth.b(2))?;
+        let mut msgs = vec![];
+        for item in body.many(1) {
+            let m = Msg::parse(item)?;
+            msgs.push((m.b(1), m.b(2)));
+        }
+        Ok(Self {
+            raw,
+            body,
+            auth,
+            fee,
+            msgs,
+        })
+    }
+    pub fn gas(&self) -> usize {
+        self.fee.n(2)
+    }
+    fn amount(&self) -> Go<Coins> {
+        coins::sent(&self.fee.many(1))
+    }
+    // The signers of all messages, then the fee payer.
+    fn signers(&self) -> Go<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = vec![];
+        for (url, value) in &self.msgs {
+            for signer in msgs::signers(url, value)? {
+                if !out.contains(&signer) {
+                    out.push(signer);
+                }
+            }
+        }
+        if !self.fee.b(3).is_empty() {
+            let payer = must(auth::account(self.fee.b(3)))?;
+            if !out.contains(&payer) {
+                out.push(payer);
+            }
+        }
+        Ok(out)
+    }
+    // The text that Go adds to a panic of the checks.
+    fn describe(&self) -> String {
+        let mut out = String::from("\ncaused by transaction:\n");
+        for (url, value) in &self.msgs {
+            let name = url.strip_prefix(b"/").unwrap_or(url);
+            let row = crate::registry::TYPES
+                .iter()
+                .find(|row| row.0.as_bytes() == name);
+            let text = go_string(&crate::compact::render(url, value, true));
+            out += &format!("{}{{{text}}}\n", row.map_or("", |row| row.1));
+        }
+        out
+    }
+}
+// MustAccAddressFromBech32 and the like.
+fn must<T>(found: Go<T>) -> Go<T> {
+    found.map_err(|why| match why {
+        Stop::Error(_, _, log) => Stop::Panic(log),
+        other => other,
+    })
+}
+fn outside<T>(i: usize, len: usize) -> Go<T> {
+    panic(format!(
+        "runtime error: index out of range [{i}] with length {len}"
+    ))
+}
+fn at(signers: &[Vec<u8>], i: usize) -> Go<&[u8]> {
+    match signers.get(i) {
+        Some(signer) => Ok(signer),
+        None => outside(i, signers.len()),
+    }
+}
+
+// Which messages an app version accepts, also within MsgExec.
+pub fn gatekeeper(version: usize, list: &[(&[u8], &[u8])], depth: usize) -> Go<()> {
+    if depth > DEEPEST {
+        return Err(Stop::Broken("too many nested messages"));
+    }
+    for (url, value) in list {
+        if *url == msgs::EXEC {
+            let mut nested = vec![];
+            let m = Msg::parse(value)?;
+            for item in m.many(2) {
+                let m = Msg::parse(item)?;
+                nested.push((m.b(1), m.b(2)));
+            }
+            gatekeeper(version, &nested, depth + 1)?;
+        }
+        if !msgs::accepted(version, url) {
+            let url = go_string(url);
+            let text = format!("message type {url} is not supported in version {version}");
+            return sdk(37, text);
+        }
+    }
+    Ok(())
+}
+
+struct Params {
+    memo: usize,
+    signatures: usize,
+    per_byte: usize,
+    ed25519: usize,
+    secp256k1: usize,
+}
+// Go reads all of them each time.
+fn load(ctx: &mut Ctx) -> Go<Params> {
+    Ok(Params {
+        memo: params::get_u64(ctx, SPACE, "MaxMemoCharacters")?,
+        signatures: params::get_u64(ctx, SPACE, "TxSigLimit")?,
+        per_byte: params::get_u64(ctx, SPACE, "TxSizeCostPerByte")?,
+        ed25519: params::get_u64(ctx, SPACE, "SigVerifyCostED25519")?,
+        secp256k1: params::get_u64(ctx, SPACE, "SigVerifyCostSecp256k1")?,
+    })
+}
+
+fn validate(ctx: &Ctx, tx: &Tx) -> Go<Vec<Vec<u8>>> {
+    let size = ctx.tx.len();
+    if ctx.version >= 3 && size > 2_097_152 {
+        let over = size - 2_097_152;
+        return plain(format!(
+            "tx size {size} bytes is larger than the application's configured threshold of 2097152 bytes. Please reduce the size by {over} bytes"
+        ));
+    }
+    if !tx.body.many(1023).is_empty() {
+        return sdk(31, "");
+    }
+    if tx.auth.many(2).is_empty() {
+        return plain("missing fee");
+    }
+    if tx.gas() > MAX_GAS {
+        let gas = tx.gas();
+        return sdk(18, format!("invalid gas supplied; {gas} > {MAX_GAS}"));
+    }
+    for raw in tx.fee.many(1) {
+        if Msg::parse(raw)?.b(2).is_empty() {
+            return sdk(13, "invalid fee provided: null");
+        }
+    }
+    let amount = tx.amount()?;
+    if amount.iter().any(|c| c.amount.negative()) {
+        let amount = coins::text(&amount);
+        return sdk(13, format!("invalid fee provided: {amount}"));
+    }
+    if !tx.fee.b(3).is_empty()
+        && let Err(Stop::Error(_, _, log)) = auth::account(tx.fee.b(3))
+    {
+        return sdk(7, format!("Invalid fee payer address ({log})"));
+    }
+    let count = tx.raw.many(3).len();
+    if count == 0 {
+        return sdk(15, "");
+    }
+    let signers = tx.signers()?;
+    if signers.len() != count {
+        let text = format!(
+            "wrong number of signers; expected {}, got {count}",
+            signers.len()
+        );
+        return sdk(4, text);
+    }
+    let limit = tx.body.n(3);
+    if limit > 0 && ctx.header.height > limit {
+        let height = ctx.header.height;
+        return sdk(
+            30,
+            format!("block height: {height}, timeout height: {limit}"),
+        );
+    }
+    Ok(signers)
+}
+
+fn check_price(ctx: &mut Ctx, tx: &Tx, amount: &[Coin]) -> Go<()> {
+    let given = coins::amount_of(amount, FEE_DENOM);
+    if ctx.version > 1 {
+        if !params::has(ctx, "minfee", "NetworkMinGasPrice")? {
+            return sdk(38, "NetworkMinGasPrice");
+        }
+        let price = params::get_dec(ctx, "minfee", "NetworkMinGasPrice")?;
+        let gas = Value::from_i128(tx.gas() as i128);
+        let least = int(price.fixed_integer(&gas))?.ceiling();
+        if given.less(&least) {
+            return sdk(
+                13,
+                format!(
+                    "insufficient gas price for the network; got: {} required at least: {}",
+                    given.text(false),
+                    least.to_dec().text(true)
+                ),
+            );
+        }
+    }
+    // The priority has no effect here, but the product can overflow.
+    for coin in amount {
+        int(coin.amount.int_product(&Value::from_i128(1_000_000)))?;
+    }
+    Ok(())
+}
+fn deduct_fee(ctx: &mut Ctx, tx: &Tx, signers: &[Vec<u8>]) -> Go<Vec<u8>> {
+    if ctx.header.height > 0 && tx.gas() == 0 {
+        return sdk(41, "must provide positive gas");
+    }
+    let amount = tx.amount()?;
+    check_price(ctx, tx, &amount)?;
+    let payer = match tx.fee.b(3) {
+        b"" => at(signers, 0)?.to_vec(),
+        text => must(auth::account(text))?,
+    };
+    let mut from = payer.clone();
+    if !tx.fee.b(4).is_empty() {
+        from = must(auth::account(tx.fee.b(4)))?;
+        if from != payer {
+            let urls: Vec<_> = tx.msgs.iter().map(|m| m.0.to_vec()).collect();
+            feegrant::use_fee(ctx, &from, &payer, &amount, &urls).map_err(|why| {
+                let (from, payer) = (address::encode(&from), address::encode(&payer));
+                why.wrap(&format!(
+                    "{} does not not allow to pay fees for {}",
+                    go_string(&from),
+                    go_string(&payer)
+                ))
+            })?;
+        }
+    }
+    let shown = address::encode(&from);
+    if auth::get(ctx, &from)?.is_none() {
+        let shown = go_string(&shown);
+        return sdk(9, format!("fee payer address: {shown} does not exist"));
+    }
+    if amount.iter().any(|c| !c.amount.zero()) {
+        if !coins::valid(&amount) {
+            let amount = coins::text(&amount);
+            return sdk(13, format!("invalid fee amount: {amount}"));
+        }
+        match bank::account_to_module(ctx, &from, auth::COLLECTOR, &amount) {
+            Err(Stop::Error(_, _, log)) => return sdk(5, log),
+            other => other?,
+        }
+    }
+    ctx.emit(
+        b"tx",
+        &[
+            (b"fee", coins::text(&amount).as_bytes()),
+            (b"fee_payer", &shown),
+        ],
+    );
+    Ok(payer)
+}
+
+fn signer(ctx: &mut Ctx, addr: &[u8]) -> Go<auth::Account> {
+    match auth::get(ctx, addr)? {
+        Some(acc) => Ok(acc),
+        None => {
+            let addr = go_string(&address::encode(addr));
+            sdk(9, format!("account {addr} does not exist"))
+        }
+    }
+}
+// Another module reports panics of Go as text.
+fn reported<T>(result: Result<T, String>) -> Go<T> {
+    result.or_else(|why| {
+        let inner = why.strip_prefix("recovered: ");
+        match inner.and_then(|t| t.strip_suffix(": panic")) {
+            Some(text) => panic(text),
+            None => plain(why),
+        }
+    })
+}
+// A signer info with its signature.
+struct Signature<'a> {
+    info: Msg<'a>,
+    data: &'a [u8],
+}
+fn signatures<'a>(tx: &Tx<'a>) -> Go<Vec<Signature<'a>>> {
+    let list = tx.raw.many(3);
+    let mut out = vec![];
+    for (i, raw) in tx.auth.many(1).into_iter().enumerate() {
+        let info = Msg::parse(raw)?;
+        if Msg::parse(info.b(2))?.last_message(&[1, 2]).is_none() {
+            out.push(Signature { info, data: b"" });
+            continue;
+        }
+        let Some(data) = list.get(i) else {
+            return outside(i, list.len());
+        };
+        reported(multisig::incomplete(info.b(2), data, 0))?;
+        out.push(Signature { info, data });
+    }
+    Ok(out)
+}
+fn set_keys(ctx: &mut Ctx, tx: &Tx, signers: &[Vec<u8>]) -> Go<()> {
+    for (i, raw) in tx.auth.many(1).into_iter().enumerate() {
+        let info = Msg::parse(raw)?;
+        if info.b(1).is_empty() {
+            continue;
+        }
+        let key = msgs::packed(info.b(1))?;
+        let addr = at(signers, i)?;
+        if let Some(log) = signing::key_error(&key, addr, i)? {
+            return fail(8, b"sdk", log);
+        }
+        let mut acc = signer(ctx, addr)?;
+        if acc.key.is_empty() {
+            acc.key = key;
+            auth::set(ctx, &acc)?;
+        }
+    }
+    let mut events = vec![];
+    for (i, s) in signatures(tx)?.iter().enumerate() {
+        let who = go_string(&address::encode(at(signers, i)?));
+        events.push((
+            &b"acc_seq"[..],
+            format!("{who}/{}", s.info.n(3)).into_bytes(),
+        ));
+        let mode = Msg::parse(s.info.b(2))?;
+        if mode.last_message(&[1, 2]).is_none() {
+            return plain("got empty SignatureData");
+        }
+        match multisig::events(s.info.b(2), s.data, false) {
+            Ok(list) => {
+                for signature in list {
+                    events.push((b"signature", crate::payment::base64(&signature)));
+                }
+            }
+            Err("multisig mode count mismatch") => return plain("got empty SignatureData"),
+            Err(why) => return Err(Stop::Broken(why)),
+        }
+    }
+    for (name, value) in events {
+        ctx.emit(b"tx", &[(name, &value)]);
+    }
+    Ok(())
+}
+fn count_keys(key: &[u8], depth: usize) -> Go<usize> {
+    let any = Msg::parse(key)?;
+    if any.b(1) != MULTISIG {
+        return Ok(1);
+    }
+    if depth > DEEPEST {
+        return Err(Stop::Broken("too many nested keys"));
+    }
+    let mut sum = 0;
+    for key in Msg::parse(any.b(2))?.many(2) {
+        sum += count_keys(key, depth + 1)?;
+    }
+    Ok(sum)
+}
+fn count_signatures(ctx: &mut Ctx, tx: &Tx) -> Go<()> {
+    let limit = load(ctx)?.signatures;
+    let mut count = 0;
+    for raw in tx.auth.many(1) {
+        count += count_keys(Msg::parse(raw)?.b(1), 0)?;
+        if count > limit {
+            return sdk(14, format!("signatures: {count}, limit: {limit}"));
+        }
+    }
+    Ok(())
+}
+fn charge_signatures(ctx: &mut Ctx, tx: &Tx, signers: &[Vec<u8>]) -> Go<()> {
+    let costs = load(ctx)?;
+    let charge = |ctx: &mut Ctx, ed: bool| {
+        if ed {
+            ctx.gas.charge(costs.ed25519, "ante verify: ed25519")?;
+            return sdk(8, "ED25519 public keys are unsupported");
+        }
+        ctx.gas.charge(costs.secp256k1, "ante verify: secp256k1")
+    };
+    for (i, s) in signatures(tx)?.iter().enumerate() {
+        let key = signer(ctx, at(signers, i)?)?.key;
+        match Msg::parse(&key)?.b(1) {
+            b"" => return sdk(8, "unrecognized public key type: <nil>"),
+            P256 => ctx
+                .gas
+                .charge(costs.secp256k1 / 2, "ante verify: secp256r1")?,
+            MULTISIG => {
+                let mut leaves = vec![];
+                let found = multisig::selected(&key, s.info.b(2), 0, &mut leaves);
+                for ed in leaves {
+                    charge(ctx, ed)?;
+                }
+                reported(found)?;
+            }
+            url => charge(ctx, url == signing::ED25519)?,
+        }
+    }
+    Ok(())
+}
+
+// If all parts of a signature are for amino JSON.
+fn only_amino(mode: &[u8], depth: usize) -> Go<bool> {
+    match Msg::parse(mode)?.last_message(&[1, 2]) {
+        Some((1, single)) => Ok(Msg::parse(single)?.n(1) as i32 == 127),
+        Some((2, multi)) if depth < DEEPEST => {
+            for child in Msg::parse(multi)?.many(2) {
+                if !only_amino(child, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+fn verify(
+    ctx: &Ctx,
+    tx: &Tx,
+    s: &Signature,
+    acc: &auth::Account,
+    addr: &[u8],
+    pays: bool,
+) -> Go<bool> {
+    let chain = ctx.header.chain.as_slice();
+    let number = if ctx.header.height == 0 {
+        0
+    } else {
+        acc.number
+    };
+    let any = Msg::parse(&acc.key)?;
+    let mode = match Msg::parse(s.info.b(2))?.last_message(&[1, 2]) {
+        Some((1, single)) => Msg::parse(single)?.n(1) as i32,
+        Some((2, _)) => {
+            if any.b(1) != MULTISIG {
+                return Ok(false);
+            }
+            let result = multisig::verify(
+                &acc.key,
+                addr,
+                &s.info,
+                &tx.raw,
+                s.data,
+                chain,
+                number,
+                acc.sequence,
+                pays,
+            );
+            return match result {
+                Err(why) if crate::amino::PANICS.contains(&why.as_str()) => panic(why),
+                result => Ok(result.is_ok()),
+            };
+        }
+        _ => return Ok(false),
+    };
+    let doc = match mode {
+        1 => {
+            let mut doc = message(1, signing::signed_part(&tx.raw, 1));
+            bytes(&mut doc, 2, signing::signed_part(&tx.raw, 2));
+            bytes(&mut doc, 3, chain);
+            integer(&mut doc, 4, number);
+            doc
+        }
+        3 if !pays => {
+            let body = signing::signed_part(&tx.raw, 1);
+            let mut doc = signing::auxiliary_document(body, &acc.key, chain, number, acc.sequence);
+            if let Some((_, tip)) = tx.auth.last_message(&[3]) {
+                bytes(&mut doc, 6, tip);
+            }
+            doc
+        }
+        127 => match crate::amino::document(&tx.raw, &s.info, &tx.body, chain, number) {
+            Ok(doc) => doc,
+            Err(why) if crate::amino::PANICS.contains(&why) => return panic(why),
+            Err(_) => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    let key = Msg::parse(any.b(2))?.b(1).to_vec();
+    Ok(match any.b(1) {
+        SECP => crate::verify_secp256k1(&key, &doc, s.data),
+        P256 => crate::verify_p256(&key, &doc, s.data),
+        _ => false,
+    })
+}
+fn check_signatures(ctx: &mut Ctx, tx: &Tx, signers: &[Vec<u8>], payer: &[u8]) -> Go<()> {
+    let list = signatures(tx)?;
+    if list.len() != signers.len() {
+        let (want, got) = (signers.len(), list.len());
+        return sdk(
+            4,
+            format!("invalid number of signer;  expected: {want}, got {got}"),
+        );
+    }
+    for (s, addr) in list.iter().zip(signers) {
+        let acc = signer(ctx, addr)?;
+        if acc.key.is_empty() {
+            return sdk(8, "pubkey on account is not set");
+        }
+        let (want, got) = (acc.sequence, s.info.n(3));
+        if want != got {
+            return sdk(
+                32,
+                format!("account sequence mismatch, expected {want}, got {got}"),
+            );
+        }
+        if !verify(ctx, tx, s, &acc, addr, addr == payer)? {
+            let number = if ctx.header.height == 0 {
+                0
+            } else {
+                acc.number
+            };
+            let sequence = match only_amino(s.info.b(2), 0)? {
+                true => format!(", sequence ({want})"),
+                false => String::new(),
+            };
+            let chain = go_string(&ctx.header.chain);
+            return sdk(
+                4,
+                format!(
+                    "signature verification failed; please verify account number ({number}){sequence} and chain-id ({chain})"
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+fn check_messages(ctx: &mut Ctx, tx: &Tx) -> Go<()> {
+    let mut per_byte = 0;
+    for (url, value) in &tx.msgs {
+        if *url == crate::payment::URL {
+            if per_byte == 0 {
+                per_byte = msgs::gas_per_byte(ctx)?;
+            }
+            let least = msgs::blob_gas(&Msg::parse(value)?, per_byte)?;
+            let left = ctx.gas.limit.saturating_sub(ctx.gas.used);
+            if least > left {
+                return sdk(
+                    13,
+                    format!("not enough gas to pay for blobs (minimum: {least}, got: {left})"),
+                );
+            }
+        }
+    }
+    for (url, value) in &tx.msgs {
+        let empty =
+            *url == b"/cosmos.gov.v1.MsgSubmitProposal" && Msg::parse(value)?.many(1).is_empty();
+        if empty {
+            return fail(
+                11,
+                b"gov",
+                "must include at least one message in proposal: no messages proposed",
+            );
+        }
+    }
+    Ok(())
+}
+fn chain(ctx: &mut Ctx, tx: &Tx) -> Go<()> {
+    let signers = validate(ctx, tx)?;
+    let max = load(ctx)?.memo;
+    let memo = tx.body.b(2).len();
+    if memo > max {
+        return sdk(
+            12,
+            format!("maximum number of characters is {max} but received {memo} characters"),
+        );
+    }
+    let per_byte = load(ctx)?.per_byte;
+    let per_byte = if ctx.version < 3 { per_byte } else { 10 };
+    let cost = per_byte.wrapping_mul(ctx.tx.len());
+    ctx.gas.charge(cost, "txSize")?;
+    let payer = deduct_fee(ctx, tx, &signers)?;
+    set_keys(ctx, tx, &signers)?;
+    count_signatures(ctx, tx)?;
+    charge_signatures(ctx, tx, &signers)?;
+    check_signatures(ctx, tx, &signers, &payer)?;
+    check_messages(ctx, tx)?;
+    for addr in &signers {
+        let Some(mut acc) = auth::get(ctx, addr)? else {
+            return panic(coins::NIL);
+        };
+        acc.sequence = acc.sequence.wrapping_add(1);
+        auth::set(ctx, &acc)?;
+    }
+    Ok(())
+}
+
+// Run the checks with the gas meter of the transaction, which stays in the
+// context. The caller drops the writes of an error.
+pub fn run(ctx: &mut Ctx, tx: &Tx) -> Go<()> {
+    ctx.gas = match ctx.header.height {
+        0 => Meter::infinite(),
+        _ => Meter::new(tx.gas()),
+    };
+    match chain(ctx, tx) {
+        Err(Stop::Gas(place)) => {
+            let (wanted, used) = (tx.gas(), ctx.gas.used);
+            sdk(11, out_of_gas(place, wanted, used))
+        }
+        Err(Stop::Panic(log)) => panic(log + &tx.describe()),
+        other => other,
+    }
+}
+pub fn out_of_gas(place: &str, wanted: usize, used: usize) -> String {
+    format!("out of gas in location: {place}; gasWanted: {wanted}, gasUsed: {used}")
+}

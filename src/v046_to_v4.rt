@@ -1,0 +1,334 @@
+// The upgrade handler of app version 4 (celestia-app v4.1.0). It moves the
+// state of cosmos-sdk v0.46 to the layout of v0.50 in the first block of the
+// new version. The last block of version 3 changes no store for it.
+use crate::{
+    Res,
+    cache::Cache,
+    lazy,
+    proto::{Msg, bytes, integer, message},
+    sdk_math::Value,
+    state::{Store, Tree},
+    v4_ibc,
+    v046_coins::{self as coins, Coin},
+    v046_ctx::{Ctx, Go, Header, Overlay, Stop},
+    v046_params as params,
+};
+use std::collections::BTreeMap;
+
+// The modules of the release, with the versions of their state.
+pub const MODULES: &[(&str, usize)] = &[
+    ("06-solomachine", 0),
+    ("07-tendermint", 0),
+    ("auth", 5),
+    ("authz", 2),
+    ("bank", 4),
+    ("blob", 3),
+    ("circuit", 1),
+    ("consensus", 1),
+    ("distribution", 4),
+    ("evidence", 1),
+    ("feegrant", 2),
+    ("genutil", 1),
+    ("gov", 5),
+    ("hyperlane", 1),
+    ("ibc", 6),
+    ("minfee", 2),
+    ("mint", 1),
+    ("packetfowardmiddleware", 3),
+    ("params", 1),
+    ("signal", 3),
+    ("slashing", 4),
+    ("staking", 5),
+    ("transfer", 5),
+    ("upgrade", 3),
+    ("vesting", 1),
+    ("warp", 1),
+];
+const ADDED: [&[u8]; 5] = [b"circuit", b"consensus", b"hyperlane", b"warp", b"minfee"];
+// The circuit breaker stops the messages that would start other upgrades.
+const DISABLED: [&str; 3] = [
+    "/cosmos.upgrade.v1beta1.MsgSoftwareUpgrade",
+    "/cosmos.upgrade.v1beta1.MsgCancelUpgrade",
+    "/ibc.core.client.v1.MsgIBCSoftwareUpgrade",
+];
+// Where the counters of x/hyperlane start.
+const COUNTERS: [[u8; 2]; 4] = [[0, 2], [0, 4], [0, 5], [0, 6]];
+// 0.000001 utia for each unit of gas.
+const LEAST_GAS_PRICE: &[u8] = b"1000000000000";
+const DAY: usize = 24 * 3600;
+
+fn span(nanos: i128) -> Vec<u8> {
+    let mut out = vec![];
+    integer(&mut out, 1, (nanos / 1_000_000_000) as i64 as usize);
+    integer(&mut out, 2, (nanos % 1_000_000_000) as i64 as usize);
+    out
+}
+fn seconds(n: usize) -> Vec<u8> {
+    let mut out = vec![];
+    integer(&mut out, 1, n);
+    out
+}
+
+fn auth(ctx: &mut Ctx) -> Go<()> {
+    let mut raw = vec![];
+    for (i, key) in [
+        "MaxMemoCharacters",
+        "TxSigLimit",
+        "TxSizeCostPerByte",
+        "SigVerifyCostED25519",
+        "SigVerifyCostSecp256k1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        integer(&mut raw, i + 1, params::get_u64(ctx, "auth", key)?);
+    }
+    ctx.set(b"acc", &[0], &raw)?;
+    // The number of the next account.
+    let old = b"globalAccountNumber";
+    if let Some(raw) = ctx.get(b"acc", old)? {
+        let next = Msg::parse(&raw)?.n(1);
+        ctx.set(b"acc", &[2], &next.to_be_bytes())?;
+        ctx.delete(b"acc", old)?;
+    }
+    Ok(())
+}
+fn bank(ctx: &mut Ctx) -> Go<()> {
+    for row in params::get_list(ctx, "bank", "SendEnabled")? {
+        let on = params::member(&row, "enabled")?.is_some_and(|v| v == b"true");
+        let mut raw = vec![];
+        integer(&mut raw, 1, on as usize);
+        let key = [&[4], params::member_text(&row, "denom")?.as_slice()].concat();
+        ctx.set(b"bank", &key, &raw)?;
+    }
+    let mut raw = vec![];
+    integer(
+        &mut raw,
+        2,
+        params::get_bool(ctx, "bank", "DefaultSendEnabled")? as usize,
+    );
+    ctx.set(b"bank", &[5], &raw)
+}
+fn blob(ctx: &mut Ctx) -> Go<()> {
+    let mut raw = vec![];
+    integer(&mut raw, 1, params::get_u32(ctx, "blob", "GasPerBlobByte")?);
+    integer(
+        &mut raw,
+        2,
+        params::get_u64(ctx, "blob", "GovMaxSquareSize")?,
+    );
+    ctx.set(b"blob", b"params", &raw)
+}
+fn distribution(ctx: &mut Ctx) -> Go<()> {
+    let tax = params::get_dec(ctx, "distribution", "communitytax")?;
+    let mut raw = message(1, &tax.encode());
+    // No release used the rewards of the proposer.
+    bytes(&mut raw, 2, b"0");
+    bytes(&mut raw, 3, b"0");
+    let on = params::get_bool(ctx, "distribution", "withdrawaddrenabled")?;
+    integer(&mut raw, 4, on as usize);
+    ctx.set(b"distribution", &[9], &raw)
+}
+fn gov(ctx: &mut Ctx) -> Go<()> {
+    for (_, raw) in ctx.pairs(b"gov", &[0])? {
+        let proposal = Msg::parse(&raw)?;
+        if proposal.n(3) == 2 {
+            ctx.set(
+                b"gov",
+                &[&[4], &proposal.n(1).to_be_bytes()[..]].concat(),
+                &[1],
+            )?;
+        }
+    }
+    let empty = || b"{}".to_vec();
+    let deposit = params::get_raw(ctx, "gov", "depositparams")?.unwrap_or_else(empty);
+    let voting = params::get_raw(ctx, "gov", "votingparams")?.unwrap_or_else(empty);
+    let tally = params::get_raw(ctx, "gov", "tallyparams")?.unwrap_or_else(empty);
+    let mut raw = vec![];
+    if let Some(list) = params::member(&deposit, "min_deposit")? {
+        for row in params::rows(&list)? {
+            let amount = coins::number(&params::member_text(row, "amount")?)?;
+            let denom = params::member_text(row, "denom")?;
+            bytes(&mut raw, 1, &Coin::new(&denom, amount).encode());
+        }
+    }
+    for (field, params, name) in [
+        (2, &deposit, "max_deposit_period"),
+        (3, &voting, "voting_period"),
+    ] {
+        if let Some(value) = params::member(params, name)? {
+            let text = crate::json::go_unescape(&value)?;
+            let nanos: i64 = std::str::from_utf8(&text)
+                .ok()
+                .and_then(|t| t.parse().ok())
+                .ok_or("invalid period")?;
+            bytes(&mut raw, field, &span(nanos as i128));
+        }
+    }
+    for (field, name) in [(4, "quorum"), (5, "threshold"), (6, "veto_threshold")] {
+        bytes(&mut raw, field, &params::member_text(&tally, name)?);
+    }
+    // The defaults of the release, but with the deposit that celestia-app set.
+    bytes(&mut raw, 7, b"0.000000000000000000");
+    bytes(&mut raw, 8, b"0.500000000000000000");
+    bytes(&mut raw, 10, &seconds(DAY));
+    bytes(&mut raw, 11, b"0.667000000000000000");
+    let least = Coin::new(b"utia", Value::from_i128(50_000_000_000));
+    bytes(&mut raw, 12, &least.encode());
+    integer(&mut raw, 15, 1);
+    bytes(&mut raw, 16, b"0.010000000000000000");
+    ctx.set(b"gov", b"0", &raw)?;
+    if !ctx.has(b"gov", b"1")? {
+        ctx.set(b"gov", b"1", b"This chain has no constitution.")?;
+    }
+    Ok(())
+}
+fn slashing(ctx: &mut Ctx) -> Go<()> {
+    let space = "slashing";
+    let mut raw = vec![];
+    integer(
+        &mut raw,
+        1,
+        params::get_i64(ctx, space, "SignedBlocksWindow")? as usize,
+    );
+    bytes(
+        &mut raw,
+        2,
+        &params::get_dec(ctx, space, "MinSignedPerWindow")?.encode(),
+    );
+    let jail = params::get_i64(ctx, space, "DowntimeJailDuration")?;
+    bytes(&mut raw, 3, &span(jail as i128));
+    bytes(
+        &mut raw,
+        4,
+        &params::get_dec(ctx, space, "SlashFractionDoubleSign")?.encode(),
+    );
+    bytes(
+        &mut raw,
+        5,
+        &params::get_dec(ctx, space, "SlashFractionDowntime")?.encode(),
+    );
+    ctx.set(b"slashing", &[0], &raw)
+}
+fn staking(ctx: &mut Ctx) -> Go<()> {
+    let space = "staking";
+    let time = params::get_i64(ctx, space, "UnbondingTime")?;
+    let mut raw = message(1, &span(time as i128));
+    for (field, key) in [
+        (2, "MaxValidators"),
+        (3, "MaxEntries"),
+        (4, "HistoricalEntries"),
+    ] {
+        integer(&mut raw, field, params::get_u32(ctx, space, key)?);
+    }
+    bytes(&mut raw, 5, &params::get_text(ctx, space, "BondDenom")?);
+    bytes(
+        &mut raw,
+        6,
+        &params::get_dec(ctx, space, "MinCommissionRate")?.encode(),
+    );
+    ctx.set(b"staking", &[0x51], &raw)?;
+    // The entries of one height become one entry.
+    for (key, raw) in ctx.pairs(b"staking", &[0x32])? {
+        let record = Msg::parse(&raw)?;
+        let mut merged: BTreeMap<i64, (Vec<u8>, Value, Value)> = BTreeMap::new();
+        for raw in record.many(3) {
+            let entry = Msg::parse(raw)?;
+            let (_, first, rest) = merged.remove(&(entry.n(1) as i64)).unwrap_or_default();
+            let sum = |a: &Value, b: &[u8]| coins::int(a.int_sum(&coins::number(b)?));
+            let sums = (sum(&first, entry.b(3))?, sum(&rest, entry.b(4))?);
+            merged.insert(entry.n(1) as i64, (entry.b(2).to_vec(), sums.0, sums.1));
+        }
+        let mut new = message(1, record.b(1));
+        bytes(&mut new, 2, record.b(2));
+        for (height, (time, first, rest)) in merged {
+            let mut entry = vec![];
+            integer(&mut entry, 1, height as usize);
+            bytes(&mut entry, 2, &time);
+            bytes(&mut entry, 3, &first.encode());
+            bytes(&mut entry, 4, &rest.encode());
+            bytes(&mut new, 3, &entry);
+        }
+        ctx.set(b"staking", &key, &new)?;
+    }
+    Ok(())
+}
+// Before version 2 there was no x/minfee, and the binary of version 3 stored no
+// version for the modules that it added. Those get their default genesis.
+fn known(ctx: &mut Ctx, module: &str) -> Go<bool> {
+    ctx.has(b"upgrade", &[&[2], module.as_bytes()].concat())
+}
+fn minfee(ctx: &mut Ctx) -> Go<()> {
+    let price = match known(ctx, "minfee")? {
+        true => params::get_dec(ctx, "minfee", "NetworkMinGasPrice")?.encode(),
+        false => LEAST_GAS_PRICE.to_vec(),
+    };
+    ctx.set(b"minfee", b"params", &message(1, &price))
+}
+
+fn migrate(ctx: &mut Ctx) -> Go<()> {
+    let mut consensus = vec![];
+    let old = params::consensus(ctx)?;
+    let old = Msg::parse(&old)?;
+    for field in 1..=3 {
+        bytes(&mut consensus, field, old.b(field));
+    }
+    // The handler stores version 3, and x/upgrade adds one to it.
+    bytes(&mut consensus, 4, &seconds(4));
+    ctx.set(b"consensus", b"Consensus", &consensus)?;
+    for url in DISABLED {
+        ctx.set(b"circuit", &[&[2], url.as_bytes()].concat(), b"")?;
+    }
+    // The modules in the order of their names, with x/auth as the last one.
+    bank(ctx)?;
+    blob(ctx)?;
+    distribution(ctx)?;
+    gov(ctx)?;
+    for key in COUNTERS {
+        ctx.set(b"hyperlane", &key, &[0; 8])?;
+    }
+    v4_ibc::core(ctx)?;
+    minfee(ctx)?;
+    if known(ctx, "packetfowardmiddleware")? {
+        v4_ibc::forward(ctx)?;
+    }
+    slashing(ctx)?;
+    staking(ctx)?;
+    v4_ibc::transfer(ctx)?;
+    ctx.set(b"warp", &[0], b"")?;
+    auth(ctx)
+}
+
+pub fn run(stores: &mut Vec<Store>, chain: &[u8], height: usize, version: usize) -> Res<()> {
+    for name in ADDED {
+        if !stores.iter().any(|s| s.name == name) {
+            stores.push(Store {
+                name: name.to_vec(),
+                tree: Tree::new(),
+            });
+        }
+    }
+    let header = Header {
+        chain: chain.to_vec(),
+        height,
+        ..Header::default()
+    };
+    let (mut memory, empty) = (Tree::new(), Tree::new());
+    let mut overlay = Overlay::new(stores);
+    let mut ctx = Ctx::new(stores, &memory, &empty, &mut overlay, &header, 4);
+    migrate(&mut ctx).map_err(|why| match why {
+        Stop::Broken(why) => why,
+        _ => "the upgrade to version 4 failed",
+    })?;
+    overlay.flush(stores, &mut memory, version, &[])?;
+    for store in stores {
+        let mut cache = Cache::new();
+        match store.name.as_slice() {
+            b"staking" => lazy::start_staking(&mut cache, &store.tree)?,
+            b"slashing" => lazy::start_slashing(&mut cache, &store.tree),
+            _ => continue,
+        }
+        cache.flush(&mut store.tree, version)?;
+    }
+    Ok(())
+}

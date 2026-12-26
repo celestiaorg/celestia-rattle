@@ -1,0 +1,821 @@
+// The gov keeper of cosmos-sdk v0.46, for its two message versions and the
+// legacy contents that a proposal can hold.
+use crate::{
+    address, compact,
+    proto::{Msg, bytes, integer, message},
+    sdk_math::Value,
+    txdecode::{go_bytes, go_string},
+    v046_auth as auth, v046_authz as authz, v046_bank as bank,
+    v046_coins::{self as coins, Coin, Coins, int, number},
+    v046_ctx::{Ctx, Go, Stop, any, fail, panic, plain, read_time, sortable, timestamp},
+    v046_distribution as distribution, v046_ibc as ibc, v046_msgs as msgs, v046_params as params,
+    v046_proposal as proposal, v046_staking as staking,
+};
+
+const STORE: &[u8] = b"gov";
+const NAME: &str = "gov";
+const EXEC: &[u8] = crate::gov::EXEC_LEGACY;
+const SPEND: &[u8] = b"/cosmos.distribution.v1beta1.CommunityPoolSpendProposal";
+const TEXT: &[u8] = b"/cosmos.gov.v1beta1.TextProposal";
+const CHANGE: &[u8] = b"/cosmos.params.v1beta1.ParameterChangeProposal";
+const CLIENT: &[u8] = b"/ibc.core.client.v1.ClientUpdateProposal";
+const UPGRADE: &[u8] = b"/ibc.core.client.v1.UpgradeProposal";
+
+const DEPOSIT_PERIOD: usize = 1;
+const VOTING_PERIOD: usize = 2;
+const PASSED: usize = 3;
+const REJECTED: usize = 4;
+const FAILED: usize = 5;
+
+// The first part of a key.
+const PROPOSALS: u8 = 0;
+const ACTIVE: u8 = 1;
+const INACTIVE: u8 = 2;
+const NEXT_ID: u8 = 3;
+const DEPOSITS: u8 = 0x10;
+const VOTES: u8 = 0x20;
+
+fn error<T>(code: usize, text: &str) -> Go<T> {
+    let name = match code {
+        2 => "unknown proposal",
+        3 => "inactive proposal",
+        5 => "invalid proposal content",
+        7 => "invalid vote option",
+        8 => "invalid genesis state",
+        9 => "no handler exists for proposal type",
+        10 => "proposal message not recognized by router",
+        11 => "no messages proposed",
+        12 => "invalid proposal message",
+        13 => "expected gov account as only signer for proposal message",
+        _ => "metadata too long",
+    };
+    fail(code, STORE, format!("{text}: {name}"))
+}
+// The message without its version, for the messages of this module.
+fn message_name(url: &[u8]) -> Option<(&[u8], bool)> {
+    if let Some(name) = url.strip_prefix(b"/cosmos.gov.v1beta1.") {
+        return Some((name, true));
+    }
+    url.strip_prefix(b"/cosmos.gov.v1.").map(|n| (n, false))
+}
+pub fn supports(url: &[u8]) -> bool {
+    message_name(url).is_some_and(|n| n.0.starts_with(b"Msg"))
+}
+
+fn valid_option(raw: &[u8]) -> Go<Option<Value>> {
+    let m = Msg::parse(raw)?;
+    let weight = Value::decimal(m.b(2)).ok();
+    let one = Value::from_i128(1).to_dec();
+    let fits = |w: &Value| w.positive() && !one.less(w);
+    Ok(weight.filter(|w| fits(w) && (1..=4).contains(&m.n(1))))
+}
+fn option_text(raw: &[u8]) -> String {
+    go_string(&compact::render(
+        b"/cosmos.gov.v1.WeightedVoteOption",
+        raw,
+        true,
+    ))
+}
+fn options_text(options: &[Vec<u8>]) -> String {
+    let lines: Vec<_> = options.iter().map(|o| option_text(o)).collect();
+    lines.join("\n").trim().into()
+}
+// The options of a vote as Go stores them.
+fn options(m: &Msg, name: &[u8], legacy: bool) -> Go<Vec<Vec<u8>>> {
+    let pack = |option: usize, weight: &[u8]| {
+        let mut out = vec![];
+        integer(&mut out, 1, option);
+        if !weight.is_empty() {
+            bytes(&mut out, 2, weight);
+        }
+        out
+    };
+    if name == b"MsgVote" {
+        return Ok(vec![pack(m.n(3), b"1.000000000000000000")]);
+    }
+    let mut out = vec![];
+    for raw in m.many(3) {
+        let o = Msg::parse(raw)?;
+        let weight = match legacy {
+            // A missing decimal is nil in Go, and its text is this.
+            true if o.b(2).is_empty() => "<nil>".into(),
+            true => Value::digits(o.b(2), true)?.text(true),
+            false => go_string(o.b(2)),
+        };
+        out.push(pack(o.n(1), &go_bytes(&weight)));
+    }
+    Ok(out)
+}
+fn validate_options(options: &[Vec<u8>]) -> Go<()> {
+    if options.is_empty() {
+        return fail(18, b"sdk", ": invalid request");
+    }
+    let mut total = Value::default();
+    let mut used = vec![];
+    for raw in options {
+        let Some(weight) = valid_option(raw)? else {
+            return error(7, &option_text(raw));
+        };
+        total = int(total.plus(&weight))?;
+        let option = Msg::parse(raw)?.n(1);
+        if used.contains(&option) {
+            return error(7, "Duplicated vote option");
+        }
+        used.push(option);
+    }
+    let one = Value::from_i128(1).to_dec();
+    if one.less(&total) {
+        return error(7, "Total weight overflow 1.00");
+    }
+    if total.less(&one) {
+        return error(7, "Total weight lower than 1.00");
+    }
+    Ok(())
+}
+fn validate_deposit(list: &[&[u8]], legacy: bool) -> Go<()> {
+    let amount = coins::sent(list)?;
+    if legacy {
+        if !coins::valid(&amount) {
+            return coins::invalid(&amount);
+        }
+        return Ok(());
+    }
+    coins::sanitize(amount).map(|_| ())
+}
+fn validate_content(content: &Msg) -> Go<()> {
+    let url = content.b(1);
+    let m = Msg::parse(content.b(2))?;
+    let (title, text) = (go_string(m.b(1)), m.b(2));
+    if title.trim().is_empty() {
+        return error(5, "proposal title cannot be blank");
+    }
+    if m.b(1).len() > 140 {
+        return error(5, "proposal title is longer than max length of 140");
+    }
+    if text.is_empty() {
+        return error(5, "proposal description cannot be blank");
+    }
+    if text.len() > 10_000 {
+        return error(5, "proposal description is longer than max length of 10000");
+    }
+    match url {
+        TEXT => Ok(()),
+        SPEND => distribution::validate_spend(content.b(2)),
+        CHANGE => proposal::validate(&m),
+        CLIENT | UPGRADE => ibc::validate_content(url, content.b(2)),
+        _ => Err(Stop::Broken("unsupported proposal content")),
+    }
+}
+pub fn validate(url: &[u8], raw: &[u8]) -> Go<()> {
+    let (name, legacy) = message_name(url).unwrap_or_default();
+    let m = Msg::parse(raw)?;
+    match name {
+        b"MsgVote" => {
+            auth::check(auth::account(m.b(2)), "invalid voter address")?;
+            if !(1..=4).contains(&m.n(3)) {
+                let vote = compact::render(url, raw, true);
+                let vote = go_string(&vote);
+                let name = vote.split("option:").nth(1).unwrap_or_default();
+                let name = name.split(' ').next().unwrap_or_default();
+                let name = if name.is_empty() {
+                    "VOTE_OPTION_UNSPECIFIED"
+                } else {
+                    name
+                };
+                return error(7, name);
+            }
+            Ok(())
+        }
+        b"MsgVoteWeighted" => {
+            auth::check(auth::account(m.b(2)), "invalid voter address")?;
+            validate_options(&options(&m, name, legacy)?)
+        }
+        b"MsgDeposit" => {
+            auth::check(auth::account(m.b(2)), "invalid depositor address")?;
+            validate_deposit(&m.many(3), legacy)
+        }
+        b"MsgExecLegacyContent" => auth::account(m.b(2)).map(|_| ()),
+        _ => {
+            auth::check(auth::account(m.b(3)), "invalid proposer address")?;
+            validate_deposit(&m.many(2), legacy)?;
+            if legacy {
+                let content = Msg::parse(m.b(1))?;
+                if content.b(1).is_empty() {
+                    return error(5, "missing content");
+                }
+                return validate_content(&content);
+            }
+            let list = m.many(1);
+            if list.is_empty() && m.b(4).is_empty() {
+                return error(11, "either metadata or Msgs length must be non-nil");
+            }
+            for (i, item) in list.into_iter().enumerate() {
+                let item = Msg::parse(item)?;
+                match msgs::validate(item.b(1), item.b(2)) {
+                    Err(Stop::Error(_, _, log)) => {
+                        return error(12, &format!("msg: {i}, err: {log}"));
+                    }
+                    other => other?,
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+// cosmos.gov.v1.Proposal
+#[derive(Default)]
+struct Proposal {
+    id: usize,
+    messages: Vec<Vec<u8>>,
+    status: usize,
+    tally: Vec<u8>,
+    submitted: Option<i128>,
+    deposits_end: Option<i128>,
+    deposit: Coins,
+    voting_start: Option<i128>,
+    voting_end: Option<i128>,
+    metadata: Vec<u8>,
+}
+impl Proposal {
+    fn decode(raw: &[u8]) -> Go<Self> {
+        let m = Msg::parse(raw)?;
+        let time = |field| match m.last_message(&[field]) {
+            Some((_, raw)) => read_time(raw).map(Some),
+            None => Ok(None),
+        };
+        Ok(Self {
+            id: m.n(1),
+            messages: m.many(2).iter().map(|v| v.to_vec()).collect(),
+            status: m.n(3),
+            tally: m.b(4).to_vec(),
+            submitted: time(5)?,
+            deposits_end: time(6)?,
+            deposit: coins::read(&m.many(7))?,
+            voting_start: time(8)?,
+            voting_end: time(9)?,
+            metadata: m.b(10).to_vec(),
+        })
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![];
+        let time = |out: &mut Vec<u8>, field, value: Option<i128>| {
+            if let Some(t) = value {
+                bytes(out, field, &timestamp(t));
+            }
+        };
+        integer(&mut out, 1, self.id);
+        for item in &self.messages {
+            bytes(&mut out, 2, item);
+        }
+        integer(&mut out, 3, self.status);
+        bytes(&mut out, 4, &self.tally);
+        time(&mut out, 5, self.submitted);
+        time(&mut out, 6, self.deposits_end);
+        coins::write(&mut out, 7, &self.deposit);
+        time(&mut out, 8, self.voting_start);
+        time(&mut out, 9, self.voting_end);
+        if !self.metadata.is_empty() {
+            bytes(&mut out, 10, &self.metadata);
+        }
+        out
+    }
+}
+fn id_key(prefix: u8, id: usize) -> Vec<u8> {
+    let mut key = vec![prefix];
+    key.extend_from_slice(&(id as u64).to_be_bytes());
+    key
+}
+fn owner_key(prefix: u8, id: usize, owner: &[u8]) -> Vec<u8> {
+    let mut key = id_key(prefix, id);
+    key.extend(crate::v046_bank::sized(owner));
+    key
+}
+fn queue_key(prefix: u8, time: i128, id: usize) -> Go<Vec<u8>> {
+    let time = sortable(time)?;
+    Ok([&[prefix], time.as_slice(), &(id as u64).to_be_bytes()].concat())
+}
+fn load(ctx: &mut Ctx, id: usize) -> Go<Option<Proposal>> {
+    match ctx.get(STORE, &id_key(PROPOSALS, id))? {
+        Some(raw) => Ok(Some(Proposal::decode(&raw)?)),
+        None => Ok(None),
+    }
+}
+fn save(ctx: &mut Ctx, p: &Proposal) -> Go<()> {
+    ctx.set(STORE, &id_key(PROPOSALS, p.id), &p.encode())
+}
+fn enqueue(ctx: &mut Ctx, prefix: u8, time: i128, id: usize) -> Go<()> {
+    let id_bytes = (id as u64).to_be_bytes();
+    ctx.set(STORE, &queue_key(prefix, time, id)?, &id_bytes)
+}
+fn dequeue(ctx: &mut Ctx, prefix: u8, time: Option<i128>, id: usize) -> Go<()> {
+    match time {
+        Some(time) => ctx.delete(STORE, &queue_key(prefix, time, id)?),
+        None => Ok(()),
+    }
+}
+
+// The three parameters of the module are JSON objects.
+fn object(ctx: &mut Ctx, key: &str) -> Go<Vec<u8>> {
+    match params::get_raw(ctx, NAME, key)? {
+        Some(raw) => Ok(raw),
+        None => params::missing(key),
+    }
+}
+fn duration(raw: &[u8], name: &str) -> Go<i128> {
+    let text = go_string(&params::member_text(raw, name)?);
+    let n: i64 = text.parse().map_err(|_| "invalid gov parameter")?;
+    Ok(n as i128)
+}
+fn deposit_params(ctx: &mut Ctx) -> Go<(Coins, i128)> {
+    let raw = object(ctx, "depositparams")?;
+    let mut least = vec![];
+    let list = params::member(&raw, "min_deposit")?.unwrap_or(b"null".to_vec());
+    for row in params::rows(&list)? {
+        let amount = number(&params::member_text(row, "amount")?)?;
+        least.push(Coin::new(&params::member_text(row, "denom")?, amount));
+    }
+    Ok((least, duration(&raw, "max_deposit_period")?))
+}
+fn tally_param(raw: &[u8], name: &str) -> Go<Value> {
+    // Go ignores the error of an invalid number, and then has no number.
+    Ok(Value::decimal(&params::member_text(raw, name)?)?)
+}
+
+fn check_metadata(text: &[u8]) -> Go<()> {
+    if text.len() > 255 {
+        return error(15, &format!("got metadata with length {}", text.len()));
+    }
+    Ok(())
+}
+fn submit(ctx: &mut Ctx, list: &[&[u8]], metadata: &[u8]) -> Go<Proposal> {
+    check_metadata(metadata)?;
+    let mut urls = String::new();
+    let mut messages = vec![];
+    for raw in list {
+        let m = Msg::parse(raw)?;
+        let (url, value) = (m.b(1), m.b(2));
+        urls += &format!(",{}", go_string(url));
+        match msgs::validate(url, value) {
+            Err(Stop::Error(_, _, log)) => return error(12, &log),
+            other => other?,
+        }
+        let signers = msgs::signers(url, value)?;
+        let [signer] = signers.as_slice() else {
+            return fail(
+                13,
+                STORE,
+                "expected gov account as only signer for proposal message",
+            );
+        };
+        auth::module(ctx, NAME)?;
+        if *signer != auth::module_address(NAME) {
+            let text = match signer.is_empty() {
+                true => String::new(),
+                false => go_string(&address::encode(signer)),
+            };
+            return error(13, &text);
+        }
+        if !msgs::known(url) {
+            return error(10, &go_string(url));
+        }
+        if url == EXEC {
+            let mark = ctx.mark();
+            let result = authz::route(ctx, url, value);
+            ctx.revert(&mark);
+            match result {
+                Err(Stop::Error(_, _, log)) => return error(9, &log),
+                other => other?,
+            };
+        }
+        messages.push(msgs::packed(raw)?);
+    }
+    let Some(raw) = ctx.get(STORE, &[NEXT_ID])? else {
+        return error(8, "initial proposal ID hasn't been set");
+    };
+    let id = u64::from_be_bytes(raw[..].try_into().map_err(|_| "invalid proposal ID")?);
+    let (_, period) = deposit_params(ctx)?;
+    let now = ctx.header.unix_nanos();
+    let mut tally = vec![];
+    for field in 1..=4 {
+        bytes(&mut tally, field, b"0");
+    }
+    let p = Proposal {
+        id: id as usize,
+        messages,
+        status: DEPOSIT_PERIOD,
+        tally,
+        submitted: Some(now),
+        deposits_end: Some(now + period),
+        metadata: metadata.to_vec(),
+        ..Proposal::default()
+    };
+    save(ctx, &p)?;
+    enqueue(ctx, INACTIVE, now + period, p.id)?;
+    ctx.set(STORE, &[NEXT_ID], &id.wrapping_add(1).to_be_bytes())?;
+    ctx.emit(
+        b"submit_proposal",
+        &[
+            (b"proposal_id", id.to_string().as_bytes()),
+            (b"proposal_messages", &go_bytes(&urls)),
+        ],
+    );
+    Ok(p)
+}
+// Returns if the voting period starts.
+fn deposit(ctx: &mut Ctx, id: usize, from: &[u8], raw: &[&[u8]]) -> Go<bool> {
+    let Some(mut p) = load(ctx, id)? else {
+        return error(2, &id.to_string());
+    };
+    if ![DEPOSIT_PERIOD, VOTING_PERIOD].contains(&p.status) {
+        return error(3, &id.to_string());
+    }
+    let amount = coins::sent(raw)?;
+    bank::account_to_module(ctx, from, NAME, &amount)?;
+    p.deposit = coins::add(&coins::sanitize(p.deposit)?, &amount)?;
+    save(ctx, &p)?;
+    let mut started = false;
+    if p.status == DEPOSIT_PERIOD {
+        let (least, _) = deposit_params(ctx)?;
+        let short = |c: &Coin| coins::amount_of(&p.deposit, &c.denom).less(&c.amount);
+        if least.is_empty() || (!p.deposit.is_empty() && !least.iter().any(short)) {
+            started = true;
+            let now = ctx.header.unix_nanos();
+            let period = duration(&object(ctx, "votingparams")?, "voting_period")?;
+            p.voting_start = Some(now);
+            p.voting_end = Some(now + period);
+            p.status = VOTING_PERIOD;
+            save(ctx, &p)?;
+            dequeue(ctx, INACTIVE, p.deposits_end, id)?;
+            enqueue(ctx, ACTIVE, now + period, id)?;
+        }
+    }
+    let key = owner_key(DEPOSITS, id, from);
+    let total = match ctx.get(STORE, &key)? {
+        Some(old) => {
+            let old = coins::read(&Msg::parse(&old)?.many(3))?;
+            coins::add(&coins::sanitize(old)?, &amount)?
+        }
+        None => amount.clone(),
+    };
+    ctx.emit(
+        b"proposal_deposit",
+        &[
+            (b"amount", coins::text(&amount).as_bytes()),
+            (b"proposal_id", id.to_string().as_bytes()),
+        ],
+    );
+    let mut record = vec![];
+    integer(&mut record, 1, id);
+    bytes(&mut record, 2, &address::encode(from));
+    coins::write(&mut record, 3, &total);
+    ctx.set(STORE, &key, &record)?;
+    Ok(started)
+}
+fn vote(ctx: &mut Ctx, id: usize, voter: &[u8], options: &[Vec<u8>], metadata: &[u8]) -> Go<()> {
+    let Some(p) = load(ctx, id)? else {
+        return error(2, &id.to_string());
+    };
+    if p.status != VOTING_PERIOD {
+        return error(3, &id.to_string());
+    }
+    check_metadata(metadata)?;
+    for raw in options {
+        if valid_option(raw)?.is_none() {
+            return error(7, &option_text(raw));
+        }
+    }
+    let who = address::encode(voter);
+    let mut record = vec![];
+    integer(&mut record, 1, id);
+    bytes(&mut record, 2, &who);
+    for raw in options {
+        bytes(&mut record, 4, raw);
+    }
+    if !metadata.is_empty() {
+        bytes(&mut record, 5, metadata);
+    }
+    ctx.set(STORE, &owner_key(VOTES, id, voter), &record)?;
+    ctx.emit(
+        b"proposal_vote",
+        &[
+            (b"voter", &who),
+            (b"option", &go_bytes(&options_text(options))),
+            (b"proposal_id", id.to_string().as_bytes()),
+        ],
+    );
+    Ok(())
+}
+fn execute_content(ctx: &mut Ctx, m: &Msg) -> Go<()> {
+    auth::module(ctx, NAME)?;
+    let own = address::encode(&auth::module_address(NAME));
+    if own != m.b(2) {
+        let (own, other) = (go_string(&own), go_string(m.b(2)));
+        return error(13, &format!("expected {own} got {other}"));
+    }
+    let content = Msg::parse(m.b(1))?;
+    let route = match content.b(1) {
+        SPEND => "distribution",
+        CHANGE => "params",
+        CLIENT | UPGRADE => "client",
+        TEXT => return error(9, "gov"),
+        _ => return Err(Stop::Broken("unsupported proposal content")),
+    };
+    let result = match route {
+        "distribution" => distribution::execute_spend(ctx, content.b(2)),
+        "params" => proposal::execute(ctx, content.b(2)),
+        _ => ibc::proposal(ctx, content.b(1), content.b(2)),
+    };
+    match result {
+        Err(Stop::Error(_, space, log)) => {
+            // Go prints a trace in front of the text of some errors.
+            let line = match route {
+                "client" => "\n",
+                "params" if space != b"paramfilter" => "\n",
+                _ => "",
+            };
+            error(
+                5,
+                &format!("failed to run legacy handler {route}, {line}{log}"),
+            )
+        }
+        other => other,
+    }
+}
+pub fn execute(ctx: &mut Ctx, url: &[u8], raw: &[u8]) -> Go<Vec<u8>> {
+    let (name, legacy) = message_name(url).unwrap_or_default();
+    let m = Msg::parse(raw)?;
+    let mut out = vec![];
+    let (id, sender, started) = match name {
+        b"MsgVote" | b"MsgVoteWeighted" => {
+            let voter = auth::account(m.b(2))?;
+            let metadata = if legacy { b"" } else { m.b(4) };
+            vote(ctx, m.n(1), &voter, &options(&m, name, legacy)?, metadata)?;
+            (0, m.b(2), None)
+        }
+        b"MsgDeposit" => {
+            let from = auth::account(m.b(2))?;
+            let started = deposit(ctx, m.n(1), &from, &m.many(3))?;
+            (m.n(1), m.b(2), started.then_some(&b"proposal_deposit"[..]))
+        }
+        b"MsgExecLegacyContent" => return execute_content(ctx, &m).map(|()| out),
+        _ => {
+            let exec;
+            let (list, metadata) = match legacy {
+                true => {
+                    let mut content = message(1, &msgs::packed(m.b(1))?);
+                    bytes(
+                        &mut content,
+                        2,
+                        &address::encode(&auth::module_address(NAME)),
+                    );
+                    exec = any(EXEC, &content);
+                    (vec![exec.as_slice()], &b""[..])
+                }
+                false => (m.many(1), m.b(4)),
+            };
+            let p = submit(ctx, &list, metadata)?;
+            ctx.gas
+                .charge(3 * 30 * p.encode().len(), "submit proposal")?;
+            let from = auth::account(m.b(3)).unwrap_or_default();
+            let started = deposit(ctx, p.id, &from, &m.many(2))?;
+            integer(&mut out, 1, p.id);
+            (p.id, m.b(3), started.then_some(&b"submit_proposal"[..]))
+        }
+    };
+    ctx.emit(
+        b"message",
+        &[(b"module", b"governance"), (b"sender", sender)],
+    );
+    if let Some(kind) = started {
+        let id = id.to_string();
+        ctx.emit(kind, &[(b"voting_period_start", id.as_bytes())]);
+    }
+    Ok(out)
+}
+
+// Go panics for an error at the end of a block.
+fn must<T>(done: Go<T>) -> Go<T> {
+    done.map_err(|why| match why {
+        Stop::Error(_, _, log) => Stop::Panic(log),
+        other => other,
+    })
+}
+fn close_deposits(ctx: &mut Ctx, id: usize, burn: bool) -> Go<()> {
+    let mut it = ctx.iter(STORE, &id_key(DEPOSITS, id))?;
+    while let Some((_, raw)) = it.next(ctx)? {
+        let m = Msg::parse(&raw)?;
+        let from = auth::account(m.b(2))?;
+        let amount = coins::read(&m.many(3))?;
+        must(match burn {
+            true => bank::burn(ctx, NAME, &amount),
+            false => bank::module_to_account(ctx, NAME, &from, &amount),
+        })?;
+        ctx.delete(STORE, &owner_key(DEPOSITS, id, &from))?;
+    }
+    Ok(())
+}
+// The next proposal of a queue whose time has come.
+fn queued(ctx: &mut Ctx, prefix: u8) -> Go<crate::v046_ctx::Iter> {
+    let mut end = vec![prefix];
+    end.extend(sortable(ctx.header.unix_nanos())?);
+    let end = crate::v046_ctx::prefix_end(&end);
+    ctx.range(STORE, &[prefix], end.as_deref(), false)
+}
+fn queued_proposal(ctx: &mut Ctx, key: &[u8]) -> Go<Proposal> {
+    let at = key.len().checked_sub(8).ok_or("short queue key")?;
+    let id = u64::from_be_bytes(key[at..].try_into().map_err(|_| "short queue key")?);
+    match load(ctx, id as usize)? {
+        Some(p) => Ok(p),
+        None => panic(format!("proposal {id} does not exist")),
+    }
+}
+// If the proposal passes, if its deposits burn, and the result.
+fn tally(ctx: &mut Ctx, id: usize) -> Go<(bool, bool, Vec<u8>)> {
+    let bonded = staking::bonded(ctx)?;
+    let mut validators = std::collections::BTreeMap::new();
+    for v in bonded {
+        validators.insert(v.address()?, (v, Value::default(), vec![]));
+    }
+    let mut sums: [Value; 5] = Default::default();
+    let mut total = Value::default();
+    let count = |sums: &mut [Value; 5], total: &mut Value, power: &Value, options: &[Vec<u8>]| {
+        for raw in options {
+            let m = Msg::parse(raw)?;
+            let part = int(power.dec_product(&Value::decimal(m.b(2))?))?;
+            let sum = sums.get_mut(m.n(1)).ok_or("invalid vote option")?;
+            *sum = int(sum.plus(&part))?;
+        }
+        *total = int(total.plus(power))?;
+        Ok::<(), Stop>(())
+    };
+    let mut it = ctx.iter(STORE, &id_key(VOTES, id))?;
+    while let Some((_, raw)) = it.next(ctx)? {
+        let m = Msg::parse(&raw)?;
+        let voter = auth::account(m.b(2))?;
+        let options: Vec<_> = m.many(4).iter().map(|o| o.to_vec()).collect();
+        if let Some(v) = validators.get_mut(&voter) {
+            v.2 = options.clone();
+        }
+        for d in staking::delegations(ctx, Some(&voter))? {
+            if let Some((v, used, _)) = validators.get_mut(&d.operator) {
+                *used = int(used.plus(&d.shares))?;
+                let power = v.tokens_from_shares(&d.shares, false)?;
+                count(&mut sums, &mut total, &power, &options)?;
+            }
+        }
+        ctx.delete(STORE, &owner_key(VOTES, m.n(1), &voter))?;
+    }
+    for (v, used, options) in validators.values() {
+        if !options.is_empty() {
+            let rest = int(v.shares.difference(used))?;
+            let power = v.tokens_from_shares(&rest, false)?;
+            count(&mut sums, &mut total, &power, options)?;
+        }
+    }
+    let raw = object(ctx, "tallyparams")?;
+    let mut result = vec![];
+    for (field, sum) in sums.iter().enumerate().skip(1) {
+        bytes(&mut result, field, &sum.whole().encode());
+    }
+    let mut supply = || {
+        auth::module(ctx, "bonded_tokens_pool")?;
+        let denom = staking::bond_denom(ctx)?;
+        bank::balance(ctx, &auth::module_address("bonded_tokens_pool"), &denom)
+    };
+    if supply()?.zero() {
+        return Ok((false, false, result));
+    }
+    let turnout = int(total.quotient(&supply()?.to_dec(), false))?;
+    if turnout.less(&tally_param(&raw, "quorum")?) {
+        return Ok((false, false, result));
+    }
+    let decided = int(total.difference(&sums[2]))?;
+    if decided.zero() {
+        return Ok((false, false, result));
+    }
+    if tally_param(&raw, "veto_threshold")?.less(&int(sums[4].quotient(&total, false))?) {
+        return Ok((false, true, result));
+    }
+    let passes = tally_param(&raw, "threshold")?.less(&int(sums[1].quotient(&decided, false))?);
+    Ok((passes, false, result))
+}
+fn close(ctx: &mut Ctx, kind: &[u8], id: usize, result: &[u8]) {
+    ctx.emit(
+        kind,
+        &[
+            (b"proposal_id", id.to_string().as_bytes()),
+            (b"proposal_result", result),
+        ],
+    );
+}
+pub fn end_block(ctx: &mut Ctx) -> Go<()> {
+    let mut it = queued(ctx, INACTIVE)?;
+    while let Some((key, _)) = it.next(ctx)? {
+        let p = queued_proposal(ctx, &key)?;
+        dequeue(ctx, INACTIVE, p.deposits_end, p.id)?;
+        dequeue(ctx, ACTIVE, p.voting_end, p.id)?;
+        ctx.delete(STORE, &id_key(PROPOSALS, p.id))?;
+        close_deposits(ctx, p.id, false)?;
+        close(ctx, b"inactive_proposal", p.id, b"proposal_dropped");
+    }
+    let mut it = queued(ctx, ACTIVE)?;
+    while let Some((key, _)) = it.next(ctx)? {
+        let mut p = queued_proposal(ctx, &key)?;
+        let (passes, burn, result) = tally(ctx, p.id)?;
+        close_deposits(ctx, p.id, burn)?;
+        let (status, name) = if passes {
+            let mark = ctx.mark();
+            let mut run = || -> Go<()> {
+                for raw in &p.messages {
+                    let raw = crate::txdecode::unpacked(raw, true)?;
+                    let m = Msg::parse(&raw)?;
+                    authz::route(ctx, m.b(1), m.b(2))?;
+                }
+                Ok(())
+            };
+            match run() {
+                Ok(()) => (PASSED, &b"proposal_passed"[..]),
+                Err(Stop::Error(..)) => {
+                    ctx.revert(&mark);
+                    (FAILED, &b"proposal_failed"[..])
+                }
+                Err(other) => return Err(other),
+            }
+        } else {
+            (REJECTED, &b"proposal_rejected"[..])
+        };
+        p.status = status;
+        p.tally = result;
+        save(ctx, &p)?;
+        dequeue(ctx, ACTIVE, p.voting_end, p.id)?;
+        close(ctx, b"active_proposal", p.id, name);
+    }
+    Ok(())
+}
+
+pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
+    let g = Msg::parse(raw)?;
+    ctx.set(STORE, &[NEXT_ID], &(g.n(1) as u64).to_be_bytes())?;
+    let nanos = |raw: &[u8]| Ok::<_, Stop>(params::quoted(read_time(raw)?));
+    let deposit = Msg::parse(g.b(5))?;
+    let mut list = vec![];
+    for c in coins::read(&deposit.many(1))? {
+        list.push(params::object(&[
+            ("denom", crate::amino::json_quote(&c.denom)),
+            ("amount", params::quoted(c.amount.text(false))),
+        ]));
+    }
+    let list = match list.is_empty() {
+        true => String::new(),
+        false => format!("[{}]", list.join(",")),
+    };
+    let value = params::object(&[
+        ("min_deposit", list),
+        ("max_deposit_period", nanos(deposit.b(2))?),
+    ]);
+    params::set_raw(ctx, NAME, "depositparams", value.as_bytes())?;
+    let period = nanos(Msg::parse(g.b(6))?.b(1))?;
+    let value = params::object(&[("voting_period", period)]);
+    params::set_raw(ctx, NAME, "votingparams", value.as_bytes())?;
+    let tally = Msg::parse(g.b(7))?;
+    let value = params::object(&[
+        ("quorum", crate::amino::json_quote(tally.b(1))),
+        ("threshold", crate::amino::json_quote(tally.b(2))),
+        ("veto_threshold", crate::amino::json_quote(tally.b(3))),
+    ]);
+    params::set_raw(ctx, NAME, "tallyparams", value.as_bytes())?;
+    let own = auth::module(ctx, NAME)?;
+    let mut total = vec![];
+    for raw in g.many(2) {
+        let m = Msg::parse(raw)?;
+        let from = auth::account(m.b(2))?;
+        ctx.set(STORE, &owner_key(DEPOSITS, m.n(1), &from), raw)?;
+        total = coins::add(&total, &coins::read(&m.many(3))?)?;
+    }
+    for raw in g.many(3) {
+        let m = Msg::parse(raw)?;
+        let voter = auth::account(m.b(2))?;
+        ctx.set(STORE, &owner_key(VOTES, m.n(1), &voter), raw)?;
+    }
+    for raw in g.many(4) {
+        let p = Proposal::decode(raw)?;
+        let (queue, time) = match p.status {
+            DEPOSIT_PERIOD => (INACTIVE, p.deposits_end),
+            VOTING_PERIOD => (ACTIVE, p.voting_end),
+            _ => (0, None),
+        };
+        if let Some(time) = time {
+            enqueue(ctx, queue, time, p.id)?;
+        }
+        save(ctx, &p)?;
+    }
+    let held = bank::balances(ctx, &auth::module_address(NAME))?;
+    if let Some(own) = own.filter(|_| held.is_empty()) {
+        auth::set(ctx, &own)?;
+    }
+    if held != total {
+        return plain("the gov account does not hold the deposits");
+    }
+    Ok(())
+}

@@ -1,0 +1,360 @@
+// The crisis module of cosmos-sdk v0.46: a message pays a fee to check one of
+// the invariants of the other modules. A broken invariant is a panic.
+use crate::{
+    proto::Msg,
+    sdk_math::Value,
+    txdecode::go_string,
+    v046_auth as auth, v046_bank as bank,
+    v046_coins::{self as coins, Coin, Coins, int, number},
+    v046_ctx::{Ctx, Go, Stop, fail, panic},
+    v046_distribution as distribution, v046_params as params,
+    v046_staking::{self as staking, Validator},
+};
+
+pub const URL: &[u8] = b"/cosmos.crisis.v1beta1.MsgVerifyInvariant";
+const STAKING: &[u8] = b"staking";
+const REWARDS: &[u8] = b"distribution";
+type Check = fn(&mut Ctx) -> Go<Option<String>>;
+const CHECKS: [(&str, Check); 11] = [
+    ("bank/nonnegative-outstanding", balances),
+    ("bank/total-supply", supply),
+    ("distribution/nonnegative-outstanding", outstanding),
+    ("distribution/can-withdraw", withdrawals),
+    ("distribution/reference-count", references),
+    ("distribution/module-account", rewards_account),
+    ("gov/module-account", deposits),
+    ("staking/module-accounts", pools),
+    ("staking/nonnegative-power", powers),
+    ("staking/positive-delegation", delegations),
+    ("staking/delegator-shares", shares),
+];
+
+pub fn validate(raw: &[u8]) -> Go<()> {
+    let sender = Msg::parse(raw)?.b(1).to_vec();
+    auth::check(auth::account(&sender), "invalid sender address").map(|_| ())
+}
+pub fn execute(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
+    let m = Msg::parse(raw)?;
+    let fee = params::get_coin(ctx, "crisis", "ConstantFee")?;
+    let sender = auth::account(m.b(1))?;
+    let fee = coins::sanitize(vec![fee])?;
+    bank::account_to_module(ctx, &sender, auth::COLLECTOR, &fee)?;
+    let name = format!("{}/{}", go_string(m.b(2)), go_string(m.b(3)));
+    let Some((_, check)) = CHECKS.iter().find(|c| c.0 == name) else {
+        return fail(3, b"crisis", "unknown invariant");
+    };
+    let mark = ctx.mark();
+    let result = check(ctx);
+    ctx.revert(&mark);
+    if let Some(text) = result? {
+        return panic(text);
+    }
+    ctx.emit(b"invariant", &[(b"route", m.b(3))]);
+    ctx.emit(b"message", &[(b"module", b"crisis"), (b"sender", m.b(1))]);
+    Ok(())
+}
+pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
+    let coin = Msg::parse(raw)?.b(3).to_vec();
+    let coin = Coin::read(&coin)?;
+    let value = params::object(&[
+        ("denom", crate::amino::json_quote(&coin.denom)),
+        ("amount", params::quoted(coin.amount.text(false))),
+    ]);
+    params::set_raw(ctx, "crisis", "ConstantFee", value.as_bytes())
+}
+
+fn broken(module: &str, name: &str, text: String) -> Go<Option<String>> {
+    Ok(Some(format!("{module}: {name} invariant\n{text}\n")))
+}
+fn equal(a: &[Coin], b: &[Coin]) -> Go<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (a, b) in a.iter().zip(b) {
+        if a.denom != b.denom {
+            let names = [go_string(&a.denom), go_string(&b.denom)].join(", ");
+            return panic(format!("invalid coin denominations; {names}"));
+        }
+        if a.amount != b.amount {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// The owner and the coin of each balance.
+fn all_balances(ctx: &mut Ctx) -> Go<Vec<(Vec<u8>, Coin)>> {
+    let mut out = vec![];
+    for (key, raw) in ctx.pairs(b"bank", &[2])? {
+        let n = key.get(1).copied().unwrap_or_default() as usize;
+        if key.len() < 3 + n {
+            return panic("invalid key");
+        }
+        let coin = match Value::digits(&raw, false) {
+            Ok(amount) if !raw.is_empty() => Coin::new(&key[2 + n..], amount),
+            _ => Coin::read(&raw)?,
+        };
+        out.push((key[2..2 + n].to_vec(), coin));
+    }
+    Ok(out)
+}
+fn balances(ctx: &mut Ctx) -> Go<Option<String>> {
+    let mut found = String::new();
+    let mut count = 0;
+    for (owner, coin) in all_balances(ctx)? {
+        if coin.amount.negative() {
+            count += 1;
+            let owner = go_string(&crate::address::encode(&owner));
+            found += &format!("\t{owner} has a negative balance of {}\n", coin.text());
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let text = format!("amount of negative balances found {count}\n{found}");
+    broken("bank", "nonnegative-outstanding", text)
+}
+fn supply(ctx: &mut Ctx) -> Go<Option<String>> {
+    let mut total: Coins = vec![];
+    for (key, raw) in ctx.pairs(b"bank", &[0])? {
+        let coin = Coin::new(&key[1..], number(&raw)?);
+        total = coins::add(&total, &[coin])?;
+    }
+    let mut sums = std::collections::BTreeMap::new();
+    for (_, coin) in all_balances(ctx)? {
+        let sum: &mut Value = sums.entry(coin.denom).or_default();
+        *sum = int(sum.int_sum(&coin.amount))?;
+    }
+    sums.retain(|_, sum| !sum.zero());
+    let expected: Coins = sums.iter().map(|(d, a)| Coin::new(d, a.clone())).collect();
+    if equal(&expected, &total)? {
+        return Ok(None);
+    }
+    let (expected, total) = (coins::text(&expected), coins::text(&total));
+    let text = format!("\tsum of accounts coins: {expected}\n\tsupply.Total:          {total}\n");
+    broken("bank", "total supply", text)
+}
+
+fn outstanding(ctx: &mut Ctx) -> Go<Option<String>> {
+    let mut found = String::new();
+    let mut count = 0;
+    for (key, raw) in ctx.pairs(REWARDS, &[2])? {
+        let (held, _) = distribution::unpack(&raw)?;
+        if held.iter().any(|c| c.amount.negative()) {
+            count += 1;
+            let op = go_string(&staking::valoper(key.get(2..).unwrap_or_default()));
+            let held = coins::decimal_text(&held);
+            found += &format!("\t{op} has negative outstanding coins: {held}\n");
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let text = format!("found {count} validators with negative outstanding rewards\n{found}");
+    broken("distribution", "nonnegative outstanding", text)
+}
+fn withdrawals(ctx: &mut Ctx) -> Go<Option<String>> {
+    let all = staking::delegations(ctx, None)?;
+    let mut left = vec![];
+    let negative = |left: &[Coin]| left.first().is_some_and(|c| c.amount.negative());
+    let mut it = ctx.iter(STAKING, &[0x21])?;
+    while let Some((_, raw)) = it.next(ctx)? {
+        let v = Validator::decode(&raw)?;
+        let op = v.address()?;
+        let m = crate::proto::message(1, &v.operator);
+        match distribution::execute(ctx, b"MsgWithdrawValidatorCommission", &m) {
+            Err(why) if !why.is_error() => return Err(why),
+            _ => {}
+        }
+        for d in all.iter().filter(|d| d.operator == op) {
+            let mut m = crate::proto::message(1, &crate::address::encode(&d.delegator));
+            crate::proto::bytes(&mut m, 2, &v.operator);
+            match distribution::execute(ctx, b"MsgWithdrawDelegatorReward", &m) {
+                Err(Stop::Error(_, _, log)) => return panic(log),
+                other => other?,
+            };
+        }
+        left = distribution::load(ctx, &distribution::outstanding_key(&op))?.0;
+        if negative(&left) {
+            break;
+        }
+    }
+    if !negative(&left) {
+        return Ok(None);
+    }
+    let left = coins::decimal_text(&left);
+    broken(
+        "distribution",
+        "can withdraw",
+        format!("remaining coins: {left}\n"),
+    )
+}
+fn references(ctx: &mut Ctx) -> Go<Option<String>> {
+    let validators = ctx.pairs(STAKING, &[0x21])?.len();
+    let delegations = staking::delegations(ctx, None)?.len();
+    let slashes = ctx.pairs(REWARDS, &[8])?.len();
+    let mut count = 0;
+    for (_, raw) in ctx.pairs(REWARDS, &[5])? {
+        count += Msg::parse(&raw)?.n(2);
+    }
+    let expected = validators + delegations + slashes;
+    if count == expected {
+        return Ok(None);
+    }
+    let text = format!(
+        "expected historical reference count: {expected} = {validators} validators + {delegations} delegations + {slashes} slashes\n\
+         total validator historical reference count: {count}\n"
+    );
+    broken("distribution", "reference count", text)
+}
+fn module_balances(ctx: &mut Ctx, name: &str) -> Go<Coins> {
+    auth::module(ctx, name)?;
+    bank::balances(ctx, &auth::module_address(name))
+}
+fn rewards_account(ctx: &mut Ctx) -> Go<Option<String>> {
+    let mut sum = vec![];
+    for (_, raw) in ctx.pairs(REWARDS, &[2])? {
+        sum = coins::add_decimals(&sum, &distribution::unpack(&raw)?.0)?;
+    }
+    let sum = coins::add_decimals(&sum, &distribution::pool(ctx)?)?;
+    let (expected, _) = coins::truncate(&sum)?;
+    let held = module_balances(ctx, "distribution")?;
+    if equal(&held, &expected)? {
+        return Ok(None);
+    }
+    let (expected, held) = (coins::text(&expected), coins::text(&held));
+    let text = format!(
+        "\texpected ModuleAccount coins:     {expected}\n\tdistribution ModuleAccount coins: {held}\n"
+    );
+    broken("distribution", "ModuleAccount coins", text)
+}
+fn deposits(ctx: &mut Ctx) -> Go<Option<String>> {
+    let mut expected = vec![];
+    for (_, raw) in ctx.pairs(b"gov", &[0x10])? {
+        let part = coins::read(&Msg::parse(&raw)?.many(3))?;
+        expected = coins::add(&expected, &part)?;
+    }
+    let held = module_balances(ctx, "gov")?;
+    let short = |c: &Coin| coins::amount_of(&held, &c.denom).less(&c.amount);
+    if !expected.iter().any(short) {
+        return Ok(None);
+    }
+    let (expected, held) = (coins::text(&expected), coins::text(&held));
+    let text =
+        format!("\tgov ModuleAccount coins: {held}\n\tsum of deposit amounts:  {expected}\n");
+    broken("gov", "deposits", text)
+}
+
+fn pools(ctx: &mut Ctx) -> Go<Option<String>> {
+    let names = ["bonded_tokens_pool", "not_bonded_tokens_pool"];
+    for name in names {
+        auth::module(ctx, name)?;
+    }
+    let denom = staking::bond_denom(ctx)?;
+    let mut sums = [Value::default(), Value::default()];
+    for (_, raw) in ctx.pairs(STAKING, &[0x21])? {
+        let v = Validator::decode(&raw)?;
+        let i = (v.status != staking::BONDED) as usize;
+        sums[i] = int(sums[i].int_sum(&v.tokens))?;
+    }
+    for (_, raw) in ctx.pairs(STAKING, &[0x32])? {
+        for entry in Msg::parse(&raw)?.many(3) {
+            let rest = number(Msg::parse(entry)?.b(4))?;
+            sums[1] = int(sums[1].int_sum(&rest))?;
+        }
+    }
+    let mut held = vec![];
+    for name in names {
+        held.push(bank::balance(ctx, &auth::module_address(name), &denom)?);
+    }
+    let all = int(held[0].int_sum(&held[1]))?;
+    let sum = int(sums[0].int_sum(&sums[1]))?;
+    if held == sums {
+        return Ok(None);
+    }
+    let coin = |amount: &Value| Coin::new(&denom, amount.clone()).text();
+    let text = format!(
+        "\tPool's bonded tokens: {}\n\
+         \tsum of bonded tokens: {}\n\
+         not bonded token invariance:\n\
+         \tPool's not bonded tokens: {}\n\
+         \tsum of not bonded tokens: {}\n\
+         module accounts total (bonded + not bonded):\n\
+         \tModule Accounts' tokens: {}\n\
+         \tsum tokens:              {}\n",
+        coin(&held[0]),
+        sums[0].text(false),
+        coin(&held[1]),
+        sums[1].text(false),
+        coin(&all),
+        sum.text(false)
+    );
+    broken(
+        "staking",
+        "bonded and not bonded module account coins",
+        text,
+    )
+}
+fn powers(ctx: &mut Ctx) -> Go<Option<String>> {
+    let list = |raw: &[u8]| {
+        let items: Vec<_> = raw.iter().map(|b| b.to_string()).collect();
+        format!("[{}]", items.join(" "))
+    };
+    let mut found = String::new();
+    let mut it = ctx.iter_back(STAKING, &[0x23])?;
+    while let Some((key, op)) = it.next(ctx)? {
+        let Some(v) = staking::get(ctx, &op)? else {
+            let op = go_string(crate::wire::upper_hex(&op).as_bytes());
+            return panic(format!("validator record not found for address: {op}\n"));
+        };
+        let right = v.power_key()?;
+        if right != key {
+            found += &format!(
+                "power store invariance:\n\tvalidator.Power: {}\n\tkey should be: {}\n\tkey in store: {}\n",
+                v.power()?,
+                list(&right),
+                list(&key)
+            );
+        }
+        if v.tokens.negative() {
+            return Err(Stop::Broken("a validator has negative tokens"));
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let text = format!("found invalid validator powers\n{found}");
+    broken("staking", "nonnegative power", text)
+}
+fn delegations(ctx: &mut Ctx) -> Go<Option<String>> {
+    match staking::delegations(ctx, None)?
+        .iter()
+        .all(|d| d.shares.positive())
+    {
+        true => Ok(None),
+        false => Err(Stop::Broken("a delegation has no shares")),
+    }
+}
+fn shares(ctx: &mut Ctx) -> Go<Option<String>> {
+    let validators = staking::all(ctx)?;
+    let mut sums = std::collections::BTreeMap::new();
+    for d in staking::delegations(ctx, None)? {
+        let sum: &mut Value = sums.entry(d.operator).or_default();
+        *sum = int(sum.plus(&d.shares))?;
+    }
+    let mut found = String::new();
+    for v in validators {
+        let sum = sums.get(&v.address()?).cloned().unwrap_or_default();
+        if sum != v.shares {
+            found += &format!(
+                "broken delegator shares invariance:\n\tvalidator.DelegatorShares: {}\n\tsum of Delegator.Shares: {}\n",
+                v.shares.text(true),
+                sum.text(true)
+            );
+        }
+    }
+    match found.is_empty() {
+        true => Ok(None),
+        false => broken("staking", "delegator shares", found),
+    }
+}

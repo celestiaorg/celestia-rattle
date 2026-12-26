@@ -1,0 +1,157 @@
+// The IBC state that the first block of app version 4 moves to the layout of
+// ibc-go v8. The upgrade handler calls the function of each module in the
+// order of the module names. These accesses use no gas that a block reports.
+use crate::{
+    ibc,
+    proto::{Msg, bytes, integer, message},
+    v046_bank as bank, v046_coins as coins,
+    v046_ctx::{Ctx, Go, any, plain},
+    v046_ibc_client::STORE,
+    v046_params as params,
+};
+
+const TRANSFER: &[u8] = b"transfer";
+const STATE: &[u8] = b"clientState";
+const TENDERMINT: &str = "07-tendermint";
+
+// The module ibc, from version 2 to 6.
+pub fn core(ctx: &mut Ctx) -> Go<()> {
+    for id in clients(ctx, "06-solomachine")? {
+        let key = [b"clients/", id.as_slice(), b"/", STATE].concat();
+        let raw = ctx.get(STORE, &key)?.unwrap_or_default();
+        let raw = Msg::parse(&raw)?;
+        let old = Msg::parse(raw.b(2))?;
+        let mut state = vec![];
+        integer(&mut state, 1, old.n(1));
+        integer(&mut state, 2, old.n(2));
+        bytes(&mut state, 3, old.b(3));
+        let state = any(b"/ibc.lightclients.solomachine.v3.ClientState", &state);
+        ctx.set(STORE, &key, &state)?;
+        remove_consensus(ctx, &id)?;
+    }
+    // Go only checks that it can read the first Tendermint client.
+    if let Some(id) = clients(ctx, TENDERMINT)?.first() {
+        let key = [b"clients/", id.as_slice(), b"/", STATE].concat();
+        let raw = ctx.get(STORE, &key)?.unwrap_or_default();
+        if Msg::parse(&raw)?.b(1) != ibc::TM_STATE {
+            return plain(
+                "client state is not tendermint even though client id contains 07-tendermint",
+            );
+        }
+    }
+    for id in clients(ctx, "09-localhost")? {
+        ctx.delete(STORE, &[b"clients/", id.as_slice(), b"/", STATE].concat())?;
+        remove_consensus(ctx, &id)?;
+    }
+    let (key, connection) = ibc::localhost_connection();
+    ctx.set(STORE, &key, &connection)?;
+    let (key, client) = ibc::localhost_client(&ctx.header.chain, ctx.header.height)?;
+    ctx.set(STORE, &key, &client)?;
+
+    let mut allowed = vec![];
+    for kind in params::get_texts(ctx, "ibc", "AllowedClients")? {
+        allowed.extend(message(1, &kind));
+    }
+    ctx.set(STORE, b"clientParams", &allowed)?;
+    let mut connection = vec![];
+    integer(
+        &mut connection,
+        1,
+        params::get_u64(ctx, "ibc", "MaxExpectedTimePerBlock")?,
+    );
+    ctx.set(STORE, b"connectionParams", &connection)?;
+    // The default upgrade timeout: no height, and 10 minutes.
+    let mut timeout = message(1, b"");
+    integer(&mut timeout, 2, 600_000_000_000);
+    ctx.set(STORE, b"channelParams", &message(1, &timeout))
+}
+
+// The clients of a type. Go stops at the first Tendermint client.
+fn clients(ctx: &mut Ctx, kind: &str) -> Go<Vec<Vec<u8>>> {
+    let mut out = vec![];
+    let mut iter = ctx.iter(STORE, format!("clients/{kind}").as_bytes())?;
+    while let Some((key, _)) = iter.next(ctx)? {
+        if !key.windows(STATE.len()).any(|part| part == STATE) {
+            continue;
+        }
+        let parts: Vec<&[u8]> = key.split(|b| *b == b'/').collect();
+        if parts.len() != 3 || parts[2] != STATE {
+            let path = String::from_utf8_lossy(&key);
+            return plain(format!("cannot parse client state path {path}"));
+        }
+        out.push(parts[1].to_vec());
+        if kind == TENDERMINT {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+// The metadata of the heights stays, as in Go.
+fn remove_consensus(ctx: &mut Ctx, id: &[u8]) -> Go<()> {
+    let prefix = [b"clients/", id, b"/consensusStates/"].concat();
+    for (key, _) in ctx.pairs(STORE, &prefix)? {
+        if !key[prefix.len()..].contains(&b'/') {
+            ctx.delete(STORE, &key)?;
+        }
+    }
+    Ok(())
+}
+
+// The module packetfowardmiddleware, from version 1 to 3. Only a chain that
+// started at app version 2 or 3 has a version of it to migrate from.
+pub fn forward(ctx: &mut Ctx) -> Go<()> {
+    escrow(ctx)
+}
+
+// The module transfer, from version 2 to 5.
+pub fn transfer(ctx: &mut Ctx) -> Go<()> {
+    escrow(ctx)?;
+    let mut raw = vec![];
+    for (field, key) in [(1, "SendEnabled"), (2, "ReceiveEnabled")] {
+        let on = params::get_bool(ctx, "transfer", key)?;
+        integer(&mut raw, field, on as usize);
+    }
+    ctx.set(TRANSFER, b"params", &raw)?;
+    for (_, raw) in ctx.pairs(TRANSFER, &[2])? {
+        let trace = Msg::parse(&raw)?;
+        let (path, base) = (trace.b(1), trace.b(2));
+        let (full, denom) = if path.is_empty() {
+            (base.to_vec(), base.to_vec())
+        } else {
+            let full = [path, b"/", base].concat();
+            let denom = ibc::voucher(&full);
+            (full, denom)
+        };
+        let key = [&[1], denom.as_slice()].concat();
+        if !ctx.has(b"bank", &key)? {
+            let full = std::str::from_utf8(&full).map_err(|_| "invalid denom trace")?;
+            let metadata = ibc::trace_metadata(full, base, &denom)?;
+            ctx.set(b"bank", &key, &metadata)?;
+        }
+    }
+    Ok(())
+}
+
+// The escrow of each denom is the sum of the balances of the escrow accounts.
+fn escrow(ctx: &mut Ctx) -> Go<()> {
+    let port = ctx.get(TRANSFER, &[1])?.unwrap_or_default();
+    let mut total = vec![];
+    for (key, _) in ctx.pairs(STORE, &[b"channelEnds/ports/", port.as_slice()].concat())? {
+        let parts: Vec<&[u8]> = key.split(|b| *b == b'/').collect();
+        if parts.len() != 5 || parts[3] != b"channels" {
+            continue;
+        }
+        let balances = bank::balances(ctx, &ibc::port_escrow(&port, parts[4]))?;
+        total = coins::add(&total, &balances)?;
+    }
+    for coin in total {
+        let key = [b"totalEscrowForDenom/", coin.denom.as_slice()].concat();
+        ctx.set(
+            TRANSFER,
+            &key,
+            &message(1, coin.amount.text(false).as_bytes()),
+        )?;
+    }
+    Ok(())
+}

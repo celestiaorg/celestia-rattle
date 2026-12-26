@@ -1,0 +1,359 @@
+// The blocks of app versions 1 to 3, behind the ABCI of later versions. Go
+// used the ABCI of Tendermint v0.34: InitChain, BeginBlock, DeliverTx, EndBlock
+// and Commit.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer, message},
+    state::{Store, Tree},
+    txdecode, v046_authz as authz, v046_cap as cap,
+    v046_ctx::{Ctx, Event, Go, Header, Meter, Overlay, Stop, read_time},
+    v046_distribution::{self as distribution, Vote},
+    v046_feegrant as feegrant, v046_genesis as genesis, v046_gov as gov, v046_ibc as ibc,
+    v046_mint as mint, v046_params as params, v046_qgb as qgb,
+    v046_slashing::{self as slashing, Fault},
+    v046_staking as staking, v046_tx as tx, v046_upgrade as upgrade,
+};
+
+// The first three have the places that later versions expect.
+const STORES: [&str; 17] = [
+    "bank",
+    "mint",
+    "acc",
+    "authz",
+    "qgb",
+    "blob",
+    "capability",
+    "distribution",
+    "evidence",
+    "feegrant",
+    "gov",
+    "ibc",
+    "transfer",
+    "params",
+    "slashing",
+    "staking",
+    "upgrade",
+];
+// The version of the block protocol in the headers.
+const PROTOCOL: usize = 11;
+
+pub struct Engine {
+    // The memory store of x/capability. The first block after a restart fills
+    // it from the capability store.
+    memory: Tree,
+    kept: usize,
+    // The writes of InitChain, which the first block commits, and their gas.
+    genesis: Option<(Overlay, Meter)>,
+    // Fill the memory store before the next block, without gas in the block.
+    refill: bool,
+    // What Commit makes the consensus parameters.
+    pub params: Vec<u8>,
+}
+pub struct Block {
+    // FinalizeBlock without the app hash and the timeouts.
+    pub response: Vec<u8>,
+    // The version of the next block, if it is another one.
+    pub next: Option<usize>,
+    // The stores that the next version does not have.
+    pub removed: Vec<&'static [u8]>,
+}
+
+fn broken(why: Stop, detail: &mut String) -> &'static str {
+    let (text, short) = match why {
+        Stop::Broken(why) => return why,
+        Stop::Error(_, _, log) => (log, "an error outside of a transaction"),
+        Stop::Panic(log) => (log, "a panic outside of a transaction"),
+        Stop::Gas(place) => (place.into(), "out of gas outside of a transaction"),
+    };
+    *detail = text;
+    short
+}
+
+// The header that BeginBlock of this version gets.
+fn block_header(req: &Msg, chain: &[u8], version: usize) -> Res<Header> {
+    let sent = Msg::parse(req.last_message(&[20]).ok_or("the block has no header")?.1)?;
+    if sent.b(2) != chain || sent.n(3) != req.n(5) {
+        return Err("the header is of another block");
+    }
+    let mut own = vec![];
+    integer(&mut own, 1, PROTOCOL);
+    integer(&mut own, 2, version);
+    let mut raw = message(1, &own);
+    bytes(&mut raw, 2, chain);
+    integer(&mut raw, 3, req.n(5));
+    bytes(&mut raw, 4, req.b(6));
+    let last = Msg::parse(sent.b(5))?;
+    let parts = Msg::parse(last.b(2))?;
+    let mut total = vec![];
+    integer(&mut total, 1, parts.n(1));
+    if !parts.b(2).is_empty() {
+        bytes(&mut total, 2, parts.b(2));
+    }
+    let mut id = vec![];
+    if !last.b(1).is_empty() {
+        bytes(&mut id, 1, last.b(1));
+    }
+    bytes(&mut id, 2, &total);
+    bytes(&mut raw, 5, &id);
+    for field in 6..15 {
+        let value = match field {
+            9 => req.b(7),
+            14 => req.b(8),
+            _ => sent.b(field),
+        };
+        if !value.is_empty() {
+            bytes(&mut raw, field, value);
+        }
+    }
+    let time = Msg::parse(req.b(6))?;
+    Ok(Header {
+        chain: chain.to_vec(),
+        height: req.n(5),
+        time: req.b(6).to_vec(),
+        seconds: time.n(1) as i64,
+        nanos: time.n(2),
+        proposer: req.b(8).to_vec(),
+        raw,
+    })
+}
+fn votes(req: &Msg) -> Res<Vec<Vote>> {
+    let mut out = vec![];
+    for raw in Msg::parse(req.b(2))?.many(2) {
+        let m = Msg::parse(raw)?;
+        let who = Msg::parse(m.b(1))?;
+        out.push(Vote {
+            address: who.b(1).to_vec(),
+            power: who.n(3) as i64,
+            // BLOCK_ID_FLAG_ABSENT
+            signed: m.n(3) != 1,
+        });
+    }
+    Ok(out)
+}
+fn faults(req: &Msg) -> Res<Vec<Fault>> {
+    let mut out = vec![];
+    for raw in req.many(3) {
+        let m = Msg::parse(raw)?;
+        let who = Msg::parse(m.b(2))?;
+        if matches!(m.n(1), 1 | 2) {
+            out.push(Fault {
+                address: who.b(1).to_vec(),
+                power: who.n(3) as i64,
+                height: m.n(3) as i64,
+                time: read_time(m.b(4))?,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn begin(ctx: &mut Ctx, votes: &[Vote], faults: &[Fault]) -> Go<()> {
+    cap::begin_block(ctx)?;
+    mint::begin_block(ctx)?;
+    distribution::begin_block(ctx, votes)?;
+    slashing::begin_block(ctx, votes)?;
+    for fault in faults {
+        slashing::punish(ctx, fault)?;
+    }
+    staking::begin_block(ctx)?;
+    ibc::begin_block(ctx)?;
+    authz::begin_block(ctx)
+}
+fn end(ctx: &mut Ctx) -> Go<Vec<Vec<u8>>> {
+    gov::end_block(ctx)?;
+    let updates = staking::end_block(ctx)?;
+    feegrant::end_block(ctx)?;
+    if ctx.version == 1 {
+        qgb::end_block(ctx)?;
+    }
+    Ok(updates)
+}
+
+struct Done {
+    response: Vec<u8>,
+    params: Vec<u8>,
+    next: Option<usize>,
+}
+fn run(ctx: &mut Ctx, req: &Msg) -> Go<Done> {
+    // BaseApp loads the parameters twice before the modules run.
+    params::consensus(ctx)?;
+    ctx.consensus = params::consensus(ctx)?;
+    let most = Msg::parse(Msg::parse(&ctx.consensus)?.b(1))?.n(2) as i64;
+    let mut block = match most {
+        1.. => Meter::new(most as usize),
+        _ => Meter::infinite(),
+    };
+    begin(ctx, &votes(req)?, &faults(req)?)?;
+    let mut events: Vec<Event> = std::mem::take(&mut ctx.events);
+    let mut results = vec![];
+    for raw in req.many(1) {
+        // What is not a blob transaction is a transaction as it is.
+        let raw = txdecode::blob(raw, true).unwrap_or(raw);
+        results.push(tx::deliver(ctx, &mut block, raw, &mut events)?);
+    }
+    let updates = end(ctx)?;
+    let next = upgrade::end_block(ctx)?;
+    events.append(&mut ctx.events);
+    let params = params::consensus(ctx)?;
+    let mut response = vec![];
+    for event in &events {
+        bytes(&mut response, 1, &event.encode());
+    }
+    for result in &results {
+        bytes(&mut response, 2, result);
+    }
+    for update in &updates {
+        bytes(&mut response, 3, update);
+    }
+    bytes(&mut response, 4, &params);
+    Ok(Done {
+        response,
+        params,
+        next,
+    })
+}
+
+// The consensus parameters of a committed state.
+pub fn parameters(stores: &[Store]) -> Res<Vec<u8>> {
+    let (memory, empty) = (Tree::new(), Tree::new());
+    let (mut overlay, header) = (Overlay::new(stores), Header::default());
+    let mut ctx = Ctx::new(stores, &memory, &empty, &mut overlay, &header, 1);
+    params::consensus(&mut ctx).map_err(|_| "invalid consensus parameters")
+}
+
+impl Engine {
+    // For a committed state with these consensus parameters. The first block
+    // of a version always fills the memory store itself.
+    pub fn new(params: Vec<u8>, first: bool) -> Self {
+        Self {
+            memory: Tree::new(),
+            kept: 0,
+            genesis: None,
+            refill: !first,
+            params,
+        }
+    }
+    // InitChain. Returns the stores and the validators, and keeps the
+    // parameters for the first block.
+    pub fn init(req: &Msg, detail: &mut String) -> Res<(Self, Vec<Store>, Vec<Vec<u8>>)> {
+        let mut stores = vec![];
+        let (_, version) = genesis::consensus(req.b(3)).map_err(|why| broken(why, detail))?;
+        for name in STORES {
+            stores.push(Store {
+                name: name.as_bytes().to_vec(),
+                tree: Tree::new(),
+            });
+        }
+        if version > 1 {
+            stores.retain(|s| s.name != b"qgb");
+            upgrade::add_stores(&mut stores, 2);
+        }
+        let run = || {
+            let (consensus, version) = genesis::consensus(req.b(3))?;
+            let time = Msg::parse(req.b(1))?;
+            let header = Header {
+                chain: req.b(2).to_vec(),
+                time: req.b(1).to_vec(),
+                seconds: time.n(1) as i64,
+                nanos: time.n(2),
+                ..Header::default()
+            };
+            let (memory, empty) = (Tree::new(), Tree::new());
+            let mut overlay = Overlay::new(&stores);
+            let mut ctx = Ctx::new(&stores, &memory, &empty, &mut overlay, &header, version);
+            let updates = genesis::init(&mut ctx, &consensus, req.b(5))?;
+            let gas = ctx.gas.clone();
+            Ok((consensus, overlay, gas, updates))
+        };
+        let (params, overlay, gas, updates) = run().map_err(|why| broken(why, detail))?;
+        let engine = Self {
+            memory: Tree::new(),
+            kept: 0,
+            genesis: Some((overlay, gas)),
+            refill: false,
+            params,
+        };
+        Ok((engine, stores, updates))
+    }
+
+    // FinalizeBlock. The caller restores the roots of the stores after an error.
+    pub fn finalize(
+        &mut self,
+        stores: &mut Vec<Store>,
+        req: &Msg,
+        chain: &[u8],
+        version: usize,
+        detail: &mut String,
+    ) -> Res<Block> {
+        let header = block_header(req, chain, version)?;
+        let empty = Tree::new();
+        let first = self.genesis.is_some();
+        let (mut overlay, gas) = match self.genesis.take() {
+            Some(saved) => saved,
+            None => (Overlay::new(stores), Meter::infinite()),
+        };
+        let done = {
+            let mut ctx = Ctx::new(stores, &self.memory, &empty, &mut overlay, &header, version);
+            let start = ctx.mark();
+            let mut ready = Ok(());
+            if self.refill {
+                ready = cap::begin_block(&mut ctx);
+            }
+            ctx.gas = gas.clone();
+            let done = ready.and_then(|()| run(&mut ctx, req));
+            if done.is_err() {
+                ctx.revert(&start);
+            }
+            done
+        };
+        let done = match done {
+            Ok(done) => done,
+            Err(why) => {
+                if first {
+                    self.genesis = Some((overlay, gas));
+                }
+                return Err(broken(why, detail));
+            }
+        };
+        self.refill = false;
+        overlay.flush(stores, &mut self.memory, header.height, &[])?;
+        let mut removed = vec![];
+        if let Some(next) = done.next {
+            removed = self.upgrade(stores, &header, &done.params, next, detail)?;
+        }
+        // Only the last version of the memory store matters.
+        if self.memory.root != self.kept {
+            let kept = self.memory.retain();
+            if self.kept != 0 {
+                self.memory.release(self.kept);
+            }
+            self.kept = kept;
+        }
+        self.params = done.params;
+        Ok(Block {
+            response: done.response,
+            next: done.next,
+            removed,
+        })
+    }
+    // What Commit does before it saves the last block of a version.
+    fn upgrade(
+        &mut self,
+        stores: &mut Vec<Store>,
+        header: &Header,
+        params: &[u8],
+        next: usize,
+        detail: &mut String,
+    ) -> Res<Vec<&'static [u8]>> {
+        upgrade::add_stores(stores, next);
+        let mut overlay = Overlay::new(stores);
+        let empty = Tree::new();
+        let mut ctx = Ctx::new(stores, &self.memory, &empty, &mut overlay, header, next);
+        ctx.consensus = params.to_vec();
+        upgrade::migrate(&mut ctx, next).map_err(|why| broken(why, detail))?;
+        let added: &[&[u8]] = if next == 2 { &upgrade::ADDED } else { &[] };
+        overlay.flush(stores, &mut self.memory, header.height, added)?;
+        (self.memory, self.kept) = (Tree::new(), 0);
+        Ok(if next == 2 { vec![b"qgb"] } else { vec![] })
+    }
+}
