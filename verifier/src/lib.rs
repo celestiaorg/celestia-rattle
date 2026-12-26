@@ -262,48 +262,6 @@ pub unsafe extern "C" fn verify_p256(
     signature.normalize_s().is_none() && public.verify(doc, &signature).is_ok()
 }
 
-/// One bounded zlib stream for SDK snapshots. Return 0 on malformed input
-/// and usize::MAX when the caller should retry with a larger output slice.
-///
-/// # Safety
-/// The adapter supplies disjoint borrowed input and mutable output slices.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snapshot_zlib(
-    data: *const u8,
-    len: usize,
-    out: *mut u8,
-    cap: usize,
-    decode: usize,
-) -> usize {
-    use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
-    use std::io::Write;
-    if len == 0 || cap == 0 {
-        return 0;
-    }
-    // SAFETY: See the slice contract above.
-    let (src, dst) = unsafe {
-        (
-            std::slice::from_raw_parts(data, len),
-            std::slice::from_raw_parts_mut(out, cap),
-        )
-    };
-    if decode != 0 {
-        let mut decoder = Decompress::new(true);
-        return match decoder.decompress(src, dst, FlushDecompress::Finish) {
-            Ok(Status::StreamEnd) if decoder.total_in() == len as u64 => {
-                decoder.total_out() as usize
-            }
-            Ok(Status::BufError | Status::Ok) if decoder.total_out() == cap as u64 => usize::MAX,
-            _ => 0,
-        };
-    }
-    let mut encoder = ZlibEncoder::new(dst, Compression::new(7));
-    if encoder.write_all(src).is_err() || encoder.try_finish().is_err() {
-        return 0;
-    }
-    encoder.total_out() as usize
-}
-
 /// Add whole 64-byte blocks to a SHA-256 state of eight big-endian words.
 /// Return false, without a change, when a length does not fit.
 ///

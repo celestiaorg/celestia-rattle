@@ -3,6 +3,7 @@
 from pathlib import Path
 from subprocess import run
 from tempfile import TemporaryDirectory
+from time import sleep
 
 from follow_peer import node
 from observer_stream import exchange, receive
@@ -34,6 +35,10 @@ def test(path, disk):
         return addresses[1]
 
     def fetch(peer, h, label):
+        # A snapshot on the disk appears some time after the commit.
+        while disk and not (path / f"data/snapshots/{h}/3/metadata").exists():
+            sleep(0.01)
+        sleep(0.1)
         journal = path / label
         run(
             [exe, "snapshot-fetch", chain, peer, str(h), hashes[h].hex(), journal],

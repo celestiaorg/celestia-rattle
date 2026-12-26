@@ -1229,9 +1229,11 @@ On a digest mismatch it returns the submitted chunk index and sender
 for retry. The ordered digests determine the position of each chunk.
 It checks chunk digests, the compressed stream digest, IAVL structure,
 the reconstructed multistore root and, when present, the staking history
-header. The signed build uses flate2 for zlib through the verifier library.
+header. Chunks have the same bytes as those of a Go node of the same height,
+as long as Go 1.26 builds it. celestia-rs compresses the same items differently.
 An import works on one chunk at a time, so it can load a Mainnet snapshot.
-An export still buffers the whole image and is limited to 128 MiB.
+An export with a home directory has no size limit. Without one it stays in
+memory, up to 128 MiB of compressed data.
 
 Only a completed restore enters the chain-specific journal. Restarting
 during transfer requires a fresh offer. The restored height is the oldest
@@ -1378,10 +1380,10 @@ heights. Set `--snapshot-interval=N --snapshot-keep-recent=K` to change
 the schedule. A light checkpoint at H also needs blocks H+1 and H+2.
 
 Add `--home=DIR` for persistent chunks in `DIR/data/snapshots`. The
-observer checks saved images against its replayed roots, backfills
-missing retained heights, and publishes new images at commit. In-memory
-images are generated on demand. Snapshot generation holds the app lock
-and can delay RPC and block processing. Use `python tests/observer_snapshots.py`
+observer checks the hashes of saved chunks, makes the missing snapshots
+of retained heights, and makes new ones in the background, as described
+for the snapshot server below. In-memory images are generated on demand,
+which holds the app lock and can delay RPC and block processing. Use `python tests/observer_snapshots.py`
 to test both modes through restart and a retention change.
 
 ### Resume a live observer
@@ -3929,12 +3931,18 @@ Omitting both flags keeps the original latest-height behavior.
 When both `--home=DIR` and `--snapshot-interval=N` are present the snapshot
 server publishes format-3 images under `DIR/data/snapshots/HEIGHT/3`.
 Use a dedicated home with the same journal and chain on restart.
-Publication is synchronous after the journal commit, so compression can
-increase Commit latency. Existing images survive a schedule change, even
-when N becomes zero. On startup the server checks metadata against the
-replayed state and verifies chunk hashes before listing images. It prunes
-only snapshots written by Rattle. Run `python tests/snapshot_disk.py` to
-compare metadata and chunk bytes with Rust and test both readers.
+The TCP server, observers and the start command make a snapshot on a
+thread while blocks continue. It reads a retained version in steps of
+about a millisecond, so it appears some time after the commit. If two are
+still in progress, the next one is skipped. Files stay in a hidden directory
+until the snapshot is complete, and a restart removes unfinished ones. The
+stdio server makes it before the reply to Commit. Existing images survive
+a schedule change, even when N becomes zero. On startup the server verifies
+all chunk hashes and ignores heights above the state. It prunes only
+snapshots written by Rattle. Run `python tests/snapshot_disk.py` to compare
+the contents with Rust and test both readers. With a Go node in
+`CELESTIA_APPD`, `python tests/start_snapshot.py` compares the bytes of all
+chunks, also after a crash.
 
 Without that combination the server builds snapshots on demand from historical
 roots, including after journal replay. It caches metadata and one

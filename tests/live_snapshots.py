@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from subprocess import PIPE, Popen, run
 from tempfile import TemporaryDirectory
+from time import sleep
 
 from commit_vectors import exe
 from protocol import fields, frame, msg, oracle, read_uint
@@ -56,7 +57,16 @@ def check(net, home):
     chain = dict(fields(next(fields(requests[0]))[1]))[2].decode()
     replies = [a for _, a, _ in oracle(b"".join(map(frame, requests)))]
 
+    def published(h):
+        """A snapshot appears some time after the commit."""
+        path = home / f"data/snapshots/{h}/3/metadata"
+        while not path.exists():
+            sleep(0.01)
+        sleep(0.1)
+
     def fetch(peer, h, ok=True):
+        if ok:
+            published(h)
         app_hash = dict(fields(next(fields(replies[2 * h - 1]))[1]))[5]
         with TemporaryDirectory() as tmp:
             dest = Path(tmp) / "restored"
@@ -77,6 +87,7 @@ def check(net, home):
         for i in range(6):
             assert exchange(requests[i]) == replies[i]
         # Height three is finalized, but the commit is still outstanding.
+        published(2)
         fetch(peer, 3, False)
         fetch(peer, 2)
         assert exchange(requests[6]) == replies[6]

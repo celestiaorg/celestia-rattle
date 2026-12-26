@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from subprocess import check_output, run
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 
 from peer_exchange import seed
 from protocol import fields, frame, frames, msg, num
@@ -202,9 +203,12 @@ def observer(tmp, chain, pinned, dest, source, request, target, stores, four, se
                 blocks,
                 snapshots,
             )
-            assert sorted(
-                p.name for p in (Path(tmp) / "data" / "snapshots").iterdir()
-            ) == ["4", "6", "8"]
+            saved_at = Path(tmp) / "data" / "snapshots"
+            end = monotonic() + 20
+            while sorted(p.name for p in saved_at.iterdir()) != ["4", "6", "8"]:
+                assert monotonic() < end, list(saved_at.iterdir())
+                sleep(0.05)
+            sleep(0.1)
             client = HTTPConnection(addr, timeout=5)
             client.request("GET", "/header?height=6")
             stamp = json.loads(client.getresponse().read())["result"]["header"]["time"]

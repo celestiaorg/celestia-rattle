@@ -47,8 +47,11 @@ def main():
                 next_snapshot = (tip // STEP + 1) * STEP
                 wait("later blocks", lambda: a.height() >= next_snapshot + 3)
                 same_hashes(go, a, start + 1, app_hash(a, go))
-                # Served from files, not exported again for each request.
-                assert (tmp / f"a/data/snapshots/{next_snapshot}/3/0").is_file()
+                # Go made the same file, so peers can take chunks from both.
+                chunk = f"data/snapshots/{next_snapshot}/3/0"
+                made = "made a snapshot at height " + str(next_snapshot)
+                wait("snapshot", lambda: made in (tmp / "a/node.log").read_text())
+                assert (tmp / "a" / chunk).read_bytes() == (tmp / "go" / chunk).read_bytes()
                 log = (tmp / "a/node.log").read_text()
                 assert log.count("looking for snapshots") == 1
                 address = [s for s in log.splitlines() if s.startswith("peer ")][-1]

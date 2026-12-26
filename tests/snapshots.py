@@ -29,6 +29,15 @@ def snapshot(height, chunks):
             + msg(4, sha256(b"".join(chunks)).digest()) + msg(5, hashes))
 
 
+def plain(reply):
+    """The content of a snapshot reply. celestia-rs compresses it unlike Go."""
+    kind, body = next(fields(reply))
+    if kind == 13:
+        return [[dict(fields(meta)).get(i) for i in (1, 2, 3)] for _, meta in fields(body)]
+    chunk = dict(fields(body)).get(1)
+    return (kind, chunk and zlib.decompress(chunk)) if kind == 15 else reply
+
+
 def run(name):
     recording = recorded(name)
     data = [(r, a) for r, a, _ in oracle(recording, True) if next(fields(r))[0] in (5, 20, 11)]

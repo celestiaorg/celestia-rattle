@@ -3,100 +3,125 @@
 use crate::{
     Res,
     abci::App,
+    deflate::Encoder,
     proto::{Msg, bytes, integer, message},
     sha256::{Hasher, hash},
+    snapshot_disk::Shelf,
+    snapshot_export::{Export, ITEM, STEP, Sums, compress},
     state::{Store, Tree},
-    wire::{Reader, frame},
+    wire::Reader,
+};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex},
 };
 
-pub const CHUNK: usize = 10_000_000;
+pub use crate::snapshot_export::CHUNK;
 const MAX: usize = 128 << 20;
-// The largest item that the SDK reads. It does not limit keys and values.
-const ITEM: usize = 64_000_000;
 // More than any snapshot item has.
 const FIELDS: usize = 16;
+// Exports in progress. Another one would only be late.
+const WAITING: usize = 2;
 
-fn compress(raw: &[u8]) -> Res<Vec<u8>> {
-    let mut cap = raw.len() + raw.len() / 100 + 1024;
-    loop {
-        let mut out = vec![0; cap];
-        let n = crate::snapshot_zlib(raw, &mut out, 0);
-        if n == usize::MAX && cap < MAX {
-            cap = (cap * 2).min(MAX);
-            continue;
-        }
-        if n == 0 || n > cap {
-            return Err("invalid or oversized zlib stream");
-        }
-        out.truncate(n);
-        return Ok(out);
-    }
-}
-fn export(tree: &Tree, i: usize, stream: &mut Vec<u8>) -> Res<()> {
-    if i == 0 {
-        return Ok(());
-    }
-    let n = tree.node(i);
-    let key = if n.height() == 0 {
-        tree.low(i)
-    } else {
-        export(tree, n.left(), stream)?;
-        export(tree, n.right(), stream)?;
-        tree.low(n.right())
-    };
-    let mut raw = message(1, key);
-    if !n.value().is_empty() {
-        bytes(&mut raw, 2, n.value())
-    }
-    integer(&mut raw, 3, n.version);
-    integer(&mut raw, 4, n.height());
-    let item = message(2, &raw);
-    if item.len() > ITEM || stream.len() + item.len() + 10 > MAX {
-        return Err("snapshot exceeds memory limit");
-    }
-    frame(stream, &item);
-    Ok(())
-}
 pub struct Image {
     pub height: usize,
     pub meta: Vec<u8>,
     pub data: Vec<u8>,
 }
+// Write one snapshot to the disk. `read` appends the next items.
+fn write(
+    shelf: &Shelf,
+    height: usize,
+    mut read: impl FnMut(&mut Vec<u8>) -> Res<bool>,
+) -> Result<(), String> {
+    let failed = |e: std::io::Error| e.to_string();
+    let mut stage = shelf.directory.stage(height).map_err(failed)?;
+    let mut encoder = Encoder::new();
+    let mut items = vec![];
+    while read(&mut items)? {
+        compress(&mut encoder, &items)?;
+        items.clear();
+        stage.write(encoder.output()).map_err(failed)?;
+        encoder.output().clear();
+    }
+    compress(&mut encoder, &items)?;
+    stage.write(&encoder.finish()).map_err(failed)?;
+    shelf.publish(stage).map_err(failed)
+}
+
+// An application that makes snapshots, behind a lock.
+pub trait Host: Send + 'static {
+    fn snapshots(&mut self) -> Option<(&mut App, &mut Sync)>;
+}
+fn work<T: Host>(host: &Mutex<T>, wake: &Condvar) -> Res<()> {
+    let guard = host.lock().map_err(|_| "snapshot lock")?;
+    // The export leaves the queue later, so that it counts until then.
+    let mut guard = wake
+        .wait_while(guard, |host| {
+            host.snapshots().is_some_and(|(_, s)| s.waiting.is_empty())
+        })
+        .map_err(|_| "snapshot lock")?;
+    let (_, sync) = guard.snapshots().ok_or("snapshots disabled")?;
+    let shelf = sync.shelf().ok_or("snapshots disabled")?;
+    let height = sync.waiting.front().ok_or("missing export")?.height;
+    drop(guard);
+    let started = std::time::Instant::now();
+    let result = write(&shelf, height, |items| {
+        let mut guard = host.lock().map_err(|_| "snapshot lock")?;
+        let (app, sync) = guard.snapshots().ok_or("snapshots disabled")?;
+        let export = sync.waiting.front_mut().ok_or("missing export")?;
+        export.read(app.stores(), STEP, items)
+    });
+    let mut guard = host.lock().map_err(|_| "snapshot lock")?;
+    let (app, sync) = guard.snapshots().ok_or("snapshots disabled")?;
+    if let Some(export) = sync.waiting.pop_front() {
+        app.unpin(export.roots());
+    }
+    let keep = sync.keep;
+    let made = result.is_ok();
+    sync.report(height, result);
+    drop(guard);
+    if made {
+        let seconds = started.elapsed().as_secs();
+        eprintln!("made a snapshot at height {height} in {seconds} s");
+    }
+    shelf.prune(keep);
+    Ok(())
+}
+// Make the snapshots of a host on a thread of their own.
+pub fn spawn<T: Host>(host: &Arc<Mutex<T>>) {
+    let wake = host
+        .lock()
+        .ok()
+        .and_then(|mut host| host.snapshots().and_then(|(_, s)| s.background.clone()));
+    if let Some(wake) = wake {
+        let host = host.clone();
+        std::thread::spawn(move || while work(&host, &wake).is_ok() {});
+    }
+}
+
 impl Image {
+    // A whole snapshot in memory, for a node without a home directory.
     pub fn new(height: usize, app: &App) -> Res<Self> {
         let (stores, roots) = app.snapshot_at(height)?;
-        // On the v9 to v10 switch the SDK mounts the two added stores
-        // before exporting. Neither has an IAVL version until the next commit.
-        if !stores.iter().any(|s| s.name == b"fibre") {
-            if let Some((s, root)) = stores
-                .iter()
-                .zip(roots)
-                .find(|(s, _)| s.name == b"consensus")
-            {
-                let cp = Msg::parse(s.tree.at(*root, b"Consensus").unwrap_or_default())?;
-                if Msg::parse(cp.b(4))?.n(1) >= 10 {
-                    return Err("upgrade stores not yet committed");
-                }
+        let mut export = Export::new(height, stores, roots)?;
+        let mut encoder = Encoder::new();
+        let (mut items, mut data) = (vec![], vec![]);
+        while export.read(stores, STEP, &mut items)? {
+            compress(&mut encoder, &items)?;
+            items.clear();
+            data.append(encoder.output());
+            if data.len() > MAX {
+                return Err("snapshot exceeds memory limit");
             }
         }
-        let mut stream = vec![];
-        let mut sorted = stores.iter().zip(roots).collect::<Vec<_>>();
-        sorted.sort_by(|a, b| a.0.name.cmp(&b.0.name));
-        for (s, root) in sorted {
-            frame(&mut stream, &message(1, &message(1, &s.name)));
-            export(&s.tree, *root, &mut stream)?;
-        }
-        let data = compress(&stream)?;
-        let mut hashes = vec![];
-        for chunk in data.chunks(CHUNK) {
-            bytes(&mut hashes, 1, &hash(chunk.to_vec()))
-        }
-        let mut meta = vec![];
-        integer(&mut meta, 1, height);
-        integer(&mut meta, 2, 3);
-        integer(&mut meta, 3, data.len().div_ceil(CHUNK));
-        bytes(&mut meta, 4, &hash(data.clone()));
-        bytes(&mut meta, 5, &hashes);
+        compress(&mut encoder, &items)?;
+        data.append(&mut encoder.finish());
+        let mut sums = Sums::new();
+        data.chunks(CHUNK).for_each(|chunk| {
+            sums.add(chunk);
+        });
+        let meta = sums.metadata(height);
         Ok(Self { height, meta, data })
     }
 }
@@ -291,10 +316,19 @@ pub struct Sync {
     listed_tip: usize,
     metadata: std::collections::BTreeMap<usize, Vec<u8>>,
     image: Option<Image>,
-    disk: Option<crate::snapshot_disk::Directory>,
+    shelf: Option<Arc<Shelf>>,
+    // Snapshots that a thread makes while blocks continue. Their versions
+    // are pinned until they are complete, the first one is in progress.
+    background: Option<Arc<Condvar>>,
+    waiting: VecDeque<Export>,
     restore: Option<Restore>,
 }
 impl Sync {
+    // Make snapshots on a thread. The owner calls `spawn` later.
+    pub fn in_background(mut self) -> Self {
+        self.background = Some(Arc::default());
+        self
+    }
     pub fn new(chain: &str, interval: Option<usize>, keep: usize) -> Self {
         Self {
             interval,
@@ -304,27 +338,17 @@ impl Sync {
         }
     }
     pub fn open_directory(&mut self, home: &str, app: &App) -> Res<()> {
-        let disk = crate::snapshot_disk::Directory::open(home)?;
-        for h in disk.heights()? {
-            // Rebuild from this journal before trusting a persisted snapshot.
-            // Reject stale heights or another chain's data in a reused home.
-            let Ok(image) = Image::new(h, app) else {
-                continue;
-            };
-            if disk.matches(h, &image.meta)
-                && (0..image.data.chunks(CHUNK).len())
-                    .all(|i| disk.chunk(h, i, &image.meta).is_some())
-            {
-                self.metadata.insert(h, image.meta);
-            }
-        }
-        self.disk = Some(disk);
+        let shelf = Shelf::open(home, &self.chain, app.snapshot_range().1)?;
+        self.shelf = Some(Arc::new(shelf));
         Ok(())
     }
+    // Published snapshots, which need no lock of the application.
+    pub fn shelf(&self) -> Option<Arc<Shelf>> {
+        self.shelf.clone()
+    }
 
-    // During observer restart the log is replayed before the snapshot
-    // directory is opened. Fill the retained interval from immutable roots.
-    pub fn backfill(&mut self, app: &App) {
+    // Make the retained snapshots that a restart or a crash left out.
+    pub fn backfill(&mut self, app: &mut App) {
         let (first, tip) = app.snapshot_range();
         let step = self.interval.unwrap_or(0);
         if step == 0 || tip < first {
@@ -338,45 +362,50 @@ impl Sync {
         };
         let mut h = last;
         while h >= begin && h > 0 {
-            if !self.metadata.contains_key(&h) {
-                self.publish(app, h);
-            }
+            self.publish(app, h);
             h -= step;
         }
-        self.prune_disk();
+        self.prune();
     }
-    pub fn committed(&mut self, app: &App) {
-        self.publish(app, app.snapshot_range().1);
-    }
-    fn publish(&mut self, app: &App, h: usize) {
-        let Some(disk) = &self.disk else {
-            return;
-        };
-        let step = self.interval.unwrap_or(0);
-        if step == 0 || h == 0 || h % step != 0 {
+    pub fn committed(&mut self, app: &mut App) {
+        let tip = app.snapshot_range().1;
+        if self.due(tip) && self.waiting.len() >= WAITING {
+            eprintln!("no snapshot at height {tip}: earlier ones are not complete");
             return;
         }
-        let Ok(image) = Image::new(h, app) else {
+        self.publish(app, tip);
+    }
+    fn due(&self, h: usize) -> bool {
+        h != 0 && h.is_multiple_of(self.interval.unwrap_or(0))
+    }
+    fn publish(&mut self, app: &mut App, h: usize) {
+        let Some(shelf) = self.shelf.clone().filter(|s| self.due(h) && !s.has(h)) else {
             return;
         };
-        if let Err(e) = disk.publish(h, &image.meta, &image.data) {
-            eprintln!("cannot publish snapshot at height {h}: {e}");
+        let Ok(mut export) = app
+            .snapshot_at(h)
+            .and_then(|(stores, roots)| Export::new(h, stores, roots))
+        else {
+            return;
+        };
+        if let Some(wake) = &self.background {
+            app.pin(export.roots());
+            self.waiting.push_back(export);
+            wake.notify_one();
             return;
         }
-        self.metadata.insert(h, image.meta);
-        self.prune_disk();
+        let read = |items: &mut Vec<u8>| export.read(app.stores(), STEP, items);
+        self.report(h, write(&shelf, h, read));
+        self.prune();
     }
-    fn prune_disk(&mut self) {
-        let Some(disk) = &self.disk else {
-            return;
-        };
-        while self.keep > 0 && self.metadata.len() > self.keep {
-            let Some((height, meta)) = self.metadata.pop_first() else {
-                break;
-            };
-            if let Err(e) = disk.prune(height, &meta) {
-                eprintln!("cannot prune snapshot at height {height}: {e}");
-            }
+    fn report(&self, height: usize, result: Result<(), String>) {
+        if let Err(e) = result {
+            eprintln!("cannot publish snapshot at height {height}: {e}");
+        }
+    }
+    fn prune(&self) {
+        if let Some(shelf) = &self.shelf {
+            shelf.prune(self.keep);
         }
     }
 
@@ -389,9 +418,6 @@ impl Sync {
         self.image.as_ref().ok_or("missing snapshot")
     }
     fn refresh(&mut self, app: &App) {
-        if self.disk.is_some() {
-            return;
-        }
         let (first, tip) = app.snapshot_range();
         let step = self.interval.unwrap_or(1);
         if step == 0 || self.listed_tip == tip {
@@ -425,6 +451,9 @@ impl Sync {
     pub fn request(&mut self, app: &mut App, id: usize, m: &Msg) -> Res<Vec<u8>> {
         match id {
             12 => {
+                if let Some(shelf) = &self.shelf {
+                    return Ok(shelf.list());
+                }
                 self.refresh(app);
                 let mut out = vec![];
                 for meta in self.metadata.values().rev() {
@@ -433,15 +462,11 @@ impl Sync {
                 Ok(out)
             }
             14 => {
+                if let Some(shelf) = &self.shelf {
+                    return Ok(shelf.load(m));
+                }
                 self.refresh(app);
                 if m.n(2) == 3 && self.metadata.contains_key(&m.n(1)) {
-                    if let Some(disk) = &self.disk {
-                        let meta = &self.metadata[&m.n(1)];
-                        return Ok(disk
-                            .chunk(m.n(1), m.n(3), meta)
-                            .map(|c| message(1, &c))
-                            .unwrap_or_default());
-                    }
                     let image = self.image(app, m.n(1))?;
                     if let Some(chunk) = image.data.chunks(CHUNK).nth(m.n(3)) {
                         return Ok(message(1, chunk));
@@ -570,6 +595,7 @@ pub fn check_directory(path: &str, height: &str, chain: &str, expected: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::frame;
 
     // A chunk of a few KiB can expand to an item of many tiny fields.
     #[test]
@@ -582,7 +608,9 @@ mod tests {
             let mut stream = vec![];
             items.iter().for_each(|item| frame(&mut stream, item));
             let mut import = Import::new(7);
-            import.push(&compress(&stream).unwrap())?;
+            let mut encoder = Encoder::new();
+            encoder.write(&stream);
+            import.push(&encoder.finish())?;
             import.finish().map(|stores| stores.len())
         };
         assert_eq!(import(&[store.clone(), message(2, &node)]), Ok(1));
@@ -595,5 +623,94 @@ mod tests {
         }
         let large = message(2, &vec![0; ITEM]);
         assert_eq!(import(&[large]), Err("oversized snapshot item"));
+    }
+
+    struct Node {
+        app: App,
+        sync: Sync,
+        random: u64,
+    }
+    impl Host for Node {
+        fn snapshots(&mut self) -> Option<(&mut App, &mut Sync)> {
+            Some((&mut self.app, &mut self.sync))
+        }
+    }
+    impl Node {
+        fn block(&mut self, changes: usize, size: usize) {
+            let mut state = self.random;
+            let mut random = || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as usize
+            };
+            self.app.synthetic_block(|stores, height| {
+                for _ in 0..changes {
+                    let tree = &mut stores[random() % 2].tree;
+                    let key = hash((random() % LEAVES).to_be_bytes().to_vec());
+                    let value: Vec<u8> = (0..size).map(|_| random() as u8).collect();
+                    tree.write(&key, Some(&value), height).unwrap();
+                }
+            });
+            self.random = state;
+            self.sync.committed(&mut self.app);
+        }
+    }
+    const LEAVES: usize = 60_000;
+
+    // More than 128 MiB, which was the limit once, while blocks continue.
+    #[test]
+    fn a_large_state_is_exported_while_blocks_continue() {
+        let home = std::env::temp_dir().join(format!("snapshot-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let stores = [b"bank", b"blob"].map(|name| Store {
+            name: name.to_vec(),
+            tree: Tree::new(),
+        });
+        let mut node = Node {
+            app: App::synthetic(stores.into(), 1),
+            sync: Sync::new("chain", Some(10), 1).in_background(),
+            random: 1,
+        };
+        node.sync
+            .open_directory(home.to_str().unwrap(), &node.app)
+            .unwrap();
+        for _ in 0..9 {
+            node.block(LEAVES / 10, 4000);
+        }
+        let mut expected = vec![];
+        node.app.synthetic_block(|stores, _| {
+            expected = stores.iter_mut().map(|s| s.tree.root_hash()).collect();
+        });
+        node.sync.committed(&mut node.app);
+        node.sync.interval = None;
+        let shelf = node.sync.shelf().unwrap();
+        let host = Arc::new(Mutex::new(node));
+        spawn(&host);
+        let mut blocks = 0;
+        while !shelf.has(10) {
+            let mut node = host.lock().unwrap();
+            node.block(20, 3000);
+            blocks += 1;
+            assert!(blocks < 100_000, "no snapshot");
+            drop(node);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(blocks > 10, "{blocks}");
+        let mut import = Import::new(10);
+        let mut size = 0;
+        for index in 0.. {
+            let path = home.join(format!("data/snapshots/10/3/{index}"));
+            let Ok(chunk) = std::fs::read(path) else {
+                break;
+            };
+            size += chunk.len();
+            import.push(&chunk).unwrap();
+        }
+        assert!(size > MAX, "{size}");
+        let mut restored = import.finish().unwrap();
+        let roots: Vec<_> = restored.iter_mut().map(|s| s.tree.root_hash()).collect();
+        assert!(roots == expected);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

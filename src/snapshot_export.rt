@@ -1,0 +1,280 @@
+// The item stream of a snapshot, made in small steps.
+//
+// The state of a Mainnet node is too large to copy, and blocks must not wait
+// until it is read. A step reads a bounded part of a committed version. The
+// version is pinned between the steps, so its nodes do not change.
+use crate::{
+    Res,
+    deflate::Encoder,
+    proto::{Msg, bytes, integer, message},
+    sha256::Hasher,
+    state::{Store, Tree},
+    wire::{Reader, frame},
+};
+
+pub const CHUNK: usize = 10_000_000;
+// The largest item that the SDK reads. It does not limit keys and values.
+pub const ITEM: usize = 64_000_000;
+// One step reads about this many bytes, which takes about a millisecond.
+pub const STEP: usize = 128 << 10;
+
+// Where to go on. A branch follows both of its children.
+enum Next {
+    Node(u32),
+    Branch(u32),
+}
+pub struct Export {
+    pub height: usize,
+    // Stores in the order of their names, by their place in the application.
+    stores: Vec<usize>,
+    roots: Vec<usize>,
+    named: bool,
+    stack: Vec<Next>,
+}
+
+fn item(tree: &Tree, i: usize) -> Res<Vec<u8>> {
+    let n = tree.node(i);
+    let key = tree.low(if n.height() == 0 { i } else { n.right() });
+    let mut raw = message(1, key);
+    if !n.value().is_empty() {
+        bytes(&mut raw, 2, n.value())
+    }
+    integer(&mut raw, 3, n.version);
+    integer(&mut raw, 4, n.height());
+    let item = message(2, &raw);
+    if item.len() > ITEM {
+        return Err("oversized snapshot item");
+    }
+    Ok(item)
+}
+
+impl Export {
+    pub fn new(height: usize, stores: &[Store], roots: &[usize]) -> Res<Self> {
+        // On the v9 to v10 switch the SDK mounts the two added stores
+        // before exporting. Neither has an IAVL version until the next commit.
+        let stores = &stores[..roots.len()];
+        let find = |name: &[u8]| stores.iter().position(|s| s.name == name);
+        if let (None, Some(i)) = (find(b"fibre"), find(b"consensus")) {
+            let raw = stores[i].tree.at(roots[i], b"Consensus");
+            let version = Msg::parse(Msg::parse(raw.unwrap_or_default())?.b(4))?.n(1);
+            if version >= 10 {
+                return Err("upgrade stores not yet committed");
+            }
+        }
+        let mut order: Vec<usize> = (0..roots.len()).collect();
+        // The next store is the last one.
+        order.sort_by(|a, b| stores[*b].name.cmp(&stores[*a].name));
+        Ok(Self {
+            height,
+            stores: order,
+            roots: roots.to_vec(),
+            named: false,
+            stack: vec![],
+        })
+    }
+    // The roots that must stay pinned, in the order of the application.
+    pub fn roots(&self) -> &[usize] {
+        &self.roots
+    }
+    // Append framed items until there are `limit` bytes. False at the end.
+    pub fn read(&mut self, stores: &[Store], limit: usize, out: &mut Vec<u8>) -> Res<bool> {
+        while let Some(i) = self.stores.last().copied() {
+            let store = stores.get(i).ok_or("missing snapshot store")?;
+            if !self.named {
+                frame(out, &message(1, &message(1, &store.name)));
+                self.named = true;
+                if self.roots[i] != 0 {
+                    self.stack.push(Next::Node(self.roots[i] as u32));
+                }
+            }
+            while let Some(next) = self.stack.pop() {
+                let done = match next {
+                    Next::Node(i) if store.tree.node(i as usize).height() != 0 => {
+                        let n = store.tree.node(i as usize);
+                        self.stack.push(Next::Branch(i));
+                        self.stack.push(Next::Node(n.right() as u32));
+                        self.stack.push(Next::Node(n.left() as u32));
+                        continue;
+                    }
+                    Next::Node(i) | Next::Branch(i) => i as usize,
+                };
+                frame(out, &item(&store.tree, done)?);
+                if out.len() >= limit {
+                    return Ok(true);
+                }
+            }
+            self.stores.pop();
+            self.named = false;
+        }
+        Ok(false)
+    }
+}
+
+// Compress framed items. The SDK writes each one by itself, and the
+// compressed bytes depend on that.
+pub fn compress(encoder: &mut Encoder, items: &[u8]) -> Res<()> {
+    let mut input = Reader { rest: items };
+    while !input.rest.is_empty() {
+        let before = input.rest;
+        input.bytes()?;
+        encoder.write(&before[..before.len() - input.rest.len()]);
+    }
+    Ok(())
+}
+
+// The hashes of a compressed stream, whose chunks all have the same size.
+pub struct Sums {
+    total: Hasher,
+    chunk: Hasher,
+    size: usize,
+    chunks: Vec<Vec<u8>>,
+}
+impl Sums {
+    pub fn new() -> Self {
+        Self {
+            total: Hasher::new(),
+            chunk: Hasher::new(),
+            size: 0,
+            chunks: vec![],
+        }
+    }
+    // The space that the current chunk still has.
+    pub fn room(&self) -> usize {
+        CHUNK - self.size
+    }
+    // Add bytes to the current chunk. True when it is full.
+    pub fn add(&mut self, data: &[u8]) -> bool {
+        self.total.update(data);
+        self.chunk.update(data);
+        self.size += data.len();
+        if self.size < CHUNK {
+            return false;
+        }
+        self.close();
+        true
+    }
+    fn close(&mut self) {
+        let chunk = std::mem::replace(&mut self.chunk, Hasher::new());
+        self.chunks.push(chunk.finish());
+        self.size = 0;
+    }
+    pub fn metadata(mut self, height: usize) -> Vec<u8> {
+        if self.size > 0 {
+            self.close();
+        }
+        let mut hashes = vec![];
+        for chunk in &self.chunks {
+            bytes(&mut hashes, 1, chunk);
+        }
+        let mut meta = vec![];
+        integer(&mut meta, 1, height);
+        integer(&mut meta, 2, 3);
+        integer(&mut meta, 3, self.chunks.len());
+        bytes(&mut meta, 4, &self.total.finish());
+        bytes(&mut meta, 5, &hashes);
+        meta
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn number(state: &mut u64) -> usize {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 33) as usize
+    }
+    // Change some keys of two stores and prune the version before.
+    fn drop_older(
+        stores: &mut [Store],
+        old: Vec<usize>,
+        version: usize,
+        state: &mut u64,
+    ) -> Vec<usize> {
+        for store in &mut stores[..2] {
+            for _ in 0..200 {
+                let key = format!("key {}", number(state) % 3000);
+                let value = vec![number(state) as u8; number(state) % 70];
+                let value = (number(state) % 4 != 0).then_some(value.as_slice());
+                store.tree.write(key.as_bytes(), value, version).unwrap();
+            }
+        }
+        let change = |(store, root): (&mut Store, usize)| {
+            let next = store.tree.retain();
+            if version > 1 {
+                store.tree.release(root);
+            }
+            next
+        };
+        stores.iter_mut().zip(old).map(change).collect()
+    }
+    fn collect(export: &mut Export, stores: &[Store]) -> Vec<u8> {
+        let mut out = vec![];
+        while export.read(stores, usize::MAX, &mut out).unwrap() {}
+        out
+    }
+
+    #[test]
+    fn export_does_not_see_later_blocks() {
+        let mut state = 1;
+        let store = |name: &[u8]| Store {
+            name: name.to_vec(),
+            tree: Tree::new(),
+        };
+        let mut stores = vec![store(b"mint"), store(b"bank"), store(b"empty")];
+        let mut roots = vec![0; 3];
+        for version in 1..20 {
+            roots = drop_older(&mut stores, roots, version, &mut state);
+        }
+        let expected = collect(&mut Export::new(19, &stores, &roots).unwrap(), &stores);
+
+        let mut export = Export::new(19, &stores, &roots).unwrap();
+        for (store, root) in stores.iter_mut().zip(&roots) {
+            store.tree.pin(*root);
+        }
+        let mut old = roots.clone();
+        let mut out = vec![];
+        let mut version = 20;
+        loop {
+            let size = out.len();
+            let more = export.read(&stores, size + 1000, &mut out).unwrap();
+            assert!(out.len() < size + 1200);
+            if !more {
+                break;
+            }
+            // The next block drops the previous version, as pruning does.
+            old = drop_older(&mut stores, old, version, &mut state);
+            version += 1;
+        }
+        assert!(version > 100, "{version}");
+        assert!(out == expected);
+        // Nothing is left when both readers are done.
+        for (store, (pin, last)) in stores.iter_mut().zip(roots.iter().zip(&old)) {
+            store.tree.release(*pin);
+            store.tree.release(*last);
+            assert_eq!(store.tree.live(), 0);
+        }
+    }
+
+    #[test]
+    fn sums_split_a_stream_into_chunks() {
+        let data = vec![7; CHUNK + 5];
+        let mut sums = Sums::new();
+        assert!(!sums.add(&data[..3]));
+        assert_eq!(sums.room(), CHUNK - 3);
+        assert!(sums.add(&data[3..CHUNK]));
+        assert!(!sums.add(&data[CHUNK..]));
+        let raw = sums.metadata(9);
+        let meta = Msg::parse(&raw).unwrap();
+        assert_eq!((meta.n(1), meta.n(2), meta.n(3)), (9, 3, 2));
+        assert_eq!(meta.b(4), crate::sha256::hash(data.clone()));
+        let chunks = Msg::parse(meta.b(5)).unwrap().many(1);
+        assert_eq!(chunks[1], crate::sha256::hash(vec![7; 5]));
+        // A full last chunk has nothing after it.
+        let mut sums = Sums::new();
+        assert!(sums.add(&data[..CHUNK]));
+        assert_eq!(Msg::parse(&sums.metadata(1)).unwrap().n(3), 1);
+    }
+}
