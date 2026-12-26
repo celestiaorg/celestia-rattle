@@ -1,0 +1,438 @@
+// The bookkeeping of the CAT mempool: which peer has which transaction, what
+// was requested from whom, and transactions that arrived before the ones with
+// lower sequence numbers. The limits are the ones of Go (mempool/cat).
+use crate::prop_wire::Hash;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const PER_PEER: usize = 1000;
+const PER_SIGNER: usize = 1000;
+const TTL: Duration = Duration::from_secs(120);
+// How far ahead of the application a signer can be, and how many transactions
+// one peer can owe us.
+pub const AHEAD: u64 = 30;
+pub const MAX_REQUESTS: usize = 30;
+
+// A number for each connection. A peer that comes back gets a new one.
+pub type PeerId = u64;
+
+// Peers can lie about the signer and sequence, so each version is kept with
+// the peers that claim it.
+#[derive(Clone)]
+pub struct Claim {
+    pub signer: Vec<u8>,
+    pub sequence: u64,
+    pub announcers: BTreeSet<PeerId>,
+}
+struct Seen {
+    peers: BTreeSet<PeerId>,
+    added: Instant,
+    claims: Vec<Claim>,
+}
+impl Seen {
+    fn claim(&self, peer: PeerId) -> Option<usize> {
+        self.claims
+            .iter()
+            .position(|c| c.announcers.contains(&peer))
+    }
+}
+
+// Go's SeenTracker.
+#[derive(Default)]
+pub struct Tracker {
+    seen: BTreeMap<Hash, Seen>,
+    signers: BTreeMap<Vec<u8>, BTreeSet<(u64, Hash)>>,
+    counts: BTreeMap<PeerId, usize>,
+}
+impl Tracker {
+    // Remember that a peer has a transaction. False means that it has too many.
+    pub fn add(&mut self, key: &Hash, peer: PeerId, now: Instant) -> bool {
+        if self.has(key, peer) {
+            return true;
+        }
+        let count = self.counts.entry(peer).or_default();
+        if *count >= PER_PEER {
+            return false;
+        }
+        *count += 1;
+        let seen = self.seen.entry(*key).or_insert_with(|| Seen {
+            peers: BTreeSet::new(),
+            added: now,
+            claims: vec![],
+        });
+        seen.peers.insert(peer);
+        true
+    }
+    pub fn has(&self, key: &Hash, peer: PeerId) -> bool {
+        self.seen.get(key).is_some_and(|s| s.peers.contains(&peer))
+    }
+    // A peer said this about a transaction, instead of what it said before.
+    // Without `create`, only an existing claim gets another announcer.
+    pub fn claim(&mut self, key: &Hash, peer: PeerId, signer: &[u8], sequence: u64, create: bool) {
+        let Some(seen) = self.seen.get_mut(key) else {
+            return;
+        };
+        if !seen.peers.contains(&peer) {
+            return;
+        }
+        let same = |c: &Claim| c.sequence == sequence && c.signer == signer;
+        for claim in seen.claims.iter_mut().filter(|c| !same(c)) {
+            claim.announcers.remove(&peer);
+        }
+        if let Some(claim) = seen.claims.iter_mut().find(|c| same(c)) {
+            claim.announcers.insert(peer);
+        } else if create {
+            let queue = self.signers.entry(signer.to_vec()).or_default();
+            let last = queue.last().copied();
+            let room = queue.len() < PER_SIGNER;
+            if room || last.is_some_and(|l| sequence <= l.0) {
+                queue.insert((sequence, *key));
+                seen.claims.push(Claim {
+                    signer: signer.to_vec(),
+                    sequence,
+                    announcers: BTreeSet::from([peer]),
+                });
+                if let Some((sequence, other)) = last.filter(|_| !room) {
+                    self.drop_claim(&other, signer, sequence);
+                }
+            }
+        }
+        self.trim(key);
+    }
+    // Remove claims that nobody makes, but keep one for each peer. The peer of
+    // an old claim may be gone while its transaction still arrives.
+    fn trim(&mut self, key: &Hash) {
+        while let Some(seen) = self.seen.get(key) {
+            if seen.claims.len() <= seen.peers.len() {
+                return;
+            }
+            let Some(old) = seen.claims.iter().find(|c| c.announcers.is_empty()) else {
+                return;
+            };
+            let (signer, sequence) = (old.signer.clone(), old.sequence);
+            self.drop_claim(key, &signer, sequence);
+        }
+    }
+    pub fn drop_claim(&mut self, key: &Hash, signer: &[u8], sequence: u64) {
+        if let Some(queue) = self.signers.get_mut(signer) {
+            queue.remove(&(sequence, *key));
+            if queue.is_empty() {
+                self.signers.remove(signer);
+            }
+        }
+        if let Some(seen) = self.seen.get_mut(key) {
+            seen.claims
+                .retain(|c| c.sequence != sequence || c.signer != signer);
+        }
+    }
+    pub fn drop_claims(&mut self, key: &Hash) {
+        for claim in self.claims(key) {
+            self.drop_claim(key, &claim.signer, claim.sequence);
+        }
+    }
+    pub fn drop_claim_of(&mut self, key: &Hash, peer: PeerId) {
+        let Some(seen) = self.seen.get_mut(key) else {
+            return;
+        };
+        if let Some(i) = seen.claim(peer) {
+            let claim = &mut seen.claims[i];
+            claim.announcers.remove(&peer);
+            if claim.announcers.is_empty() {
+                let (signer, sequence) = (claim.signer.clone(), claim.sequence);
+                self.drop_claim(key, &signer, sequence);
+            }
+        }
+    }
+    pub fn claims(&self, key: &Hash) -> Vec<Claim> {
+        self.seen.get(key).map_or(vec![], |s| s.claims.clone())
+    }
+    pub fn claim_of(&self, key: &Hash, peer: PeerId) -> Option<Claim> {
+        let seen = self.seen.get(key)?;
+        Some(seen.claims[seen.claim(peer)?].clone())
+    }
+    fn uncount(&mut self, peer: PeerId) {
+        if let Some(count) = self.counts.get_mut(&peer) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&peer);
+            }
+        }
+    }
+    pub fn remove(&mut self, key: &Hash) {
+        self.drop_claims(key);
+        if let Some(seen) = self.seen.remove(key) {
+            seen.peers.into_iter().for_each(|p| self.uncount(p));
+        }
+    }
+    // This peer does not give us the transaction.
+    pub fn remove_source(&mut self, key: &Hash, peer: PeerId) {
+        let Some(seen) = self.seen.get_mut(key) else {
+            return;
+        };
+        if let Some(i) = seen.claim(peer) {
+            seen.claims[i].announcers.remove(&peer);
+        }
+        let had = seen.peers.remove(&peer);
+        let empty = seen.peers.is_empty();
+        if had {
+            self.uncount(peer);
+        }
+        if empty {
+            self.remove(key);
+        } else {
+            self.trim(key);
+        }
+    }
+    pub fn remove_peer(&mut self, peer: PeerId) {
+        let keys = self.seen.iter().filter(|(_, s)| s.peers.contains(&peer));
+        let keys: Vec<Hash> = keys.map(|(k, _)| *k).collect();
+        for key in keys {
+            self.remove_source(&key, peer);
+        }
+    }
+    pub fn expire(&mut self, now: Instant) {
+        let old = |s: &Seen| now.saturating_duration_since(s.added) > TTL;
+        let keys = self.seen.iter().filter(|(_, s)| old(s));
+        let keys: Vec<Hash> = keys.map(|(k, _)| *k).collect();
+        keys.iter().for_each(|k| self.remove(k));
+    }
+    // The peers to ask for a transaction: first those that also told its
+    // signer. The start changes with the key, to share the load.
+    pub fn sources(&self, key: &Hash) -> Vec<PeerId> {
+        let Some(seen) = self.seen.get(key) else {
+            return vec![];
+        };
+        let (mut first, mut rest): (Vec<_>, Vec<_>) =
+            seen.peers.iter().partition(|p| seen.claim(**p).is_some());
+        for list in [&mut first, &mut rest] {
+            let start = usize::from(key[0]) % list.len().max(1);
+            list.rotate_left(start);
+        }
+        first.append(&mut rest);
+        first
+    }
+    // The announced transactions of a signer by sequence number.
+    pub fn queued(&self, signer: &[u8]) -> Vec<(u64, Hash)> {
+        self.signers
+            .get(signer)
+            .map_or(vec![], |q| q.iter().copied().collect())
+    }
+    pub fn signers(&self) -> Vec<Vec<u8>> {
+        self.signers.keys().cloned().collect()
+    }
+}
+
+// A transaction that has to wait for others of its signer.
+pub struct Early {
+    pub key: Hash,
+    pub raw: Arc<Vec<u8>>,
+    pub peer: PeerId,
+    added: Instant,
+}
+// Go's receivedTxBuffer.
+pub struct Buffer {
+    signers: BTreeMap<Vec<u8>, BTreeMap<u64, Early>>,
+    peers: BTreeMap<PeerId, (usize, usize)>,
+    bytes: usize,
+    max_bytes: usize,
+    max_peer: usize,
+}
+impl Buffer {
+    pub fn new(max_bytes: usize, max_tx: usize) -> Self {
+        Self {
+            signers: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            bytes: 0,
+            max_bytes,
+            max_peer: (max_bytes / 10).max(max_tx).min(max_bytes),
+        }
+    }
+    pub fn add(
+        &mut self,
+        signer: &[u8],
+        sequence: u64,
+        key: Hash,
+        raw: &Arc<Vec<u8>>,
+        peer: PeerId,
+        now: Instant,
+    ) -> bool {
+        let size = raw.len();
+        let (count, bytes) = self.peers.get(&peer).copied().unwrap_or_default();
+        let known = self.signers.get(signer);
+        if signer.is_empty()
+            || count >= MAX_REQUESTS
+            || bytes + size > self.max_peer
+            || self.bytes + size > self.max_bytes
+            || known.is_some_and(|s| s.contains_key(&sequence) || s.len() >= AHEAD as usize)
+        {
+            return false;
+        }
+        let early = Early {
+            key,
+            raw: raw.clone(),
+            peer,
+            added: now,
+        };
+        let queue = self.signers.entry(signer.to_vec()).or_default();
+        queue.insert(sequence, early);
+        self.peers.insert(peer, (count + 1, bytes + size));
+        self.bytes += size;
+        true
+    }
+    pub fn take(&mut self, signer: &[u8], sequence: u64) -> Option<Early> {
+        let queue = self.signers.get_mut(signer)?;
+        let early = queue.remove(&sequence)?;
+        if queue.is_empty() {
+            self.signers.remove(signer);
+        }
+        let size = early.raw.len();
+        self.bytes -= size;
+        if let Some((count, bytes)) = self.peers.get_mut(&early.peer) {
+            *count -= 1;
+            *bytes -= size;
+            if *count == 0 {
+                self.peers.remove(&early.peer);
+            }
+        }
+        Some(early)
+    }
+    // Remove the transactions of a signer before this sequence number.
+    pub fn take_below(&mut self, signer: &[u8], sequence: u64) -> Vec<Early> {
+        let old: Vec<u64> = self
+            .signers
+            .get(signer)
+            .map_or(vec![], |q| q.range(..sequence).map(|e| *e.0).collect());
+        let old = old.into_iter();
+        old.filter_map(|s| self.take(signer, s)).collect()
+    }
+    pub fn expire(&mut self, now: Instant) -> Vec<Early> {
+        let mut old = vec![];
+        for (signer, queue) in &self.signers {
+            for (sequence, early) in queue {
+                if now.saturating_duration_since(early.added) > TTL {
+                    old.push((signer.clone(), *sequence));
+                }
+            }
+        }
+        let old = old.into_iter();
+        old.filter_map(|(signer, s)| self.take(&signer, s))
+            .collect()
+    }
+    pub fn signers(&self) -> Vec<Vec<u8>> {
+        self.signers.keys().cloned().collect()
+    }
+}
+
+// Peers get announcements in this order, the highest score first. All nodes
+// use the same formula, so the transactions of a signer take the same way.
+pub fn score(signer: &[u8], peer: &str, salt: &[u8]) -> u64 {
+    let mut input = b"cat/sticky/v1".to_vec();
+    input.extend_from_slice(salt);
+    input.extend_from_slice(signer);
+    input.push(0);
+    input.extend_from_slice(peer.as_bytes());
+    let digest = crate::sha256::hash(input);
+    let mut first = [0; 8];
+    first.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claims_follow_their_announcers() {
+        let now = Instant::now();
+        let mut t = Tracker::default();
+        let key = [1; 32];
+        t.claim(&key, 1, b"a", 5, true);
+        assert!(t.claims(&key).is_empty(), "the peer did not announce it");
+        for peer in 1..=3 {
+            assert!(t.add(&key, peer, now));
+        }
+        t.claim(&key, 1, b"a", 5, true);
+        t.claim(&key, 2, b"a", 5, false);
+        t.claim(&key, 3, b"b", 9, false);
+        assert_eq!(t.claims(&key).len(), 1);
+        t.claim(&key, 3, b"b", 9, true);
+        assert_eq!(t.signers(), [b"a", b"b"]);
+        assert_eq!(t.claim_of(&key, 2).unwrap().sequence, 5);
+        // A new claim of a peer replaces its old one.
+        t.claim(&key, 3, b"a", 5, false);
+        assert_eq!(t.claim_of(&key, 3).unwrap().sequence, 5);
+        t.remove_source(&key, 1);
+        t.remove_source(&key, 2);
+        assert_eq!(t.claims(&key).len(), 1);
+        assert_eq!(t.sources(&key), [3]);
+        t.remove_peer(3);
+        assert!(t.seen.is_empty() && t.signers.is_empty() && t.counts.is_empty());
+    }
+
+    #[test]
+    fn announcements_are_bounded_and_expire() {
+        let now = Instant::now();
+        let mut t = Tracker::default();
+        let key = |i: usize| -> Hash {
+            crate::sha256::hash(i.to_be_bytes().to_vec())
+                .try_into()
+                .unwrap()
+        };
+        for i in 0..1000 {
+            assert!(t.add(&key(i), 1, now));
+            t.claim(&key(i), 1, b"a", i as u64 + 10, true);
+        }
+        assert!(!t.add(&key(1000), 1, now) && t.add(&key(1000), 2, now));
+        // Only a lower sequence number still finds a place.
+        t.claim(&key(1000), 2, b"a", 5000, true);
+        assert!(t.claims(&key(1000)).is_empty());
+        t.claim(&key(1000), 2, b"a", 5, true);
+        let queued = t.queued(b"a");
+        assert_eq!((queued.len(), queued[0].0, queued[999].0), (1000, 5, 1008));
+        assert!(t.claims(&key(999)).is_empty());
+        t.expire(now + TTL);
+        assert_eq!(t.seen.len(), 1001);
+        t.expire(now + TTL + Duration::from_secs(1));
+        assert!(t.seen.is_empty() && t.signers.is_empty() && t.counts.is_empty());
+    }
+
+    #[test]
+    fn early_transactions_are_bounded_by_peer_and_signer() {
+        let now = Instant::now();
+        let tx = |size| Arc::new(vec![0; size]);
+        let mut b = Buffer::new(1000, 50);
+        assert!(b.add(b"a", 4, [0; 32], &tx(60), 1, now));
+        assert!(!b.add(b"a", 4, [1; 32], &tx(1), 2, now), "taken");
+        assert!(
+            !b.add(b"b", 4, [1; 32], &tx(50), 1, now),
+            "bytes of the peer"
+        );
+        assert!(!b.add(b"", 4, [1; 32], &tx(1), 2, now));
+        for i in 5..34 {
+            assert!(b.add(b"a", i, [1; 32], &tx(1), 2 + i % 2, now));
+        }
+        assert!(!b.add(b"a", 34, [1; 32], &tx(1), 9, now), "signer");
+        for i in 0..30 {
+            assert!(b.add(&[i], 1, [1; 32], &tx(1), 7, now));
+        }
+        assert!(
+            !b.add(b"c", 1, [1; 32], &tx(1), 7, now),
+            "count of the peer"
+        );
+        assert_eq!(b.take_below(b"a", 6).len(), 2);
+        assert!(b.take(b"a", 6).is_some() && b.take(b"a", 6).is_none());
+        assert!(b.expire(now + TTL).is_empty());
+        assert_eq!(b.expire(now + TTL * 2).len(), 57);
+        assert!(b.signers.is_empty() && b.peers.is_empty() && b.bytes == 0);
+    }
+
+    // The salt comes before the signer, and a separator before the peer.
+    #[test]
+    fn scores_are_stable() {
+        assert_ne!(score(b"a", "b", b""), score(b"ab", "", b""));
+        assert_eq!(score(b"xa", "b", b""), score(b"a", "b", b"x"));
+    }
+}

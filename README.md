@@ -2211,6 +2211,12 @@ address and then `net_info` every ten seconds. The node key and address
 book are `HOME/config/node_key.json` and `HOME/config/addrbook.json`, in
 the formats of a Go node.
 
+`target/celestia-signed gossip-probe HOME GENESIS VALIDATOR_KEY
+[--option=value]...` follows a chain with one validator by block propagation
+and exchanges transactions with the CAT mempool. It takes transactions in hex
+from its input, does not vote, and is only for tests
+(`tests/gossip_go.py`).
+
 | Option | Meaning |
 | --- | --- |
 | `--p2p-laddr=HOST:PORT` | Accept peers here. Without it, only dial. |

@@ -1,0 +1,1064 @@
+// The CAT mempool on channels 0x30 to 0x32 (mempool/cat in Go). Peers announce
+// transactions with their signer and sequence number, and each node asks one
+// of them for the data when the application can use it.
+//
+// The threads of peers only check messages, answer requests from the view of
+// the pool, and fill bounded queues. `Driver` empties the queues on the thread
+// that owns the application.
+use crate::{
+    Res,
+    abci::App,
+    block::tx_hash,
+    cat_state::{AHEAD, Buffer, Early, MAX_REQUESTS, PeerId, Tracker, score},
+    channels::{MEMPOOL, MEMPOOL_DATA, MEMPOOL_WANTS},
+    mconn::{Channel, Message, lock},
+    mempool::{Pool, View},
+    prop_state::Link,
+    prop_wire::Hash,
+    proto::{Msg, bytes, integer, message},
+    switch::{Peer, Reactor},
+    wire,
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+// A peer that did not answer keeps its request for this time. It can still
+// answer, and it cannot collect more and more requests.
+const LATE: Duration = Duration::from_secs(3600);
+const TICK: Duration = Duration::from_secs(1);
+const MAX_ANNOUNCED: usize = 15;
+const MAX_ANNOUNCED_PERSISTENT: usize = 4;
+const MAX_HEIGHTS_BEHIND: i64 = 10;
+// Go has one queue of 5000 messages for all peers.
+const MAX_EVENTS: usize = 1000;
+const MAX_QUEUED_BYTES: usize = 256 << 20;
+// Messages without a transaction are small.
+const CONTROL: usize = 1024;
+
+pub struct Config {
+    // The transactions of the pool.
+    pub view: View,
+    // Our node ID. It makes the order of the peers differ between nodes.
+    pub salt: Vec<u8>,
+    // The limits of the pool, for all transactions and for one.
+    pub max_bytes: usize,
+    pub max_tx: usize,
+    // Called when the driver has work. This must not wait.
+    pub wake: Box<dyn Fn() + Send + Sync>,
+}
+
+// The application and the pool behind it.
+pub trait Admission {
+    // The next sequence number of a signer, including the pool.
+    fn sequence(&mut self, signer: &[u8]) -> Option<u64>;
+    fn contains(&mut self, key: &Hash) -> bool;
+    // Run CheckTx and add the transaction to the pool.
+    fn admit(&mut self, raw: &Arc<Vec<u8>>) -> Verdict;
+}
+pub enum Verdict {
+    Added { signer: Vec<u8>, sequence: u64 },
+    // It was in the pool already.
+    Known,
+    // The application refused it.
+    Rejected,
+    // The pool is full or the application failed. This says nothing about the
+    // transaction.
+    Failed,
+}
+
+pub struct Owner<'a> {
+    pub app: &'a mut App,
+    pub pool: &'a mut Pool,
+}
+
+enum Event {
+    Seen(Hash, Vec<u8>, u64),
+    // The peer has this transaction.
+    Has(Hash),
+    Data(Hash, Arc<Vec<u8>>),
+    // It arrived, but there was no room for it.
+    Lost(Hash),
+}
+
+struct Remote {
+    number: PeerId,
+    link: Arc<dyn Link>,
+    persistent: bool,
+    // -1 while the height is unknown.
+    height: AtomicI64,
+    events: Mutex<VecDeque<Event>>,
+    // What we asked this peer for, until the time of the entry.
+    asked: Mutex<BTreeMap<Hash, Instant>>,
+}
+
+pub struct Cat {
+    config: Config,
+    peers: Mutex<BTreeMap<String, Arc<Remote>>>,
+    next: AtomicU64,
+    queued: AtomicUsize,
+}
+
+fn txs_message(raw: &[u8]) -> Message {
+    let mut body = Vec::with_capacity(raw.len() + 16);
+    bytes(&mut body, 1, raw);
+    Arc::new(message(1, &body))
+}
+
+impl Cat {
+    pub fn new(config: Config) -> (Arc<Self>, Driver) {
+        let buffer = Buffer::new(config.max_bytes, config.max_tx);
+        let cat = Arc::new(Self {
+            config,
+            peers: Mutex::default(),
+            next: AtomicU64::new(1),
+            queued: AtomicUsize::new(0),
+        });
+        let driver = Driver {
+            cat: Arc::downgrade(&cat),
+            peers: BTreeMap::new(),
+            tracker: Tracker::default(),
+            buffer,
+            requests: BTreeMap::new(),
+            height: 0,
+            tick: Instant::now(),
+            turn: 0,
+        };
+        (cat, driver)
+    }
+    // The height that a peer reported on the consensus channel. Peers that are
+    // far behind get no announcements.
+    pub fn peer_height(&self, id: &str, height: i64) {
+        if let Some(peer) = lock(&self.peers).get(id) {
+            peer.height.store(height, Ordering::Relaxed);
+        }
+    }
+    fn add(&self, link: Arc<dyn Link>, persistent: bool) {
+        let id = link.id().to_string();
+        let remote = Arc::new(Remote {
+            number: self.next.fetch_add(1, Ordering::Relaxed),
+            link,
+            persistent,
+            height: AtomicI64::new(-1),
+            events: Mutex::default(),
+            asked: Mutex::default(),
+        });
+        lock(&self.peers).insert(id, remote);
+    }
+    fn remove(&self, id: &str) {
+        let peer = lock(&self.peers).remove(id);
+        for event in peer
+            .iter()
+            .flat_map(|p| std::mem::take(&mut *lock(&p.events)))
+        {
+            self.release(&event);
+        }
+        (self.config.wake)();
+    }
+    fn release(&self, event: &Event) {
+        if let Event::Data(_, raw) = event {
+            self.queued.fetch_sub(raw.len(), Ordering::Relaxed);
+        }
+    }
+    fn push(&self, peer: &Remote, event: Event) {
+        let mut events = lock(&peer.events);
+        if events.len() < MAX_EVENTS {
+            events.push_back(event);
+            drop(events);
+            (self.config.wake)();
+        } else {
+            self.release(&event);
+        }
+    }
+    fn message(&self, id: &str, raw: &[u8]) -> Res<()> {
+        let Some(peer) = lock(&self.peers).get(id).cloned() else {
+            return Ok(());
+        };
+        let m = Msg::parse(raw)?;
+        let key = |raw: &[u8]| -> Res<Hash> { raw.try_into().map_err(|_| "invalid tx key") };
+        match m.last_message(&[1, 2, 3]) {
+            Some((1, _)) => {
+                let merged = m.merged(1);
+                let body = Msg::parse(&merged)?;
+                let txs = body.many(1);
+                if txs.len() != 1 || txs[0].is_empty() {
+                    return Err("expected one transaction in a message");
+                }
+                let key = key(&tx_hash(txs[0]))?;
+                // Do not even queue what nobody asked for. This is the only
+                // answer, so a peer cannot repeat it.
+                if lock(&peer.asked).remove(&key).is_none() {
+                    self.push(&peer, Event::Has(key));
+                    return Ok(());
+                }
+                let size = txs[0].len();
+                if self.queued.fetch_add(size, Ordering::Relaxed) + size > MAX_QUEUED_BYTES {
+                    self.queued.fetch_sub(size, Ordering::Relaxed);
+                    self.push(&peer, Event::Lost(key));
+                } else {
+                    self.push(&peer, Event::Data(key, Arc::new(txs[0].to_vec())));
+                }
+            }
+            Some((2, body)) => {
+                let body = Msg::parse(body)?;
+                let (key, signer) = (key(body.b(1))?, body.b(3));
+                if signer.is_empty() || signer.len() > 64 {
+                    return Err("invalid signer in an announcement");
+                }
+                self.push(&peer, Event::Seen(key, signer.to_vec(), body.n(2) as u64));
+            }
+            Some((_, body)) => {
+                let key = key(Msg::parse(body)?.b(1))?;
+                let Some(tx) = self.config.view.get(&key) else {
+                    return Ok(());
+                };
+                if peer.link.try_send(MEMPOOL_DATA.id, &txs_message(&tx)) {
+                    self.push(&peer, Event::Has(key));
+                }
+            }
+            None => return Err("unknown mempool message"),
+        }
+        Ok(())
+    }
+}
+
+impl Reactor for Cat {
+    fn channels(&self) -> Vec<Channel> {
+        vec![MEMPOOL, MEMPOOL_DATA, MEMPOOL_WANTS]
+    }
+    fn add_peer(&self, peer: &Arc<Peer>) {
+        self.add(peer.clone(), peer.persistent);
+    }
+    fn remove_peer(&self, peer: &Arc<Peer>, _: &str) {
+        self.remove(&peer.id);
+    }
+    fn recv_limit(&self, channel: u8, peer: &Arc<Peer>) -> usize {
+        let remote = lock(&self.peers).get(&peer.id).cloned();
+        if channel != MEMPOOL_WANTS.id && remote.is_some_and(|r| !lock(&r.asked).is_empty()) {
+            MEMPOOL_DATA.capacity
+        } else {
+            CONTROL
+        }
+    }
+    fn receive(&self, _: u8, peer: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
+        self.message(&peer.id, &raw)
+    }
+}
+
+// The part of the mempool that needs the application.
+pub struct Driver {
+    cat: Weak<Cat>,
+    // The connections that we know, by number.
+    peers: BTreeMap<PeerId, Arc<Remote>>,
+    tracker: Tracker,
+    buffer: Buffer,
+    // The peer that has to send a transaction, and until when.
+    requests: BTreeMap<Hash, (PeerId, Instant)>,
+    height: i64,
+    tick: Instant,
+    turn: usize,
+}
+impl Driver {
+    // Work through the messages of the peers for at most about `time`. The
+    // result tells whether there are more. Call this when `wake` was called,
+    // and at least each second.
+    pub fn drive(&mut self, app: &mut dyn Admission, time: Duration) -> bool {
+        let Some(cat) = self.cat.upgrade() else {
+            return false;
+        };
+        let start = Instant::now();
+        self.connections(app, &cat, start);
+        if start >= self.tick {
+            self.tick = start + TICK;
+            self.timeouts(app, start);
+        }
+        // Take the messages of the peers in turn, so that none can crowd out
+        // the others.
+        loop {
+            let peers: Vec<_> = self.peers.values().cloned().collect();
+            let mut idle = true;
+            for _ in 0..peers.len() {
+                self.turn = self.turn.wrapping_add(1);
+                let peer = &peers[self.turn % peers.len()];
+                let Some(event) = lock(&peer.events).pop_front() else {
+                    continue;
+                };
+                cat.release(&event);
+                idle = false;
+                self.event(app, peer, event);
+                if start.elapsed() >= time {
+                    return true;
+                }
+            }
+            if idle {
+                return false;
+            }
+        }
+    }
+    fn connections(&mut self, app: &mut dyn Admission, cat: &Cat, now: Instant) {
+        let current: BTreeMap<PeerId, Arc<Remote>> = lock(&cat.peers)
+            .values()
+            .map(|p| (p.number, p.clone()))
+            .collect();
+        let old = std::mem::replace(&mut self.peers, current);
+        for number in old
+            .into_keys()
+            .filter(|n| !self.peers.contains_key(n))
+            .collect::<Vec<_>>()
+        {
+            self.tracker.remove_peer(number);
+            let owned = self.requests.iter().filter(|(_, r)| r.0 == number);
+            for key in owned.map(|(k, _)| *k).collect::<Vec<_>>() {
+                self.requests.remove(&key);
+                self.find(app, &key, now);
+            }
+        }
+    }
+    fn timeouts(&mut self, app: &mut dyn Admission, now: Instant) {
+        let late = self.requests.iter().filter(|(_, r)| now >= r.1);
+        for (key, peer) in late.map(|(k, r)| (*k, r.0)).collect::<Vec<_>>() {
+            self.requests.remove(&key);
+            self.tracker.remove_source(&key, peer);
+            self.find(app, &key, now);
+        }
+        for peer in self.peers.values() {
+            lock(&peer.asked).retain(|_, end| now < *end);
+        }
+    }
+    fn event(&mut self, app: &mut dyn Admission, peer: &Remote, event: Event) {
+        let now = Instant::now();
+        match event {
+            Event::Has(key) => {
+                self.tracker.add(&key, peer.number, now);
+            }
+            Event::Seen(key, signer, sequence) => {
+                self.seen(app, peer, key, &signer, sequence, now);
+            }
+            Event::Lost(key) => {
+                self.received(peer, &key);
+                self.find(app, &key, now);
+            }
+            Event::Data(key, raw) => {
+                self.received(peer, &key);
+                self.data(app, peer, key, raw, now);
+            }
+        }
+    }
+    fn seen(
+        &mut self,
+        app: &mut dyn Admission,
+        peer: &Remote,
+        key: Hash,
+        signer: &[u8],
+        sequence: u64,
+        now: Instant,
+    ) {
+        let known = self.tracker.add(&key, peer.number, now);
+        self.tracker
+            .claim(&key, peer.number, signer, sequence, false);
+        if app.contains(&key) {
+            return;
+        }
+        let Some(expected) = app.sequence(signer) else {
+            return;
+        };
+        if sequence < expected {
+            return;
+        }
+        if sequence == expected {
+            if self.requests.contains_key(&key)
+                || self.request(&key, peer, now)
+                || self.find(app, &key, now)
+            {
+                return;
+            }
+        }
+        if known {
+            self.tracker.add(&key, peer.number, now);
+            self.tracker
+                .claim(&key, peer.number, signer, sequence, true);
+        }
+    }
+
+    // Requests.
+
+    // Ask this peer, unless someone is asked already or it owes us too much.
+    fn request(&mut self, key: &Hash, peer: &Remote, now: Instant) -> bool {
+        let mut asked = lock(&peer.asked);
+        if self.requests.contains_key(key) || asked.len() >= MAX_REQUESTS || asked.contains_key(key)
+        {
+            return false;
+        }
+        // The answer can come before `try_send` returns.
+        asked.insert(*key, now + TIMEOUT + LATE);
+        let want = Arc::new(message(3, &message(1, key)));
+        if !peer.link.try_send(MEMPOOL_WANTS.id, &want) {
+            asked.remove(key);
+            drop(asked);
+            self.tracker.remove_source(key, peer.number);
+            return false;
+        }
+        self.requests.insert(*key, (peer.number, now + TIMEOUT));
+        true
+    }
+    // Ask another peer that has the transaction.
+    fn find(&mut self, app: &mut dyn Admission, key: &Hash, now: Instant) -> bool {
+        if app.contains(key) {
+            return false;
+        }
+        for number in self.tracker.sources(key) {
+            let peer = self.peers.get(&number).cloned();
+            if peer.is_some_and(|p| self.request(key, &p, now)) {
+                return true;
+            }
+        }
+        false
+    }
+    // Another peer can be asked already, when this one was late.
+    fn received(&mut self, peer: &Remote, key: &Hash) {
+        if self.requests.get(key).is_some_and(|r| r.0 == peer.number) {
+            self.requests.remove(key);
+        }
+    }
+
+    // Transactions.
+
+    fn data(
+        &mut self,
+        app: &mut dyn Admission,
+        peer: &Remote,
+        key: Hash,
+        raw: Arc<Vec<u8>>,
+        now: Instant,
+    ) {
+        if let Some(claim) = self.tracker.claim_of(&key, peer.number) {
+            let (signer, sequence) = (&claim.signer, claim.sequence);
+            let expected = app.sequence(signer).unwrap_or(sequence);
+            if sequence < expected {
+                self.tracker.drop_claim(&key, signer, sequence);
+                self.tracker.remove_source(&key, peer.number);
+                self.find(app, &key, now);
+                return;
+            }
+            if sequence > expected {
+                let near = sequence <= expected.saturating_add(AHEAD);
+                if near
+                    && self
+                        .buffer
+                        .add(signer, sequence, key, &raw, peer.number, now)
+                {
+                    self.tracker.drop_claim(&key, signer, sequence);
+                }
+                return;
+            }
+        }
+        if let Verdict::Added { signer, sequence } = self.admit(app, &key, &raw, peer.number) {
+            self.continue_signer(app, &signer, now);
+            self.announce(&key, &signer, sequence);
+        }
+    }
+    fn admit(
+        &mut self,
+        app: &mut dyn Admission,
+        key: &Hash,
+        raw: &Arc<Vec<u8>>,
+        peer: PeerId,
+    ) -> Verdict {
+        // Claims with this or an older sequence number were tested by this.
+        let mut tested = self.tracker.claims(key);
+        tested.retain(|c| app.sequence(&c.signer).is_some_and(|s| c.sequence <= s));
+        let verdict = app.admit(raw);
+        match verdict {
+            Verdict::Added { .. } | Verdict::Known => self.tracker.drop_claims(key),
+            Verdict::Rejected => {
+                self.tracker.drop_claim_of(key, peer);
+                for claim in tested {
+                    self.tracker.drop_claim(key, &claim.signer, claim.sequence);
+                }
+            }
+            Verdict::Failed => {}
+        }
+        verdict
+    }
+    // The application moved this signer. Its next transactions can now follow.
+    fn continue_signer(&mut self, app: &mut dyn Admission, signer: &[u8], now: Instant) {
+        if signer.is_empty() {
+            return;
+        }
+        while let Some(expected) = app.sequence(signer) {
+            for old in self.buffer.take_below(signer, expected) {
+                self.discard(&old);
+            }
+            let Some(next) = self.buffer.take(signer, expected) else {
+                break;
+            };
+            match self.admit(app, &next.key, &next.raw, next.peer) {
+                Verdict::Added { .. } => self.announce(&next.key, signer, expected),
+                Verdict::Rejected => {}
+                _ => break,
+            }
+        }
+        self.request_queued(app, signer, now);
+    }
+    // Ask for the announced transactions that follow without a gap.
+    fn request_queued(&mut self, app: &mut dyn Admission, signer: &[u8], now: Instant) {
+        let queued = self.tracker.queued(signer);
+        let Some(expected) = app.sequence(signer).filter(|_| !queued.is_empty()) else {
+            return;
+        };
+        let mut next = expected;
+        let mut covered = false;
+        for (sequence, key) in queued {
+            if sequence < expected {
+                self.tracker.drop_claim(&key, signer, sequence);
+                continue;
+            }
+            if sequence > next {
+                if !covered || sequence - next > 1 {
+                    break;
+                }
+                next = sequence;
+            }
+            if sequence - expected >= AHEAD {
+                break;
+            }
+            covered = true;
+            if app.contains(&key) {
+                self.tracker.drop_claims(&key);
+            } else if !self.requests.contains_key(&key) {
+                self.find(app, &key, now);
+            }
+        }
+    }
+    fn discard(&mut self, early: &Early) {
+        self.tracker.drop_claim_of(&early.key, early.peer);
+        if self.tracker.claims(&early.key).is_empty() {
+            self.tracker.remove(&early.key);
+        } else {
+            self.tracker.remove_source(&early.key, early.peer);
+        }
+    }
+
+    // A transaction came into the pool from elsewhere, for example by RPC.
+    pub fn submitted(&mut self, app: &mut dyn Admission, key: &Hash, signer: &[u8], sequence: u64) {
+        if let Some(cat) = self.cat.upgrade() {
+            self.connections(app, &cat, Instant::now());
+        }
+        self.tracker.drop_claims(key);
+        self.announce(key, signer, sequence);
+        self.continue_signer(app, signer, Instant::now());
+    }
+    // The pool and the application have the state after this height. `keys`
+    // are the transactions of the block.
+    pub fn committed(&mut self, app: &mut dyn Admission, height: i64, keys: &[Hash]) {
+        let now = Instant::now();
+        self.height = height;
+        keys.iter().for_each(|key| self.tracker.remove(key));
+        self.tracker.expire(now);
+        for old in self.buffer.expire(now) {
+            self.discard(&old);
+        }
+        let mut signers = self.tracker.signers();
+        signers.extend(self.buffer.signers());
+        signers.sort_unstable();
+        signers.dedup();
+        for signer in signers {
+            self.continue_signer(app, &signer, now);
+        }
+    }
+    // Tell the best peers of this signer about a transaction.
+    fn announce(&mut self, key: &Hash, signer: &[u8], sequence: u64) {
+        // Go sends this without a signer too, and is then disconnected.
+        let Some(cat) = self.cat.upgrade().filter(|_| !signer.is_empty()) else {
+            return;
+        };
+        let mut body = message(1, key);
+        integer(&mut body, 2, sequence as usize);
+        wire::field(&mut body, 26, signer);
+        let seen = Arc::new(message(2, &body));
+        let salt = &cat.config.salt;
+        let mut order: Vec<_> = self.peers.values().collect();
+        order.sort_by_cached_key(|p| {
+            let score = score(signer, p.link.id(), salt);
+            (std::cmp::Reverse(score), p.link.id().to_string())
+        });
+        let (mut sent, mut persistent) = (0, 0);
+        for peer in order {
+            let extra = peer.persistent && persistent < MAX_ANNOUNCED_PERSISTENT;
+            let height = peer.height.load(Ordering::Relaxed);
+            let behind = height >= 0 && height < self.height - MAX_HEIGHTS_BEHIND;
+            if (sent >= MAX_ANNOUNCED && !extra) || behind || self.tracker.has(key, peer.number) {
+                continue;
+            }
+            if peer.link.try_send(MEMPOOL_DATA.id, &seen) {
+                self.tracker.add(key, peer.number, Instant::now());
+                sent += 1;
+                persistent += usize::from(peer.persistent);
+            }
+        }
+    }
+}
+
+impl Admission for Owner<'_> {
+    fn sequence(&mut self, signer: &[u8]) -> Option<u64> {
+        let request = message(21, &message(1, signer));
+        let reply = self.app.handle(&request, None).ok()?;
+        let reply = Msg::parse(&reply).ok()?;
+        let found = !reply.many(22).is_empty();
+        found.then(|| Msg::parse(reply.b(22)).map(|m| m.n(1) as u64).ok())?
+    }
+    fn contains(&mut self, key: &Hash) -> bool {
+        self.pool.contains(key)
+    }
+    fn admit(&mut self, raw: &Arc<Vec<u8>>) -> Verdict {
+        let key = tx_hash(raw);
+        if self.pool.contains(&key) {
+            return Verdict::Known;
+        }
+        let Ok(reply) = self.pool.take(self.app, raw) else {
+            return Verdict::Failed;
+        };
+        let checked = Msg::parse(&reply).ok().filter(|m| !m.many(9).is_empty());
+        let Some(Ok(checked)) = checked.map(|m| Msg::parse(m.b(9))) else {
+            return Verdict::Failed;
+        };
+        if checked.n(1) != 0 {
+            return Verdict::Rejected;
+        }
+        Verdict::Added {
+            signer: checked.b(15).to_vec(),
+            sequence: checked.n(17) as u64,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::switch::{
+        Switch,
+        tests::{Recorder, address, config, wait},
+    };
+
+    // Transactions are the text "signer sequence rest".
+    #[derive(Default)]
+    struct Chain {
+        next: BTreeMap<Vec<u8>, u64>,
+        view: View,
+        checked: usize,
+    }
+    fn parse(raw: &[u8]) -> Option<(Vec<u8>, u64)> {
+        let text = std::str::from_utf8(raw).ok()?;
+        let mut words = text.split(' ');
+        Some((words.next()?.into(), words.next()?.parse().ok()?))
+    }
+    impl Admission for Chain {
+        fn sequence(&mut self, signer: &[u8]) -> Option<u64> {
+            (signer != b"unknown").then(|| self.next.get(signer).copied().unwrap_or(0))
+        }
+        fn contains(&mut self, key: &Hash) -> bool {
+            self.view.get(key).is_some()
+        }
+        fn admit(&mut self, raw: &Arc<Vec<u8>>) -> Verdict {
+            self.checked += 1;
+            let key = key(raw);
+            if self.contains(&key) {
+                return Verdict::Known;
+            }
+            let Some((signer, sequence)) = parse(raw) else {
+                return Verdict::Rejected;
+            };
+            if self.sequence(&signer) != Some(sequence) {
+                return Verdict::Rejected;
+            }
+            self.next.insert(signer.clone(), sequence + 1);
+            self.view.insert(&key, raw.clone());
+            Verdict::Added { signer, sequence }
+        }
+    }
+    fn key(raw: &[u8]) -> Hash {
+        tx_hash(raw).try_into().unwrap()
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Want(String),
+        Seen(String, u64),
+        Data(String),
+    }
+    struct Fake {
+        id: String,
+        log: Mutex<Vec<Message>>,
+        full: Mutex<bool>,
+    }
+    impl Link for Fake {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn try_send(&self, _: u8, message: &Message) -> bool {
+            let open = !*lock(&self.full);
+            if open {
+                lock(&self.log).push(message.clone());
+            }
+            open
+        }
+    }
+    struct Net {
+        cat: Arc<Cat>,
+        driver: Driver,
+        app: Chain,
+        names: BTreeMap<Hash, String>,
+    }
+    impl Net {
+        fn new() -> Self {
+            let app = Chain::default();
+            let (cat, driver) = Cat::new(Config {
+                view: app.view.clone(),
+                salt: vec![],
+                max_bytes: 100_000,
+                max_tx: 50_000,
+                wake: Box::new(|| {}),
+            });
+            Self {
+                cat,
+                driver,
+                app,
+                names: BTreeMap::new(),
+            }
+        }
+        fn peer(&mut self, id: &str) -> Arc<Fake> {
+            let fake = Arc::new(Fake {
+                id: id.into(),
+                log: Mutex::default(),
+                full: Mutex::new(false),
+            });
+            self.cat.add(fake.clone(), false);
+            fake
+        }
+        fn seen(&mut self, peer: &Fake, tx: &str) {
+            let (signer, sequence) = parse(tx.as_bytes()).unwrap();
+            self.seen_as(peer, tx, &signer, sequence);
+        }
+        fn seen_as(&mut self, peer: &Fake, tx: &str, signer: &[u8], sequence: u64) {
+            let key = key(tx.as_bytes());
+            self.names.insert(key, tx.into());
+            let mut body = message(1, &key);
+            integer(&mut body, 2, sequence as usize);
+            bytes(&mut body, 3, signer);
+            self.get(peer, &message(2, &body));
+        }
+        fn data(&mut self, peer: &Fake, tx: &str) {
+            self.get(peer, &txs_message(tx.as_bytes()));
+        }
+        fn get(&mut self, peer: &Fake, raw: &[u8]) {
+            self.cat.message(&peer.id, raw).unwrap();
+            self.drive();
+        }
+        fn drive(&mut self) {
+            while self.driver.drive(&mut self.app, Duration::from_secs(1)) {}
+        }
+        // Go forward in time.
+        fn wait(&mut self, time: Duration) {
+            let later = Instant::now() + time;
+            self.driver.timeouts(&mut self.app, later);
+        }
+        fn take(&self, peer: &Fake) -> Vec<Sent> {
+            let log = std::mem::take(&mut *lock(&peer.log));
+            let name = |raw: &[u8]| self.names[raw].clone();
+            let read = |raw: &Message| {
+                let m = Msg::parse(raw).unwrap();
+                let (tag, body) = m.last_message(&[1, 2, 3]).unwrap();
+                let body = Msg::parse(body).unwrap();
+                match tag {
+                    1 => Sent::Data(String::from_utf8(body.b(1).to_vec()).unwrap()),
+                    2 => Sent::Seen(name(body.b(1)), body.n(2) as u64),
+                    _ => Sent::Want(name(body.b(1))),
+                }
+            };
+            log.iter().map(read).collect()
+        }
+    }
+    fn want(tx: &str) -> Sent {
+        Sent::Want(tx.into())
+    }
+    fn announced(tx: &str) -> Sent {
+        Sent::Seen(tx.into(), parse(tx.as_bytes()).unwrap().1)
+    }
+
+    #[test]
+    fn a_transaction_is_requested_once_and_announced_to_the_others() {
+        let mut net = Net::new();
+        let (a, b, c) = (net.peer("a"), net.peer("b"), net.peer("c"));
+        net.seen(&a, "x 0");
+        net.seen(&b, "x 0");
+        assert_eq!(net.take(&a), [want("x 0")]);
+        assert_eq!(net.take(&b), []);
+        // Nobody asked this peer.
+        net.data(&b, "x 0");
+        assert_eq!(net.app.checked, 0);
+        net.data(&a, "x 0");
+        net.data(&a, "x 0");
+        assert_eq!(net.app.checked, 1);
+        assert_eq!((net.take(&a), net.take(&b)), (vec![], vec![]));
+        assert_eq!(net.take(&c), [announced("x 0")]);
+        // Now others can have it.
+        net.get(&c, &message(3, &message(1, &key(b"x 0"))));
+        net.get(&c, &message(3, &message(1, &key(b"y 0"))));
+        assert_eq!(net.take(&c), [Sent::Data("x 0".into())]);
+        // An old sequence number and an unknown signer.
+        net.seen(&c, "x 0 other");
+        net.seen(&c, "unknown 0");
+        assert_eq!(net.take(&c), []);
+    }
+
+    #[test]
+    fn slow_and_lost_peers_are_replaced() {
+        let mut net = Net::new();
+        let (a, b, c) = (net.peer("a"), net.peer("b"), net.peer("c"));
+        for peer in [&a, &b, &c] {
+            net.seen(peer, "x 0");
+        }
+        assert_eq!(net.take(&a).len(), 1);
+        net.wait(TIMEOUT - TICK);
+        assert_eq!((net.take(&b).len(), net.take(&c).len()), (0, 0));
+        net.wait(TIMEOUT);
+        let (second, third) = if net.take(&b).is_empty() {
+            (&c, &b)
+        } else {
+            (&b, &c)
+        };
+        net.cat.remove(&second.id);
+        net.drive();
+        let first = lock(&third.log).len() + lock(&second.log).len();
+        assert_eq!(first, 1 + usize::from(second.id == "c"));
+        // The late answer is still good.
+        net.data(&a, "x 0");
+        assert_eq!(net.app.checked, 1);
+        net.data(third, "x 0");
+        assert_eq!(net.app.checked, 2);
+        assert!(net.driver.requests.is_empty());
+    }
+
+    #[test]
+    fn sequences_are_requested_ahead_and_admitted_in_order() {
+        let mut net = Net::new();
+        let (a, b) = (net.peer("a"), net.peer("b"));
+        // Nothing is requested while an earlier transaction is missing.
+        for tx in ["x 3", "x 2", "x 1", "x 5"] {
+            net.seen(&a, tx);
+        }
+        assert_eq!(net.take(&a), []);
+        net.seen(&a, "x 0");
+        assert_eq!(net.take(&a), [want("x 0")]);
+        net.data(&a, "x 0");
+        assert_eq!(net.take(&a), [want("x 1"), want("x 2"), want("x 3")]);
+        // They come in the wrong order.
+        net.data(&a, "x 3");
+        net.data(&a, "x 2");
+        assert_eq!(net.app.checked, 1);
+        net.data(&a, "x 1");
+        assert_eq!(net.app.checked, 4);
+        let seen: Vec<_> = ["x 0", "x 2", "x 3", "x 1"]
+            .into_iter()
+            .map(announced)
+            .collect();
+        assert_eq!(net.take(&b), seen);
+        // A block brought the missing one.
+        net.app.next.insert(b"x".to_vec(), 5);
+        net.driver.committed(&mut net.app, 9, &[]);
+        assert_eq!(net.take(&a), [want("x 5")]);
+    }
+
+    #[test]
+    fn liars_cannot_block_a_transaction() {
+        let mut net = Net::new();
+        let (liar, good) = (net.peer("a"), net.peer("b"));
+        // The peer claims a sequence number that is too low for the real one.
+        net.seen_as(&liar, "x 1", b"x", 0);
+        assert_eq!(net.take(&liar), [want("x 1")]);
+        net.seen(&good, "x 1");
+        net.data(&liar, "x 1");
+        assert_eq!(net.app.checked, 1);
+        net.seen(&good, "x 0");
+        net.data(&good, "x 0");
+        assert_eq!(net.take(&good), [want("x 0"), want("x 1")]);
+        net.data(&good, "x 1");
+        assert_eq!(net.app.next[&b"x"[..]], 2);
+        // A peer that does not take our message.
+        *lock(&liar.full) = true;
+        net.seen(&liar, "y 0");
+        net.seen(&good, "y 0");
+        assert_eq!(net.take(&good).last(), Some(&want("y 0")));
+    }
+
+    #[test]
+    fn a_peer_owes_a_bounded_number_of_transactions() {
+        let mut net = Net::new();
+        let (a, b) = (net.peer("a"), net.peer("b"));
+        for i in 0..40 {
+            net.seen(&a, &format!("s{i} 0"));
+        }
+        assert_eq!(net.take(&a).len(), MAX_REQUESTS);
+        // Timed out requests still count.
+        net.wait(TIMEOUT);
+        net.seen(&a, "x 0");
+        assert_eq!(net.take(&a).len(), 0);
+        net.seen(&b, "x 0");
+        assert_eq!(net.take(&b), [want("x 0")]);
+        net.wait(TIMEOUT + LATE);
+        net.seen(&a, "z 0");
+        assert_eq!(net.take(&a), [want("z 0")]);
+    }
+
+    #[test]
+    fn queues_of_flooding_peers_are_bounded() {
+        let mut net = Net::new();
+        let (a, b) = (net.peer("a"), net.peer("b"));
+        let mut raw = message(1, &[1; 32]);
+        bytes(&mut raw, 3, b"flood");
+        for _ in 0..2 * MAX_EVENTS {
+            net.cat.message("a", &message(2, &raw)).unwrap();
+        }
+        assert_eq!(lock(&lock(&net.cat.peers)["a"].events).len(), MAX_EVENTS);
+        // The other peer does not wait behind all of these.
+        net.cat
+            .message(
+                "b",
+                &message(2, &{
+                    let mut raw = message(1, &[2; 32]);
+                    bytes(&mut raw, 3, b"y");
+                    raw
+                }),
+            )
+            .unwrap();
+        for _ in 0..4 {
+            assert!(net.driver.drive(&mut net.app, Duration::ZERO));
+        }
+        assert_eq!(lock(&b.log).len(), 1);
+        net.cat.remove("a");
+        net.drive();
+        assert_eq!(net.cat.queued.load(Ordering::Relaxed), 0);
+        drop(a);
+    }
+
+    #[test]
+    fn a_peer_cannot_fill_the_queue_with_one_answer() {
+        let mut net = Net::new();
+        let a = net.peer("a");
+        net.seen(&a, "x 0");
+        for _ in 0..3 {
+            net.cat.message("a", &txs_message(b"x 0")).unwrap();
+        }
+        assert_eq!(net.cat.queued.load(Ordering::Relaxed), 3);
+        net.drive();
+        assert_eq!(
+            (net.app.checked, net.cat.queued.load(Ordering::Relaxed)),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn distant_peers_get_no_announcements() {
+        let mut net = Net::new();
+        let peers: Vec<_> = (0..20).map(|i| net.peer(&format!("p{i}"))).collect();
+        net.driver.committed(&mut net.app, 100, &[]);
+        net.cat.peer_height("p0", 89);
+        net.cat.peer_height("p1", 90);
+        let tx = Arc::new(b"x 0".to_vec());
+        net.names.insert(key(&tx), "x 0".into());
+        assert!(matches!(net.app.admit(&tx), Verdict::Added { .. }));
+        net.driver.submitted(&mut net.app, &key(&tx), b"x", 0);
+        let got: Vec<_> = peers.iter().map(|p| lock(&p.log).len()).collect();
+        assert_eq!((got.iter().sum::<usize>(), got[0]), (MAX_ANNOUNCED, 0));
+        // The order depends only on the scores.
+        let mut best: Vec<_> = (1..20)
+            .map(|i| (score(b"x", &format!("p{i}"), b""), i))
+            .collect();
+        best.sort_unstable();
+        assert!(best[4..].iter().all(|(_, i)| got[*i] == 1));
+    }
+
+    #[test]
+    fn transactions_cross_a_chain_of_nodes() {
+        let node = || {
+            let app = Chain::default();
+            let (cat, driver) = Cat::new(Config {
+                view: app.view.clone(),
+                salt: vec![],
+                max_bytes: 10 << 20,
+                max_tx: 8 << 20,
+                wake: Box::new(|| {}),
+            });
+            let switch = Switch::start(config(), vec![cat.clone()]).unwrap();
+            (cat, Mutex::new((driver, app)), switch)
+        };
+        let nodes = [node(), node(), node()];
+        nodes[1].2.dial(&address(&nodes[0].2)).unwrap();
+        nodes[1].2.dial(&address(&nodes[2].2)).unwrap();
+        wait("peers", || {
+            nodes
+                .iter()
+                .all(|n| lock(&n.0.peers).len() == n.2.peers().len())
+        });
+        wait("peers", || {
+            nodes[0].2.peers().len() + nodes[2].2.peers().len() == 2
+        });
+        let count = 50;
+        let drive = |n: &(Arc<Cat>, Mutex<(Driver, Chain)>, Arc<Switch>)| {
+            let mut guard = lock(&n.1);
+            let (driver, app) = &mut *guard;
+            driver.drive(app, Duration::from_millis(5));
+            app.next.values().sum::<u64>()
+        };
+        for i in 0..count {
+            // The largest ones do not fit into one packet or one queue.
+            let size = if i % 10 == 0 { 1 << 20 } else { i * 100 };
+            let (from, signer) = if i % 2 == 0 { (0, "x") } else { (2, "y") };
+            let tx = Arc::new(format!("{signer} {} {}", i / 2, "z".repeat(size)).into_bytes());
+            let mut guard = lock(&nodes[from].1);
+            let (driver, app) = &mut *guard;
+            assert!(matches!(app.admit(&tx), Verdict::Added { .. }));
+            driver.submitted(app, &key(&tx), signer.as_bytes(), i as u64 / 2);
+        }
+        wait("transactions", || {
+            let have: Vec<_> = nodes.iter().map(drive).collect();
+            have.iter().all(|n| *n == count as u64)
+        });
+        nodes.iter().for_each(|n| n.2.stop());
+    }
+
+    #[test]
+    fn malformed_messages_end_the_connection() {
+        let net = Net::new();
+        let switch = Switch::start(config(), vec![net.cat.clone()]).unwrap();
+        let mut two = message(1, b"a");
+        bytes(&mut two, 1, b"b");
+        let mut long = message(1, &[1; 32]);
+        bytes(&mut long, 3, &[1; 65]);
+        for raw in [
+            vec![1, 2, 3],
+            vec![],
+            message(1, b""),
+            message(1, &message(1, b"")),
+            message(1, &two),
+            [message(1, &message(1, b"a")), message(1, &message(1, b"b"))].concat(),
+            message(2, &message(1, &[1; 32])),
+            message(2, &message(1, &[1; 31])),
+            message(2, &long),
+            message(3, &message(1, &[1; 33])),
+        ] {
+            let client = Switch::start(config(), vec![Recorder::on(MEMPOOL_DATA)]).unwrap();
+            client.dial(&address(&switch)).unwrap();
+            client.broadcast(MEMPOOL_DATA.id, raw);
+            wait("disconnect", || client.peers().is_empty());
+            client.stop();
+        }
+        switch.stop();
+    }
+}

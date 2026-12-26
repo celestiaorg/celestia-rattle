@@ -54,6 +54,61 @@ pub fn proof_set(leaves: &[Vec<u8>]) -> Res<Vec<u8>> {
     Ok(out)
 }
 
+// Compute the missing parts from any half of the parts. `data` has room for all
+// of them, the block first and then the parity.
+pub fn restore(data: &mut Vec<u8>, flags: &[u8]) -> Res<()> {
+    let n = flags.len() / 2;
+    if n == 0 || flags.len() != 2 * n || data.len() != 2 * n * SIZE {
+        return Err("invalid part count");
+    }
+    if flags.iter().filter(|x| **x != 0).count() < n {
+        return Err("insufficient parts");
+    }
+    if n <= 128 {
+        restore_small(data, flags)
+    } else if crate::restore_large_parts(data, flags) {
+        Ok(())
+    } else {
+        Err("failed to recover large block")
+    }
+}
+
+// This code is slow for blocks near its limit of 128 parts. The bytes at one
+// offset of all parts do not depend on the other ones, so threads share them.
+fn restore_small(data: &mut [u8], flags: &[u8]) -> Res<()> {
+    const THREADS: usize = 4;
+    if flags.len() < 32 {
+        return crate::erasure::block_parts(data, flags, SIZE);
+    }
+    let width = SIZE / THREADS;
+    let whole = &*data;
+    let slices = std::thread::scope(|scope| -> Res<Vec<Vec<u8>>> {
+        let mut running = vec![];
+        for t in 0..THREADS {
+            let work = move || {
+                let mut slice = Vec::with_capacity(whole.len() / THREADS);
+                for part in whole.chunks(SIZE) {
+                    slice.extend_from_slice(&part[t * width..(t + 1) * width]);
+                }
+                crate::erasure::block_parts(&mut slice, flags, width).map(|()| slice)
+            };
+            let thread = std::thread::Builder::new().spawn_scoped(scope, work);
+            running.push(thread.map_err(|_| "cannot start a thread")?);
+        }
+        let done = running.into_iter();
+        done.map(|t| t.join().map_err(|_| "part recovery failed")?)
+            .collect()
+    })?;
+    for (t, slice) in slices.iter().enumerate() {
+        for ((part, piece), known) in data.chunks_mut(SIZE).zip(slice.chunks(width)).zip(flags) {
+            if *known == 0 {
+                part[t * width..(t + 1) * width].copy_from_slice(piece);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn complete(
     mut data: Vec<u8>,
     flags: &[u8],
@@ -61,14 +116,7 @@ fn complete(
     expected: Option<(&[u8], &[u8])>,
 ) -> Res<Vec<u8>> {
     let n = flags.len() / 2;
-    if flags.iter().filter(|x| **x != 0).count() < n {
-        return Err("insufficient parts");
-    }
-    if n <= 128 {
-        crate::erasure::block_parts(&mut data, flags, SIZE)?;
-    } else if !crate::restore_large_parts(&mut data, flags) {
-        return Err("failed to recover large block");
-    }
+    restore(&mut data, flags)?;
     let end = (n - 1) * SIZE + last;
     if data[end..n * SIZE].iter().any(|b| *b != 0) {
         return Err("invalid part padding");
@@ -228,25 +276,46 @@ fn compact(data: &[u8], chain: &str, key: &[u8]) -> Res<Vec<u8>> {
     Ok(raw)
 }
 
-// Reassemble just the fully covered parts from non-overlapping mempool ranges.
+// Reassemble just the fully covered parts from mempool ranges.
 fn from_txs(data: &[u8], length: usize) -> Res<Vec<u8>> {
+    let mut found = vec![];
+    for b in Msg::parse(data)?.many(1) {
+        let tx = Msg::parse(b)?;
+        if tx.n(2).checked_sub(tx.n(1)) != Some(tx.b(3).len()) {
+            return Err("invalid transaction range");
+        }
+        found.push((tx.n(1), tx.b(3)));
+    }
+    let mut out = vec![];
+    for (index, data) in fill(found, length)? {
+        let mut part = vec![];
+        integer(&mut part, 1, index);
+        bytes(&mut part, 2, &data);
+        bytes(&mut out, 1, &part);
+    }
+    Ok(out)
+}
+// Take pieces of a block of `length` bytes with their positions, and return
+// the parts that they cover completely.
+pub fn fill<T: AsRef<[u8]>>(
+    mut pieces: Vec<(usize, T)>,
+    length: usize,
+) -> Res<Vec<(usize, Vec<u8>)>> {
     if length == 0 || length > LIMIT * SIZE {
         return Err("invalid block length");
     }
-    let mut ranges = vec![];
-    for b in Msg::parse(data)?.many(1) {
-        let tx = Msg::parse(b)?;
-        let (start, end) = (tx.n(1), tx.n(2));
-        if start >= end || end > length || end - start != tx.b(3).len() {
-            return Err("invalid transaction range");
-        }
-        ranges.push((start, end, tx.b(3)));
-    }
-    ranges.sort();
+    pieces.sort_by_key(|p| p.0);
     let mut out = vec![];
     let mut buf = vec![];
     let mut boundary = 0;
-    for (start, end, raw) in ranges {
+    for (start, raw) in &pieces {
+        let (start, raw) = (*start, raw.as_ref());
+        let end = start
+            .checked_add(raw.len())
+            .ok_or("invalid transaction range")?;
+        if raw.is_empty() || end > length {
+            return Err("invalid transaction range");
+        }
         if start < boundary {
             return Err("overlapping transaction ranges");
         }
@@ -262,11 +331,7 @@ fn from_txs(data: &[u8], length: usize) -> Res<Vec<u8>> {
             let stop = end.min(cap);
             buf.extend_from_slice(&raw[offset - start..stop - start]);
             if stop == cap {
-                let mut part = vec![];
-                integer(&mut part, 1, offset / SIZE);
-                bytes(&mut part, 2, &buf);
-                bytes(&mut out, 1, &part);
-                buf.clear();
+                out.push((offset / SIZE, std::mem::take(&mut buf)));
             }
             offset = stop;
         }
@@ -417,4 +482,51 @@ pub fn parts(q: &Msg) -> Res<Vec<u8>> {
         bytes(&mut out, 7, &data);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_half_of_the_parts_restores_the_rest() {
+        for n in [1, 3, 40, 130] {
+            let block: Vec<u8> = (0..n * SIZE).map(|i| (i * 7 + i / SIZE) as u8).collect();
+            let mut all = block.clone();
+            all.resize(2 * n * SIZE, 0);
+            let mut flags = vec![1; n];
+            flags.resize(2 * n, 0);
+            restore(&mut all, &flags).unwrap();
+            assert!(all[..n * SIZE] == block);
+            let mut half = all.clone();
+            half[..n * SIZE].fill(0);
+            flags.rotate_left(n);
+            restore(&mut half, &flags).unwrap();
+            assert!(half == all);
+            flags[2 * n - 1] = 0;
+            assert!(restore(&mut half, &flags).is_err());
+        }
+        assert!(restore(&mut vec![], &[]).is_err());
+    }
+
+    #[test]
+    fn covered_parts_are_filled() {
+        let block: Vec<u8> = (0..3 * SIZE + 10).map(|i| (i / 3) as u8).collect();
+        let piece = |a: usize, b: usize| (a, block[a..b].to_vec());
+        let end = block.len();
+        let parts = fill(
+            vec![piece(2 * SIZE, end), piece(5, SIZE), piece(SIZE, 2 * SIZE)],
+            end,
+        );
+        let parts = parts.unwrap();
+        assert_eq!(parts.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 2, 3]);
+        for (i, data) in parts {
+            assert!(data == block[i * SIZE..end.min((i + 1) * SIZE)]);
+        }
+        // A gap leaves both of its parts out.
+        let gap = fill(vec![piece(0, SIZE + 1), piece(SIZE + 2, end)], end).unwrap();
+        assert_eq!(gap.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 2, 3]);
+        assert!(fill(vec![piece(0, 9), piece(8, 20)], end).is_err());
+        assert!(fill(vec![piece(0, end)], end - 1).is_err());
+    }
 }
