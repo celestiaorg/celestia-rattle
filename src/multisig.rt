@@ -2,7 +2,6 @@
 // ModeInfo.Multi selects a subset of that tree for each transaction.
 use crate::{
     Res,
-    auth::Verifier,
     proto::{Msg, bytes, integer},
     wire,
 };
@@ -10,20 +9,22 @@ use crate::{
 pub const URL: &[u8] = b"/cosmos.crypto.multisig.LegacyAminoPubKey";
 const SINGLE: &[u8] = b"/cosmos.crypto.secp256k1.PubKey";
 
-fn encode(raw: &[u8], depth: usize, count: &mut usize, strict: bool) -> Res<Vec<u8>> {
+// A nested key keeps the encoding of its sender.
+fn threshold(body: &Msg) -> usize {
+    body.n(1) as u32 as usize
+}
+
+// A key that no signature selects can have any length. Its bytes still belong
+// to the address, and so does a threshold that no signatures can reach.
+fn encode(raw: &[u8], depth: usize, count: &mut usize) -> Res<Vec<u8>> {
     if depth >= 10 || *count >= 100 {
         return Err("multisig key limit");
     }
     let key = Msg::parse(raw)?;
-    key.check_tags(&[10, 18], &[])?;
     let body = Msg::parse(key.b(2))?;
     match key.b(1) {
         SINGLE | crate::auth::ED25519 => {
             let ed = key.b(1) == crate::auth::ED25519;
-            body.check_tags(&[10], &[])?;
-            if strict && body.b(1).len() != if ed { 32 } else { 33 } {
-                return Err("invalid multisig key");
-            }
             *count += 1;
             let mut out = if ed {
                 vec![0x16, 0x24, 0xde, 0x64]
@@ -34,15 +35,11 @@ fn encode(raw: &[u8], depth: usize, count: &mut usize, strict: bool) -> Res<Vec<
             Ok(out)
         }
         URL => {
-            body.check_tags(&[8], &[18])?;
             let children = body.many(2);
-            if strict && (body.n(1) == 0 || body.n(1) > children.len()) {
-                return Err("invalid multisig threshold");
-            }
             let mut out = vec![0x22, 0xc1, 0xf7, 0xe2];
-            integer(&mut out, 1, body.n(1));
+            integer(&mut out, 1, threshold(&body));
             for child in children {
-                bytes(&mut out, 2, &encode(child, depth + 1, count, strict)?);
+                bytes(&mut out, 2, &encode(child, depth + 1, count)?);
             }
             Ok(out)
         }
@@ -50,15 +47,9 @@ fn encode(raw: &[u8], depth: usize, count: &mut usize, strict: bool) -> Res<Vec<
     }
 }
 
-// Reporting a failed transaction hashes the Amino encoding even when
-// the threshold would not be valid for signature verification.
-pub fn reported_address(key: &[u8]) -> Res<Vec<u8>> {
-    Ok(crate::sha256::hash(encode(key, 0, &mut 0, false)?)[..20].to_vec())
-}
-
 pub fn account(key: &[u8]) -> Res<(Vec<u8>, usize)> {
     let mut count = 0;
-    let encoded = encode(key, 0, &mut count, true)?;
+    let encoded = encode(key, 0, &mut count)?;
     Ok((crate::sha256::hash(encoded)[..20].to_vec(), count))
 }
 
@@ -107,12 +98,11 @@ fn collect<'a>(
     let array = Msg::parse(multi.b(1))?;
     array.check_tags(&[8, 18], &[])?;
     let keys = body.many(2);
-    let last = array.n(1);
+    let last = array.n(1) as u32 as usize;
     let bits = array.b(2);
-    if last > 8
-        || bits.is_empty()
-        || 8 * (bits.len() - 1) + if last == 0 { 8 } else { last } != keys.len()
-    {
+    // The last byte holds that many bits. Zero stands for eight.
+    let last = if last == 0 { 8 } else { last };
+    if 8 * bits.len() + last != keys.len() + 8 {
         return Err(format!(
             "bit array size is incorrect, expecting: {}",
             keys.len()
@@ -122,27 +112,34 @@ fn collect<'a>(
     let signed = Msg::parse(signature)?;
     signed.check_tags(&[], &[10])?;
     let sigs = signed.many(1);
-    if sigs.len() != modes.len() || sigs.len() < body.n(1) || body.n(1) == 0 {
+    if sigs.len() != modes.len() || sigs.len() < threshold(&body) || sigs.len() > keys.len() {
         return Err(format!("signature size is incorrect {}", sigs.len()));
     }
-    let mut pos = 0;
-    for (i, child) in keys.iter().enumerate() {
-        if bits[i / 8] & (128 >> (i % 8)) != 0 {
-            if pos >= sigs.len() {
-                return Err("missing multisig signature".into());
-            }
-            collect(child, modes[pos], sigs[pos], depth + 1, i, leaves)?;
-            pos += 1;
+    let mut set = vec![];
+    for i in 0..keys.len() {
+        let byte = bits.get(i / 8).ok_or("missing bits of a multisig")?;
+        if byte & (128 >> (i % 8)) != 0 {
+            set.push(i);
         }
     }
-    if pos != sigs.len() {
-        return Err("extra multisig signatures".into());
+    if set.len() < threshold(&body) {
+        return Err(format!(
+            "not enough signatures set, have {}, expected {}",
+            set.len(),
+            threshold(&body)
+        ));
+    }
+    // Go does not look at a signature after those of the selected keys.
+    for (pos, &i) in set.iter().enumerate() {
+        if pos >= sigs.len() {
+            return Err("missing multisig signature".into());
+        }
+        collect(keys[i], modes[pos], sigs[pos], depth + 1, i, leaves)?;
     }
     Ok(())
 }
 
 pub fn verify(
-    check: Verifier,
     key: &[u8],
     address: &[u8],
     signer: &Msg,
@@ -180,16 +177,14 @@ pub fn verify(
         vec![]
     };
     for leaf in leaves {
-        let mut child = [0u8; 20];
         let doc = match leaf.mode {
             1 => &direct,
             3 if !pays_fee => &auxiliary,
             127 => &amino,
             other => return Err(crate::auth::signing_mode_error(other, address)),
         };
-        if !crate::cosmos_address(leaf.key, &mut child)
-            || !check(leaf.key, &child, doc, leaf.signature)
-        {
+        // A member can also have an uncompressed or hybrid key.
+        if !crate::verify_secp256k1(leaf.key, doc, leaf.signature) {
             return Err(format!(
                 "unable to verify signature at index {}",
                 leaf.index
@@ -200,9 +195,14 @@ pub fn verify(
 }
 
 // Meter selected members before threshold and document verification.
-pub fn selected(key: &[u8], mode: &[u8], depth: usize, leaves: &mut Vec<bool>) -> Res<()> {
+pub fn selected(
+    key: &[u8],
+    mode: &[u8],
+    depth: usize,
+    leaves: &mut Vec<bool>,
+) -> Result<(), String> {
     if depth >= 10 {
-        return Err("multisig depth exceeded");
+        return Err("multisig depth exceeded".into());
     }
     let pk = Msg::parse(key)?;
     if pk.b(1) != URL {
@@ -211,21 +211,25 @@ pub fn selected(key: &[u8], mode: &[u8], depth: usize, leaves: &mut Vec<bool>) -
     }
     let info = Msg::parse(mode)?;
     if info.many(2).is_empty() {
-        return Err("expected *signing.MultiSignatureData, got, *signing.SingleSignatureData");
+        return Err(
+            "expected *signing.MultiSignatureData, got, *signing.SingleSignatureData".into(),
+        );
     }
     let multi = Msg::parse(info.b(2))?;
     let array = Msg::parse(multi.b(1))?;
     let bits = array.b(2);
     let modes = multi.many(2);
+    let last = array.n(1) as u32 as usize;
+    let last = if last == 0 { 8 } else { last };
+    let keys = Msg::parse(pk.b(2))?.many(2);
     let mut index = 0;
-    for (i, child) in Msg::parse(pk.b(2))?.many(2).iter().enumerate() {
-        if bits.get(i / 8).copied().unwrap_or(0) & (128 >> (i % 8)) != 0 {
-            selected(
-                child,
-                modes.get(index).ok_or("missing mode")?,
-                depth + 1,
-                leaves,
-            )?;
+    // The size of the array has no limit, but Go stops after its last byte.
+    for i in 0..(8 * bits.len() + last).saturating_sub(8) {
+        let Some(byte) = bits.get(i / 8) else {
+            return Err(outside(i / 8, bits.len()));
+        };
+        if byte & (128 >> (i % 8)) != 0 {
+            selected(at(&keys, i)?, at(&modes, index)?, depth + 1, leaves)?;
             index += 1;
         }
     }
@@ -274,13 +278,15 @@ pub fn signature_error(sig: &[u8]) -> Option<String> {
     signatures(sig).err()
 }
 
+fn outside(i: usize, len: usize) -> String {
+    format!("recovered: runtime error: index out of range [{i}] with length {len}: panic")
+}
+
 fn at<'a>(values: &[&'a [u8]], i: usize) -> Result<&'a [u8], String> {
-    values.get(i).copied().ok_or_else(|| {
-        format!(
-            "recovered: runtime error: index out of range [{i}] with length {}: panic",
-            values.len()
-        )
-    })
+    values
+        .get(i)
+        .copied()
+        .ok_or_else(|| outside(i, values.len()))
 }
 
 fn incomplete(mode: &[u8], sig: &[u8], depth: usize) -> Result<bool, String> {
@@ -329,7 +335,7 @@ pub fn simulation_gas(raw: &Msg, auth: &Msg, params: &[u8]) -> Result<usize, Str
 pub fn incomplete_cost(pk: &[u8], limit: usize) -> Res<usize> {
     if !pk.is_empty() && Msg::parse(pk)?.b(1) == URL {
         let mut framed = vec![];
-        wire::frame(&mut framed, &encode(pk, 0, &mut 0, false)?);
+        wire::frame(&mut framed, &encode(pk, 0, &mut 0)?);
         return Ok((1 + framed.len() + 66 + 6) * limit);
     }
     Ok(38 + 2 + 66 + 6)
