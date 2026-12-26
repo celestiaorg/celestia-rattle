@@ -74,8 +74,9 @@ pub struct Ledger {
     db: Database,
     // Records of blocks: 1 block, 2 validators, 3 commit, 6 extended commit.
     pub blocks: Arc<Mutex<BlockFiles>>,
-    // Records without transactions, kept while evidence is valid.
-    headers: BlockFiles,
+    // Records without transactions, kept while evidence is valid: 1 a block
+    // with its header and the commit of the block before it, 2 validators.
+    pub headers: Arc<Mutex<BlockFiles>>,
     // 1 chain state after the block, 2 result, 3 evidence so far. Only
     // in the first record: 4 commit of a snapshot, 5 chain state at genesis.
     results: BlockFiles,
@@ -84,9 +85,11 @@ pub struct Ledger {
 }
 
 fn header_record(record: &Msg) -> Res<Vec<u8>> {
-    let mut out = message(1, &message(1, Msg::parse(record.b(1))?.b(1)));
+    let block = Msg::parse(record.b(1))?;
+    let mut kept = message(1, block.b(1));
+    bytes(&mut kept, 4, block.b(4));
+    let mut out = message(1, &kept);
     bytes(&mut out, 2, record.b(2));
-    bytes(&mut out, 3, record.b(3));
     Ok(out)
 }
 fn read(files: &BlockFiles, height: usize) -> Res<Vec<u8>> {
@@ -208,7 +211,7 @@ impl Ledger {
             ctx,
             db,
             blocks: Arc::new(Mutex::new(blocks)),
-            headers,
+            headers: Arc::new(Mutex::new(headers)),
             results,
             genesis: first,
             options,
@@ -220,6 +223,21 @@ impl Ledger {
     // The height of the last block that was executed.
     pub fn height(&self) -> usize {
         self.chain.height() - 1
+    }
+    // The commit for the block at a height, with extensions if it had them.
+    pub fn commit(&self, height: usize, extended: bool) -> Res<Option<Vec<u8>>> {
+        let Some(place) = lock(&self.blocks).place(height) else {
+            // The first height after a state sync has no block.
+            let Some(place) = self.results.place(height) else {
+                return Ok(None);
+            };
+            let raw = place.read()?;
+            let commit = Msg::parse(&raw)?.b(4).to_vec();
+            return Ok((!extended && !commit.is_empty()).then_some(commit));
+        };
+        let raw = place.read()?;
+        let commit = Msg::parse(&raw)?.b(if extended { 6 } else { 3 }).to_vec();
+        Ok((!commit.is_empty()).then_some(commit))
     }
     pub fn state(&self) -> Res<Vec<u8>> {
         self.chain.state(&self.ctx.prior_id)
@@ -247,7 +265,6 @@ impl Ledger {
             let record = Msg::parse(&raw)?;
             server.restore_checkpoint(record.b(1), record.b(4))?;
         }
-        server.restore_evidence(&self.evidence_path()?)?;
         if tip == height + 1 {
             eprintln!("executing the stored block {tip} again");
             let raw = read(&lock(&self.blocks), tip)?;
@@ -255,11 +272,6 @@ impl Ledger {
             self.apply(server, ready, raw)?;
         }
         Ok(())
-    }
-    fn evidence_path(&self) -> Res<String> {
-        let data = self.db.directory().parent().ok_or("invalid home")?;
-        let path = data.join("pending");
-        Ok(path.to_str().ok_or("invalid home directory")?.into())
     }
     // Give the server the newest stored blocks up to a height.
     fn load(&self, server: &mut Server, base: usize, height: usize) -> Res<()> {
@@ -301,14 +313,7 @@ impl Ledger {
     // it and the opinion of the application. Nothing changes.
     pub fn check(&self, record: &Msg) -> Res<Ready> {
         let block = Msg::parse(record.b(1))?;
-        let list = block.b(3);
-        let mut past = vec![];
-        for height in evidence_heights(list, self.height())? {
-            // The check of the evidence reports a missing header.
-            if let Some(place) = self.headers.place(height) {
-                past.push(place.read()?);
-            }
-        }
+        let past = self.past(block.b(3))?;
         let past = past
             .iter()
             .map(|r| Msg::parse(r))
@@ -324,6 +329,61 @@ impl Ledger {
             checked,
             seen,
         })
+    }
+    // Records of the heights that decide about this evidence. Nodes can have
+    // seen different commits for a block, but the next block contains one.
+    // There is none for the last height, as in Go.
+    fn past(&self, list: &[u8]) -> Res<Vec<Vec<u8>>> {
+        let headers = lock(&self.headers);
+        let mut past = vec![];
+        for height in evidence_heights(list, self.height())? {
+            // The check of the evidence reports a missing header.
+            let Some(place) = headers.place(height) else {
+                continue;
+            };
+            let mut record = place.read()?;
+            if let Some(next) = headers.place(height + 1) {
+                let next = next.read()?;
+                let block = Msg::parse(Msg::parse(&next)?.b(1))?;
+                bytes(&mut record, 3, block.b(4));
+            }
+            past.push(record);
+        }
+        Ok(past)
+    }
+    // Build a block for the next height. `commit` has the votes for the last
+    // block, and `extensions` one entry for each of them when they are on.
+    pub fn propose(
+        &self,
+        server: &mut Server,
+        proposer: &[u8],
+        commit: &[u8],
+        extensions: &[Vec<u8>],
+        evidence: &[u8],
+    ) -> Res<Vec<u8>> {
+        let mut query = message(1, proposer);
+        bytes(&mut query, 3, evidence);
+        for extension in extensions {
+            bytes(&mut query, 4, extension);
+        }
+        let mut past = self.past(evidence)?;
+        if self.height() > 0 {
+            let mut last = message(2, &self.ctx.parent);
+            bytes(&mut last, 3, commit);
+            past.push(last);
+        }
+        let past = past
+            .iter()
+            .map(|r| Msg::parse(r))
+            .collect::<Res<Vec<_>>>()?;
+        let mut seen = self.ctx.seen.clone();
+        let query = Msg::parse(&query)?;
+        let (app, pool) = (&mut server.app, server.pool.as_ref());
+        let built = self.chain.propose(app, &query, &past, &mut seen, pool)?;
+        let mut frames = crate::wire::Reader { rest: &built };
+        frames.bytes()?;
+        frames.bytes()?;
+        Ok(frames.bytes()?.to_vec())
     }
     // Check two blocks from a peer that prove each other, and return the record
     // of the first one. The application still has to accept it.
@@ -370,7 +430,7 @@ impl Ledger {
             bytes(&mut result, 5, &self.genesis);
         }
         append(
-            &mut self.headers,
+            &mut lock(&self.headers),
             height,
             &header_record(&Msg::parse(record)?)?,
         )?;
@@ -398,14 +458,15 @@ impl Ledger {
         let limits = Msg::parse(Msg::parse(state.b(10))?.b(2))?;
         let age = Msg::parse(limits.b(2))?;
         let oldest = Msg::parse(state.b(5))?.n(1).saturating_sub(age.n(1));
-        while let Some(next) = self.headers.second() {
-            let raw = read(&self.headers, next)?;
+        let mut headers = lock(&self.headers);
+        while let Some(next) = headers.second() {
+            let raw = read(&headers, next)?;
             let block = Msg::parse(Msg::parse(&raw)?.b(1))?;
             let time = Msg::parse(Msg::parse(block.b(1))?.b(4))?.n(1);
             if height - next <= limits.n(1) || time >= oldest || next > retain {
                 break;
             }
-            self.headers.prune(next)?;
+            headers.prune(next)?;
         }
         Ok(())
     }

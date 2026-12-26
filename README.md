@@ -2237,9 +2237,14 @@ check both dial directions and peer exchange against a Go node.
 `observe-http PORT LOG --genesis=FILE --p2p-home=HOME` takes the same
 options. It fetches blocks from all its peers, checks their commits before
 execution and keeps up with new blocks. It serves up to 256 MiB of recent
-blocks to other nodes. It does not vote or gossip transactions yet. Run
+blocks to other nodes. Run
 `CELESTIA_APPD=/path/to/celestia-appd python3 tests/p2p_sync.py` to compare
 the result with a Go validator.
+
+`bft-follow` runs the consensus and evidence reactors without the
+application, to test them alone. Run
+`CELESTIA_APPD=/path/to/celestia-appd python3 tests/bft_go.py` to follow a Go
+validator with it, and to serve a Go full node.
 
 To start from a peer's snapshot instead of genesis, replace `--genesis` with
 a recent header that you trust and at least two independent RPC servers.
@@ -2257,10 +2262,12 @@ and saves the result in `HOME/data`, so a restart does not sync again. Add
 `CELESTIA_APPD=/path/to/celestia-appd python3 tests/p2p_state_sync.py` to
 restore snapshots from Go and serve them to Go.
 
-### Follow a network
+### Run a node or a validator
 
 `start` is the node command for a real network. It keeps the chain in
-`HOME/data` and continues there after a crash at any point.
+`HOME/data` and continues there after a crash at any point. It fetches old
+blocks, then follows consensus, and it exchanges blocks, votes, evidence and
+transactions with its peers.
 
 ```sh
 target/celestia-signed start --home="$HOME_DIR" --rpc-port=26657 \
@@ -2276,13 +2283,33 @@ file in `--genesis`. All options for peers above work here too.
 | `--min-retain-blocks` | 3000 | Blocks on disk for other nodes. 0 keeps all. |
 | `--rpc-blocks`, `--rpc-bytes` | 1000, 512 MiB | Blocks in memory for the RPC server |
 | `--keep-versions` | 100 | Application versions for queries |
+| `--validator=DIR` | off | Vote and propose with the key in this directory |
+| `--double-sign-check-height` | 0 | Do not start if the key signed one of this many last blocks |
+| `--minimum-gas-price` | network minimum | For transactions from peers and clients |
 | `--snapshot-interval`, `--snapshot-keep-recent` | off, 2 | Snapshots for other nodes |
 | `--state-log-bytes` | 1 GiB | Size of the state log that starts a checkpoint |
 | `--rest-port`, `--grpc-port` | off | The other servers. All of them listen on loopback. |
 
-The node does not vote or gossip transactions yet. Run
-`CELESTIA_APPD=/path/to/celestia-appd python3 tests/start_node.py` to stop a
-node at 25 random moments and compare it with a Go validator.
+`validator-init DIR CHAIN_ID` makes a new key for `--validator`. To move a
+validator from a Go node, stop that node for good and import its files:
+
+```sh
+target/celestia-signed validator-import "$DIR" celestia \
+  "$GO_HOME/config/priv_validator_key.json" "$GO_HOME/data/priv_validator_state.json"
+```
+
+The second file holds the last signature. The command checks that it fits the
+key and the chain, and the signer then refuses to sign against it. Never run
+two nodes with one key: that gets the validator slashed and removed for good.
+`DIR` holds the key and the last signature together. Do not restore an old copy
+of it.
+
+These tests need `CELESTIA_APPD`, the path of a `celestia-appd` v11 binary.
+`tests/start_node.py` stops a node at 25 random moments and compares it with a
+Go validator. `tests/start_validator.py` runs a chain with one Rattle validator
+and a Go follower, then a chain with two validators of each kind where the
+Rattle ones crash again and again. `tests/start_snapshot.py` compares
+snapshots with those of Go.
 
 ### Loopback peer exchange
 

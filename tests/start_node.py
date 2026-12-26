@@ -25,7 +25,8 @@ def start(home, *args):
         node = Rattle(proc, None)
 
         def text():
-            return (home / "node.log").read_text()[begin:]
+            # The last line can be incomplete.
+            return (home / "node.log").read_text()[begin:].rpartition("\n")[0]
 
         def ready():
             assert proc.poll() is None, text()[-2000:]
@@ -36,6 +37,9 @@ def start(home, *args):
         node.text, node.ready = text, ready
         try:
             yield node
+        except BaseException:
+            print(f"log of {home}:\n{text()[-3000:]}")
+            raise
         finally:
             proc.kill()
             proc.wait()
@@ -67,7 +71,7 @@ def main():
             wait("Go blocks", lambda: go.height() >= 25, 120)
             # Stop at random moments of the catch-up.
             for _ in range(25):
-                with start(home, *args):
+                with start(home, *args, "--rpc-blocks=4"):
                     sleep(random.uniform(0.02, 0.5))
             with start(home, *args) as node:
                 wait("RPC", node.ready)
