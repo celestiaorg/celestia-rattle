@@ -1,0 +1,137 @@
+// The migrations of the first block of app version 4 that can need more than
+// one block: x/staking gets an index of the delegations by validator and new
+// keys for the historical info, and x/slashing looks for old records of missed
+// blocks. A cursor in the store says where the next BeginBlock continues.
+use crate::{Res, cache::Cache, state::Tree};
+
+const DELEGATIONS: &[u8] = &[0x81];
+const HISTORY: &[u8] = &[0x82];
+const SIGNERS: &[u8] = &[0xff];
+
+// Up to `limit` keys with the prefix, from the cursor on.
+fn keys(cache: &Cache, tree: &Tree, prefix: u8, start: &[u8], limit: usize) -> Vec<Vec<u8>> {
+    let first = [&[prefix], start].concat();
+    let mut keys = cache.prefix_keys(tree, &[prefix]);
+    keys.drain(..keys.partition_point(|k| *k < first));
+    keys.truncate(limit);
+    keys
+}
+
+// The next cursor is the last key of this step, which the next step repeats.
+fn delegations(cache: &mut Cache, tree: &Tree, start: Option<&[u8]>, limit: usize) -> Res<()> {
+    let list = keys(cache, tree, 0x31, start.unwrap_or_default(), limit);
+    for key in &list {
+        let split = 2 + *key.get(1).ok_or("missing delegator")? as usize;
+        if key.get(split).map(|n| split + 1 + *n as usize) != Some(key.len()) {
+            return Err("malformed delegation key");
+        }
+        let index = [&[0x71], &key[split..], &key[2..split]].concat();
+        cache.set(index, Some(vec![]));
+    }
+    match list.last() {
+        Some(last) if list.len() == limit => {
+            cache.set(DELEGATIONS.to_vec(), Some(last[1..].to_vec()))
+        }
+        _ if start.is_some() => cache.set(DELEGATIONS.to_vec(), None),
+        _ => {}
+    }
+    Ok(())
+}
+
+// A height was decimal text and becomes a big-endian number.
+fn history(cache: &mut Cache, tree: &Tree, start: Option<&[u8]>, limit: usize) -> Res<()> {
+    let list = keys(cache, tree, 0x50, start.unwrap_or_default(), limit + 1);
+    let mut next = None;
+    for (i, key) in list.iter().enumerate() {
+        if i == limit {
+            next = Some(key[1..].to_vec());
+            break;
+        }
+        let height = std::str::from_utf8(&key[1..]).ok().and_then(|t| t.parse::<i64>().ok());
+        let height = height.ok_or("malformed key of historical info")?;
+        let value = cache.read(tree, key).map(|v| v.to_vec());
+        cache.set(crate::staking::historical_key(height as usize), value);
+        cache.set(key.clone(), None);
+    }
+    if next.is_some() || cache.read(tree, HISTORY).is_some() {
+        cache.set(HISTORY.to_vec(), next);
+    }
+    Ok(())
+}
+
+// Go looks for the old records under a prefix that no release used, so it
+// deletes nothing, and only the cursor changes.
+fn signers(cache: &mut Cache, tree: &Tree, start: &[u8]) {
+    let list = keys(cache, tree, 0x01, start, 11);
+    let next = list.get(10).map(|key| key[1..].to_vec());
+    if next.is_some() || cache.read(tree, SIGNERS).is_some() {
+        cache.set(SIGNERS.to_vec(), next);
+    }
+}
+
+// The steps of the upgrade handler.
+pub fn start_staking(cache: &mut Cache, tree: &Tree) -> Res<()> {
+    delegations(cache, tree, None, 1_000)?;
+    history(cache, tree, None, 1_000)
+}
+pub fn start_slashing(cache: &mut Cache, tree: &Tree) {
+    signers(cache, tree, &[]);
+}
+// The steps of BeginBlock. Go ignores their errors, and the writes before one
+// stay.
+pub fn staking(cache: &mut Cache, tree: &Tree) {
+    if let Some(at) = cache.read(tree, DELEGATIONS).map(|v| v.to_vec()) {
+        let _ = delegations(cache, tree, Some(&at), 10_000);
+    }
+    if let Some(at) = cache.read(tree, HISTORY).map(|v| v.to_vec()) {
+        let _ = history(cache, tree, Some(&at), 1_000);
+    }
+}
+pub fn slashing(cache: &mut Cache, tree: &Tree) {
+    if let Some(at) = cache.read(tree, SIGNERS).map(|v| v.to_vec()) {
+        signers(cache, tree, &at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_moves_in_steps() {
+        let mut tree = Tree::new();
+        for height in 1..=2_500 {
+            tree.write(format!("P{height}").as_bytes(), Some(b"info"), 1).unwrap();
+        }
+        let mut cache = Cache::new();
+        start_staking(&mut cache, &tree).unwrap();
+        let mut steps = 1;
+        while cache.read(&tree, HISTORY).is_some() {
+            staking(&mut cache, &tree);
+            steps += 1;
+        }
+        assert_eq!(steps, 3);
+        let keys = cache.prefix_keys(&tree, b"P");
+        let want: Vec<_> = (1..=2_500).map(crate::staking::historical_key).collect();
+        assert_eq!(keys, want);
+    }
+
+    #[test]
+    fn delegations_have_an_index() {
+        let mut tree = Tree::new();
+        for i in 0..11_500u16 {
+            let key = [&[0x31, 2], &i.to_be_bytes()[..], &[1, 7]].concat();
+            tree.write(&key, Some(b"shares"), 1).unwrap();
+        }
+        let mut cache = Cache::new();
+        start_staking(&mut cache, &tree).unwrap();
+        assert_eq!(cache.read(&tree, DELEGATIONS), Some(&[2, 3, 231, 1, 7][..]));
+        assert_eq!(cache.prefix_keys(&tree, &[0x71]).len(), 1_000);
+        // Each step repeats one delegation.
+        staking(&mut cache, &tree);
+        assert_eq!(cache.prefix_keys(&tree, &[0x71]).len(), 10_999);
+        staking(&mut cache, &tree);
+        assert_eq!(cache.prefix_keys(&tree, &[0x71]).len(), 11_500);
+        assert!(cache.read(&tree, DELEGATIONS).is_none());
+    }
+}
