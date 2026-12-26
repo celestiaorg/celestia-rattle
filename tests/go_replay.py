@@ -5,7 +5,8 @@ Usage: go_replay.py [NAME[:HEIGHT[-HEIGHT]]...] [--each]
 A recording in celestia-rs holds the state after one block as key and value
 pairs, and the later blocks with their results and store changes. The trees
 that this test builds do not have the shape of the trees in Go, so it compares
-the content of the stores and not the roots.
+the content of the stores and not the roots. A recording that starts with a
+genesis file has the same trees, so the test also compares its roots.
 
 With --each, every block starts from the state of Go, so one difference does
 not change the blocks after it.
@@ -27,6 +28,8 @@ ROOT = Path(os.getenv("CELESTIA_REPLAYS", os.getenv("CELESTIA_RS", "../celestia-
 FIXTURES = ROOT / "conformance/fixtures/synthetic"
 # The recordings that this program must match, some without the first block.
 NAMES = """
+v1-v3 failures-v1-v3 gov-v1-v3 staking-v1-v3 amino-v1-v3 v3-rich
+ibc-v2 ibc-v2-tm solomachine-v1 v3-ibc
 v3-ibc-v4:16-19 v3-rich-v4:15-18 v3-history-v4:1007-1010
 v4:17-20 v4-tm:17-25 v4-to-v5:17-25 v4-probes:17-34 v4-evidence:17-25
 v5 v5-tm v5-to-v6 v5-probes v5-evidence
@@ -217,6 +220,14 @@ def compare_events(name, got, want):
     return []
 
 
+def old_consensus(p):
+    """The parameters in the form of the later recordings."""
+    out = {"block": {k: str(v) for k, v in p["block"].items()}, "validator": p["validator"],
+           "evidence": {k.removesuffix("_ns"): str(v) for k, v in p["evidence"].items()},
+           "version": {"app": str(p["version"]["app_version"])}}
+    return out
+
+
 def consensus(raw):
     p = fields(raw)
     block, evidence, validator, version = (fields(one(p, i)) for i in range(1, 5))
@@ -235,7 +246,11 @@ def consensus(raw):
 
 def compare_response(raw, want):
     m = fields(raw)
-    out = compare_events("block", m.get(1, []), want["events"])
+    every = want.get("events")
+    if every is None:
+        every = want["begin_block_events"] + [e for t in want["txs"] for e in t["events"]]
+        every += want["end_block_events"]
+    out = compare_events("block", m.get(1, []), every)
     results = m.get(2, [])
     if len(results) != len(want["txs"]):
         out.append(f"{len(results)} transactions, go {len(want['txs'])}")
@@ -254,6 +269,8 @@ def compare_response(raw, want):
     if updates != go:
         out.append(f"validator updates {updates}, go {go}")
     got, go = consensus(one(m, 4)), want["consensus_param_updates"]
+    if "app_version" in go["version"]:
+        go = old_consensus(go)
     if got != go:
         out.append(f"consensus params:\n    got {got}\n    go  {go}")
     names = ["propose", "propose_delta", "prevote", "prevote_delta", "precommit",
@@ -284,12 +301,18 @@ def compare_store(name, got, want):
 class Recording:
     def __init__(self, name):
         folder = FIXTURES / name
-        self.roots = {h["height"]: h for h in
-                      json.loads((folder / "store-roots.json").read_text())["heights"]}
+        roots = json.loads((folder / "store-roots.json").read_text())
+        self.second = roots.get("upgrade_height_v2", 0)
+        self.roots = {h["height"]: h for h in roots["heights"]}
         self.blocks = {b["height"]: b["result"] for b in lines(folder / "blocks.jsonl.gz")}
         self.results = {r["height"]: r for r in lines(folder / "tx-results.jsonl.gz")}
         self.first = min(self.roots)
-        state = {s["store"]: pairs(s["kv"]) for s in lines(folder / "kv-handoff.jsonl.gz")}
+        self.genesis = None
+        start = "kv-handoff.jsonl.gz"
+        if self.first == 0:
+            self.genesis = json.loads((folder / "genesis.json").read_text())
+            start = "kv-height-0.jsonl.gz"
+        state = {s["store"]: pairs(s["kv"]) for s in lines(folder / start)}
         self.states = {self.first: state}
         diffs = {}
         for d in lines(folder / "kv-diffs.jsonl.gz"):
@@ -297,6 +320,8 @@ class Recording:
         # The updates of a block count two heights later.
         base = validators(state["staking"])
         self.signers = {self.first + i: base for i in range(3)}
+        if self.genesis:
+            self.signers[0] = {}
         for height in sorted(self.results):
             state = {k: dict(v) for k, v in state.items()}
             for d in diffs.get(height, []):
@@ -322,11 +347,40 @@ class Recording:
                        + b"".join(msg(2, msg(1, k) + opt(2, v)) for k, v in sorted(kv.items())))
         return msg(1, out)
 
+    def init_chain(self):
+        g = self.genesis
+        p = g["consensus_params"]
+        block, evidence = p["block"], p["evidence"]
+        age = int(evidence["max_age_duration"])
+        params = msg(1, num(1, int(block["max_bytes"])) + num(2, int(block["max_gas"])))
+        params += msg(2, num(1, int(evidence["max_age_num_blocks"]))
+                      + msg(2, num(1, age // 10**9) + num(2, age % 10**9))
+                      + num(3, int(evidence["max_bytes"])))
+        params += msg(3, b"".join(msg(1, t.encode()) for t in p["validator"]["pub_key_types"]))
+        params += msg(4, num(1, int(p["version"].get("app_version", 0))))
+        return (msg(3, msg(5, msg(1, timestamp(g["genesis_time"])) + msg(2, g["chain_id"].encode())
+                           + msg(3, params) + msg(5, json.dumps(g["app_state"]).encode())
+                           + num(6, int(g["initial_height"]))))
+                + num(4, self.second))
+
+    def compare_roots(self, height, answer):
+        """Only for the trees that this program built from genesis."""
+        go = self.roots[height]
+        got = {text(s, 1): one(s, 2).hex().upper() for s in map(fields, answer.get(6, []))}
+        out = [f"root of {name}: {got.get(name)}, go {root}"
+               for name, root in sorted(go["stores"].items()) if root and got.get(name) != root]
+        found = one(fields(one(fields(one(answer, 1)), 21)), 5).hex().upper()
+        if found != go["app_hash"]:
+            out.append(f"app hash {found}, go {go['app_hash']}")
+        return out
+
     def run(self, first, last, each):
         """Yield the differences of each block."""
         plan = []
         for height in range(first, last + 1):
-            if each or height == first:
+            if height == 1:
+                plan.append(self.init_chain())
+            elif each or height == first:
                 plan.append(self.seed(height - 1))
             plan.append(msg(2, finalize(self.blocks[height], self.signers[height - 1])))
         run = subprocess.run([HERE.parent / "target/celestia-signed", "kv-replay"],
@@ -345,7 +399,7 @@ class Recording:
                 if 4 in start:
                     yield height, [text(start, 4)]
                     return
-                state = dict(self.states[height - 1])
+                state = dict(self.states[height - 1]) if height > 1 else {}
             answer = next(answers, {4: [b"no answer"]})
             if 4 in answer:
                 yield height, [text(answer, 4)]
@@ -359,6 +413,8 @@ class Recording:
                 name = one(s, 1).decode()
                 kv = [fields(p) for p in s.get(2, [])]
                 state[name] = {one(p, 1): one(p, 2) for p in kv}
+            if self.genesis and first == 1 and not each:
+                out += self.compare_roots(height, answer)
             names = self.names(height)
             if one(answer, 5, 0) != len(names):
                 out.append(f"{one(answer, 5, 0)} stores, go {len(names)}")
