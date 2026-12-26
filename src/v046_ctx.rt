@@ -1,0 +1,600 @@
+// The execution context of cosmos-sdk v0.46, for app versions 1 to 3.
+//
+// The keepers of these versions read and write through this context, which
+// charges the gas of each access as Go does. So a keeper here has the store
+// accesses of the Go keeper, in the same order, and no gas rules of its own.
+use crate::{
+    Res,
+    cache::Cache,
+    proto::{bytes, integer, message},
+    state::{Store, Tree},
+    txdecode::go_bytes,
+};
+
+// Why a Go function did not return a value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stop {
+    // An error with its code, codespace and text.
+    Error(usize, &'static [u8], String),
+    // A panic. It passes every caller up to the one that recovers.
+    Panic(String),
+    // The gas meter panicked at this place.
+    Gas(&'static str),
+    // This program cannot go on. The block fails, not the transaction.
+    Broken(&'static str),
+}
+pub type Go<T> = Result<T, Stop>;
+
+impl From<&'static str> for Stop {
+    fn from(why: &'static str) -> Self {
+        Stop::Broken(why)
+    }
+}
+impl Stop {
+    // errorsmod.Wrap. A panic is not an error, so it stays as it is.
+    pub fn wrap(self, text: &str) -> Self {
+        match self {
+            Stop::Error(code, space, log) => Stop::Error(code, space, format!("{text}: {log}")),
+            other => other,
+        }
+    }
+    pub fn is_error(&self) -> bool {
+        matches!(self, Stop::Error(..))
+    }
+}
+pub fn fail<T>(code: usize, space: &'static [u8], log: impl Into<String>) -> Go<T> {
+    Err(Stop::Error(code, space, log.into()))
+}
+pub fn panic<T>(log: impl Into<String>) -> Go<T> {
+    Err(Stop::Panic(log.into()))
+}
+// An error without a registered code.
+pub fn plain<T>(log: impl Into<String>) -> Go<T> {
+    fail(1, b"undefined", log)
+}
+
+// The registered errors of the SDK, by code.
+fn sdk_name(code: usize) -> &'static str {
+    match code {
+        2 => "tx parse error",
+        3 => "invalid sequence",
+        4 => "unauthorized",
+        5 => "insufficient funds",
+        6 => "unknown request",
+        7 => "invalid address",
+        8 => "invalid pubkey",
+        9 => "unknown address",
+        10 => "invalid coins",
+        11 => "out of gas",
+        12 => "memo too large",
+        13 => "insufficient fee",
+        14 => "maximum number of signatures exceeded",
+        15 => "no signatures supplied",
+        16 => "failed to marshal JSON bytes",
+        17 => "failed to unmarshal JSON bytes",
+        18 => "invalid request",
+        24 => "tx intended signer does not match the given signer",
+        26 => "invalid height",
+        29 => "invalid type",
+        30 => "tx timeout height",
+        31 => "unknown extension options",
+        32 => "incorrect account sequence",
+        33 => "failed packing protobuf message to Any",
+        34 => "failed unpacking protobuf message from Any",
+        35 => "internal logic error",
+        36 => "conflict",
+        37 => "feature not supported",
+        38 => "not found",
+        39 => "Internal IO error",
+        41 => "invalid gas limit",
+        _ => "unknown error",
+    }
+}
+// An error of codespace sdk, with a text in front of its name.
+pub fn sdk<T>(code: usize, text: impl AsRef<str>) -> Go<T> {
+    Err(sdk_stop(code, text))
+}
+pub fn sdk_stop(code: usize, text: impl AsRef<str>) -> Stop {
+    let (text, name) = (text.as_ref(), sdk_name(code));
+    let log = if text.is_empty() {
+        name.into()
+    } else {
+        format!("{text}: {name}")
+    };
+    Stop::Error(code, b"sdk", log)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Event {
+    pub kind: Vec<u8>,
+    pub attrs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+impl Event {
+    pub fn new(kind: &[u8], attrs: &[(&[u8], &[u8])]) -> Self {
+        Self {
+            kind: kind.to_vec(),
+            attrs: attrs.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect(),
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![];
+        if !self.kind.is_empty() {
+            bytes(&mut out, 1, &self.kind);
+        }
+        for (k, v) in &self.attrs {
+            let mut pair = vec![];
+            if !k.is_empty() {
+                bytes(&mut pair, 1, k);
+            }
+            if !v.is_empty() {
+                bytes(&mut pair, 2, v);
+            }
+            integer(&mut pair, 3, 1);
+            bytes(&mut out, 2, &pair);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Iavl,
+    Memory,
+    Transient,
+}
+struct Prices {
+    has: usize,
+    delete: usize,
+    read: usize,
+    read_byte: usize,
+    write: usize,
+    write_byte: usize,
+    next: usize,
+}
+impl Kind {
+    fn prices(self) -> Prices {
+        match self {
+            Kind::Transient => Prices {
+                has: 100,
+                delete: 100,
+                read: 100,
+                read_byte: 0,
+                write: 200,
+                write_byte: 3,
+                next: 3,
+            },
+            _ => Prices {
+                has: 1000,
+                delete: 1000,
+                read: 1000,
+                read_byte: 3,
+                write: 2000,
+                write_byte: 30,
+                next: 30,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Meter {
+    pub limit: usize,
+    pub used: usize,
+}
+impl Meter {
+    pub fn infinite() -> Self {
+        Self::new(usize::MAX)
+    }
+    pub fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+    pub fn charge(&mut self, amount: usize, place: &'static str) -> Go<()> {
+        let Some(used) = self.used.checked_add(amount) else {
+            self.used = usize::MAX;
+            return panic(format!("{{ErrorGasOverflow{{{place}}}}}"));
+        };
+        self.used = used;
+        if used > self.limit {
+            return Err(Stop::Gas(place));
+        }
+        Ok(())
+    }
+    pub fn to_limit(&self) -> usize {
+        self.used.min(self.limit)
+    }
+}
+
+pub const MEMORY: &[u8] = b"mem_capability";
+pub const TRANSIENT: &[u8] = b"transient_params";
+
+// The writes of a block to each store. The stores do not change before the
+// end of the block.
+pub struct Overlay {
+    slots: Vec<(Vec<u8>, Kind, Cache)>,
+}
+impl Overlay {
+    pub fn new(stores: &[Store]) -> Self {
+        let mut slots = vec![];
+        for store in stores {
+            slots.push((store.name.clone(), Kind::Iavl, Cache::new()));
+        }
+        slots.push((MEMORY.to_vec(), Kind::Memory, Cache::new()));
+        slots.push((TRANSIENT.to_vec(), Kind::Transient, Cache::new()));
+        Self { slots }
+    }
+    pub fn flush(&self, stores: &mut [Store], memory: &mut Tree, version: usize) -> Res<()> {
+        for ((name, kind, cache), store) in self.slots.iter().zip(stores.iter_mut()) {
+            if *kind != Kind::Iavl || *name != store.name {
+                return Err("the stores changed during a block");
+            }
+            cache.flush(&mut store.tree, version)?;
+        }
+        let (_, _, cache) = self
+            .slots
+            .iter()
+            .find(|s| s.1 == Kind::Memory)
+            .ok_or("missing memory store")?;
+        cache.flush(memory, version)
+    }
+}
+
+// The header of the block, as BeginBlock gets it.
+#[derive(Clone, Default)]
+pub struct Header {
+    pub chain: Vec<u8>,
+    pub height: usize,
+    // google.protobuf.Timestamp and its two fields.
+    pub time: Vec<u8>,
+    pub seconds: i64,
+    pub nanos: usize,
+    pub proposer: Vec<u8>,
+    // tendermint.types.Header
+    pub raw: Vec<u8>,
+}
+impl Header {
+    pub fn unix_nanos(&self) -> i128 {
+        self.seconds as i128 * 1_000_000_000 + self.nanos as i128
+    }
+}
+
+pub struct Ctx<'a> {
+    stores: &'a [Store],
+    memory: &'a Tree,
+    empty: &'a Tree,
+    overlay: &'a mut Overlay,
+    pub header: &'a Header,
+    // The app version of the block.
+    pub version: usize,
+    pub gas: Meter,
+    pub events: Vec<Event>,
+    // The transaction that is executing, as delivered.
+    pub tx: Vec<u8>,
+}
+
+// Where a branch started. Go discards a branch that is not written.
+pub struct Mark {
+    caches: Vec<usize>,
+    events: usize,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(
+        stores: &'a [Store],
+        memory: &'a Tree,
+        empty: &'a Tree,
+        overlay: &'a mut Overlay,
+        header: &'a Header,
+        version: usize,
+    ) -> Self {
+        Self {
+            stores,
+            memory,
+            empty,
+            overlay,
+            header,
+            version,
+            gas: Meter::infinite(),
+            events: vec![],
+            tx: vec![],
+        }
+    }
+    pub fn mark(&self) -> Mark {
+        Mark {
+            caches: self.overlay.slots.iter().map(|s| s.2.mark()).collect(),
+            events: self.events.len(),
+        }
+    }
+    // Drop the writes and the events since a mark. Used gas stays used.
+    pub fn revert(&mut self, mark: &Mark) {
+        for (slot, at) in self.overlay.slots.iter_mut().zip(&mark.caches) {
+            slot.2.revert(*at);
+        }
+        self.events.truncate(mark.events);
+    }
+    pub fn emit(&mut self, kind: &[u8], attrs: &[(&[u8], &[u8])]) {
+        self.events.push(Event::new(kind, attrs));
+    }
+
+    fn slot(&self, store: &[u8]) -> Go<usize> {
+        self.overlay
+            .slots
+            .iter()
+            .position(|s| s.0 == store)
+            .ok_or(Stop::Broken("missing store"))
+    }
+    pub fn mounted(&self, store: &[u8]) -> bool {
+        self.slot(store).is_ok()
+    }
+    fn tree(&self, slot: usize) -> &'a Tree {
+        match self.overlay.slots[slot].1 {
+            Kind::Iavl => &self.stores[slot].tree,
+            Kind::Memory => self.memory,
+            Kind::Transient => self.empty,
+        }
+    }
+    // A value without gas, for what Go reads through another meter.
+    pub fn peek(&self, store: &[u8], key: &[u8]) -> Go<Option<Vec<u8>>> {
+        let i = self.slot(store)?;
+        let found = self.overlay.slots[i].2.read(self.tree(i), key);
+        Ok(found.map(|v| v.to_vec()))
+    }
+    pub fn get(&mut self, store: &[u8], key: &[u8]) -> Go<Option<Vec<u8>>> {
+        let i = self.slot(store)?;
+        let prices = self.overlay.slots[i].1.prices();
+        self.gas.charge(prices.read, "ReadFlat")?;
+        valid(key)?;
+        let value = self.overlay.slots[i].2.read(self.tree(i), key);
+        self.gas.charge(prices.read_byte * key.len(), "ReadPerByte")?;
+        let size = value.map_or(0, |v| v.len());
+        self.gas.charge(prices.read_byte * size, "ReadPerByte")?;
+        Ok(value.map(|v| v.to_vec()))
+    }
+    pub fn has(&mut self, store: &[u8], key: &[u8]) -> Go<bool> {
+        let i = self.slot(store)?;
+        self.gas.charge(self.overlay.slots[i].1.prices().has, "Has")?;
+        valid(key)?;
+        Ok(self.overlay.slots[i].2.read(self.tree(i), key).is_some())
+    }
+    pub fn set(&mut self, store: &[u8], key: &[u8], value: &[u8]) -> Go<()> {
+        let i = self.slot(store)?;
+        let prices = self.overlay.slots[i].1.prices();
+        valid(key)?;
+        self.gas.charge(prices.write, "WriteFlat")?;
+        self.gas.charge(prices.write_byte * key.len(), "WritePerByte")?;
+        self.gas.charge(prices.write_byte * value.len(), "WritePerByte")?;
+        self.overlay.slots[i].2.set(key.to_vec(), Some(value.to_vec()));
+        Ok(())
+    }
+    pub fn delete(&mut self, store: &[u8], key: &[u8]) -> Go<()> {
+        let i = self.slot(store)?;
+        self.gas.charge(self.overlay.slots[i].1.prices().delete, "Delete")?;
+        valid(key)?;
+        self.overlay.slots[i].2.set(key.to_vec(), None);
+        Ok(())
+    }
+
+    // Iterate over the keys from lower up to, but without, upper.
+    pub fn range(
+        &mut self,
+        store: &[u8],
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        reverse: bool,
+    ) -> Go<Iter> {
+        let slot = self.slot(store)?;
+        let mut iter = Iter {
+            slot,
+            mark: self.overlay.slots[slot].2.mark(),
+            stack: vec![self.tree(slot).root],
+            leaf: None,
+            lower: lower.to_vec(),
+            upper: upper.map(|u| u.to_vec()),
+            reverse,
+            current: None,
+            started: false,
+        };
+        iter.advance(self);
+        iter.charge(self)?;
+        Ok(iter)
+    }
+    pub fn iter(&mut self, store: &[u8], prefix: &[u8]) -> Go<Iter> {
+        self.range(store, prefix, prefix_end(prefix).as_deref(), false)
+    }
+    pub fn iter_back(&mut self, store: &[u8], prefix: &[u8]) -> Go<Iter> {
+        self.range(store, prefix, prefix_end(prefix).as_deref(), true)
+    }
+    // All pairs below a prefix, with the gas of a full iteration.
+    pub fn pairs(&mut self, store: &[u8], prefix: &[u8]) -> Go<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut iter = self.iter(store, prefix)?;
+        let mut out = vec![];
+        while let Some(pair) = iter.next(self)? {
+            out.push(pair);
+        }
+        Ok(out)
+    }
+}
+
+fn valid(key: &[u8]) -> Go<()> {
+    if key.is_empty() {
+        return panic("key is nil");
+    }
+    Ok(())
+}
+pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|b| *b != 255)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
+// An iterator sees the writes from before it was made, and no later ones.
+pub struct Iter {
+    slot: usize,
+    mark: usize,
+    stack: Vec<usize>,
+    // The next leaf of the tree, if it was found but not used.
+    leaf: Option<usize>,
+    lower: Vec<u8>,
+    upper: Option<Vec<u8>>,
+    reverse: bool,
+    current: Option<(Vec<u8>, Vec<u8>)>,
+    started: bool,
+}
+impl Iter {
+    // Go charges the pair it stands on when it is made and at each step.
+    fn charge(&self, ctx: &mut Ctx) -> Go<()> {
+        let prices = ctx.overlay.slots[self.slot].1.prices();
+        if let Some((k, v)) = &self.current {
+            ctx.gas.charge(prices.read_byte * k.len(), "ValuePerByte")?;
+            ctx.gas.charge(prices.read_byte * v.len(), "ValuePerByte")?;
+        }
+        ctx.gas.charge(prices.next, "IterNextFlat")
+    }
+    pub fn next(&mut self, ctx: &mut Ctx) -> Go<Option<(Vec<u8>, Vec<u8>)>> {
+        if self.started {
+            if self.current.is_none() {
+                return Ok(None);
+            }
+            self.charge(ctx)?;
+            self.advance(ctx);
+        }
+        self.started = true;
+        Ok(self.current.clone())
+    }
+    // The pair under the iterator, before the first step or after one.
+    pub fn valid(&self) -> bool {
+        self.current.is_some()
+    }
+
+    fn advance(&mut self, ctx: &Ctx) {
+        let tree = ctx.tree(self.slot);
+        let cache = &ctx.overlay.slots[self.slot].2;
+        loop {
+            if self.leaf.is_none() {
+                let upper = self.upper.as_deref();
+                self.leaf = tree.step(&mut self.stack, &self.lower, upper, self.reverse);
+            }
+            let written = cache.seek(&self.lower, self.upper.as_deref(), self.reverse);
+            let stored = self.leaf.map(|i| tree.low(i));
+            let key = match (stored, written) {
+                (None, None) => {
+                    self.current = None;
+                    return;
+                }
+                (Some(k), None) => k.to_vec(),
+                (None, Some(k)) => k.clone(),
+                (Some(a), Some(b)) => match self.reverse {
+                    true => a.max(b).to_vec(),
+                    false => a.min(b).to_vec(),
+                },
+            };
+            let mut value = None;
+            if stored == Some(key.as_slice()) {
+                value = self.leaf.map(|i| tree.node(i).value().to_vec());
+                self.leaf = None;
+            }
+            if let Some(change) = cache.before(&key, self.mark) {
+                value = change.map(|v| v.to_vec());
+            }
+            if self.reverse {
+                self.upper = Some(key.clone());
+            } else {
+                self.lower = key.clone();
+                self.lower.push(0);
+            }
+            if let Some(value) = value {
+                self.current = Some((key, value));
+                return;
+            }
+        }
+    }
+}
+
+// abci.ExecTxResult of a transaction.
+pub fn result(code: usize, space: &[u8], log: &str, wanted: usize, used: usize) -> Vec<u8> {
+    let mut out = vec![];
+    integer(&mut out, 1, code);
+    if !log.is_empty() {
+        bytes(&mut out, 3, &go_bytes(log));
+    }
+    integer(&mut out, 5, wanted);
+    integer(&mut out, 6, used);
+    if !space.is_empty() {
+        bytes(&mut out, 8, space);
+    }
+    out
+}
+pub fn any(url: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut out = message(1, url);
+    if !value.is_empty() {
+        bytes(&mut out, 2, value);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(f: impl FnOnce(&mut Ctx) -> Go<()>) {
+        let mut tree = Tree::new();
+        for i in 0..50u8 {
+            tree.write(&[b'k', i], Some(&[i]), 1).unwrap();
+        }
+        let stores = [Store {
+            name: b"s".to_vec(),
+            tree,
+        }];
+        let (memory, empty) = (Tree::new(), Tree::new());
+        let mut overlay = Overlay::new(&stores);
+        let header = Header::default();
+        let mut ctx = Ctx::new(&stores, &memory, &empty, &mut overlay, &header, 1);
+        f(&mut ctx).unwrap();
+    }
+
+    #[test]
+    fn an_iterator_does_not_see_later_writes() {
+        run(|ctx| {
+            let mut it = ctx.iter(b"s", b"k")?;
+            assert_eq!(it.next(ctx)?, Some((vec![b'k', 0], vec![0])));
+            ctx.set(b"s", &[b'k', 0, 1], &[7])?;
+            ctx.delete(b"s", &[b'k', 1])?;
+            assert_eq!(ctx.gas.used, 39 + 2000 + 30 * 4 + 1000);
+            assert_eq!(it.next(ctx)?, Some((vec![b'k', 1], vec![1])));
+            assert_eq!(it.next(ctx)?, Some((vec![b'k', 2], vec![2])));
+            let all = ctx.pairs(b"s", b"k")?;
+            assert_eq!(all.len(), 50);
+            assert_eq!(all[1], (vec![b'k', 0, 1], vec![7]));
+            assert_eq!(all[2], (vec![b'k', 2], vec![2]));
+            let mut back = ctx.range(b"s", &[b'k', 0], Some(&[b'k', 2]), true)?;
+            assert_eq!(back.next(ctx)?, Some((vec![b'k', 0, 1], vec![7])));
+            assert_eq!(back.next(ctx)?, Some((vec![b'k', 0], vec![0])));
+            assert_eq!(back.next(ctx)?, None);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_reverted_branch_leaves_no_writes() {
+        run(|ctx| {
+            ctx.set(b"s", b"a", b"1")?;
+            let mark = ctx.mark();
+            ctx.set(b"s", b"a", b"2")?;
+            ctx.emit(b"e", &[]);
+            ctx.revert(&mark);
+            assert_eq!(ctx.get(b"s", b"a")?, Some(b"1".to_vec()));
+            assert!(ctx.events.is_empty());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn gas_stops_at_the_limit() {
+        run(|ctx| {
+            ctx.gas = Meter::new(2050);
+            assert_eq!(ctx.set(b"s", b"ab", b"c"), Err(Stop::Gas("WritePerByte")));
+            assert_eq!(ctx.gas.used, 2060);
+            Ok(())
+        });
+    }
+}
