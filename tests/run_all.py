@@ -13,6 +13,8 @@ HERE = Path(__file__).resolve().parent
 LOGS = HERE.parent / "target/test-logs"
 SECONDS = 900
 FIXTURES = Path(os.environ.get("CELESTIA_RS", "../celestia-rs")) / "conformance/fixtures"
+# CI runs these on their own: they need more time or a quiet machine.
+ALONE = {"byzantine", "full_blocks"}
 ARGUMENTS = {"test_state": [str(FIXTURES / "devnet")]}
 
 
@@ -34,7 +36,7 @@ if __name__ == "__main__":
     shard, shards = map(int, sys.argv[2].split("/")) if len(sys.argv) > 2 else (1, 1)
     scripts = [p for p in sorted(HERE.glob("*.py"))
                if "__main__" in p.read_text() and p.name != Path(__file__).name
-               and not p.name.startswith("generate_")][shard - 1::shards]
+               and not p.name.startswith("generate_") and p.stem not in ALONE][shard - 1::shards]
     LOGS.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(jobs) as pool:
         results = list(pool.map(run, scripts))

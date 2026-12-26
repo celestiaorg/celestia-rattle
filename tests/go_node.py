@@ -120,6 +120,7 @@ def go_node(home, p2p_options=None, app_options=None, env=None, height=1, args=(
             [APPD, "start", "--home", str(home), "--force-no-bbr", *args],
             stdout=log, stderr=log, env={**environ, **(env or {})},
         )
+        node.proc = proc
         try:
             def ready():
                 assert proc.poll() is None, node.log.read_text()[-3000:]

@@ -73,6 +73,10 @@ def send(go, amount):
 
         found = wait("transaction", committed)
         assert found["execution_code"] == 0, found
+        # The next transaction needs the sequence from the state after this
+        # block. Go reports a block as committed before it commits this state.
+        wait("state", lambda: int(go.rpc("abci_info")["response"]["last_block_height"])
+             >= int(found["height"]))
 
 
 def same_hashes(go, node, first, last):

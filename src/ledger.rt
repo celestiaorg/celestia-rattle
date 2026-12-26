@@ -8,6 +8,7 @@
 use crate::{
     Res,
     abci::App,
+    bft_state::{Clock, SystemClock},
     block_files::BlockFiles,
     chain::{Chain, Checked, Observed},
     database::Database,
@@ -63,16 +64,23 @@ pub enum Origin {
 // A block that may be executed next. Its record gets the commit later.
 pub struct Ready {
     pub hash: Vec<u8>,
-    id: Vec<u8>,
     checked: Checked,
     seen: std::collections::BTreeSet<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl Ready {
+    pub fn request(&self) -> &[u8] {
+        &self.checked.proposal
+    }
 }
 
 pub struct Ledger {
     pub chain: Chain,
     pub ctx: Observed,
     db: Database,
-    // Records of blocks: 1 block, 2 validators, 3 commit, 6 extended commit.
+    // Records of blocks: 1 block as Go encodes it, 2 validators, 3 commit, 6
+    // extended commit, 7 the bytes of the proposer if they differ from 1.
     pub blocks: Arc<Mutex<BlockFiles>>,
     // Records without transactions, kept while evidence is valid: 1 a block
     // with its header and the commit of the block before it, 2 validators.
@@ -82,6 +90,13 @@ pub struct Ledger {
     results: BlockFiles,
     genesis: Vec<u8>,
     options: Options,
+}
+
+// Go: maxBlockTimeTolerance. More than a third of the power can move the time
+// of a block, but not further than this.
+const TOLERANCE: i128 = 60_000_000_000;
+fn early(time: i128, now: i128) -> bool {
+    time >= now + TOLERANCE
 }
 
 fn header_record(record: &Msg) -> Res<Vec<u8>> {
@@ -323,9 +338,11 @@ impl Ledger {
         let checked = self
             .chain
             .examine(record, &self.ctx.parent, &past, &mut seen)?;
+        if early(checked.now, SystemClock.now()) {
+            return Err("block time is too far in the future");
+        }
         Ok(Ready {
             hash: Msg::parse(&id)?.b(1).to_vec(),
-            id,
             checked,
             seen,
         })
@@ -388,21 +405,37 @@ impl Ledger {
     // Check two blocks from a peer that prove each other, and return the record
     // of the first one. The application still has to accept it.
     pub fn vet(&self, first: &[u8], second: &[u8]) -> Res<(Ready, Vec<u8>)> {
-        let decision = self.chain.sync_decision(first, second)?;
-        let record = self.chain.decided(&Msg::parse(&decision)?)?;
+        let clean = self.chain.clean_response(first)?;
+        let second = self.chain.clean_response(second)?;
+        let decision = self.chain.sync_decision(&clean, &second)?;
+        let mut record = self.chain.decided(&Msg::parse(&decision)?)?;
         let r = Msg::parse(&record)?;
         // The signatures come before the costly checks.
-        let id = self.chain.verify_commit(&r)?;
+        self.chain.verify_commit(&r)?;
         let ready = self.check(&r)?;
-        if ready.id != id {
-            return Err("commit for another block");
+        // Keep the bytes of the proposer, so that we can serve the parts. A Go
+        // peer does not have them.
+        let original = Msg::parse(Msg::parse(first)?.b(3))?.b(1);
+        if original != r.b(1) {
+            let mut kept = record.clone();
+            bytes(&mut kept, 7, original);
+            if crate::bft_reactor::stored_parts(&kept).is_some() {
+                record = kept;
+            }
         }
         Ok((ready, record))
     }
-    // Ask the application about a proposal.
-    pub fn process(&self, app: &mut App, ready: &Ready) -> Res<bool> {
-        let reply = app.handle(&ready.checked.proposal, None)?;
-        Ok(Msg::parse(Msg::parse(&reply)?.b(18))?.n(1) == 1)
+    // Ask the application about a proposal. As in Go, a proposal with which it
+    // cannot cope is a bad one, and does not end the process.
+    pub fn process(&self, app: &mut App, ready: &Ready) -> bool {
+        let ask = |app: &mut App| -> Res<bool> {
+            let reply = app.handle(&ready.checked.proposal, None)?;
+            Ok(Msg::parse(Msg::parse(&reply)?.b(18))?.n(1) == 1)
+        };
+        ask(app).unwrap_or_else(|why| {
+            eprintln!("the application cannot check the proposal: {why}");
+            false
+        })
     }
 
     // Make a decided block durable. It is executed after a crash.
@@ -415,7 +448,14 @@ impl Ledger {
         let height = self.chain.height();
         let request = &ready.checked.request;
         let (response, _) = self.chain.finish(&mut server.app, &ready.checked)?;
-        self.ctx.decided(record, ready.id)?;
+        // The commit has the ID that the validators signed. It also names the
+        // parts, which depend on the bytes of the proposer.
+        let commit = Msg::parse(Msg::parse(&record)?.b(3))?;
+        let id = commit.b(3).to_vec();
+        if Msg::parse(&id)?.b(1) != ready.hash {
+            return Err("commit for another block");
+        }
+        self.ctx.decided(record, id)?;
         let last = self.ctx.history.pop().ok_or("missing decision")?;
         self.ctx.history = vec![last];
         self.ctx.seen = ready.seen;
@@ -469,5 +509,18 @@ impl Ledger {
             headers.prune(next)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_from_the_future_waits() {
+        let now = 1_700_000_000_000_000_000;
+        assert!(!early(now - TOLERANCE, now));
+        assert!(!early(now + TOLERANCE - 1, now));
+        assert!(early(now + TOLERANCE, now));
     }
 }
