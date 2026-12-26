@@ -1,15 +1,17 @@
 """Proposal execution after genesis import, including nested grant rollback."""
 
 from hashlib import sha256
+from unittest.mock import patch
 from delegate_gas import delegate
 from protocol import fields, msg
-from signed_check import bech32
+import go_vectors
+from signed_check import bech32, execute
 from signed_scenario import compare
 
 from gov_escrow import proposals
 
 
-def run(net, staking=False, depth=0):
+def run(net, staking=False, depth=0, **options):
     gov = bech32(sha256(b"gov").digest()[:20])
     validator = None
 
@@ -140,7 +142,7 @@ def run(net, staking=False, depth=0):
         )
         return cases, [0], lambda h: probes
 
-    records = compare(net, scenario, configure)
+    records = compare(net, scenario, configure, **options)
     passed = [
         b"proposal_passed" in e
         for q, r, _ in records
@@ -151,10 +153,30 @@ def run(net, staking=False, depth=0):
     assert passed == [False, False, True, False, True, False], passed
 
 
+def refused(net):
+    """Go v9.0.8, v10.6.0 and v11.0.3 panic when they import nine nested messages."""
+
+    class Checked(Exception):
+        pass
+
+    def check(name, app, requests, logs):
+        (_, reply), *_ = execute(requests[:1])
+        assert b"panic: max depth exceeded" in reply, reply[:200]
+        raise Checked
+
+    with patch.object(go_vectors, "check", check):
+        try:
+            run(net, True, depth=9, recorded="unused")
+        except Checked:
+            return
+    raise AssertionError("not checked")
+
+
 if __name__ == "__main__":
     for name in ("empty", "v9-empty"):
         run(name)
         run(name, True)
         run(name, depth=1)
         run(name, True, depth=2)
-        run(name, True, depth=9)
+        run(name, True, depth=8)
+        refused(name)

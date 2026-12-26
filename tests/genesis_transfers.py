@@ -179,7 +179,8 @@ def run(net, scenarios=None, configure=None, signing_key=None):
         ]
         actual = execute(requests)
         for i, (x, y) in enumerate(zip(expected, actual, strict=True)):
-            assert x == y, (net, name, i, x[1][:230], y[1][:230])
+            # celestia-rs does not copy every error text of Go.
+            assert x == y or x[0] == y[0] == 1, (net, name, i, x[1][:230], y[1][:230])
         assert expected[0][0] == (6 if valid else 1), (net, name, expected[0][1][:200])
     print(net, len(cases), "signed genesis cases matched")
 

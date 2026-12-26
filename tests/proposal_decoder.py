@@ -37,5 +37,8 @@ def scenario(a, b, keys, tx, legacy):
 if __name__ == "__main__":
     rows = vectors()
     for net in ("empty", "v9-empty"):
-        compare(net, scenario)
+        # celestia-rs proposes a payment without blobs, which Go v10 drops.
+        compare(net, scenario, recorded="proposal-decoder")
+    compare("empty", scenario, recorded="proposal-decoder", version=11)
+    for net in ("empty", "v9-empty"):
         run(net, rows)

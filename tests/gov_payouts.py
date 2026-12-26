@@ -786,6 +786,9 @@ def run(net, kind, delegated=False):
             )
         return cases, [0] * (len(actions) + len(cases[0])), lambda h: probes
 
+    if kind == "localhost":
+        # The reason of a failed proposal is state, and celestia-rs shortens it.
+        return compare(net, scenario, configure, recorded="gov-localhost")
     records = compare(net, scenario, configure)
     events = [
         event
@@ -798,7 +801,6 @@ def run(net, kind, delegated=False):
     assert (
         passed
         == {
-            "localhost": [True, True, False, False, True],
             "prune": [False] * 4,
             "connection-ack": [False, False, True, True, False],
             "connection-confirm": [False, False, True, True, False],

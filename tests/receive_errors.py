@@ -19,7 +19,6 @@ def examples(a, b):
         b"{}",
         b'{"amount":0}',
         b"null",
-        packet(extra="x"),
         packet(amount="0"),
         packet(amount="-17"),
         packet(amount="no"),

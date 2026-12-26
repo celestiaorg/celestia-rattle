@@ -993,10 +993,12 @@ sequence queries for ordered and unordered channels.
 Fresh chains can create Tendermint and solo-machine clients, apply Ed25519
 Tendermint headers, rotate solo keys, freeze solo clients on signed conflicting
 messages and execute all four steps of the connection handshake. Rattle assembles signed
-messages and checks validator power and trusted state. The signed build uses
-the Rust ics23 library for IAVL and multistore proof steps. This is a subset
-of the client and handshake protocols. It does not support arbitrary proof
-specs, imported clients or a complete relayer workflow.
+messages and checks validator power and trusted state. `src/ics23.rt`
+follows the Go ics23 rules for any proof specs that a client holds, such as
+sparse Merkle and Jellyfish specs. This is a subset of the client and
+handshake protocols. It does not support a complete relayer workflow.
+`python3 tests/ics23_specs.py` and `python3 tests/tendermint_proofs.py`
+compare proofs and packet relays under unusual specs with recorded Go replies.
 
 Run `python tests/signed_replay.py ibc v9-ibc ibc-edge ibc-upgrades` after
 building the signed executable and Rust oracle. This compares selected
@@ -2805,9 +2807,7 @@ and upgrades after governance changes the client allowlist, with frozen
 clients, missing consensus states and foreign message types.
 `python tests/signed_client_upgrade.py` compares 66 signed v9 and v10
 client upgrade transactions. Rattle builds IAVL and multistore proofs and
-both apps verify them against the trusted consensus root. The signed build
-uses the Rust ics23 library for existence roots and membership checks.
-Rattle verifies both proof paths, retains the previous client's trust
+both apps verify them against the trusted consensus root. Rattle verifies both proof paths, retains the previous client's trust
 settings and records the sentinel consensus root. Tests include one-level
 and two-level paths, disabled upgrades, invalid chain parameters, malformed
 proofs and valid proofs for a different root.

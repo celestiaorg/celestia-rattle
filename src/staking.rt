@@ -341,7 +341,10 @@ pub fn parameter_error(p: &Msg) -> Res<Option<String>> {
     if crate::bank::denom(p.b(5)).is_err() {
         return Ok(Some(format!("invalid denom: {denom}")));
     }
-    let rate = Value::digits(if p.b(6).is_empty() { b"0" } else { p.b(6) }, true)?;
+    if p.b(6).is_empty() {
+        return Ok(Some("minimum commission rate cannot be nil: <nil>".into()));
+    }
+    let rate = Value::digits(p.b(6), true)?;
     if rate.cmp(&Value::default()).is_lt() {
         return Ok(Some(format!(
             "minimum commission rate cannot be negative: {}",
@@ -649,6 +652,27 @@ pub fn consensus_address(raw: &[u8]) -> Res<Vec<u8>> {
         _ => return Err("invalid consensus key"),
     }
     Ok(addr)
+}
+
+// The address and the type of a key that a new validator asks for. A key of the
+// wrong length panics in Go.
+fn requested_key(raw: &[u8]) -> Res<Result<(Vec<u8>, &'static str), String>> {
+    let any = Msg::parse(raw)?;
+    let pk = Msg::parse(any.b(2))?.b(1);
+    Ok(Ok(match any.b(1) {
+        auth::P256 => (auth::p256_address(pk), "secp256r1"),
+        crate::multisig::URL => {
+            if let Err((_, _, reason)) = crate::solo::empty_key(raw) {
+                return Ok(Err(reason));
+            }
+            // No validator can hold such a key, so only the length matters.
+            (vec![0; 20], "PubKeyMultisigThreshold")
+        }
+        auth::ED25519 if pk.len() != 32 => return Ok(Err("pubkey is incorrect size".into())),
+        auth::ED25519 => (consensus_address(raw)?, "ed25519"),
+        _ if pk.len() != 33 => return Ok(Err("length of pubkey is incorrect".into())),
+        _ => (consensus_address(raw)?, "secp256k1"),
+    }))
 }
 pub fn consensus_key(record: &Msg) -> Res<Vec<u8>> {
     let mut key = vec![0x22, 20];
@@ -1113,11 +1137,14 @@ impl Set {
         }
         let tokens = amount(val.b(5))?;
         let shares = Value::stored(val.b(6))?;
-        if tokens == 0 || shares.zero() {
+        // Shares without tokens can leave, but no new stake can join them.
+        if tokens == 0 && !withdraw && !shares.zero() {
             return Err("invalid validator exchange rate");
         }
         let issued = match exact {
             Some(value) => value,
+            // The first delegation sets the exchange rate to one.
+            None if shares.zero() => whole_shares(n)?,
             None => shares.times(n)?.per_token(tokens)?,
         };
         let mut index = vec![0x31, addr.len() as u8];
@@ -1214,6 +1241,8 @@ impl Set {
 
 pub struct Slash {
     pub operator: Vec<u8>,
+    // The tokens before the slash, and how many of them it burned.
+    pub tokens: u128,
     pub burned: u128,
     pub bonded: bool,
     pub newly_jailed: bool,
@@ -1249,21 +1278,20 @@ impl Set {
         let newly_jailed = val.n(3) == 0;
         let n = amount(val.b(5))?;
         let op = k[2..].to_vec();
-        let (assessed, waiting) = self.queue.slash(cache, tree, &op, factor, infraction)?;
-        crate::events::block_burn(
-            out,
-            crate::events::BEGIN,
-            b"not_bonded_tokens_pool",
-            waiting,
-        );
+        let (assessed, waiting) = self
+            .queue
+            .slash(cache, tree, &op, factor, infraction, out)?;
         let (moved, active, pending) = crate::redelegate::slash(
             self, cache, tree, rewards, dist, &op, infraction, height, factor, out,
         )?;
         let burned = n.min(penalty.saturating_sub(assessed).saturating_sub(moved));
-        let record = after_slash(&val, (n - burned).to_string().as_bytes())?;
-        indexes(cache, tree, &k, Some(&record))?;
-        self.observe(&k, Some(&record))?;
-        cache.set(k, Some(record));
+        // Go writes nothing if there is nothing to burn or to jail.
+        if burned != 0 || newly_jailed {
+            let record = after_slash(&val, (n - burned).to_string().as_bytes())?;
+            indexes(cache, tree, &k, Some(&record))?;
+            self.observe(&k, Some(&record))?;
+            cache.set(k, Some(record));
+        }
         let bonded_burn = active
             .checked_add(if bonded { burned } else { 0 })
             .ok_or("burn overflow")?;
@@ -1273,6 +1301,7 @@ impl Set {
             .ok_or("burn overflow")?;
         Ok(Slash {
             operator: op,
+            tokens: n,
             burned,
             bonded,
             newly_jailed,
@@ -1408,6 +1437,11 @@ impl Set {
     }
 }
 
+// The shares that n tokens buy at an exchange rate of one.
+fn whole_shares(n: u128) -> Res<Value> {
+    Value::stored(n.to_string().as_bytes())?.times(1_000_000_000_000_000_000)
+}
+
 // Validate shares before checking the denomination on undelegations.
 pub fn check_delegate(
     cache: &mut Cache,
@@ -1484,15 +1518,17 @@ pub fn check_delegate(
             staking_error(meter, 19, "no delegation for (address, validator) tuple")
         })?;
         let v = Msg::parse(&validator)?;
-        let n = amount(coin.b(2)).unwrap_or(u128::MAX);
         let tokens = amount(v.b(5))?;
-        if n > tokens
-            || Value::stored(v.b(6))?
-                .times(n)?
-                .per_token(tokens)?
-                .cmp(&Value::stored(Msg::parse(record)?.b(3))?)
-                .is_gt()
-        {
+        if tokens == 0 {
+            return Err(staking_error(meter, 22, "insufficient delegation shares"));
+        }
+        // Go multiplies before it compares, and the product can overflow.
+        let n = crate::txdecode::canonical_int(coin.b(2))?;
+        let Ok(product) = Value::stored(v.b(6))?.fixed_integer(&Value::stored(&n)?) else {
+            return Err(meter.reject(111222, "Int overflow".into()));
+        };
+        let held = Value::stored(Msg::parse(record)?.b(3))?;
+        if product.per_token(tokens)?.cmp(&held).is_gt() {
             return Err(meter.reject(18, invalid.into()));
         }
     }
@@ -1616,10 +1652,7 @@ pub fn write_unbond(
 pub const EDIT: &[u8] = b"/cosmos.staking.v1beta1.MsgEditValidator";
 
 pub fn operator(text: &[u8]) -> Res<Vec<u8>> {
-    if !text.to_ascii_lowercase().starts_with(b"celestiavaloper1") {
-        return Err("invalid operator");
-    }
-    address::decode(text)
+    address::prefixed_by(text, b"celestiavaloper")
 }
 
 fn nil_staking(m: &mut crate::gas::Meter) -> &'static str {
@@ -1905,9 +1938,12 @@ pub fn registration_error(
     if m.many(6).is_empty() {
         return fail(39, "empty validator public key");
     }
+    // These numbers can use all 256 bits. The bank refuses the large ones later.
+    let number = |raw: &[u8]| Value::stored(&crate::txdecode::canonical_int(raw)?);
+    let rate_of = |raw: &[u8]| Value::stored(&crate::txdecode::canonical_number(raw, true)?);
+    let positive = |raw: &[u8]| !raw.is_empty() && !raw.starts_with(b"-");
     let coin = Msg::parse(m.b(7))?;
-    let n = amount(coin.b(2)).unwrap_or(0);
-    if n == 0 || crate::bank::denom(coin.b(1)).is_err() {
+    if !positive(coin.b(2)) || number(coin.b(2))?.zero() || crate::bank::denom(coin.b(1)).is_err() {
         return fail(18, "invalid delegation amount");
     }
     let desc = Msg::parse(m.b(1))?;
@@ -1924,8 +1960,9 @@ pub fn registration_error(
     if rates.b(2).starts_with(b"-") {
         return fail(9, "commission must be positive");
     }
-    let max = amount(rates.b(2))?;
-    if max > 1_000_000_000_000_000_000 {
+    let one = whole_shares(1)?;
+    let max = rate_of(rates.b(2))?;
+    if max.cmp(&one).is_gt() {
         return fail(10, "commission cannot be more than 100%");
     }
     if rates.b(1).is_empty() {
@@ -1934,8 +1971,8 @@ pub fn registration_error(
     if rates.b(1).starts_with(b"-") {
         return fail(9, "commission must be positive");
     }
-    let rate = amount(rates.b(1))?;
-    if rate > max {
+    let rate = rate_of(rates.b(1))?;
+    if rate.cmp(&max).is_gt() {
         return fail(11, "commission cannot be more than the max rate");
     }
     if rates.b(3).is_empty() {
@@ -1944,7 +1981,7 @@ pub fn registration_error(
     if rates.b(3).starts_with(b"-") {
         return fail(13, "commission change rate must be positive");
     }
-    if amount(rates.b(3))? > max {
+    if rate_of(rates.b(3))?.cmp(&max).is_gt() {
         return fail(
             14,
             "commission change rate cannot be more than the max rate",
@@ -1953,11 +1990,10 @@ pub fn registration_error(
     if m.b(3).is_empty() {
         return Err(nil_staking(gas));
     }
-    let min = amount(m.b(3)).unwrap_or(0);
-    if min == 0 {
+    if !positive(m.b(3)) || number(m.b(3))?.zero() {
         return fail(18, "minimum self delegation must be a positive integer");
     }
-    if min > n {
+    if number(m.b(3))?.cmp(&number(coin.b(2))?).is_gt() {
         return fail(
             16,
             "validator's self delegation must be greater than their minimum self delegation",
@@ -1965,6 +2001,8 @@ pub fn registration_error(
     }
     let params = cache.read(tree, &[0x51]).ok_or("missing staking params")?;
     gas.read(1, params.len())?;
+    let rate = amount(&rate.encode())?;
+    let max = amount(&max.encode())?;
     let minimum = amount(Msg::parse(params)?.b(6))?;
     if rate < minimum {
         return fail(
@@ -1995,8 +2033,12 @@ pub fn registration_error(
             "validator already exist for this operator address; must use new validator operator address",
         );
     }
-    let mut cons = vec![0x22, 20];
-    cons.extend_from_slice(&consensus_address(m.b(6))?);
+    let (address, kind) = match requested_key(m.b(6))? {
+        Ok(key) => key,
+        Err(reason) => return Ok(Some((111222, reason))),
+    };
+    let mut cons = vec![0x22, address.len() as u8];
+    cons.extend_from_slice(&address);
     let index = cache.read(tree, &cons);
     gas.read(cons.len(), index.unwrap_or_default().len())?;
     if let Some(existing) = index {
@@ -2041,21 +2083,17 @@ pub fn registration_error(
         }
     }
     if !cp.many(3).is_empty() {
-        let kind = if Msg::parse(m.b(6))?.b(1) == auth::ED25519 {
-            "ed25519"
-        } else {
-            "secp256k1"
-        };
         let allowed = Msg::parse(cp.b(3))?.many(1);
         if !allowed.contains(&kind.as_bytes()) {
             let names = allowed
                 .iter()
                 .map(|k| String::from_utf8_lossy(k))
-                .collect::<Vec<_>>();
+                .collect::<Vec<_>>()
+                .join(" ");
             return fail(
                 6,
                 &format!(
-                    "got: {kind}, expected: {names:?}: validator pubkey type is not supported"
+                    "got: {kind}, expected: [{names}]: validator pubkey type is not supported"
                 ),
             );
         }
@@ -2074,13 +2112,45 @@ impl Set {
         time: &[u8],
         height: usize,
         gas: &mut crate::gas::Meter,
+        bond: impl FnMut(&mut crate::gas::Meter, &[u8], u128) -> Res<()>,
+    ) -> Res<(Vec<u8>, u128)> {
+        let Some((less, wanted)) = cap(m.b(7))? else {
+            return self.create(
+                stake,
+                tree,
+                rewards,
+                dist,
+                m,
+                m.b(7),
+                time,
+                height,
+                gas,
+                bond,
+            );
+        };
+        self.create(
+            stake, tree, rewards, dist, m, &less, time, height, gas, bond,
+        )
+        .inspect_err(|_| uncap(gas, &wanted))
+    }
+    fn create(
+        &mut self,
+        stake: &mut Cache,
+        tree: &crate::state::Tree,
+        rewards: &mut Cache,
+        dist: &crate::state::Tree,
+        m: &Msg,
+        coin: &[u8],
+        time: &[u8],
+        height: usize,
+        gas: &mut crate::gas::Meter,
         mut bond: impl FnMut(&mut crate::gas::Meter, &[u8], u128) -> Res<()>,
     ) -> Res<(Vec<u8>, u128)> {
         let op = operator(m.b(5))?;
         if op.len() != 20 {
             return Err("invalid operator");
         }
-        let coin = Msg::parse(m.b(7))?;
+        let coin = Msg::parse(coin)?;
         let n = amount(coin.b(2))?;
         let shares = Value::stored(coin.b(2))?
             .times(1_000_000_000_000_000_000)?
@@ -2189,9 +2259,81 @@ pub fn delegation_message(url: &[u8]) -> bool {
     )
 }
 
+// The operator address as its creator wrote it. Reward events print this text.
+pub fn operator_name(stake: &Cache, tree: &crate::state::Tree, op: &[u8]) -> Res<Vec<u8>> {
+    let raw = stake
+        .read(tree, &[&[0x21, op.len() as u8], op].concat())
+        .ok_or("missing validator")?;
+    Ok(Msg::parse(raw)?.b(1).to_vec())
+}
+
+// More utia than any account can hold. Go finds this out from the balance,
+// after steps that this code does with narrower integers.
+const BEYOND: u128 = 1_000_000_000_000_000_000_000_000;
+
+// Returns the coin with a smaller amount, still beyond every balance, and the
+// text of the original amount.
+fn cap(coin: &[u8]) -> Res<Option<(Vec<u8>, String)>> {
+    let coin = Msg::parse(coin)?;
+    // The message checks reject a missing or negative amount later.
+    let Ok(wanted) = Value::digits(coin.b(2), false) else {
+        return Ok(None);
+    };
+    let most = BEYOND.to_string();
+    if !wanted.cmp(&Value::digits(most.as_bytes(), false)?).is_gt() {
+        return Ok(None);
+    }
+    let mut less = message(1, coin.b(1));
+    bytes(&mut less, 2, most.as_bytes());
+    Ok(Some((less, wanted.text(false))))
+}
+
+fn uncap(meter: &mut crate::gas::Meter, wanted: &str) {
+    if let Some(failure) = meter.failure.as_mut() {
+        let shown = format!("{BEYOND}utia");
+        failure.reason = failure.reason.replace(&shown, &format!("{wanted}utia"));
+    }
+}
+
 // Signed transactions and executed governance proposals update the same
 // validator set, reward periods, pool balances and unbonding queues.
 pub fn execute_delegation(
+    set: &mut Set,
+    stake: &mut Cache,
+    rewards: &mut Cache,
+    stores: &[crate::state::Store],
+    bank: &mut Cache,
+    auth: &mut Cache,
+    any: &Msg,
+    height: usize,
+    now: usize,
+    meter: &mut crate::gas::Meter,
+    result: &mut crate::events::Results,
+) -> Res<()> {
+    let capped = if any.b(1) == DELEGATE {
+        cap(Msg::parse(any.b(2))?.b(3))?
+    } else {
+        None
+    };
+    let Some((coin, wanted)) = capped else {
+        return run_delegation(
+            set, stake, rewards, stores, bank, auth, any, height, now, meter, result,
+        );
+    };
+    let mut less = message(1, any.b(1));
+    let old = Msg::parse(any.b(2))?;
+    let mut body = message(1, old.b(1));
+    bytes(&mut body, 2, old.b(2));
+    bytes(&mut body, 3, &coin);
+    bytes(&mut less, 2, &body);
+    let any = &Msg::parse(&less)?;
+    run_delegation(
+        set, stake, rewards, stores, bank, auth, any, height, now, meter, result,
+    )
+    .inspect_err(|_| uncap(meter, &wanted))
+}
+
+fn run_delegation(
     set: &mut Set,
     stake: &mut Cache,
     rewards: &mut Cache,
@@ -2259,6 +2401,11 @@ pub fn execute_delegation(
         crate::distribution::before(rewards, &store.tree, stake, tree, any.b(2), height)?
     } else {
         false
+    };
+    // The change can remove the validator, so read its text first.
+    let name = match paid {
+        true => Some(operator_name(stake, tree, &op)?),
+        false => None,
     };
     let DelegationChange {
         prior_rate,
@@ -2391,7 +2538,7 @@ pub fn execute_delegation(
             commission = Some((to, coins));
         }
     }
-    result.staking(any, n, shares, completion, paid, bonded, commission)?;
+    result.staking(any, n, shares, completion, name, bonded, commission)?;
     if withdraw {
         if bonded {
             bank.release(&stores[0].tree, None, n)?;

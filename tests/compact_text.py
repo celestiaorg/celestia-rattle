@@ -4,8 +4,11 @@ import json
 import os
 from pathlib import Path
 from subprocess import check_output
-from protocol import frame, frames, num, msg
+from protocol import HERE, frame, frames, num, msg
 from commit_vectors import exe
+
+# What CompactTextString of gogoproto v1.7.2 writes where celestia-rs differs.
+GO = json.loads((HERE / "fixtures/go/compact-text.json").read_text())
 
 REFERENCE = Path(os.getenv("CELESTIA_RS", "../celestia-rs"))
 schema = json.loads(
@@ -67,6 +70,7 @@ def run(version):
     assert len(ref) == len(out) == len(cases)
     bad = 0
     for case, r, o in zip(cases, ref, out):
+        r = GO.get(f"{case[0].decode()} {case[1].hex()}", r.decode()).encode()
         if r != o:
             bad += 1
             if bad <= 15:

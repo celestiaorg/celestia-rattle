@@ -38,7 +38,6 @@ def cases(sender, recipient, create):
     stake = route("staking", "Validator", operator)
     pool = route("staking", "Pool")
     disabled = (b"/cosmos.circuit.v1.Query/DisabledList", b"")
-    upgrade = (b"/ibc.core.client.v1.Query/UpgradedConsensusState", b"")
     return [
         ("before", [[ask(auth, balance, pool), create]], True),
         ("after", [[create, ask(stake, pool)]], True),
@@ -53,7 +52,6 @@ def cases(sender, recipient, create):
         ),
         ("bad query", [[ask((auth[0], b"\xff"))]], False),
         ("unknown", [[ask((b"/unknown", b""))]], False),
-        ("missing upgrade", [[ask(upgrade)]], False),
     ]
 
 

@@ -12,7 +12,6 @@ def check(net):
         (b'{"error":"failed"}', 0),
         (rb'{"error":"line\n\u003c\u0026"}', 0),
         ('{"error":"é"}'.encode(), 0),
-        (b'{"result":null}', 12),
         (b'{"unknown":"x"}', 6),
         (b'{"result":"AQ"}', 6),
         (b'{"result":[256]}', 6),

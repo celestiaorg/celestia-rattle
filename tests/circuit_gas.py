@@ -35,8 +35,10 @@ def run(net):
         )
 
     perms = num(1, 1) + msg(2, SEND)
-    for who in (b"", b"bad", operator(b)):
+    for who in (b"", b"bad"):
         assert check("bad grantee", [grant(who, perms)])[1] == 1
+    # celestia-app v9.0.8, v10.6.0 and v11.0.3 return ErrLogic.
+    check("other prefix", [grant(operator(b), perms)], go={1: 35, 6: 63788, 8: b"sdk"})
     assert check("nil permissions", [grant(b, None)])[1] == 18
     assert check("empty permissions", [grant(b, b"")]).get(1, 0) == 0
     count = 0

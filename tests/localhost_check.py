@@ -1,7 +1,7 @@
 """Compare relay admission and simulation on the local IBC connection."""
 
 from localhost_packets import configure, handshake, payments
-from protocol import fields, msg, num
+from protocol import msg, num
 from simulate_devnets import queries
 from signed_scenario import compare
 
@@ -37,11 +37,6 @@ def scenario(a, b, keys, tx, legacy):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        records = compare(net, scenario, configure)
-        codes = [
-            dict(fields(next(fields(r))[1])).get(1, 0)
-            for q, r, _ in records
-            if next(fields(q))[0] == 8
-        ]
-        assert codes == [30, 0, 30, 2, 0, 22, 30, 22, 2, 0, 22, 22, 30], codes
-        print(net, len(codes), "relay checks and", 2 * len(codes), "simulation queries")
+        # celestia-rs shortens the texts of refused localhost proofs.
+        # Each relay is checked, checked again and simulated.
+        compare(net, scenario, configure, recorded="localhost-check", logs=False)

@@ -1,0 +1,770 @@
+// ICS-23 proofs as ibc-go checks them with github.com/cosmos/ics23/go
+// v0.11.0. The proof specs come from the client state, which anyone can
+// create, so each limit and each Go panic is reachable by a transaction.
+// Go int is 64 bits. A recovered Go panic is an error with code 111222.
+use crate::proto::Msg;
+
+type Res<T> = Result<T, &'static str>;
+pub type Fail = (usize, String);
+
+// A Go panic, unlike a returned error, ends the whole message.
+enum Stop {
+    Error(String),
+    Panic(String),
+}
+type Go<T> = Result<T, Stop>;
+
+const NIL: &str = "runtime error: invalid memory address or nil pointer dereference";
+
+struct Leaf {
+    hash: i32,
+    prehash_key: i32,
+    prehash_value: i32,
+    length: i32,
+    prefix: Vec<u8>,
+}
+struct Inner {
+    order: Vec<i32>,
+    child: i64,
+    shortest: i64,
+    longest: i64,
+    empty: Vec<u8>,
+    hash: i32,
+}
+struct Spec {
+    leaf: Option<Leaf>,
+    inner: Option<Inner>,
+    deepest: i64,
+    shallowest: i64,
+    prehash: bool,
+}
+// Go slices a byte field up to its capacity, so checks of empty children
+// can read behind its end. The backing arrays reproduce those bytes.
+struct Step {
+    hash: i32,
+    prefix: Vec<u8>,
+    suffix: Vec<u8>,
+    prefix_backing: Vec<u8>,
+    suffix_backing: Vec<u8>,
+}
+struct Exist {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    leaf: Option<Leaf>,
+    path: Vec<Step>,
+}
+struct Absent {
+    left: Option<Exist>,
+    right: Option<Exist>,
+}
+enum Proof {
+    Exist(Exist),
+    Absent(Absent),
+    Other(&'static str),
+}
+
+fn int(m: &Msg, id: usize) -> i32 {
+    m.n(id) as i32
+}
+fn size<T>(items: &[T]) -> i64 {
+    items.len() as i64
+}
+
+impl Leaf {
+    fn read(m: &Msg, id: usize) -> Res<Option<Self>> {
+        if m.many(id).is_empty() {
+            return Ok(None);
+        }
+        let raw = m.merged(id);
+        let m = Msg::read(&raw, true)?;
+        Ok(Some(Self {
+            hash: int(&m, 1),
+            prehash_key: int(&m, 2),
+            prehash_value: int(&m, 3),
+            length: int(&m, 4),
+            prefix: m.b(5).to_vec(),
+        }))
+    }
+    fn apply(&self, key: &[u8], value: &[u8]) -> Result<Vec<u8>, String> {
+        if key.is_empty() {
+            return Err("leaf op needs key".into());
+        }
+        if value.is_empty() {
+            return Err("leaf op needs value".into());
+        }
+        let mut data = self.prefix.clone();
+        let key = framed(self.length, optional_hash(self.prehash_key, key));
+        data.extend(key.map_err(|e| format!("prehash key, {e}"))?);
+        let value = framed(self.length, optional_hash(self.prehash_value, value));
+        data.extend(value.map_err(|e| format!("prehash value, {e}"))?);
+        hash(self.hash, &data)
+    }
+    fn check(&self, spec: &Spec) -> Result<(), String> {
+        let Some(want) = &spec.leaf else {
+            return Err("spec.LeafSpec must be non-nil".into());
+        };
+        if spec.iavl() {
+            iavl_prefix(&self.prefix, self.hash, 0)?;
+        }
+        for (name, got, want) in [
+            ("HashOp", self.hash, want.hash),
+            ("PrehashKey", self.prehash_key, want.prehash_key),
+            ("PrehashValue", self.prehash_value, want.prehash_value),
+            ("LengthOp", self.length, want.length),
+        ] {
+            if got != want {
+                return Err(format!("unexpected {name}: {got}"));
+            }
+        }
+        if !self.prefix.starts_with(&want.prefix) {
+            return Err("leaf Prefix doesn't start with the spec prefix".into());
+        }
+        Ok(())
+    }
+}
+
+impl Spec {
+    fn read(raw: &[u8]) -> Res<Self> {
+        let m = Msg::read(raw, true)?;
+        let mut inner = None;
+        if !m.many(2).is_empty() {
+            let raw = m.merged(2);
+            let i = Msg::read(&raw, true)?;
+            inner = Some(Inner {
+                order: i.numbers(1)?.iter().map(|&n| n as i32).collect(),
+                child: int(&i, 2) as i64,
+                shortest: int(&i, 3) as i64,
+                longest: int(&i, 4) as i64,
+                empty: i.b(5).to_vec(),
+                hash: int(&i, 6),
+            });
+        }
+        Ok(Self {
+            leaf: Leaf::read(&m, 1)?,
+            inner,
+            deepest: int(&m, 3) as i64,
+            shallowest: int(&m, 4) as i64,
+            prehash: m.n(5) != 0,
+        })
+    }
+    // Go recognizes the IAVL spec by these fields and adds prefix checks.
+    fn iavl(&self) -> bool {
+        let (Some(l), Some(i)) = (&self.leaf, &self.inner) else {
+            return false;
+        };
+        (l.hash, l.prehash_key, l.prehash_value, l.length) == (1, 0, 1, 1)
+            && (i.hash, i.shortest, i.longest, i.child) == (1, 4, 12, 33)
+            && i.order.len() == 2
+    }
+    // Go drops the error of an unsupported hash and compares an empty key.
+    fn comparable(&self, key: &[u8]) -> Go<Vec<u8>> {
+        if !self.prehash {
+            return Ok(key.to_vec());
+        }
+        match &self.leaf {
+            Some(l) => Ok(optional_hash(l.prehash_key, key).unwrap_or_default()),
+            None => Err(Stop::Panic(NIL.into())),
+        }
+    }
+}
+
+impl Step {
+    fn read(raw: &[u8]) -> Res<Self> {
+        let m = Msg::read(raw, true)?;
+        let backing = |id| {
+            let mut data = vec![];
+            for part in m.many(id) {
+                replace(&mut data, part);
+            }
+            data
+        };
+        Ok(Self {
+            hash: int(&m, 1),
+            prefix: m.b(2).to_vec(),
+            suffix: m.b(3).to_vec(),
+            prefix_backing: backing(2),
+            suffix_backing: backing(3),
+        })
+    }
+    fn apply(&self, child: &[u8]) -> Result<Vec<u8>, String> {
+        if child.is_empty() {
+            return Err("inner op needs child value".into());
+        }
+        hash(self.hash, &[&self.prefix, child, &self.suffix].concat())
+    }
+    fn check(&self, spec: &Spec, layer: i64) -> Result<(), String> {
+        let Some(want) = &spec.inner else {
+            return Err("spec.InnerSpec must be non-nil".into());
+        };
+        let Some(leaf) = &spec.leaf else {
+            return Err("spec.LeafSpec must be non-nil".into());
+        };
+        if self.hash != want.hash {
+            return Err(format!("unexpected HashOp: {}", self.hash));
+        }
+        if spec.iavl() {
+            iavl_prefix(&self.prefix, self.hash, layer)?;
+        }
+        if self.prefix.starts_with(&leaf.prefix) {
+            return Err("inner Prefix starts with the leaf prefix".into());
+        }
+        let n = size(&self.prefix);
+        if n < want.shortest {
+            return Err(format!("innerOp prefix too short ({n})"));
+        }
+        // Each factor fits in 32 bits or is a length, so nothing overflows.
+        if n > want.longest + (size(&want.order) - 1) * want.child {
+            return Err(format!("innerOp prefix too long ({n})"));
+        }
+        if want.child <= 0 {
+            return Err("spec.InnerSpec.ChildSize must be >= 1".into());
+        }
+        if size(&self.suffix) % want.child != 0 {
+            return Err("InnerOp suffix malformed".into());
+        }
+        Ok(())
+    }
+}
+
+impl Exist {
+    fn read(raw: &[u8]) -> Res<Self> {
+        let m = Msg::read(raw, true)?;
+        Ok(Self {
+            key: m.b(1).to_vec(),
+            value: m.b(2).to_vec(),
+            leaf: Leaf::read(&m, 3)?,
+            path: m
+                .many(4)
+                .iter()
+                .map(|s| Step::read(s))
+                .collect::<Res<_>>()?,
+        })
+    }
+    fn part(m: &Msg, id: usize) -> Res<Option<Self>> {
+        if m.many(id).is_empty() {
+            return Ok(None);
+        }
+        Self::read(&m.merged(id)).map(Some)
+    }
+    fn root(&self, spec: Option<&Spec>) -> Result<Vec<u8>, String> {
+        let leaf = self
+            .leaf
+            .as_ref()
+            .ok_or("existence Proof needs defined LeafOp")?;
+        let mut result = leaf
+            .apply(&self.key, &self.value)
+            .map_err(|e| format!("leaf, {e}"))?;
+        for step in &self.path {
+            result = step.apply(&result).map_err(|e| format!("inner, {e}"))?;
+            if let Some(inner) = spec.and_then(|s| s.inner.as_ref()) {
+                if size(&result) > inner.child && inner.child >= 32 {
+                    return Err("inner, %!w(<nil>)".into());
+                }
+            }
+        }
+        Ok(result)
+    }
+    fn verify(&self, spec: &Spec, root: &[u8], key: &[u8], value: &[u8]) -> Result<(), String> {
+        let leaf = self
+            .leaf
+            .as_ref()
+            .ok_or("existence Proof needs defined LeafOp")?;
+        leaf.check(spec).map_err(|e| format!("leaf, {e}"))?;
+        let depth = size(&self.path);
+        if spec.shallowest > 0 && depth < spec.shallowest {
+            return Err(format!("innerOps depth too short: {depth}"));
+        }
+        let deepest = if spec.deepest == 0 { 128 } else { spec.deepest };
+        if depth > deepest {
+            return Err(format!("innerOps depth too long: {depth}"));
+        }
+        for (i, step) in self.path.iter().enumerate() {
+            step.check(spec, i as i64 + 1)
+                .map_err(|e| format!("inner, {e}"))?;
+        }
+        if key != self.key {
+            return Err("provided key doesn't match proof".into());
+        }
+        if value != self.value {
+            return Err("provided value doesn't match proof".into());
+        }
+        if self.root(Some(spec))? != root {
+            return Err("calculated root doesn't match provided root".into());
+        }
+        Ok(())
+    }
+}
+
+impl Proof {
+    // The last member of the protobuf oneof wins and replaces earlier ones.
+    fn read(raw: &[u8]) -> Res<Self> {
+        let mut found = Self::Other("<nil>");
+        let mut r = crate::wire::Reader { rest: raw };
+        while !r.rest.is_empty() {
+            let tag = r.number()?;
+            found = match tag {
+                10 => Self::Exist(Exist::read(r.bytes()?)?),
+                18 => {
+                    let m = Msg::read(r.bytes()?, true)?;
+                    Self::Absent(Absent {
+                        left: Exist::part(&m, 2)?,
+                        right: Exist::part(&m, 3)?,
+                    })
+                }
+                26 | 34 => {
+                    r.bytes()?;
+                    Self::Other(if tag == 26 {
+                        "*ics23.CommitmentProof_Batch"
+                    } else {
+                        "*ics23.CommitmentProof_Compressed"
+                    })
+                }
+                _ => {
+                    r.skip(tag)?;
+                    continue;
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn hash(op: i32, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = [0; 64];
+    let n = crate::ics23_hash(op.max(0) as usize, data, &mut out);
+    if n == 0 {
+        return Err(format!("unsupported hashop: {op}"));
+    }
+    Ok(out[..n].to_vec())
+}
+fn optional_hash(op: i32, data: &[u8]) -> Result<Vec<u8>, String> {
+    if op == 0 {
+        return Ok(data.to_vec());
+    }
+    hash(op, data)
+}
+fn framed(op: i32, data: Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    let data = data?;
+    let n = data.len();
+    let mut out = match op {
+        0 => vec![],
+        7 if n == 32 => vec![],
+        8 if n == 64 => vec![],
+        7 => return Err(format!("data was {n} bytes, not 32")),
+        8 => return Err(format!("data was {n} bytes, not 64")),
+        1 => {
+            let mut out = vec![];
+            crate::wire::number(&mut out, n);
+            out
+        }
+        3 => (n as u32).to_be_bytes().to_vec(),
+        4 => (n as u32).to_le_bytes().to_vec(),
+        5 => n.to_be_bytes().to_vec(),
+        6 => n.to_le_bytes().to_vec(),
+        _ => return Err(format!("unsupported lengthop: {op}")),
+    };
+    out.extend(data);
+    Ok(out)
+}
+
+// IAVL prefixes hold the height, size and version as signed varints. An
+// inner prefix then has the length of one child, and maybe the left child.
+fn iavl_prefix(prefix: &[u8], hash: i32, layer: i64) -> Result<(), String> {
+    let mut r = crate::wire::Reader { rest: prefix };
+    let mut height = 0;
+    for i in 0..3 {
+        let n = r.number().map_err(|e| e.to_string())?;
+        if n & 1 == 1 {
+            return Err("wrong value in IAVL leaf op".into());
+        }
+        if i == 0 {
+            height = (n >> 1) as i64;
+        }
+    }
+    if height < layer {
+        return Err("wrong value in IAVL leaf op".into());
+    }
+    let rest = r.rest.len();
+    if layer == 0 && rest != 0 || layer != 0 && !(matches!(rest, 1 | 34) && hash == 1) {
+        return Err("invalid op".into());
+    }
+    Ok(())
+}
+
+// Capacity that the Go allocator gives a byte slice of this length.
+fn capacity(n: usize) -> usize {
+    const CLASSES: [usize; 67] = [
+        8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320,
+        352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408, 1536, 1792,
+        2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528, 6784, 6912, 8192, 9472,
+        9728, 10240, 10880, 12288, 13568, 14336, 16384, 18432, 19072, 20480, 21760, 24576, 27264,
+        28672, 32768,
+    ];
+    if n == 0 {
+        return 0;
+    }
+    match CLASSES.iter().find(|&&c| c >= n) {
+        Some(&c) => c,
+        None => n.div_ceil(8192).saturating_mul(8192),
+    }
+}
+// gogoproto decodes bytes with append(field[:0], data...). A repeated field
+// keeps the old array, and thus the old tail, when the new value fits.
+fn replace(array: &mut Vec<u8>, data: &[u8]) {
+    let old = array.len();
+    if data.len() <= old {
+        array[..data.len()].copy_from_slice(data);
+        return;
+    }
+    let mut cap = data.len();
+    if data.len() <= old.saturating_mul(2) {
+        cap = old * 2;
+        if old >= 256 {
+            cap = old;
+            while cap < data.len() {
+                cap = cap.saturating_add(cap.saturating_add(768) >> 2);
+            }
+        }
+    }
+    *array = data.to_vec();
+    array.resize(capacity(cap), 0);
+}
+
+impl Inner {
+    fn position(&self, branch: i64) -> Go<i64> {
+        if branch < 0 || branch >= size(&self.order) {
+            return Err(Stop::Panic(format!("invalid branch: {branch}")));
+        }
+        match self.order.iter().position(|&b| b as i64 == branch) {
+            Some(i) => Ok(i as i64),
+            None => Err(Stop::Panic(format!(
+                "branch {branch} not found in order [{}]",
+                self.order
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ))),
+        }
+    }
+    fn padding(&self, branch: i64) -> Go<(i64, i64, i64)> {
+        let at = self.position(branch)?;
+        let left = at * self.child;
+        Ok((
+            left + self.shortest,
+            left + self.longest,
+            (size(&self.order) - 1 - at) * self.child,
+        ))
+    }
+    fn branch(&self, step: &Step) -> Go<Option<i64>> {
+        for branch in 0..size(&self.order) {
+            if step.padded(self.padding(branch)?) {
+                return Ok(Some(branch));
+            }
+        }
+        Ok(None)
+    }
+    fn placeholder(&self, array: &[u8], from: i64) -> Go<bool> {
+        // The caller computed from without overflow and child is positive.
+        let to = from + self.child;
+        if to > size(array) {
+            return Err(Stop::Panic(format!(
+                "runtime error: slice bounds out of range [:{to}] with capacity {}",
+                array.len()
+            )));
+        }
+        if from < 0 || to < from {
+            return Err(Stop::Panic(format!(
+                "runtime error: slice bounds out of range [{from}:{to}]"
+            )));
+        }
+        Ok(array[from as usize..to as usize] == self.empty)
+    }
+    fn left_empty(&self, step: &Step) -> Go<bool> {
+        let left = self.branch(step)?.unwrap_or(0);
+        let start = size(&step.prefix) - left * self.child;
+        if left == 0 || start < 0 {
+            return Ok(false);
+        }
+        for i in 0..left {
+            let from = start + self.position(i)? * self.child;
+            if !self.placeholder(&step.prefix_backing, from)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn right_empty(&self, step: &Step) -> Go<bool> {
+        let Some(branch) = self.branch(step)? else {
+            return Ok(false);
+        };
+        let right = size(&self.order) - 1 - branch;
+        if right == 0 || size(&step.suffix) != right * self.child {
+            return Ok(false);
+        }
+        for i in 0..right {
+            let from = self.position(i)? * self.child;
+            if !self.placeholder(&step.suffix_backing, from)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn outermost(&self, path: &[Step], left: bool) -> Go<bool> {
+        let branch = if left { 0 } else { size(&self.order) - 1 };
+        let padding = self.padding(branch)?;
+        for step in path {
+            if step.padded(padding) {
+                continue;
+            }
+            let empty = if left {
+                self.left_empty(step)?
+            } else {
+                self.right_empty(step)?
+            };
+            if !empty {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn neighbors(&self, mut left: &[Step], mut right: &[Step]) -> Go<bool> {
+        let pop = |path: &mut &[Step]| -> Go<usize> {
+            let Some((_, rest)) = path.split_last() else {
+                return Err(Stop::Panic(
+                    "runtime error: slice bounds out of range [:-1]".into(),
+                ));
+            };
+            *path = rest;
+            Ok(rest.len())
+        };
+        let (all_left, all_right) = (left, right);
+        // Skip the steps above the node where both paths separate.
+        let (a, b) = loop {
+            let (a, b) = (pop(&mut left)?, pop(&mut right)?);
+            let (a, b) = (&all_left[a], &all_right[b]);
+            if a.prefix != b.prefix || a.suffix != b.suffix {
+                break (a, b);
+            }
+        };
+        let spacing = || Stop::Panic("cannot find any valid spacing for this node".into());
+        let a = self.branch(a)?.ok_or_else(spacing)?;
+        let b = self.branch(b)?.ok_or_else(spacing)?;
+        Ok(b == a + 1 && self.outermost(left, false)? && self.outermost(right, true)?)
+    }
+}
+impl Step {
+    fn padded(&self, (shortest, longest, suffix): (i64, i64, i64)) -> bool {
+        let n = size(&self.prefix);
+        n >= shortest && n <= longest && size(&self.suffix) == suffix
+    }
+}
+
+impl Absent {
+    fn root(&self) -> Result<Vec<u8>, String> {
+        match self.left.as_ref().or(self.right.as_ref()) {
+            Some(p) => p.root(None),
+            None => Err("nonexistence proof has empty Left and Right proof".into()),
+        }
+    }
+    fn verify(&self, spec: &Spec, root: &[u8], key: &[u8]) -> Go<()> {
+        let fail = |why: &str| Err(Stop::Error(why.to_string()));
+        let sides = [(&self.left, true), (&self.right, false)];
+        // Go picks the proof by its neighbors before it checks any hash.
+        for (side, before) in sides {
+            if let Some(p) = side {
+                let (other, key) = (spec.comparable(&p.key)?, spec.comparable(key)?);
+                if before && other >= key || !before && other <= key {
+                    return fail("key is outside of the neighbors");
+                }
+            }
+        }
+        for (side, _) in sides {
+            if let Some(p) = side {
+                p.verify(spec, root, &p.key, &p.value)
+                    .map_err(Stop::Error)?;
+            }
+        }
+        if self.left.is_none() && self.right.is_none() {
+            return fail("both left and right proofs missing");
+        }
+        let Some(inner) = &spec.inner else {
+            return Err(Stop::Panic(NIL.into()));
+        };
+        let adjacent = match (&self.left, &self.right) {
+            (Some(l), Some(r)) => inner.neighbors(&l.path, &r.path)?,
+            (Some(l), None) => inner.outermost(&l.path, false)?,
+            (None, Some(r)) => inner.outermost(&r.path, true)?,
+            (None, None) => false,
+        };
+        if !adjacent {
+            return fail("the neighbors are not adjacent");
+        }
+        Ok(())
+    }
+}
+
+fn hex(value: &[u8]) -> String {
+    value.iter().map(|b| format!("{b:02X}")).collect()
+}
+fn invalid(why: String) -> Fail {
+    (2, format!("{why}: invalid proof"))
+}
+fn broken(_: &str) -> Fail {
+    invalid("malformed merkle proof".into())
+}
+
+fn arguments(specs: &[&[u8]], root: &[u8], proofs: &[&[u8]], path: &[&[u8]]) -> Result<(), Fail> {
+    let why = if proofs.is_empty() {
+        "proof cannot be empty".into()
+    } else if root.is_empty() {
+        "root cannot be empty".into()
+    } else if specs.len() != proofs.len() {
+        format!(
+            "length of specs: {} not equal to length of proof: {}",
+            specs.len(),
+            proofs.len()
+        )
+    } else if path.len() != specs.len() {
+        return Err(invalid(format!(
+            "path length {} not same as proof {}",
+            path.len(),
+            specs.len()
+        )));
+    } else {
+        return Ok(());
+    };
+    Err((4, format!("{why}: invalid merkle proof")))
+}
+
+// Each subroot is the value that the next proof must hold. Proofs and specs
+// run from the lowest tree to the highest, and the path runs back.
+fn chain(
+    specs: &[&[u8]],
+    root: &[u8],
+    proofs: &[&[u8]],
+    path: &[&[u8]],
+    mut value: Vec<u8>,
+    first: usize,
+) -> Result<(), Fail> {
+    for i in first..proofs.len() {
+        let proof = match Proof::read(proofs[i]).map_err(broken)? {
+            Proof::Exist(p) => p,
+            Proof::Absent(_) => {
+                return Err(invalid(format!(
+                    "chained membership proof contains nonexistence proof at index {i}. If this is unexpected, please ensure that proof was queried from a height that contained the value in store and was queried with the correct key. The key used: {{[{}]}}",
+                    path.iter()
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )));
+            }
+            Proof::Other(kind) => {
+                return Err(invalid(format!(
+                    "expected proof type: *ics23.CommitmentProof_Exist, got: {kind}"
+                )));
+            }
+        };
+        let subroot = proof.root(None).map_err(|e| {
+            invalid(format!(
+                "could not calculate proof root at index {i}, merkle tree may be empty. {e}"
+            ))
+        })?;
+        let spec = Spec::read(specs[i]).map_err(broken)?;
+        let key = path[path.len() - 1 - i];
+        if proof.verify(&spec, &subroot, key, &value).is_err() {
+            return Err(invalid(format!(
+                "chained membership proof failed to verify membership of value: {} in subroot {} at index {i}. Please ensure the path and value are both correct.",
+                hex(&value),
+                hex(&subroot)
+            )));
+        }
+        value = subroot;
+    }
+    if value != root {
+        return Err(invalid(format!(
+            "proof did not commit to expected root: {}, got: {}. Please ensure proof was submitted with correct proofHeight and to the correct chain.",
+            hex(root),
+            hex(&value)
+        )));
+    }
+    Ok(())
+}
+
+// The proofs must have passed client_upgrade::decode. Path bytes are opaque
+// and need not be UTF-8.
+pub fn membership(
+    specs: &[&[u8]],
+    root: &[u8],
+    proofs: &[&[u8]],
+    path: &[&[u8]],
+    value: &[u8],
+) -> Result<(), Fail> {
+    arguments(specs, root, proofs, path)?;
+    if value.is_empty() {
+        return Err(invalid("empty value in membership proof".into()));
+    }
+    chain(specs, root, proofs, path, value.to_vec(), 0)
+}
+
+pub fn absence(specs: &[&[u8]], root: &[u8], proofs: &[&[u8]], path: &[&[u8]]) -> Result<(), Fail> {
+    arguments(specs, root, proofs, path)?;
+    let proof = match Proof::read(proofs[0]).map_err(broken)? {
+        Proof::Absent(p) => p,
+        Proof::Exist(_) => {
+            return Err(invalid("got ExistenceProof in VerifyNonMembership. If this is unexpected, please ensure that proof was queried with the correct key.".into()));
+        }
+        Proof::Other(kind) => {
+            return Err(invalid(format!(
+                "expected proof type: *ics23.CommitmentProof_Exist, got: {kind}"
+            )));
+        }
+    };
+    let subroot = proof.root().map_err(|e| {
+        invalid(format!(
+            "could not calculate root for proof index 0, merkle tree is likely empty. {e}"
+        ))
+    })?;
+    let spec = Spec::read(specs[0]).map_err(broken)?;
+    let key = path[path.len() - 1];
+    match proof.verify(&spec, &subroot, key) {
+        Ok(()) => chain(specs, root, proofs, path, subroot, 1),
+        Err(Stop::Panic(why)) => Err((111222, why)),
+        Err(Stop::Error(_)) => Err(invalid(format!(
+            "could not verify absence of key {}. Please ensure that the path is correct.",
+            String::from_utf8_lossy(key)
+        ))),
+    }
+}
+
+// Offline check over framed cases. Prints a code and message per case.
+pub fn command() -> Res<()> {
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut data).map_err(|_| "proof input")?;
+    let mut input = crate::wire::Reader { rest: &data };
+    while !input.rest.is_empty() {
+        let absent = input.number()? == 1;
+        let mut specs = vec![];
+        for _ in 0..input.number()? {
+            specs.push(input.bytes()?);
+        }
+        let root = input.bytes()?;
+        let mut path = vec![];
+        for _ in 0..input.number()? {
+            path.push(input.bytes()?);
+        }
+        let (value, raw) = (input.bytes()?, input.bytes()?);
+        let proof = crate::client_upgrade::decode(raw).map_err(|_| "proof encoding")?;
+        let proof = Msg::parse(&proof)?;
+        let proofs = proof.many(1);
+        let (code, why) = if absent {
+            absence(&specs, root, &proofs, &path)
+        } else {
+            membership(&specs, root, &proofs, &path, value)
+        }
+        .err()
+        .unwrap_or_default();
+        println!("[{code},{}]", crate::amino::json_quote(why.as_bytes()));
+    }
+    Ok(())
+}

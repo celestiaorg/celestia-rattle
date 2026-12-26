@@ -1,4 +1,9 @@
-"""Exercise signed safe client queries with ICS23 proofs and staged client state."""
+"""Exercise signed safe client queries with ICS23 proofs and staged client state.
+
+celestia-rs does not charge the proof, and does not count the gas twice.
+"""
+
+from base64 import b64decode
 
 from protocol import msg, num
 from safe_queries import request
@@ -7,7 +12,18 @@ from signed_scenario import compare
 
 
 def run(net, case):
-    configure, messages, proofs = fixture(net, case)
+    clients, messages, proofs = fixture(net, case)
+
+    def configure(g, a, b):
+        clients(g, a, b)
+        for client in g["ibc"]["client_genesis"]["clients_consensus"]:
+            for entry in client["consensus_states"]:
+                state = entry["consensus_state"]
+                if "next_validators_hash" not in state:
+                    continue
+                # The Go decoder of the genesis file reads this hash as hex.
+                raw = b64decode(state["next_validators_hash"])
+                state["next_validators_hash"] = raw.hex()
 
     def scenario(a, b, keys, tx, legacy):
         path = msg(1, b"upgrade") + msg(1, b"upgradedIBCState/2/upgradedClient")
@@ -26,7 +42,6 @@ def run(net, case):
         upgrade, _, _ = messages(a)
         if case == "normal":
             queries = [
-                (CLIENT + b"UpgradedConsensusState", b""),
                 member(b"bad"),
                 member(b"09-localhost"),
                 member(b"07-tendermint-9"),
@@ -42,16 +57,20 @@ def run(net, case):
             ]
             cases = [[], *[[tx(0, i, request(a, q))] for i, q in enumerate(queries)]]
             cases += [[tx(0, len(queries), upgrade(), request(a, member()))]]
-            codes = [1] * 5 + [0] * 9
+        elif case == "gas":
+            limits = range(58000, 132000, 2000)
+            attempts = [
+                tx(0, i, request(a, member()), gas=n) for i, n in enumerate(limits, 1)
+            ]
+            cases = [[tx(0, 0, request(a, member()))], attempts]
         else:
             cases = [[], [tx(0, 0, request(a, member()))]]
-            codes = [1]
-        return cases, codes, lambda h: []
+        return cases, None, lambda h: []
 
-    compare(net, scenario, configure)
+    compare(net, scenario, configure, recorded=f"safe-clients-{case}")
 
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        for case in ("normal", "expired", "frozen"):
+        for case in ("normal", "expired", "frozen", "gas"):
             run(net, case)

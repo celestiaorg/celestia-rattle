@@ -162,8 +162,9 @@ def hooks(
 
 
 if __name__ == "__main__":
+    # celestia-rs differs from Go in the texts of three failures.
     for net in ("empty", "v9-empty"):
-        check(net, hooks)
-    check("empty", partial(hooks, edge=True))
-    check("empty", partial(hooks, alternate=True))
-    check("empty", partial(hooks, amount=2**253 + 175))
+        check(net, hooks, recorded="hooks")
+    check("empty", partial(hooks, edge=True), recorded="hooks-edge")
+    check("empty", partial(hooks, alternate=True), recorded="hooks-alternate")
+    check("empty", partial(hooks, amount=2**253 + 175), recorded="hooks-amount")

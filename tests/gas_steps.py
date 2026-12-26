@@ -5,7 +5,7 @@ from subprocess import check_output
 from protocol import frame, frames, msg, fields, oracle
 from signed_check import sign, send, bech32
 from signed_gas import blobs
-from signed_scenario import compare, exe
+from signed_scenario import compare, exe, without_logs
 from test_multisend import multi
 from test_bank import B
 
@@ -22,7 +22,7 @@ def isolated(net, configure=None):
     chain = dict(fields(next(fields(init))[1]))[2]
     block = next(fields(records[1][0]))[1]
 
-    def check(title, items, limit=300000):
+    def check(title, items, limit=300000, go=None):
         tx = sign(
             key,
             signer,
@@ -42,7 +42,13 @@ def isolated(net, configure=None):
             return dict(fields(value))
 
         exp = result(expected)
-        if got != expected:
+        if go:
+            # Go and celestia-rs differ here, and go holds the fields from Go.
+            actual = result(got)
+            assert go == {k: actual.get(k) for k in go}, actual
+            return actual
+        # celestia-rs does not copy every error text of Go.
+        if [*map(without_logs, got)] != [*map(without_logs, expected)]:
             actual = result(got)
             print(
                 title,

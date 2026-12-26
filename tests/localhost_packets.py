@@ -236,4 +236,7 @@ if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         compare(net, unauthorized)
         for run in (scenario, failures, deadlines, received, batch):
-            compare(net, run, configure)
+            # celestia-rs shortens the texts of refused localhost proofs.
+            go = run in (failures, deadlines, received)
+            name = f"localhost-{run.__name__}" if go else None
+            compare(net, run, configure, recorded=name)

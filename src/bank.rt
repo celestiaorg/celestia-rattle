@@ -7,15 +7,14 @@ use crate::{
     state::{Store, Tree},
 };
 
+// The SDK codec decodes an address before it compares the prefix, so an
+// address in capitals is valid.
 pub fn account(text: &[u8]) -> Res<Vec<u8>> {
-    if !text.starts_with(b"celestia1") {
-        return Err("invalid account prefix");
-    }
-    let addr = address::decode(text)?;
-    if addr.is_empty() || addr.len() > 255 {
-        return Err("invalid address length");
-    }
-    Ok(addr)
+    address::signer(text, "celestia").map_err(|(code, _)| match code {
+        35 => "invalid account prefix",
+        9 => "invalid address length",
+        _ => "invalid account address",
+    })
 }
 
 fn coin(n: &[u8]) -> Res<u128> {
@@ -69,8 +68,16 @@ pub fn blocked(addr: &[u8]) -> bool {
     false
 }
 
+pub fn refused(addr: &[u8], fibre: bool) -> bool {
+    blocked(addr) && (fibre || &hash(b"fibre".to_vec())[..20] != addr)
+}
+
 pub use crate::cache::Cache as Bank;
 impl Bank {
+    /// Reports whether an address cannot receive funds in this version.
+    pub fn refuses(&self, addr: &[u8]) -> bool {
+        refused(addr, !self.no_fibre)
+    }
     pub fn balance(&self, tree: &Tree, addr: &[u8]) -> Res<u128> {
         amount(self.read(tree, &balance_key(addr)).unwrap_or(b"0"))
     }
@@ -101,7 +108,7 @@ impl Bank {
         tree: &Tree,
         addr: &[u8],
         raw: &[u8],
-        minimum: u128,
+        minimum: &crate::sdk_math::Value,
         account_record: Option<&[u8]>,
         now: usize,
     ) -> Res<(usize, usize)> {
@@ -136,14 +143,11 @@ impl Bank {
         if !coins.is_empty() && n == b"0" {
             return Err("unsupported fee coin");
         }
-        // ceil(gas * price), splitting at the LegacyDec radix to avoid overflow.
-        let scale = 1_000_000_000_000_000_000u128;
-        let fraction = (minimum % scale) * (gas as u128);
-        let required = (minimum / scale)
-            .checked_mul(gas as u128)
-            .and_then(|x| x.checked_add((fraction + scale - 1) / scale))
-            .ok_or("fee range")?;
-        if crate::limits::difference(n, required.to_string().as_bytes())?.is_none() {
+        let required = crate::gas::required_fee(minimum, gas)?;
+        if crate::sdk_math::Value::digits(n, false)?
+            .cmp(&required)
+            .is_lt()
+        {
             return Err("insufficient fee");
         }
         if n == b"0" {
@@ -227,7 +231,7 @@ impl Bank {
                     gas: meter.used,
                     gas_wanted: true,
                     reason: format!(
-                        "{denom} transfers are currently disabled: send transfers are currently disabled"
+                        "{denom} transfers are currently disabled: send transactions are disabled"
                     ),
                 });
                 return Err("send disabled");
@@ -695,7 +699,7 @@ pub fn from_genesis(app: &[u8], err: &mut String) -> Res<Bank> {
         {
             let op = address::decode(json::text(json::get(m, b"validator_address")?)?)?;
             if i == 0 {
-                bank.fee(&tree, &op, &raw, 0, None, 0)?;
+                bank.fee(&tree, &op, &raw, &Default::default(), None, 0)?;
             }
             bank.bond(&tree, &op, genesis_coin(json::get(m, b"value")?)?, true)?;
         }
@@ -1046,7 +1050,7 @@ pub fn execute<'a>(
     bank.check_metered(tree, &tx.input.coins, meter)?;
     let raw = Msg::parse(any.b(2))?;
     for (index, output) in tx.outputs.iter().enumerate() {
-        if blocked(&output.addr) {
+        if bank.refuses(&output.addr) {
             let addr = if any.b(1) == MULTI {
                 Msg::parse(raw.many(2)[index])?.b(1)
             } else {
@@ -1221,28 +1225,36 @@ pub fn voucher_metered<T: ToString>(
             crate::limits::balance_difference(old, n.as_bytes())?.ok_or("invalid voucher supply")
         }
     };
-    let k = key(module, d);
-    let old = bank.read(balances, &k);
-    meter.read(k.len(), old.unwrap_or_default().len())?;
-    let total = change(old.unwrap_or(b"0"))?;
-    meter.balance_bytes(k.len(), &total)?;
-    bank.set_digits(module, d, total);
-    let key = denom_key(0, d);
-    let old = bank.read(balances, &key);
-    meter.read(key.len(), old.unwrap_or_default().len())?;
-    let supply = change(old.unwrap_or(b"0"))?;
-    if supply != b"0" {
-        meter.write(key.len(), supply.len())?;
-        bank.set(key, Some(supply))
-    } else {
-        meter.charge(gas::DELETE, "Delete")?;
-        bank.set(key, None)
+    // A zero amount is an empty coin list: it still emits both events.
+    let empty = n == "0";
+    if !empty {
+        let k = key(module, d);
+        let old = bank.read(balances, &k);
+        meter.read(k.len(), old.unwrap_or_default().len())?;
+        let total = change(old.unwrap_or(b"0"))?;
+        meter.balance_bytes(k.len(), &total)?;
+        bank.set_digits(module, d, total);
+        let key = denom_key(0, d);
+        let old = bank.read(balances, &key);
+        meter.read(key.len(), old.unwrap_or_default().len())?;
+        let supply = change(old.unwrap_or(b"0"))?;
+        if supply != b"0" {
+            meter.write(key.len(), supply.len())?;
+            bank.set(key, Some(supply))
+        } else {
+            meter.charge(gas::DELETE, "Delete")?;
+            bank.set(key, None)
+        }
     }
     let addr = address::encode(module);
-    let display = format!(
-        "{n}{}",
-        std::str::from_utf8(d).map_err(|_| "invalid denomination")?
-    );
+    let display = if empty {
+        String::new()
+    } else {
+        format!(
+            "{n}{}",
+            std::str::from_utf8(d).map_err(|_| "invalid denomination")?
+        )
+    };
     if mint {
         out.emit(
             b"coin_received",

@@ -9,7 +9,7 @@ from signed_scenario import compare
 
 
 def run(net, complete):
-    key = Ed25519PrivateKey.generate()
+    key = Ed25519PrivateKey.from_private_bytes(bytes(32))
 
     def configure(g, a, b):
         setup(g, a, b, key.public_key().public_bytes_raw(), NOW)
@@ -32,7 +32,9 @@ def run(net, complete):
             timeout(bad=True),
             timeout(state=5 if complete else 3),
         ]
-        codes = [0] * (1 + int(complete)) + [5, 29, 37, 5, 0]
+        # Go accepts the first timeout that names the proposed version, since the
+        # two sides have different names for the connection.
+        codes = [0] * (1 + int(complete)) + [5, 29, 0, 5, 5]
         return (
             [
                 [],
@@ -48,7 +50,8 @@ def run(net, complete):
             ],
         )
 
-    compare(net, scenario, configure)
+    name = "ica-timeout-complete" if complete else "ica-timeout"
+    compare(net, scenario, configure, recorded=name)
 
 
 if __name__ == "__main__":

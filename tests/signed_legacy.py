@@ -45,7 +45,6 @@ def scenario(a, b, keys, tx, legacy, mode):
         )
 
     items = [proposal(kind) for kind in CONTENTS]
-    want = [9] * 6
     if mode == "beta":
         items.extend(
             [
@@ -58,16 +57,18 @@ def scenario(a, b, keys, tx, legacy, mode):
                 proposal(kind=None),
             ]
         )
-        want.extend([5, 5, 5, 5, 9, 9, 111222])
     elif mode == "v1":
         items.extend([proposal(owner=a), proposal(kind=None)])
-        want.extend([13, 111222])
-    else:
-        want = [13] * 6
-    return [[tx(0, i, item)] for i, item in enumerate(items)], want, lambda h: []
+    return [[tx(0, i, item)] for i, item in enumerate(items)], None, lambda h: []
 
 
 if __name__ == "__main__":
-    for net in ("empty", "v9-empty"):
+    for net, version in (("v9-empty", 9), ("empty", 10), ("empty", 11)):
         for mode in ("beta", "v1", "direct"):
-            compare(net, partial(scenario, mode=mode), configure)
+            compare(
+                net,
+                partial(scenario, mode=mode),
+                configure,
+                recorded=f"signed-legacy-{mode}",
+                version=version,
+            )

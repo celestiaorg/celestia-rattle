@@ -40,4 +40,4 @@ def scenario(a, b, keys, tx, legacy):
 
 if __name__ == "__main__":
     for net in ["empty", "v9-empty"]:
-        compare(net, scenario, configure)
+        compare(net, scenario, configure, recorded="signed-remote")

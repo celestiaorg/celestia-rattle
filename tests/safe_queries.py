@@ -187,7 +187,10 @@ def run(net, mode):
             lambda h: [],
         )
 
-    compare(net, scenario, configure)
+    # celestia-rs charges a different read for the denominations that
+    # have no entry of their own.
+    recorded = "safe-queries-bank" if mode == "bank" else None
+    compare(net, scenario, configure, recorded=recorded)
 
 
 if __name__ == "__main__":

@@ -81,6 +81,13 @@ def run(net):
 
         x, y = map(result, (expected, actual))
         assert x.get(1, 0) == code, (case, x.get(3))
+        if case == "same":
+            # Go prints the struct here, and celestia-rs its protobuf text.
+            # The log is not part of the results hash.
+            assert b"got {ORDER_ORDERED [connection-0] {" in y.pop(3)
+            x.pop(3)
+            assert x == y
+            continue
         assert x == y, (
             case,
             [(k, x.get(k), y.get(k)) for k in set(x) | set(y) if x.get(k) != y.get(k)],

@@ -48,4 +48,5 @@ def scenario(a, b, keys, tx, legacy):
 
 if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
-        compare(net, scenario)
+        # Go v10 drops payments that ProcessProposal refuses; celestia-rs does not.
+        compare(net, scenario, recorded="proposal-fallback", logs=False)

@@ -3,12 +3,10 @@
 from gas_steps import isolated, walk
 from protocol import msg, num
 from safe_queries import request
-from signed_client_upgrade import CLIENT, ID, fixture
 
 
 def run(net):
-    configure, _, proofs = fixture(net)
-    a, _, check = isolated(net, configure)
+    a, _, check = isolated(net)
 
     def query(name, raw=b""):
         return b"/cosmos." + name, raw
@@ -18,15 +16,6 @@ def run(net):
     def bank(name, raw=b""):
         return query(b"bank.v1beta1.Query/" + name, raw)
 
-    path = msg(1, b"upgrade") + msg(1, b"upgradedIBCState/2/upgradedClient")
-    member = (
-        CLIENT + b"VerifyMembership",
-        msg(1, ID)
-        + msg(2, proofs[0])
-        + msg(3, num(1, 1) + num(2, 2))
-        + msg(4, path)
-        + msg(5, proofs[6]),
-    )
     for title, items in [
         (
             "accounts",
@@ -51,7 +40,6 @@ def run(net):
                 query(b"staking.v1beta1.Query/Pool"),
             ],
         ),
-        ("clients", [member]),
         ("modules", [query(b"auth.v1beta1.Query/ModuleAccounts")]),
     ]:
         walk(net, title, check, request(a, *items))
