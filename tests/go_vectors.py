@@ -27,7 +27,7 @@ def text(log):
     """Drop what BaseApp adds to a recovered panic, such as its trace."""
     log = log.decode(errors="replace").split("\nstack:")[0]
     # These depend on how the Go program was built.
-    log = re.sub(r" \[/[^ ]*\.go:\d+\]", "", log).replace("\xa0", " ")
+    log = re.sub(r" \[[^ ]*\.go:\d+\]", "", log).replace("\xa0", " ")
     log = log.split("\ncaused by transaction:")[0]
     if log.startswith("recovered: "):
         log = log[11:].removesuffix(": panic")
