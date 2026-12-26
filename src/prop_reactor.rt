@@ -1,0 +1,1400 @@
+// Block propagation on channels 0x50 and 0x51 (consensus/propagation in Go).
+// A proposer sends a compact block with the hashes of all parts. The nodes
+// then tell each other which parts they have and ask for the ones they miss.
+// Parity parts let a node compute a block from any half of its parts.
+//
+// Readers of peers do the short work under one lock. A worker thread computes
+// parity, reads the mempool and repeats requests. Consensus calls `Consensus`.
+use crate::{
+    Res,
+    bft_state::Propagator,
+    bft_types::{
+        self, Block, MAX_BLOCK, MAX_PARTS, PART_BYTES, Part, PartHeader, PartSet, Proposal,
+    },
+    bits::Bits,
+    channels::{PARTS, WANTS},
+    mconn::{Channel, lock},
+    prop_state::{Entry, Key, Layout, Link, Served, State},
+    prop_wire::{Compact, Hash, Packet, Recovery, Wants, encode_part, ranges},
+    propagation,
+    proto::Msg,
+    square::digest,
+    switch::{Peer, Reactor, Switch, spawn},
+};
+use std::{
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, Weak,
+        mpsc::{Receiver, sync_channel},
+    },
+    time::{Duration, Instant},
+};
+
+const RETRY: Duration = Duration::from_millis(2500);
+// How soon to offer messages again to a full consensus queue.
+const FULL: Duration = Duration::from_millis(20);
+// Parts that may be read from the block store in a second, for all peers.
+const STORED_PER_SECOND: u32 = 2000;
+
+// The committed blocks. The threads of peers call this.
+pub trait Blocks: Send + Sync {
+    fn header(&self, height: i64) -> Option<PartHeader>;
+    fn part(&self, height: i64, index: usize) -> Option<Part>;
+}
+
+// A verified proposal or part for `Core::receive`. The peer is empty for a
+// part, because the proof makes its origin unimportant.
+pub struct Delivery {
+    pub peer: String,
+    pub message: bft_types::Message,
+}
+pub type Deliver = Box<dyn Fn(Delivery) -> bool + Send + Sync>;
+// A bounded queue to the consensus thread.
+pub fn queue(size: usize) -> (Deliver, Receiver<Delivery>) {
+    let (sender, receiver) = sync_channel(size);
+    (Box::new(move |d| sender.try_send(d).is_ok()), receiver)
+}
+
+pub struct Config {
+    pub chain: Vec<u8>,
+    // The last committed height.
+    pub committed: i64,
+    // The block.max_bytes of the next height.
+    pub max_bytes: i64,
+    pub blocks: Arc<dyn Blocks>,
+    // Find a transaction of the mempool. This must not wait for the
+    // application.
+    pub transaction: Box<dyn Fn(&Hash) -> Option<Arc<Vec<u8>>> + Send + Sync>,
+    // Sign the document of our own compact block.
+    pub sign: Option<Box<dyn Fn(&[u8]) -> Res<Vec<u8>> + Send + Sync>>,
+    // Give a message to consensus, and return false when its queue is full.
+    // This must not wait. A refused message comes again later.
+    pub deliver: Deliver,
+}
+
+struct Budget {
+    tokens: f64,
+    last: Instant,
+}
+impl Budget {
+    fn take(&mut self, now: Instant) -> bool {
+        let passed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + passed * f64::from(STORED_PER_SECOND)).min(MAX_PARTS as f64);
+        self.last = now;
+        let allowed = self.tokens >= 1.0;
+        if allowed {
+            self.tokens -= 1.0;
+        }
+        allowed
+    }
+}
+
+struct Inner {
+    state: State,
+    // Consensus runs. Before that we only collect proposals.
+    started: bool,
+    stopped: bool,
+    // The Ed25519 key of the proposer of the current round.
+    proposer: Option<Vec<u8>>,
+    max_bytes: i64,
+    // Look for a proposal of this round among the unverified ones.
+    apply: bool,
+    // The consensus queue was full.
+    blocked: bool,
+    retry: Instant,
+}
+
+enum Work {
+    Stop,
+    Apply,
+    Recover(Key),
+    Decode(Key),
+    Flush,
+    Retry,
+}
+
+pub struct Propagation {
+    config: Config,
+    inner: Mutex<Inner>,
+    // Signalled when the worker has something to do.
+    work: Condvar,
+    budget: Mutex<Budget>,
+    own: Mutex<Weak<Propagation>>,
+}
+
+// validateCompactBlock in Go.
+fn verify(
+    compact: &Compact,
+    chain: &[u8],
+    current: Key,
+    proposer: Option<&[u8]>,
+    max_bytes: i64,
+) -> Res<()> {
+    let key = proposer.ok_or("unknown proposer")?;
+    let p = &compact.proposal;
+    if (p.height, p.round) != current {
+        return Err("proposal for another round");
+    }
+    if compact.last == 0 || compact.last > PART_BYTES {
+        return Err("invalid size of the last part");
+    }
+    if p.pol_round < -1 || p.pol_round >= p.round {
+        return Err("invalid majority round");
+    }
+    let max = if max_bytes == -1 {
+        MAX_BLOCK
+    } else {
+        max_bytes
+    };
+    if p.id.parts.total as i64 > (max - 1) / PART_BYTES as i64 + 1 {
+        return Err("too many block parts");
+    }
+    let doc = crate::validator::canonical(&p.encode(), chain, false)?;
+    if !crate::validator_signature(key, &doc, &p.signature) {
+        return Err("invalid proposal signature");
+    }
+    if !crate::validator_signature(key, &compact.document(chain), &compact.signature) {
+        return Err("invalid compact block signature");
+    }
+    Ok(())
+}
+
+impl Propagation {
+    pub fn new(config: Config) -> Arc<Self> {
+        let now = Instant::now();
+        let this = Arc::new(Self {
+            inner: Mutex::new(Inner {
+                state: State::new(config.committed),
+                started: false,
+                stopped: false,
+                proposer: None,
+                max_bytes: config.max_bytes,
+                apply: false,
+                blocked: false,
+                retry: now + RETRY,
+            }),
+            config,
+            work: Condvar::new(),
+            budget: Mutex::new(Budget {
+                tokens: MAX_PARTS as f64,
+                last: now,
+            }),
+            own: Mutex::default(),
+        });
+        *lock(&this.own) = Arc::downgrade(&this);
+        this
+    }
+    // The height that a peer reported on the consensus channel. We do not ask
+    // a peer for blocks that it cannot have.
+    pub fn peer_height(&self, id: &str, height: i64) {
+        lock(&self.inner).state.peer_height(id, height);
+    }
+
+    // The compact block of a round, as peers get it.
+    pub fn compact_block(&self, height: i64, round: i32) -> Option<Arc<Vec<u8>>> {
+        let inner = lock(&self.inner);
+        let entry = inner.state.entries.get(&(height, round))?;
+        Some(entry.layout.as_ref()?.message.clone())
+    }
+
+    // Give consensus what it did not get yet, the proposal first.
+    fn flush(&self, inner: &mut Inner, key: Key) {
+        let Some(entry) = inner.state.entries.get_mut(&key) else {
+            return;
+        };
+        if let Some((peer, proposal)) = &entry.pending {
+            let message = bft_types::Message::Proposal(proposal.clone());
+            let peer = peer.clone();
+            if !(self.config.deliver)(Delivery { peer, message }) {
+                inner.blocked = true;
+                self.work.notify_all();
+                return;
+            }
+            entry.pending = None;
+        }
+        let new: Vec<usize> = entry.sent.missing(&entry.set.bits()).ones().collect();
+        for i in new {
+            let Some(part) = entry.set.part(i) else {
+                continue;
+            };
+            let message = bft_types::Message::Part(key.0, key.1, part.clone());
+            let peer = String::new();
+            if !(self.config.deliver)(Delivery { peer, message }) {
+                inner.blocked = true;
+                self.work.notify_all();
+                return;
+            }
+            entry.sent.set(i);
+        }
+    }
+
+    fn compact(&self, id: &str, compact: Compact, size: usize) -> Res<()> {
+        let (proposer, current, max_bytes) = {
+            let inner = lock(&self.inner);
+            let current = (inner.state.height, inner.state.round);
+            // Every peer sends the same block, so check it only once.
+            let known = inner.state.entries.get(&current);
+            let known = known.and_then(|e| e.layout.as_ref());
+            if known.is_some_and(|l| l.compact == compact) {
+                return Ok(());
+            }
+            (inner.proposer.clone(), current, inner.max_bytes)
+        };
+        let chain = &self.config.chain;
+        if verify(&compact, chain, current, proposer.as_deref(), max_bytes).is_err() {
+            // This is normal when the peer is ahead of us.
+            let state = &mut lock(&self.inner).state;
+            state.keep_unverified(id, compact, size);
+            return Ok(());
+        }
+        self.accept(id, &Layout::new(compact)?, false);
+        Ok(())
+    }
+    // Take a verified proposal. False means that it does not fit.
+    fn accept(&self, id: &str, layout: &Arc<Layout>, late: bool) -> bool {
+        let proposal = &layout.compact.proposal;
+        let key = (proposal.height, proposal.round);
+        let mut inner = lock(&self.inner);
+        let Ok(new) = inner.state.propose(layout) else {
+            return false;
+        };
+        if new {
+            inner.state.announce(layout, id);
+        }
+        if let Some(entry) = inner.state.entries.get_mut(&key) {
+            entry.catchup |= late;
+            entry.recover |= new && !layout.compact.txs.is_empty();
+            if !entry.forwarded {
+                entry.forwarded = true;
+                entry.pending = Some((id.to_string(), Arc::new(proposal.clone())));
+            }
+        }
+        if late {
+            inner.retry = Instant::now();
+        }
+        self.flush(&mut inner, key);
+        self.work.notify_all();
+        true
+    }
+    fn part(&self, id: &str, part: Recovery) {
+        let (key, index) = ((part.height, part.round), part.index);
+        let mut inner = lock(&self.inner);
+        if !inner.started {
+            return;
+        }
+        inner.state.answered(id, key, index);
+        if inner.state.expects(&part) {
+            self.add(&mut inner, key, index, part.data, part.proof);
+        }
+        inner.state.request(id);
+    }
+    // Add a part whose hash is right, and pass it on.
+    fn add(
+        &self,
+        inner: &mut Inner,
+        key: Key,
+        index: usize,
+        data: Vec<u8>,
+        proof: Option<Vec<u8>>,
+    ) -> bool {
+        let entry = inner.state.entries.get_mut(&key);
+        if !entry.is_some_and(|e| e.add(index, data, proof) == Ok(true)) {
+            return false;
+        }
+        self.flush(inner, key);
+        inner.state.deliver(key, index);
+        if inner.state.entries.get(&key).is_some_and(Entry::decodable) {
+            self.work.notify_all();
+        }
+        true
+    }
+    fn wants(&self, peer: &dyn Link, wants: &Wants) {
+        let height = {
+            let inner = lock(&self.inner);
+            if !inner.started {
+                return;
+            }
+            inner.state.height
+        };
+        let stored = if wants.prove && wants.height < height {
+            self.config.blocks.header(wants.height)
+        } else {
+            None
+        };
+        let served = lock(&self.inner)
+            .state
+            .wanted(peer.id(), wants, stored.as_ref());
+        let (Served::Stored, Some(header)) = (served, stored) else {
+            return;
+        };
+        if wants.parts.len() != 2 * header.total {
+            return;
+        }
+        let parts = wants.parts.ones().take_while(|i| *i < header.total);
+        for index in parts.take(wants.missing) {
+            if !lock(&self.budget).take(Instant::now()) {
+                return;
+            }
+            let Some(part) = self.config.blocks.part(wants.height, index) else {
+                return;
+            };
+            let (h, r) = (wants.height, wants.round);
+            let message = encode_part(h, r, index, &part.data, &part.proof);
+            if !peer.try_send(PARTS.id, &message) {
+                return;
+            }
+        }
+    }
+    fn message(&self, channel: u8, peer: &dyn Link, raw: &[u8]) -> Res<()> {
+        match (channel, Packet::decode(raw)?) {
+            (0x50, Packet::Compact(c)) => return self.compact(peer.id(), *c, raw.len()),
+            (0x50, Packet::Haves(haves)) => {
+                let mut inner = lock(&self.inner);
+                if inner.started {
+                    inner.state.offered(peer.id(), &haves);
+                }
+            }
+            (0x50, Packet::Part(part)) => self.part(peer.id(), part),
+            (0x51, Packet::Wants(wants)) => self.wants(peer, &wants),
+            // Go ignores a message on the wrong channel.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // The worker.
+
+    fn next(&self) -> Work {
+        let mut inner = lock(&self.inner);
+        loop {
+            let now = Instant::now();
+            if inner.stopped {
+                return Work::Stop;
+            }
+            if inner.started {
+                if std::mem::take(&mut inner.apply) {
+                    return Work::Apply;
+                }
+                let entries = &inner.state.entries;
+                if let Some((key, _)) = entries.iter().rev().find(|e| e.1.recover) {
+                    return Work::Recover(*key);
+                }
+                if let Some((key, _)) = entries.iter().rev().find(|e| e.1.decodable()) {
+                    return Work::Decode(*key);
+                }
+                if now >= inner.retry {
+                    inner.retry = now + RETRY;
+                    return Work::Retry;
+                }
+            }
+            let mut wait = RETRY.min(inner.retry.saturating_duration_since(now));
+            if !inner.started {
+                wait = RETRY;
+            } else if inner.blocked {
+                wait = wait.min(FULL);
+            }
+            inner = match self.work.wait_timeout(inner, wait) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+            if std::mem::take(&mut inner.blocked) {
+                return Work::Flush;
+            }
+        }
+    }
+    fn run(&self) {
+        loop {
+            match self.next() {
+                Work::Stop => return,
+                Work::Apply => self.apply(),
+                Work::Recover(key) => self.recover(key),
+                Work::Decode(key) => self.decode(key),
+                Work::Flush => {
+                    let mut inner = lock(&self.inner);
+                    let keys: Vec<Key> = inner.state.entries.keys().copied().collect();
+                    for key in keys {
+                        self.flush(&mut inner, key);
+                    }
+                }
+                Work::Retry => lock(&self.inner).state.retry(Instant::now()),
+            }
+        }
+    }
+    // A round started. Its proposal can be here already.
+    fn apply(&self) {
+        let (found, proposer, current, max_bytes) = {
+            let inner = lock(&self.inner);
+            let current = (inner.state.height, inner.state.round);
+            if inner.state.entries.contains_key(&current) {
+                return;
+            }
+            let found = inner.state.unverified();
+            (found, inner.proposer.clone(), current, inner.max_bytes)
+        };
+        let chain = &self.config.chain;
+        for (id, compact) in found {
+            if verify(&compact, chain, current, proposer.as_deref(), max_bytes).is_err() {
+                continue;
+            }
+            let Ok(layout) = Layout::new((*compact).clone()) else {
+                continue;
+            };
+            if self.accept(&id, &layout, true) {
+                let state = &mut lock(&self.inner).state;
+                state.forget_unverified(&id, current.0);
+                return;
+            }
+        }
+    }
+    // Take the parts that consist only of transactions of our mempool.
+    fn recover(&self, key: Key) {
+        let layout = {
+            let inner = lock(&self.inner);
+            let entry = inner.state.entries.get(&key);
+            entry.and_then(|e| e.layout.clone())
+        };
+        let mut added = Bits::new(0);
+        if let Some(layout) = &layout {
+            let compact = &layout.compact;
+            let n = compact.proposal.id.parts.total;
+            added = Bits::new(2 * n);
+            let find = |tx: &crate::prop_wire::TxRange| {
+                let raw = (self.config.transaction)(&tx.key)?;
+                // The block has each transaction with its field header.
+                (tx.end <= n * PART_BYTES)
+                    .then(|| (tx.start, tx.end, crate::proto::message(1, &raw)))
+            };
+            let found: Vec<_> = compact.txs.iter().filter_map(find).collect();
+            // One wrong length means that the proposer lies about the ranges.
+            let honest = found
+                .iter()
+                .all(|(start, end, raw)| end - start == raw.len());
+            let pieces = found.into_iter().map(|(start, _, raw)| (start, raw));
+            let length = (n - 1) * PART_BYTES + compact.last;
+            let parts = if honest {
+                propagation::fill(pieces.collect(), length).unwrap_or_default()
+            } else {
+                vec![]
+            };
+            for (index, data) in parts {
+                if digest(0, &data, &[]) != compact.hashes[index] {
+                    continue;
+                }
+                let mut inner = lock(&self.inner);
+                if self.add(&mut inner, key, index, data, None) {
+                    added.set(index);
+                }
+            }
+        }
+        let mut inner = lock(&self.inner);
+        if let Some(entry) = inner.state.entries.get_mut(&key) {
+            entry.recover = false;
+        }
+        inner.state.offer_parts(key, &added, "");
+        inner.state.request_all();
+    }
+    // Compute the missing parts from the ones that we have.
+    fn decode(&self, key: Key) {
+        let (layout, held) = {
+            let mut inner = lock(&self.inner);
+            let Some(entry) = inner.state.entries.get_mut(&key) else {
+                return;
+            };
+            let Some(layout) = entry.layout.clone() else {
+                entry.originals = true;
+                return;
+            };
+            entry.decoding = true;
+            (layout, entry.shared())
+        };
+        let mut data = vec![0; held.len() * PART_BYTES];
+        let mut flags = vec![0; held.len()];
+        for (i, room) in data.chunks_mut(PART_BYTES).enumerate() {
+            if let Some(part) = &held[i] {
+                room[..part.data().len()].copy_from_slice(part.data());
+                flags[i] = 1;
+            }
+        }
+        let compact = &layout.compact;
+        let n = compact.proposal.id.parts.total;
+        let end = (n - 1) * PART_BYTES + compact.last;
+        let restored = propagation::restore(&mut data, &flags).is_ok();
+        let mut right = restored && data[end..n * PART_BYTES].iter().all(|b| *b == 0);
+        data[end..n * PART_BYTES].fill(0);
+        let mut parts = vec![];
+        for (i, room) in data.chunks(PART_BYTES).enumerate() {
+            if flags[i] != 0 || !restored {
+                continue;
+            }
+            let part = &room[..if i + 1 == n { compact.last } else { PART_BYTES }];
+            if digest(0, part, &[]) == compact.hashes[i] {
+                parts.push((i, part.to_vec()));
+            } else {
+                right = false;
+            }
+        }
+        drop(data);
+        // Other threads get the lock between the parts.
+        let entry = |guard: &mut MutexGuard<Inner>, change: fn(&mut Entry)| {
+            let entry = guard.state.entries.get_mut(&key);
+            let same = |e: &&mut Entry| e.layout.as_ref().is_some_and(|l| Arc::ptr_eq(l, &layout));
+            entry.filter(same).map(change).is_some()
+        };
+        if !right {
+            let mut inner = lock(&self.inner);
+            eprintln!(
+                "the parity of block {} does not match, fetching its parts",
+                key.0
+            );
+            entry(&mut inner, Entry::drop_parity);
+            inner.retry = Instant::now();
+            parts.retain(|(i, _)| *i < n);
+        }
+        for (index, part) in parts {
+            let mut inner = lock(&self.inner);
+            if !entry(&mut inner, |_| {}) {
+                return;
+            }
+            self.add(&mut inner, key, index, part, None);
+        }
+        let mut inner = lock(&self.inner);
+        if !entry(&mut inner, |e| e.decoding = false) || !right {
+            return;
+        }
+        let mut all = Bits::new(2 * n);
+        (0..2 * n).for_each(|i| all.set(i));
+        inner.state.offer_parts(key, &all, "");
+    }
+
+    // Our own proposal.
+    fn propose(&self, proposal: &Proposal, parts: &PartSet, block: &Block) -> Res<()> {
+        let sign = self.config.sign.as_ref().ok_or("no signer")?;
+        let n = parts.header.total;
+        if n == 0 || !parts.complete() || proposal.id.parts != parts.header {
+            return Err("incomplete proposal");
+        }
+        let mut data = vec![0; 2 * n * PART_BYTES];
+        let mut hashes: Vec<Hash> = Vec::with_capacity(2 * n);
+        for (i, room) in data.chunks_mut(PART_BYTES).take(n).enumerate() {
+            let part = parts.part(i).ok_or("incomplete proposal")?;
+            room[..part.data.len()].copy_from_slice(&part.data);
+            let leaf = Msg::parse(&part.proof)?.b(3);
+            hashes.push(leaf.try_into().map_err(|_| "invalid part proof")?);
+        }
+        let mut flags = vec![1; n];
+        flags.resize(2 * n, 0);
+        propagation::restore(&mut data, &flags)?;
+        let parity = &data[n * PART_BYTES..];
+        for part in parity.chunks(PART_BYTES) {
+            let leaf = digest(0, part, &[]);
+            hashes.push(leaf.try_into().map_err(|_| "invalid hash")?);
+        }
+        let leaves: Vec<Vec<u8>> = hashes[n..].iter().map(|h| h.to_vec()).collect();
+        let set = propagation::proof_set(&leaves)?;
+        let root = Msg::parse(&set)?.b(1).try_into();
+        let mut compact = Compact {
+            parity_root: root.map_err(|_| "invalid hash")?,
+            txs: ranges(&block.raw)?,
+            signature: vec![],
+            proposal: proposal.clone(),
+            last: parts.size() - (n - 1) * PART_BYTES,
+            hashes,
+        };
+        compact.signature = sign(&compact.document(&self.config.chain))?;
+        let layout = Layout::new(compact)?;
+        let shares = parity.chunks(PART_BYTES).map(|p| Arc::new(p.to_vec()));
+        let shares: Vec<_> = shares.collect();
+        let key = (proposal.height, proposal.round);
+        let mut inner = lock(&self.inner);
+        let new = inner.state.propose(&layout)?;
+        if new {
+            inner.state.announce(&layout, "");
+        }
+        let entry = inner.state.entries.get_mut(&key).ok_or("no proposal")?;
+        // Consensus has its own proposal already.
+        entry.forwarded = true;
+        entry.pending = None;
+        entry.recover = false;
+        entry.fill(parts, shares);
+        inner.state.offer(key);
+        Ok(())
+    }
+}
+
+impl Reactor for Propagation {
+    fn channels(&self) -> Vec<Channel> {
+        vec![WANTS, PARTS]
+    }
+    fn start(&self, _: &Arc<Switch>) -> Res<()> {
+        let own = lock(&self.own).upgrade().ok_or("block propagation is gone")?;
+        spawn("propagation", move || own.run())
+    }
+    fn stop(&self) {
+        lock(&self.inner).stopped = true;
+        self.work.notify_all();
+    }
+    fn add_peer(&self, peer: &Arc<Peer>) {
+        lock(&self.inner).state.add_peer(peer.clone());
+    }
+    fn remove_peer(&self, peer: &Arc<Peer>, _: &str) {
+        lock(&self.inner).state.remove_peer(&peer.id);
+    }
+    fn receive(&self, channel: u8, peer: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
+        self.message(channel, &**peer, &raw)
+    }
+}
+
+// The side of the consensus thread. Only `propose` does long work.
+pub struct Consensus(pub Arc<Propagation>);
+impl Propagator for Consensus {
+    fn round(&mut self, height: i64, round: i32, proposer: &[u8]) {
+        let mut inner = lock(&self.0.inner);
+        let key = Msg::parse(proposer).map(|m| m.b(1).to_vec());
+        inner.proposer = key.ok().filter(|k| k.len() == 32);
+        inner.state.set_round(height, round);
+        inner.apply = true;
+        if !inner.started {
+            inner.started = true;
+            inner.retry = Instant::now();
+        }
+        self.0.work.notify_all();
+    }
+    fn propose(&mut self, proposal: &Proposal, parts: &PartSet, block: &Block) -> Res<()> {
+        self.0.propose(proposal, parts, block)
+    }
+    fn fetch(&mut self, height: i64, round: i32, parts: &PartHeader) {
+        let mut inner = lock(&self.0.inner);
+        inner.started = true;
+        if inner.state.fetch((height, round), parts) {
+            inner.retry = Instant::now();
+            self.0.work.notify_all();
+        }
+    }
+    fn limit(&mut self, max_bytes: i64) {
+        lock(&self.0.inner).max_bytes = max_bytes;
+    }
+    fn prune(&mut self, height: i64) {
+        lock(&self.0.inner).state.prune(height);
+    }
+    fn catching_up(&self) -> bool {
+        lock(&self.0.inner).state.catching_up()
+    }
+    fn parts(&self, height: i64, round: i32) -> Option<PartSet> {
+        let inner = lock(&self.0.inner);
+        inner
+            .state
+            .entries
+            .get(&(height, round))
+            .map(|e| e.set.clone())
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::{
+        bft_types::{BlockId, Message as Core},
+        mconn::Message,
+        node_key,
+        prop_state::REQUEST_TIMEOUT,
+        prop_wire::{Haves, TxRange},
+        proto::{bytes, message},
+        switch::tests::{Recorder, address, config, wait},
+    };
+    use std::collections::{BTreeMap, HashMap};
+
+    // A peer that only records what it gets.
+    struct Fake {
+        id: String,
+        log: Mutex<Vec<(u8, Message)>>,
+        full: Mutex<bool>,
+    }
+    impl Link for Fake {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn try_send(&self, channel: u8, message: &Message) -> bool {
+            if *lock(&self.full) {
+                return false;
+            }
+            lock(&self.log).push((channel, message.clone()));
+            true
+        }
+    }
+    impl Fake {
+        fn take(&self) -> Vec<Packet> {
+            let log = std::mem::take(&mut *lock(&self.log));
+            log.iter().map(|m| Packet::decode(&m.1).unwrap()).collect()
+        }
+        fn wants(&self) -> Vec<Wants> {
+            let wants = self.take().into_iter().filter_map(|p| match p {
+                Packet::Wants(w) => Some(w),
+                _ => None,
+            });
+            wants.collect()
+        }
+        fn parts(&self) -> Vec<Recovery> {
+            let parts = self.take().into_iter().filter_map(|p| match p {
+                Packet::Part(p) => Some(p),
+                _ => None,
+            });
+            parts.collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct Store(Mutex<BTreeMap<i64, PartSet>>);
+    impl Blocks for Store {
+        fn header(&self, height: i64) -> Option<PartHeader> {
+            lock(&self.0).get(&height).map(|s| s.header.clone())
+        }
+        fn part(&self, height: i64, index: usize) -> Option<Part> {
+            let set = lock(&self.0).get(&height)?.clone();
+            Part::decode(&set.part(index)?.encode()).ok()
+        }
+    }
+
+    type Pool = Arc<Mutex<HashMap<Hash, Arc<Vec<u8>>>>>;
+    struct Node {
+        net: Arc<Propagation>,
+        core: Consensus,
+        received: Receiver<Delivery>,
+        store: Arc<Store>,
+        pool: Pool,
+    }
+    fn sign(pair: &[u8], doc: &[u8]) -> Vec<u8> {
+        let mut sig = vec![0; 64];
+        assert!(crate::privval::consensus_sign(pair, doc, &mut sig));
+        sig
+    }
+    fn key(pair: &[u8]) -> Vec<u8> {
+        message(1, &pair[32..])
+    }
+    fn node(pair: &[u8; 64], room: usize) -> Node {
+        let (deliver, received) = queue(room);
+        let (store, pool) = (Arc::new(Store::default()), Pool::default());
+        let (pair, txs) = (*pair, pool.clone());
+        let net = Propagation::new(Config {
+            chain: b"chain".to_vec(),
+            committed: 4,
+            max_bytes: -1,
+            blocks: store.clone(),
+            transaction: Box::new(move |key| lock(&txs).get(key).cloned()),
+            sign: Some(Box::new(move |doc| Ok(sign(&pair, doc)))),
+            deliver,
+        });
+        let core = Consensus(net.clone());
+        Node {
+            net,
+            core,
+            received,
+            store,
+            pool,
+        }
+    }
+    impl Node {
+        fn fake(&self, id: &str) -> Arc<Fake> {
+            let fake = Arc::new(Fake {
+                id: id.into(),
+                log: Mutex::default(),
+                full: Mutex::new(false),
+            });
+            lock(&self.net.inner).state.add_peer(fake.clone());
+            fake
+        }
+        fn get(&self, from: &Fake, message: &[u8]) -> Res<()> {
+            let packet = Packet::decode(message)?;
+            let channel = if matches!(packet, Packet::Wants(_)) {
+                0x51
+            } else {
+                0x50
+            };
+            self.net.message(channel, from, message)
+        }
+        // Do the due work without a worker thread.
+        fn work(&self) {
+            lock(&self.net.inner).retry = Instant::now() + RETRY;
+            loop {
+                let idle = {
+                    let inner = lock(&self.net.inner);
+                    let mut entries = inner.state.entries.values();
+                    !inner.apply && !entries.any(|e| e.recover || e.decodable())
+                };
+                if idle {
+                    return;
+                }
+                match self.net.next() {
+                    Work::Apply => self.net.apply(),
+                    Work::Recover(key) => self.net.recover(key),
+                    Work::Decode(key) => self.net.decode(key),
+                    _ => {}
+                }
+            }
+        }
+        // Collect a whole block as consensus does.
+        fn block(&self, proposed: &Proposal) -> Vec<u8> {
+            let mut set = PartSet::empty(&proposed.id.parts);
+            let mut proposals = 0;
+            while !set.complete() || proposals == 0 {
+                let next = self.received.recv_timeout(Duration::from_secs(20));
+                match next.expect("block").message {
+                    Core::Proposal(p) => {
+                        assert!(*p == *proposed);
+                        proposals += 1;
+                    }
+                    Core::Part(h, r, part) => {
+                        assert_eq!((h, r), (proposed.height, proposed.round));
+                        assert_eq!(set.add(&part), Ok(true));
+                    }
+                    Core::Vote(_) => panic!("vote"),
+                }
+            }
+            assert_eq!(proposals, 1);
+            set.data().unwrap()
+        }
+        fn quiet(&self) -> bool {
+            self.received.try_recv().is_err()
+        }
+        fn complete(&self, key: Key) -> bool {
+            let inner = lock(&self.net.inner);
+            inner.state.entries.get(&key).is_some_and(Entry::complete)
+        }
+    }
+
+    // A block of transactions that is not valid otherwise.
+    fn block(sizes: &[usize], seed: u8) -> (Block, Vec<Vec<u8>>) {
+        let tx = |(i, size): (usize, &usize)| -> Vec<u8> {
+            (0..*size).map(|k| (k / 7 + k * i) as u8 ^ seed).collect()
+        };
+        let txs: Vec<Vec<u8>> = sizes.iter().enumerate().map(tx).collect();
+        let mut data = vec![];
+        txs.iter().for_each(|tx| bytes(&mut data, 1, tx));
+        let mut raw = message(1, b"header");
+        bytes(&mut raw, 2, &data);
+        let block = Block {
+            raw,
+            hash: vec![seed; 32],
+            height: 5,
+            time: 0,
+        };
+        (block, txs)
+    }
+    fn proposal(pair: &[u8], set: &PartSet, block: &Block, round: i32) -> Proposal {
+        let mut p = Proposal {
+            height: 5,
+            round,
+            pol_round: -1,
+            id: BlockId {
+                hash: block.hash.clone(),
+                parts: set.header.clone(),
+            },
+            time: 1_700_000_000_000_000_000,
+            signature: vec![],
+        };
+        let doc = crate::validator::canonical(&p.encode(), b"chain", false).unwrap();
+        p.signature = sign(pair, &doc);
+        p
+    }
+    // What a proposer sends, and all parts with their parity.
+    struct Offer {
+        proposal: Proposal,
+        layout: Arc<Layout>,
+        parts: Vec<Vec<u8>>,
+        raw: Vec<u8>,
+        txs: Vec<Vec<u8>>,
+    }
+    impl Offer {
+        fn new(pair: &[u8; 64], sizes: &[usize], round: i32, seed: u8) -> Self {
+            let (block, txs) = block(sizes, seed);
+            let set = PartSet::split(&block.raw).unwrap();
+            let proposal = proposal(pair, &set, &block, round);
+            let mut maker = node(pair, 100);
+            maker.core.round(5, round, &key(pair));
+            maker.core.propose(&proposal, &set, &block).unwrap();
+            let inner = lock(&maker.net.inner);
+            let entry = &inner.state.entries[&(5, round)];
+            let parts = (0..entry.total()).map(|i| entry.data(i).unwrap().to_vec());
+            Self {
+                proposal,
+                layout: entry.layout.clone().unwrap(),
+                parts: parts.collect(),
+                raw: block.raw,
+                txs,
+            }
+        }
+        fn haves(&self, parts: impl Iterator<Item = usize>) -> Vec<u8> {
+            let parts = parts.map(|i| (i, self.layout.compact.hashes[i].to_vec()));
+            let haves = Haves {
+                height: 5,
+                round: self.proposal.round,
+                parts: parts.collect(),
+            };
+            haves.encode()
+        }
+        fn part(&self, index: usize) -> Vec<u8> {
+            encode_part(5, self.proposal.round, index, &self.parts[index], &[]).to_vec()
+        }
+        fn proven(&self, index: usize) -> Vec<u8> {
+            let proof = &self.layout.proofs[index];
+            encode_part(5, self.proposal.round, index, &self.parts[index], proof).to_vec()
+        }
+    }
+    fn pair() -> [u8; 64] {
+        node_key::generate().unwrap()
+    }
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn a_block_crosses_a_chain_of_nodes() {
+        let pair = pair();
+        let (block, txs) = block(&[MIB, 300, 70_000, 2 * MIB, 9], 1);
+        let set = PartSet::split(&block.raw).unwrap();
+        let proposed = proposal(&pair, &set, &block, 0);
+        let mut nodes: Vec<Node> = (0..4).map(|_| node(&pair, 1000)).collect();
+        let start = |n: &Node| Switch::start(config(), vec![n.net.clone()]).unwrap();
+        let switches: Vec<_> = nodes.iter().map(start).collect();
+        for i in 0..3 {
+            switches[i].dial(&address(&switches[i + 1])).unwrap();
+        }
+        // The third node has some of the transactions already.
+        let tx = Arc::new(txs[3].clone());
+        let hash = crate::block::tx_hash(&tx).try_into().unwrap();
+        lock(&nodes[2].pool).insert(hash, tx);
+        wait("peers", || {
+            switches[1].peers().len() == 2 && switches[2].peers().len() == 2
+        });
+        for n in &mut nodes {
+            n.core.round(5, 0, &key(&pair));
+        }
+        nodes[0].core.propose(&proposed, &set, &block).unwrap();
+        for n in &nodes[1..] {
+            assert!(n.block(&proposed) == block.raw);
+            wait("parity", || n.complete((5, 0)));
+            assert!(n.quiet());
+        }
+        assert!(nodes[0].quiet() && !nodes[0].core.catching_up());
+        // The next node connects after the block was sent.
+        let mut late = node(&pair, 1000);
+        late.core.round(5, 0, &key(&pair));
+        let switch = start(&late);
+        switch.dial(&address(&switches[3])).unwrap();
+        assert!(late.block(&proposed) == block.raw);
+        for s in switches.iter().chain([&switch]) {
+            s.stop();
+        }
+    }
+
+    #[test]
+    fn requests_follow_the_limits_of_go() {
+        let pair = pair();
+        // 40 parts, so each part is asked once and a peer owes at most 40.
+        let offer = Offer::new(&pair, &[39 * PART_BYTES + 9], 0, 1);
+        let n = offer.parts.len() / 2;
+        assert_eq!(n, 40);
+        let mut node = node(&pair, 1000);
+        node.core.round(5, 0, &key(&pair));
+        let peers: Vec<_> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|id| node.fake(id))
+            .collect();
+        node.get(&peers[0], &offer.layout.message).unwrap();
+        node.work();
+        assert!(matches!(peers[1].take()[..], [Packet::Compact(_)]));
+        assert!(peers[0].take().is_empty());
+        let all = offer.haves(0..80);
+        node.get(&peers[0], &all).unwrap();
+        // Two of four peers can be silent: 80 / 2 / 2.
+        let first = peers[0].wants().remove(0);
+        assert!(first.parts.ones().eq(0..20) && first.missing == 40 && !first.prove);
+        // The others learn that these parts will come.
+        let Packet::Haves(haves) = peers[1].take().remove(0) else {
+            panic!("no haves");
+        };
+        assert!(haves.parts.iter().map(|p| p.0).eq(0..20));
+        node.get(&peers[1], &all).unwrap();
+        assert!(peers[1].wants()[0].parts.ones().eq(20..40));
+        // Each answer allows one more request.
+        node.get(&peers[0], &offer.part(3)).unwrap();
+        assert!(peers[0].wants()[0].parts.ones().eq([40]));
+        // Copies and parts that nobody asked for allow none.
+        node.get(&peers[2], &offer.part(3)).unwrap();
+        assert!(peers[2].wants().is_empty());
+        // Any half of the parts gives the whole block.
+        for i in 41..80 {
+            node.get(&peers[2], &offer.part(i)).unwrap();
+        }
+        node.work();
+        assert!(node.block(&offer.proposal) == offer.raw);
+        assert!(node.complete((5, 0)));
+    }
+
+    #[test]
+    fn silent_peers_are_replaced() {
+        let pair = pair();
+        let offer = Offer::new(&pair, &[30 * PART_BYTES], 0, 1);
+        let mut node = node(&pair, 1000);
+        node.core.round(5, 0, &key(&pair));
+        let (slow, good) = (node.fake("slow"), node.fake("good"));
+        node.get(&slow, &offer.layout.message).unwrap();
+        node.work();
+        let n = offer.parts.len() / 2;
+        node.get(&slow, &offer.haves(0..2 * n)).unwrap();
+        assert_eq!(slow.wants()[0].parts.count(), n);
+        node.get(&good, &offer.haves(0..n)).unwrap();
+        assert!(good.wants().is_empty());
+        let retry = |after| {
+            let later = Instant::now() + after;
+            lock(&node.net.inner).state.retry(later);
+        };
+        // The parts can still come from the slow peer. Go asks one more peer
+        // at each retry.
+        retry(Duration::ZERO);
+        let want = good.wants().remove(0);
+        assert!(want.parts.ones().eq(0..n) && want.prove && want.missing == n);
+        retry(Duration::ZERO);
+        assert!(good.wants().is_empty() && slow.wants().is_empty());
+        retry(REQUEST_TIMEOUT);
+        assert_eq!((good.wants().len(), slow.wants().len()), (1, 1));
+        // A peer that is far behind cannot have the block.
+        node.net.peer_height("good", 3);
+        retry(REQUEST_TIMEOUT * 2);
+        assert_eq!((good.wants().len(), slow.wants().len()), (0, 1));
+        for i in 0..n {
+            node.get(&good, &offer.proven(i)).unwrap();
+        }
+        assert!(node.block(&offer.proposal) == offer.raw);
+    }
+
+    #[test]
+    fn lies_are_refused() {
+        let (pair, other) = (pair(), pair());
+        let offer = Offer::new(&pair, &[5 * PART_BYTES], 0, 1);
+        let mut node = node(&pair, 1000);
+        node.core.round(5, 0, &key(&pair));
+        let (liar, good) = (node.fake("liar"), node.fake("good"));
+        let forge = |change: fn(&mut Compact), signer: &[u8]| {
+            let mut c = offer.layout.compact.clone();
+            change(&mut c);
+            c.signature = sign(signer, &c.document(b"chain"));
+            c.encode()
+        };
+        // Someone else signed it, or changed the signed proposal. We keep such
+        // blocks for a later round, as Go does.
+        for raw in [
+            forge(|_| {}, &other),
+            forge(|c| c.proposal.time += 1, &pair),
+            forge(|c| c.last = 0, &pair),
+            forge(|c| c.last = PART_BYTES + 1, &pair),
+        ] {
+            assert_eq!(node.get(&liar, &raw), Ok(()));
+        }
+        assert!(node.quiet() && good.take().is_empty());
+        // The proposer signed part hashes that do not match.
+        for raw in [
+            forge(|c| c.hashes[1] = [0; 32], &pair),
+            forge(|c| c.hashes[7] = [0; 32], &pair),
+            forge(|c| c.parity_root = [0; 32], &pair),
+        ] {
+            assert!(node.get(&liar, &raw).is_err());
+        }
+        assert!(node.quiet());
+        node.get(&good, &offer.layout.message).unwrap();
+        node.get(&liar, &offer.layout.message).unwrap();
+        // Another block for the same round.
+        let second = Offer::new(&pair, &[100], 0, 2);
+        assert_eq!(node.get(&liar, &second.layout.message), Ok(()));
+        node.work();
+        let mut wrong = offer.haves(0..3);
+        let end = wrong.len() - 1;
+        wrong[end] ^= 1;
+        node.get(&liar, &wrong).unwrap();
+        assert!(liar.wants().is_empty());
+        // Wrong data, another index, another round, and out of range.
+        let part = |round, index, data: &[u8]| encode_part(5, round, index, data, &[]);
+        node.get(&liar, &part(0, 0, &offer.parts[1])).unwrap();
+        node.get(&liar, &part(0, 9, &offer.parts[1])).unwrap();
+        node.get(&liar, &part(1, 1, &offer.parts[1])).unwrap();
+        node.get(&liar, &part(0, 4098, &offer.parts[1])).unwrap();
+        node.get(&liar, &part(0, usize::MAX >> 33, &offer.parts[1]))
+            .unwrap();
+        assert!(
+            node.get(
+                &liar,
+                &encode_part(5, 0, 0, &offer.parts[1], &offer.layout.proofs[0])
+            )
+            .is_err()
+        );
+        assert!(node.get(&liar, b"noise").is_err());
+        for _ in 0..2 {
+            for i in 0..6 {
+                node.get(&good, &offer.part(i)).unwrap();
+            }
+        }
+        node.work();
+        assert!(node.block(&offer.proposal) == offer.raw);
+        assert!(node.quiet());
+    }
+
+    #[test]
+    fn a_wrong_parity_does_not_hide_a_block() {
+        let pair = pair();
+        let mut offer = Offer::new(&pair, &[5 * PART_BYTES + 200], 0, 1);
+        let n = offer.parts.len() / 2;
+        // The proposer signs the hashes of a parity for another block.
+        for part in &mut offer.parts[n..] {
+            part[77] ^= 1;
+        }
+        let mut c = offer.layout.compact.clone();
+        for i in n..2 * n {
+            c.hashes[i] = digest(0, &offer.parts[i], &[]).try_into().unwrap();
+        }
+        let leaves: Vec<_> = c.hashes[n..].iter().map(|h| h.to_vec()).collect();
+        let set = propagation::proof_set(&leaves).unwrap();
+        c.parity_root = Msg::parse(&set).unwrap().b(1).try_into().unwrap();
+        c.signature = sign(&pair, &c.document(b"chain"));
+        offer.layout = Layout::new(c).unwrap();
+
+        let mut node = node(&pair, 1000);
+        node.core.round(5, 0, &key(&pair));
+        let peer = node.fake("a");
+        node.get(&peer, &offer.layout.message).unwrap();
+        node.work();
+        for i in 0..n {
+            node.get(&peer, &offer.part(2 * i)).unwrap();
+        }
+        node.work();
+        assert!(node.core.catching_up());
+        lock(&node.net.inner).state.retry(Instant::now());
+        let want = peer.wants().pop().unwrap();
+        assert!(want.prove && want.parts.ones().eq((0..n).filter(|i| i % 2 == 1)));
+        node.get(&peer, &offer.part(n)).unwrap();
+        for i in want.parts.ones() {
+            node.get(&peer, &offer.proven(i)).unwrap();
+        }
+        assert!(node.block(&offer.proposal) == offer.raw);
+        assert!(node.complete((5, 0)));
+    }
+
+    #[test]
+    fn mempool_transactions_are_not_downloaded() {
+        let pair = pair();
+        let offer = Offer::new(&pair, &[4 * PART_BYTES, 90_000, 3 * PART_BYTES], 0, 1);
+        let mut node = node(&pair, 1000);
+        for i in [0, 2] {
+            let tx = Arc::new(offer.txs[i].clone());
+            let hash = crate::block::tx_hash(&tx).try_into().unwrap();
+            lock(&node.pool).insert(hash, tx);
+        }
+        node.core.round(5, 0, &key(&pair));
+        let (a, b) = (node.fake("a"), node.fake("b"));
+        node.get(&a, &offer.layout.message).unwrap();
+        // Nothing is requested before the mempool was read.
+        let n = offer.parts.len() / 2;
+        node.get(&a, &offer.haves(0..n)).unwrap();
+        assert!(a.wants().is_empty());
+        node.work();
+        let want = a.wants().remove(0);
+        let ranges = &offer.layout.compact.txs;
+        let whole = |i: usize| {
+            let (start, end) = (i * PART_BYTES, offer.raw.len().min((i + 1) * PART_BYTES));
+            [0, 2]
+                .iter()
+                .any(|t| ranges[*t].start <= start && end <= ranges[*t].end)
+        };
+        assert!(want.parts.ones().eq((0..n).filter(|i| !whole(*i))));
+        assert!((2..n - 1).contains(&(n - want.parts.count())));
+        // The other peer learns what we have.
+        let haves = b.take().into_iter().find_map(|p| match p {
+            Packet::Haves(h) => Some(h),
+            _ => None,
+        });
+        assert!(
+            haves
+                .unwrap()
+                .parts
+                .iter()
+                .map(|p| p.0)
+                .eq((0..n).filter(|i| whole(*i)))
+        );
+        for i in want.parts.ones() {
+            node.get(&a, &offer.part(i)).unwrap();
+        }
+        assert!(node.block(&offer.proposal) == offer.raw);
+    }
+
+    #[test]
+    fn wrong_transaction_ranges_are_ignored() {
+        let pair = pair();
+        let mut offer = Offer::new(&pair, &[2 * PART_BYTES, 90_000], 0, 1);
+        let mut c = offer.layout.compact.clone();
+        c.txs[1] = TxRange {
+            key: c.txs[1].key,
+            start: c.txs[1].start,
+            end: c.txs[1].end - 1,
+        };
+        c.signature = sign(&pair, &c.document(b"chain"));
+        offer.layout = Layout::new(c).unwrap();
+        let mut node = node(&pair, 1000);
+        for tx in &offer.txs {
+            let hash = crate::block::tx_hash(tx).try_into().unwrap();
+            lock(&node.pool).insert(hash, Arc::new(tx.clone()));
+        }
+        node.core.round(5, 0, &key(&pair));
+        let a = node.fake("a");
+        node.get(&a, &offer.layout.message).unwrap();
+        node.work();
+        node.get(&a, &offer.haves(0..4)).unwrap();
+        assert_eq!(a.wants()[0].parts.count(), 4);
+    }
+
+    #[test]
+    fn early_proposals_wait_for_their_round() {
+        let pair = pair();
+        let offer = Offer::new(&pair, &[70_000], 1, 1);
+        let mut node = node(&pair, 1000);
+        let peer = node.fake("a");
+        // Consensus does not run yet, then it is at another round.
+        node.get(&peer, &offer.layout.message).unwrap();
+        node.core.round(5, 0, &key(&pair));
+        node.work();
+        assert!(node.quiet() && node.core.parts(5, 1).is_none());
+        node.core.round(5, 1, &key(&pair));
+        node.work();
+        assert!(node.core.parts(5, 1).is_some() && node.core.catching_up());
+        for i in 0..2 {
+            node.get(&peer, &offer.part(i)).unwrap();
+        }
+        assert!(node.block(&offer.proposal) == offer.raw);
+        assert!(node.core.parts(5, 1).unwrap().complete());
+        node.core.prune(5);
+        assert!(!node.core.catching_up());
+        node.core.prune(6);
+        assert!(node.core.parts(5, 1).is_none());
+    }
+
+    #[test]
+    fn committed_blocks_are_fetched_with_proofs() {
+        let pair = pair();
+        let offer = Offer::new(&pair, &[8 * PART_BYTES], 0, 1);
+        let set = PartSet::split(&offer.raw).unwrap();
+        let mut ahead = node(&pair, 1000);
+        lock(&ahead.store.0).insert(5, set.clone());
+        ahead.core.round(6, 0, &key(&pair));
+        ahead.core.prune(5);
+        ahead.core.round(6, 0, &key(&pair));
+        let mut behind = node(&pair, 1000);
+        behind.core.round(5, 2, &key(&pair));
+        let switches: Vec<_> = [&ahead, &behind]
+            .iter()
+            .map(|n| Switch::start(config(), vec![n.net.clone()]).unwrap())
+            .collect();
+        switches[1].dial(&address(&switches[0])).unwrap();
+        wait("peer", || switches[0].peers().len() == 1);
+        // The votes of round 1 decided.
+        behind.core.fetch(5, 1, &set.header);
+        assert!(behind.core.catching_up());
+        wait("block", || behind.core.parts(5, 1).unwrap().complete());
+        assert!(behind.core.parts(5, 1).unwrap().data().unwrap() == offer.raw);
+        behind.core.prune(5);
+        assert!(!behind.core.catching_up());
+        switches.iter().for_each(|s| s.stop());
+    }
+
+    #[test]
+    fn a_peer_gets_each_part_a_few_times() {
+        let pair = pair();
+        let offer = Offer::new(&pair, &[3 * PART_BYTES], 0, 1);
+        let mut node = node(&pair, 1000);
+        node.core.round(5, 0, &key(&pair));
+        let (a, b) = (node.fake("a"), node.fake("b"));
+        node.get(&a, &offer.layout.message).unwrap();
+        node.work();
+        node.get(&a, &offer.part(2)).unwrap();
+        let ask = |parts: &[usize], missing| {
+            let mut bits = Bits::new(8);
+            parts.iter().for_each(|i| bits.set(*i));
+            let want = Wants {
+                parts: bits,
+                height: 5,
+                round: 0,
+                prove: false,
+                missing,
+            };
+            b.take();
+            node.get(&b, &want.encode()).unwrap();
+            b.parts().iter().map(|p| p.index).collect::<Vec<_>>()
+        };
+        assert_eq!(ask(&[1, 2, 3], 2), [2]);
+        // It waits for parts 1 and 3, but can use only one more.
+        node.get(&a, &offer.part(1)).unwrap();
+        node.get(&a, &offer.part(3)).unwrap();
+        let sent = b.parts();
+        assert_eq!(sent.iter().map(|p| p.index).collect::<Vec<_>>(), [1]);
+        assert!(sent[0].proof.is_some());
+        assert_eq!(ask(&[2], 1), [2]);
+        assert_eq!(ask(&[2], 1), [2]);
+        assert!(ask(&[2], 1).is_empty());
+        // Only the number of parts that it needs, and only for this size.
+        assert_eq!(ask(&[1, 2, 3], 1), [1]);
+        let want = Wants {
+            parts: Bits::new(4),
+            height: 5,
+            round: 0,
+            prove: false,
+            missing: 1,
+        };
+        node.get(&b, &want.encode()).unwrap();
+        assert!(b.parts().is_empty());
+    }
+
+    #[test]
+    fn a_full_consensus_queue_loses_nothing() {
+        let pair = pair();
+        let offer = Offer::new(&pair, &[9 * PART_BYTES], 0, 1);
+        let mut node = node(&pair, 2);
+        let switch = Switch::start(config(), vec![node.net.clone()]).unwrap();
+        node.core.round(5, 0, &key(&pair));
+        let peer = node.fake("a");
+        node.get(&peer, &offer.layout.message).unwrap();
+        for i in 0..10 {
+            node.get(&peer, &offer.part(i)).unwrap();
+        }
+        assert!(node.block(&offer.proposal) == offer.raw);
+        switch.stop();
+    }
+
+    #[test]
+    fn unverified_proposals_and_peer_state_are_bounded() {
+        let pair = pair();
+        let offer = Offer::new(&pair, &[100], 0, 1);
+        let node = node(&pair, 1000);
+        let peer = node.fake("a");
+        let mut c = offer.layout.compact.clone();
+        for height in (5..100).rev() {
+            c.proposal.height = height;
+            node.get(&peer, &c.encode()).unwrap();
+        }
+        let mut inner = lock(&node.net.inner);
+        for height in 5..100 {
+            (inner.state.height, inner.state.round) = (height, 0);
+            assert_eq!(inner.state.unverified().len(), (height < 29) as usize);
+        }
+    }
+
+    #[test]
+    fn malformed_messages_end_the_connection() {
+        let node = node(&pair(), 10);
+        let switch = Switch::start(config(), vec![node.net.clone()]).unwrap();
+        for (channel, raw) in [
+            (PARTS, vec![1, 2, 3]),
+            (WANTS, vec![]),
+            (PARTS, message(4, b"")),
+        ] {
+            let client = Switch::start(config(), vec![Recorder::on(channel)]).unwrap();
+            client.dial(&address(&switch)).unwrap();
+            client.broadcast(channel.id, raw);
+            wait("disconnect", || client.peers().is_empty());
+            client.stop();
+        }
+        switch.stop();
+    }
+}

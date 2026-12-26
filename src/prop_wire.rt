@@ -1,0 +1,436 @@
+// The messages of block propagation on channels 0x50 and 0x51. Decoding also
+// does the checks of ValidateBasic. A peer that fails them is disconnected.
+use crate::{
+    Res,
+    bft_types::{MAX_PARTS, PART_BYTES, Proposal},
+    bits::Bits,
+    mconn::Message,
+    proto::{Msg, bytes, integer, message},
+    square::digest,
+    wire,
+};
+use std::sync::Arc;
+
+pub type Hash = [u8; 32];
+
+fn hash(raw: &[u8]) -> Res<Hash> {
+    raw.try_into().map_err(|_| "invalid hash length")
+}
+// Heights and rounds arrive as 64 bit values. Go truncates them the same way.
+fn position(m: &Msg, height: usize, round: usize) -> Res<(i64, i32)> {
+    let (height, round) = (m.n(height) as i64, m.n(round) as i32);
+    if height < 0 || round < 0 {
+        return Err("negative height or round");
+    }
+    Ok((height, round))
+}
+
+// Where a transaction is in the block. The range includes its field header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxRange {
+    pub key: Hash,
+    pub start: usize,
+    pub end: usize,
+}
+
+// Find the transactions of an encoded block.
+pub fn ranges(block: &[u8]) -> Res<Vec<TxRange>> {
+    let mut out = vec![];
+    let mut fields = wire::Reader { rest: block };
+    while !fields.rest.is_empty() {
+        let tag = fields.number()?;
+        if tag != 18 {
+            fields.skip(tag)?;
+            continue;
+        }
+        let mut data = wire::Reader {
+            rest: fields.bytes()?,
+        };
+        let end = block.len() - fields.rest.len();
+        while !data.rest.is_empty() {
+            let start = end - data.rest.len();
+            let tag = data.number()?;
+            if tag != 10 {
+                data.skip(tag)?;
+                continue;
+            }
+            let tx = data.bytes()?;
+            out.push(TxRange {
+                key: hash(&crate::block::tx_hash(tx))?,
+                start,
+                end: end - data.rest.len(),
+            });
+        }
+        break;
+    }
+    Ok(out)
+}
+
+// A proposal with the hashes of all parts of its block. The first half of the
+// hashes is for the block and the second half for the parity parts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Compact {
+    pub parity_root: Hash,
+    pub txs: Vec<TxRange>,
+    pub signature: Vec<u8>,
+    pub proposal: Proposal,
+    // The size of the last part of the block.
+    pub last: usize,
+    pub hashes: Vec<Hash>,
+}
+impl Compact {
+    fn body(&self, signature: &[u8]) -> Vec<u8> {
+        let mut out = message(1, &self.parity_root);
+        for tx in &self.txs {
+            let mut raw = message(1, &tx.key);
+            integer(&mut raw, 2, tx.start);
+            integer(&mut raw, 3, tx.end);
+            bytes(&mut out, 2, &raw);
+        }
+        wire::field(&mut out, 26, signature);
+        bytes(&mut out, 4, &self.proposal.encode());
+        integer(&mut out, 5, self.last);
+        for hash in &self.hashes {
+            bytes(&mut out, 6, hash);
+        }
+        out
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        message(1, &self.body(&self.signature))
+    }
+    // What the proposer signs.
+    pub fn document(&self, chain: &[u8]) -> Vec<u8> {
+        let mut raw = vec![];
+        wire::frame(&mut raw, &self.body(&[]));
+        let mut request = message(1, chain);
+        bytes(&mut request, 2, &raw);
+        bytes(&mut request, 3, b"compactBlock");
+        let mut out = b"COMET::RAW_BYTES::SIGN".to_vec();
+        wire::frame(&mut out, &request);
+        out
+    }
+    fn decode(raw: &[u8]) -> Res<Self> {
+        let m = Msg::parse(raw)?;
+        let mut txs = vec![];
+        for raw in m.many(2) {
+            let tx = Msg::parse(raw)?;
+            let (start, end) = (tx.n(2) as u32 as usize, tx.n(3) as u32 as usize);
+            if start >= end {
+                return Err("invalid transaction range");
+            }
+            let key = hash(tx.b(1))?;
+            txs.push(TxRange { key, start, end });
+        }
+        let mut order: Vec<_> = txs.iter().map(|t| (t.start, t.end)).collect();
+        order.sort_unstable();
+        if order.windows(2).any(|w| w[1].0 < w[0].1) {
+            return Err("overlapping transaction ranges");
+        }
+        let proposal = Proposal::decode(&m.merged(4))?;
+        let hashes = m.many(6);
+        if hashes.len() != 2 * proposal.id.parts.total || m.b(3).len() > 64 {
+            return Err("invalid compact block");
+        }
+        Ok(Self {
+            parity_root: hash(m.b(1))?,
+            txs,
+            signature: m.b(3).to_vec(),
+            proposal,
+            last: m.n(5) as u32 as usize,
+            hashes: hashes.into_iter().map(hash).collect::<Res<_>>()?,
+        })
+    }
+}
+
+// The parts that a peer has, with their hashes.
+pub struct Haves {
+    pub height: i64,
+    pub round: i32,
+    pub parts: Vec<(usize, Vec<u8>)>,
+}
+impl Haves {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![];
+        integer(&mut out, 1, self.height as usize);
+        integer(&mut out, 2, self.round as usize);
+        for (index, hash) in &self.parts {
+            let mut part = vec![];
+            integer(&mut part, 1, *index);
+            wire::field(&mut part, 18, hash);
+            bytes(&mut out, 3, &part);
+        }
+        message(2, &out)
+    }
+    fn decode(raw: &[u8]) -> Res<Self> {
+        let m = Msg::parse(raw)?;
+        let (height, round) = position(&m, 1, 2)?;
+        let list = m.many(3);
+        if list.is_empty() || list.len() > 2 * MAX_PARTS {
+            return Err("invalid number of parts");
+        }
+        let mut parts = vec![];
+        for raw in list {
+            let part = Msg::parse(raw)?;
+            let hash = part.b(2).to_vec();
+            if !hash.is_empty() && hash.len() != 32 {
+                return Err("invalid hash length");
+            }
+            parts.push((part.n(1) as u32 as usize, hash));
+        }
+        Ok(Self {
+            height,
+            round,
+            parts,
+        })
+    }
+}
+
+// The parts that a peer asks for. `missing` is how many it can use. `prove`
+// asks for the proofs too, which a node needs when it has no compact block.
+pub struct Wants {
+    pub parts: Bits,
+    pub height: i64,
+    pub round: i32,
+    pub prove: bool,
+    pub missing: usize,
+}
+impl Wants {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = message(1, &self.parts.encode());
+        integer(&mut out, 2, self.height as usize);
+        integer(&mut out, 3, self.round as usize);
+        integer(&mut out, 4, self.prove as usize);
+        integer(&mut out, 5, self.missing);
+        message(3, &out)
+    }
+    fn decode(raw: &[u8]) -> Res<Self> {
+        let m = Msg::parse(raw)?;
+        let (height, round) = position(&m, 2, 3)?;
+        let parts = Bits::decode(&m.merged(1))?;
+        let missing = m.n(5) as i32;
+        if parts.len() > 2 * MAX_PARTS
+            || missing <= 0
+            || missing as usize > parts.len().min(MAX_PARTS)
+        {
+            return Err("invalid number of wanted parts");
+        }
+        Ok(Self {
+            parts,
+            height,
+            round,
+            prove: m.n(4) != 0,
+            missing: missing as usize,
+        })
+    }
+}
+
+// One part of a block or of its parity.
+pub struct Recovery {
+    pub height: i64,
+    pub round: i32,
+    pub index: usize,
+    pub data: Vec<u8>,
+    // The hash of the data, and the encoded Merkle proof if there is one.
+    pub hash: Vec<u8>,
+    pub proof: Option<Vec<u8>>,
+}
+pub fn encode_part(height: i64, round: i32, index: usize, data: &[u8], proof: &[u8]) -> Message {
+    let mut out = Vec::with_capacity(data.len() + proof.len() + 64);
+    integer(&mut out, 1, height as usize);
+    integer(&mut out, 2, round as usize);
+    integer(&mut out, 3, index);
+    bytes(&mut out, 4, data);
+    bytes(&mut out, 5, proof);
+    Arc::new(message(4, &out))
+}
+impl Recovery {
+    fn decode(raw: &[u8]) -> Res<Self> {
+        let m = Msg::parse(raw)?;
+        let (height, round) = position(&m, 1, 2)?;
+        let data = m.b(4);
+        if data.is_empty() || data.len() > PART_BYTES {
+            return Err("invalid part size");
+        }
+        let leaf = digest(0, data, &[]);
+        let raw = m.merged(5);
+        let proof = Msg::parse(&raw)?;
+        let (hash, aunts) = (proof.b(3), proof.many(4));
+        let proven = !hash.is_empty() || !aunts.is_empty();
+        if proven
+            && (hash != leaf
+                || (proof.n(1) as i64) < 0
+                || (proof.n(2) as i64) < 0
+                || aunts.len() > 100
+                || aunts.iter().any(|a| a.len() != 32))
+        {
+            return Err("invalid part proof");
+        }
+        Ok(Self {
+            height,
+            round,
+            index: m.n(3) as u32 as usize,
+            data: data.to_vec(),
+            hash: leaf,
+            proof: proven.then_some(raw),
+        })
+    }
+}
+
+pub enum Packet {
+    Compact(Box<Compact>),
+    Haves(Haves),
+    Wants(Wants),
+    Part(Recovery),
+}
+impl Packet {
+    pub fn decode(raw: &[u8]) -> Res<Self> {
+        let m = Msg::parse(raw)?;
+        Ok(match m.last_message(&[1, 2, 3, 4]) {
+            Some((1, body)) => Self::Compact(Box::new(Compact::decode(body)?)),
+            Some((2, body)) => Self::Haves(Haves::decode(body)?),
+            Some((3, body)) => Self::Wants(Wants::decode(body)?),
+            Some((_, body)) => Self::Part(Recovery::decode(body)?),
+            None => return Err("unknown propagation message"),
+        })
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::bft_types::{BlockId, PartSet};
+
+    pub fn proposal(set: &PartSet, height: i64, round: i32) -> Proposal {
+        Proposal {
+            height,
+            round,
+            pol_round: -1,
+            id: BlockId {
+                hash: vec![7; 32],
+                parts: set.header.clone(),
+            },
+            time: 1_700_000_000_000_000_000,
+            signature: vec![1; 64],
+        }
+    }
+    fn compact() -> Compact {
+        let set = PartSet::split(&vec![5; 100_000]).unwrap();
+        Compact {
+            parity_root: [3; 32],
+            txs: vec![
+                TxRange {
+                    key: [1; 32],
+                    start: 9,
+                    end: 20,
+                },
+                TxRange {
+                    key: [2; 32],
+                    start: 0,
+                    end: 9,
+                },
+            ],
+            signature: vec![4; 64],
+            proposal: proposal(&set, 5, 0),
+            last: 100_000 - PART_BYTES,
+            hashes: vec![[1; 32], [2; 32], [3; 32], [4; 32]],
+        }
+    }
+
+    #[test]
+    fn compact_blocks_survive_a_round_trip() {
+        let sent = compact();
+        let Ok(Packet::Compact(got)) = Packet::decode(&sent.encode()) else {
+            panic!("not a compact block");
+        };
+        assert!(*got == sent);
+        assert_eq!(got.document(b"a"), sent.document(b"a"));
+        assert_ne!(got.document(b"a"), sent.document(b"b"));
+    }
+
+    #[test]
+    fn malformed_compact_blocks_are_refused() {
+        let broken: [fn(&mut Compact); 6] = [
+            |c| c.txs[0].start = 8,
+            |c| c.txs[0].end = 9,
+            |c| c.hashes.truncate(3),
+            |c| c.signature = vec![1; 65],
+            |c| c.proposal.height = -1,
+            |c| c.proposal.id = BlockId::default(),
+        ];
+        for change in broken {
+            let mut c = compact();
+            change(&mut c);
+            assert!(Packet::decode(&c.encode()).is_err());
+        }
+    }
+
+    #[test]
+    fn haves_wants_and_parts_are_checked() {
+        let haves = |height, parts| {
+            Haves {
+                height,
+                round: 1,
+                parts,
+            }
+            .encode()
+        };
+        assert!(matches!(
+            Packet::decode(&haves(3, vec![(4, vec![9; 32])])),
+            Ok(Packet::Haves(h)) if h.height == 3 && h.round == 1 && h.parts == [(4, vec![9; 32])]
+        ));
+        assert!(Packet::decode(&haves(3, vec![])).is_err());
+        assert!(Packet::decode(&haves(-3, vec![(4, vec![9; 32])])).is_err());
+        assert!(Packet::decode(&haves(3, vec![(4, vec![9; 31])])).is_err());
+        assert!(Packet::decode(&haves(3, vec![(4, vec![]); 4099])).is_err());
+
+        let wants = |size: usize, missing| {
+            let mut parts = Bits::new(size);
+            parts.set(1);
+            let want = Wants {
+                parts,
+                height: 3,
+                round: 0,
+                prove: true,
+                missing,
+            };
+            Packet::decode(&want.encode())
+        };
+        assert!(matches!(
+            wants(10, 5),
+            Ok(Packet::Wants(w)) if w.prove && w.missing == 5 && w.parts.get(1) && w.parts.len() == 10
+        ));
+        assert!(wants(10, 0).is_err() && wants(10, 11).is_err());
+        assert!(wants(4099, 5).is_err() && wants(4098, 2050).is_err());
+
+        let set = PartSet::split(&vec![5; 100_000]).unwrap();
+        let part = set.part(1).unwrap();
+        let send = |data: &[u8], proof: &[u8]| Packet::decode(&encode_part(3, 0, 1, data, proof));
+        assert!(matches!(send(&part.data, &part.proof), Ok(Packet::Part(p)) if p.proof.is_some()));
+        assert!(matches!(send(&part.data, &[]), Ok(Packet::Part(p)) if p.proof.is_none()));
+        assert!(send(b"other", &part.proof).is_err());
+        assert!(send(&[], &[]).is_err() && send(&vec![0; PART_BYTES + 1], &[]).is_err());
+        for raw in [vec![], vec![1, 2, 3], message(5, b""), message(9, b"")] {
+            assert!(Packet::decode(&raw).is_err());
+        }
+    }
+
+    #[test]
+    fn transactions_are_found_in_a_block() {
+        let txs: [&[u8]; 3] = [b"one", b"", &[9; 300]];
+        let mut data = vec![];
+        for tx in txs {
+            bytes(&mut data, 1, tx);
+        }
+        bytes(&mut data, 6, b"hash");
+        let mut block = message(1, b"header");
+        bytes(&mut block, 2, &data);
+        bytes(&mut block, 3, b"evidence");
+        let found = ranges(&block).unwrap();
+        assert_eq!(found.len(), 3);
+        for (range, tx) in found.iter().zip(txs) {
+            assert_eq!(block[range.start..range.end], message(1, tx));
+            assert_eq!(range.key[..], crate::sha256::hash(tx.to_vec()));
+        }
+        assert!(ranges(&[18, 5, 1]).is_err());
+    }
+}

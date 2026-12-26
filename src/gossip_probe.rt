@@ -1,0 +1,314 @@
+// A command that follows a chain with one validator by block propagation, for
+// tests with Go nodes. It rebuilds each proposed block from its parts, applies
+// it, and exchanges transactions with the CAT mempool. It does not vote.
+use crate::{
+    Res,
+    bft_state::Propagator,
+    bft_types::{Block, Limits, Message, Part, PartHeader, PartSet, Proposal},
+    block::{hex, tx_hash},
+    cat_reactor::{Admission, Cat, Config as CatConfig, Owner, Verdict},
+    chain::{Replica, sync_response},
+    channels::STATE,
+    mconn::lock,
+    node_key,
+    p2p::Options,
+    prop_reactor::{self, Blocks, Config, Consensus, Delivery, Propagation},
+    proto::{Msg, bytes, integer, message},
+    sync_pool::Pair,
+    sync_reactor::Sync,
+};
+use std::{
+    collections::BTreeMap,
+    io::BufRead,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, sync_channel},
+    },
+    time::Duration,
+};
+
+const LIMITS: Limits = Limits {
+    txs: 1 << 20,
+    evidence_bytes: 1 << 20,
+    all_oneofs: true,
+};
+
+// The last blocks, for peers that are behind.
+#[derive(Default)]
+struct Store(Mutex<BTreeMap<i64, PartSet>>);
+impl Store {
+    fn push(&self, height: i64, parts: PartSet) {
+        let mut blocks = lock(&self.0);
+        blocks.insert(height, parts);
+        if blocks.len() > 100 {
+            blocks.pop_first();
+        }
+    }
+}
+impl Blocks for Store {
+    fn header(&self, height: i64) -> Option<PartHeader> {
+        Some(lock(&self.0).get(&height)?.header.clone())
+    }
+    fn part(&self, height: i64, index: usize) -> Option<Part> {
+        let blocks = lock(&self.0);
+        let part = blocks.get(&height)?.part(index)?;
+        Some(Part {
+            index,
+            data: part.data.clone(),
+            proof: part.proof.clone(),
+        })
+    }
+}
+
+struct Probe {
+    replica: Replica,
+    sync: Arc<Sync>,
+    propagation: Arc<Propagation>,
+    // Proposes the same blocks again to nobody, to compare the messages.
+    mirror: Arc<Propagation>,
+    received: Receiver<Delivery>,
+    // The proposed block of a height, while its parts arrive.
+    proposal: Option<(Arc<Proposal>, PartSet)>,
+    // Blocks from propagation that are not applied yet.
+    rebuilt: BTreeMap<usize, Vec<u8>>,
+    store: Arc<Store>,
+    leader: Vec<u8>,
+    // The height that is being decided, or 0 before propagation starts.
+    height: usize,
+}
+
+fn unhex(text: &str) -> Res<Vec<u8>> {
+    let digit = |c: u8| (c as char).to_digit(16).ok_or("invalid hex");
+    let pairs = text.trim().as_bytes().chunks(2);
+    pairs
+        .map(|p| match p {
+            [a, b] => Ok((digit(*a)? * 16 + digit(*b)?) as u8),
+            _ => Err("invalid hex"),
+        })
+        .collect()
+}
+
+impl Probe {
+    fn enter(&mut self, height: usize) {
+        self.height = height;
+        self.proposal = None;
+        let mut consensus = Consensus(self.propagation.clone());
+        consensus.prune(height as i64 - 1);
+        consensus.round(height as i64, 0, &self.leader);
+    }
+    // Collect a block from the messages for consensus.
+    fn consensus(&mut self) -> Res<()> {
+        for _ in 0..100 {
+            let Ok(delivery) = self.received.try_recv() else {
+                return Ok(());
+            };
+            match delivery.message {
+                Message::Proposal(p) if p.height == self.height as i64 => {
+                    self.proposal = Some((p.clone(), PartSet::empty(&p.id.parts)));
+                }
+                Message::Part(height, _, part) if height == self.height as i64 => {
+                    let Some((_, parts)) = &mut self.proposal else {
+                        return Err("part before its proposal");
+                    };
+                    parts.add(&part)?;
+                }
+                _ => {}
+            }
+            if self.proposal.as_ref().is_some_and(|p| p.1.complete()) {
+                self.block()?;
+            }
+        }
+        Ok(())
+    }
+    fn block(&mut self) -> Res<()> {
+        let (proposal, parts) = self.proposal.take().ok_or("no proposal")?;
+        let raw = parts.data().ok_or("missing parts")?;
+        let block = Block::decode(raw.clone(), LIMITS)?;
+        if block.hash != proposal.id.hash {
+            return Err("rebuilt block has another hash");
+        }
+        let key = (proposal.height, proposal.round);
+        // Our own proposal of this block must be equal byte by byte. The
+        // signatures are deterministic.
+        let mut mirror = Consensus(self.mirror.clone());
+        mirror.prune(key.0 - 1);
+        mirror.round(key.0, key.1, &self.leader);
+        mirror.propose(&proposal, &parts, &block)?;
+        let theirs = self.propagation.compact_block(key.0, key.1);
+        let same = theirs.is_some() && theirs == self.mirror.compact_block(key.0, key.1);
+        println!(
+            "rebuilt {} {} {} {} {} compact={same}",
+            key.0,
+            hex(&block.hash),
+            parts.header.total,
+            hex(&parts.header.root),
+            raw.len(),
+        );
+        self.rebuilt.insert(self.height, raw);
+        self.enter(self.height + 1);
+        Ok(())
+    }
+    fn pair(&self) -> Option<Pair> {
+        let height = self.replica.height();
+        let block = |h| Some(Arc::new(message(3, &message(1, self.rebuilt.get(&h)?))));
+        let own = || {
+            Some(Pair {
+                height,
+                first: block(height)?,
+                second: block(height + 1)?,
+            })
+        };
+        own().or_else(|| self.sync.pair(Duration::ZERO))
+    }
+    // Apply the next block, when the one after it has its commit.
+    fn apply(&mut self) -> Res<Option<Vec<Vec<u8>>>> {
+        let Some(pair) = self.pair() else {
+            return Ok(None);
+        };
+        let keys = self.replica.apply(&pair)?;
+        self.sync.applied(&pair);
+        let first = sync_response(&pair.first, crate::blocksync::most_txs(11))?;
+        self.store
+            .push(pair.height as i64, PartSet::split(first.b(1))?);
+        let same = self.rebuilt.remove(&pair.height);
+        if same.is_some_and(|raw| raw != first.b(1)) {
+            return Err("rebuilt block differs from the committed one");
+        }
+        println!("applied {}", pair.height);
+        let next = pair.height + 2;
+        // Block sync can be ahead when we missed a proposal.
+        if self.height < next && (self.height > 0 || self.sync.is_caught_up()) {
+            self.enter(next);
+        }
+        Ok(Some(keys))
+    }
+}
+
+// NewRoundStep, for the start of round 0.
+fn round_step(height: usize) -> Vec<u8> {
+    let mut body = vec![];
+    integer(&mut body, 1, height);
+    integer(&mut body, 3, 1);
+    if height == 1 {
+        integer(&mut body, 5, -1i64 as usize);
+    }
+    message(1, &body)
+}
+
+// The pool of the probe tells about each new transaction.
+struct Loud<'a>(Owner<'a>);
+impl Admission for Loud<'_> {
+    fn sequence(&mut self, signer: &[u8]) -> Option<u64> {
+        self.0.sequence(signer)
+    }
+    fn contains(&mut self, key: &[u8; 32]) -> bool {
+        self.0.contains(key)
+    }
+    fn admit(&mut self, raw: &Arc<Vec<u8>>) -> Verdict {
+        let verdict = self.0.admit(raw);
+        let word = match verdict {
+            Verdict::Added { .. } => "added",
+            Verdict::Known => "known",
+            Verdict::Rejected => "rejected",
+            Verdict::Failed => "failed",
+        };
+        println!("tx {} {word}", hex(&tx_hash(raw)));
+        verdict
+    }
+}
+
+// Each line of the input is a transaction in hex.
+pub fn run(args: &[String]) -> Res<()> {
+    let [home, genesis, key, rest @ ..] = args else {
+        return Err("usage: gossip-probe HOME GENESIS VALIDATOR_KEY [--option=value]...");
+    };
+    let document = std::fs::read(genesis).map_err(|_| "cannot read genesis file")?;
+    let replica = Replica::new(&document)?;
+    let chain = replica.name().to_vec();
+    let options = Options::parse(Path::new(home), &chain, replica.app_version()?, rest)?;
+    let pair = node_key::load(Path::new(key))?;
+    let mut leader = vec![];
+    bytes(&mut leader, 1, &pair[32..]);
+
+    let store = Arc::new(Store::default());
+    let propagation = |deliver: prop_reactor::Deliver| {
+        let view = replica.pool.view();
+        Propagation::new(Config {
+            chain: chain.clone(),
+            committed: 0,
+            max_bytes: -1,
+            blocks: store.clone(),
+            transaction: Box::new(move |key| view.get(key)),
+            sign: Some(Box::new(move |document| {
+                let mut signature = vec![0; 64];
+                crate::privval::consensus_sign(&pair, document, &mut signature)
+                    .then_some(signature)
+                    .ok_or("cannot sign")
+            })),
+            deliver,
+        })
+    };
+    let (deliver, received) = prop_reactor::queue(5000);
+    let (wake, awake) = sync_channel(1);
+    let (cat, mut driver) = Cat::new(CatConfig {
+        view: replica.pool.view(),
+        salt: node_key::id(&options.switch.pair[32..]).into_bytes(),
+        max_bytes: 400 << 20,
+        max_tx: 8 << 20,
+        wake: Box::new(move || {
+            let _ = wake.try_send(());
+        }),
+    });
+    let mut probe = Probe {
+        sync: Sync::new(),
+        propagation: propagation(deliver),
+        mirror: propagation(Box::new(|_| true)),
+        received,
+        proposal: None,
+        rebuilt: BTreeMap::new(),
+        store: store.clone(),
+        leader,
+        height: 0,
+        replica,
+    };
+    let (switch, _pex) = options.start(vec![probe.sync.clone(), probe.propagation.clone(), cat])?;
+    println!("peer {}", switch.address());
+    probe.sync.begin(probe.replica.height());
+
+    let (submit, submitted) = sync_channel(100);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { return };
+            if submit.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut told = 0;
+    loop {
+        // Go announces no transactions to peers that seem to be behind.
+        if told != probe.height {
+            told = probe.height;
+            switch.broadcast(STATE.id, round_step(told));
+        }
+        let _ = awake.recv_timeout(Duration::from_millis(10));
+        probe.consensus()?;
+        let applied = probe.apply()?;
+        let height = probe.replica.height() as i64 - 1;
+        let Replica { app, pool, .. } = &mut probe.replica;
+        let mut owner = Loud(Owner { app, pool });
+        if let Some(keys) = applied {
+            let keys: Vec<_> = keys.into_iter().filter_map(|k| k.try_into().ok()).collect();
+            driver.committed(&mut owner, height, &keys);
+        }
+        while let Ok(line) = submitted.try_recv() {
+            let tx = Arc::new(unhex(&line)?);
+            if let Verdict::Added { signer, sequence } = owner.admit(&tx) {
+                let key = tx_hash(&tx).try_into().map_err(|_| "invalid tx key")?;
+                driver.submitted(&mut owner, &key, &signer, sequence);
+            }
+        }
+        driver.drive(&mut owner, Duration::from_millis(20));
+    }
+}
