@@ -1,6 +1,6 @@
 """Execute recorded blocks of old app versions and compare each one with Go.
 
-Usage: go_replay.py [NAME[@SNAPSHOT][:HEIGHT[-HEIGHT]]...] [--each]
+Usage: go_replay.py [NAME[@SNAPSHOT][:HEIGHT[-HEIGHT]]...] [--each | --restart]
 
 A recording in celestia-rs holds the state after one block as key and value
 pairs, and the later blocks with their results and store changes. The trees
@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("CELESTIA_REPLAYS", os.getenv("CELESTIA_RS", "../celestia-rs")))
@@ -393,7 +394,7 @@ class Recording:
             out.append(f"app hash {found}, go {go['app_hash']}")
         return out
 
-    def run(self, first, last, each):
+    def run(self, first, last, each, folder=None):
         """Yield the differences of each block."""
         plan = []
         for height in range(first, last + 1):
@@ -404,7 +405,8 @@ class Recording:
             elif each or height == first:
                 plan.append(self.seed(height - 1))
             plan.append(msg(2, finalize(self.blocks[height], self.signers[height - 1])))
-        run = subprocess.run([HERE.parent / "target/celestia-signed", "kv-replay"],
+        run = subprocess.run([HERE.parent / "target/celestia-signed", "kv-replay",
+                              *([folder] if folder else [])],
                              input=b"".join(uint(len(p)) + p for p in plan),
                              stdout=subprocess.PIPE, check=False)
         answers, at = [], 0
@@ -450,6 +452,7 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("names", nargs="*", default=NAMES)
     parser.add_argument("--each", action="store_true")
+    parser.add_argument("--restart", action="store_true")
     parser.add_argument("--width", type=int, default=600)
     args = parser.parse_args()
     if not FIXTURES.is_dir():
@@ -462,11 +465,13 @@ def main():
         first, _, last = span.partition("-")
         first = int(first) if first else (recording.snapshot or recording.first) + 1
         last = int(last) if last else first if span else max(recording.results)
-        for height, found in recording.run(first, last, args.each):
-            print(f"{name} {height}: {'ok' if not found else f'{len(found)} differences'}")
-            failed += bool(found)
-            for line in "\n".join(found).splitlines():
-                print("  " + line[:args.width])
+        with tempfile.TemporaryDirectory() as folder:
+            folder = folder if args.restart else None
+            for height, found in recording.run(first, last, args.each, folder):
+                print(f"{name} {height}: {'ok' if not found else f'{len(found)} differences'}")
+                failed += bool(found)
+                for line in "\n".join(found).splitlines():
+                    print("  " + line[:args.width])
     sys.exit(1 if failed else 0)
 
 
