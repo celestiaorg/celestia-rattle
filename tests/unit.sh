@@ -9,7 +9,8 @@ mkdir -p "$out/src"
     --manifest-path verifier/Cargo.toml --target-dir target/verify
 rm -rf "$out/src" && mkdir "$out/src"
 ./rust-source.sh "$out/src"
-rustc --test --edition 2024 -Awarnings -C codegen-units=16 -C link-arg=-Wl,--allow-multiple-definition \
+read -ra extra <<<"${EXTRA_FLAGS-}"
+rustc --test --edition 2024 -Awarnings "${extra[@]}" -C codegen-units=16 -C link-arg=-Wl,--allow-multiple-definition \
     "$out/src/signed.rs" -L target/verify/release -l static=celestia_verifier -o "$out/tests"
 # A failed assertion aborts, as it does under Rattle, so print as it happens.
 "$out/tests" --nocapture "$@"
