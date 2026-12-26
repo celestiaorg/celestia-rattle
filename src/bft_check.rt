@@ -1,0 +1,155 @@
+// Test commands of the consensus core. The scripts tests/bft_*.py run them.
+use crate::{
+    Res,
+    bft_types::{BlockId, Validators, Vote},
+    bft_votes::{HeightVotes, VoteError},
+    bft_wal::{FileWal, Record, Wal},
+    proto::{Msg, bytes, integer},
+    wire,
+};
+use std::sync::Arc;
+
+// The transcript format of `consensus height-votes`.
+fn votes(m: &Msg) -> Res<Vec<u8>> {
+    let chain = Arc::new(m.b(1).to_vec());
+    let validators = Arc::new(Validators::decode(m.b(5))?);
+    let height = m.n(2) as i64;
+    let extended = crate::params::activation(m.n(7) as i64, height).unwrap_or(false);
+    let mut set = HeightVotes::new(&chain, height, extended, &validators);
+    let mut current = 0;
+    let mut out = vec![];
+    for raw in m.many(8) {
+        let op = Msg::parse(raw)?;
+        let vote = Msg::parse(op.b(5))?;
+        let (round, kind) = if op.n(1) == 2 {
+            (vote.n(3) as i32, vote.n(1))
+        } else {
+            (op.n(2) as i32, op.n(3))
+        };
+        let peer = String::from_utf8_lossy(op.b(4)).to_string();
+        let mut status = 0;
+        match op.n(1) {
+            1 => {
+                if round >= current - 1 {
+                    current = round;
+                    set.advance(round);
+                }
+            }
+            2 => {
+                let vote = Arc::new(Vote::decode(op.b(5))?);
+                let (added, error) = set.add(&vote, &peer);
+                status = added as usize + 2 * error.is_some() as usize;
+                if let Some(VoteError::Conflict(old)) = error {
+                    if old.address != vote.address || old.id == vote.id {
+                        return Err("wrong conflict");
+                    }
+                }
+            }
+            3 => {
+                let id = BlockId::decode(op.b(6))?;
+                status = 2 * set.claim(round, kind, &peer, &id).is_err() as usize;
+            }
+            _ => {}
+        }
+        let mut step = vec![];
+        integer(&mut step, 1, current as usize);
+        integer(&mut step, 2, status);
+        if let Some(r) = set.majority_round() {
+            integer(&mut step, 3, r as usize + 1);
+            let id = set.set(r, 1).and_then(|s| s.majority()).ok_or("majority")?;
+            bytes(&mut step, 4, &id.encode());
+        }
+        if set.tracks(round) && matches!(kind, 1 | 2) {
+            integer(&mut step, 5, 1);
+            let mut bits = crate::bits::Bits::new(validators.members.len());
+            let mut block = None;
+            if let Some(s) = set.set(round, kind) {
+                integer(&mut step, 6, s.power() as usize);
+                integer(&mut step, 7, s.quorum() as usize);
+                integer(&mut step, 8, s.all() as usize);
+                if let Some(id) = s.majority() {
+                    bytes(&mut step, 9, &id.encode());
+                }
+                bits = s.bits();
+                if !op.many(6).is_empty() {
+                    block = s.block_bits(&BlockId::decode(op.b(6))?);
+                }
+            }
+            bytes(&mut step, 10, &bits.encode());
+            if let Some(bits) = block {
+                bytes(&mut step, 11, &bits.encode());
+            }
+        }
+        bytes(&mut out, 1, &step);
+    }
+    Ok(out)
+}
+
+fn wal(args: &[String], data: &[u8]) -> Res<Vec<u8>> {
+    let number = |i: usize| args[i].parse::<u64>().map_err(|_| "invalid number");
+    let head = std::path::Path::new(&args[1]);
+    let mut out = vec![];
+    match (args[0].as_str(), args.len()) {
+        ("wal-write", 4) => {
+            let mut log = FileWal::open(head, (number(2)?, number(3)?), 0)?;
+            let mut rd = wire::Reader { rest: data };
+            while !rd.rest.is_empty() {
+                let (time, record) = Record::decode(rd.bytes()?)?;
+                log.write(time, &[record])?;
+            }
+            log.sync()?;
+        }
+        ("wal-repair", 2) => FileWal::open(head, (0, 0), 0)?.repair()?,
+        ("wal-search", 4) => {
+            let height = args[2].parse().map_err(|_| "invalid height")?;
+            let mut log = FileWal::open(head, (0, number(3)?), 0)?;
+            integer(&mut out, 4, log.first());
+            integer(&mut out, 5, log.total() as usize);
+            if let Some((records, error)) = log.dump(height)? {
+                integer(&mut out, 1, 1);
+                bytes(&mut out, 2, &records);
+                if let Some(e) = error {
+                    bytes(&mut out, 3, format!("DataCorruptionError[{e}]").as_bytes());
+                }
+            }
+        }
+        _ => return Err("unknown WAL command"),
+    }
+    Ok(out)
+}
+
+pub fn run(args: &[String]) -> Res<()> {
+    use std::io::{Read, Write};
+    let mut data = vec![];
+    if args.len() == 1 || args[0] == "wal-write" {
+        std::io::stdin()
+            .read_to_end(&mut data)
+            .map_err(|_| "cannot read input")?;
+    }
+    let mut out = vec![];
+    match args[0].as_str() {
+        "votes" if args.len() == 1 => {
+            let mut rd = wire::Reader { rest: &data };
+            while !rd.rest.is_empty() {
+                wire::frame(&mut out, &votes(&Msg::parse(rd.bytes()?)?)?);
+            }
+        }
+        "sim" => {
+            out = crate::bft_sim::run(&args[1..]).map_err(|e| {
+                eprintln!("{e}");
+                "simulation failed"
+            })?
+        }
+        "scenarios" if args.len() == 2 => {
+            out = crate::bft_scenarios::run(&args[1]).map_err(|e| {
+                eprintln!("{e}");
+                "scenarios failed"
+            })?
+        }
+        name if name.starts_with("wal-") && args.len() > 1 => out = wal(args, &data)?,
+        _ => return Err("unknown consensus core command"),
+    }
+    std::io::stdout()
+        .write_all(&out)
+        .map_err(|_| "cannot write output")
+}

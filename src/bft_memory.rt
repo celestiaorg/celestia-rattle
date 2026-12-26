@@ -1,0 +1,501 @@
+// An executor in memory for the tests of the consensus core. Its application
+// hashes the transactions. Blocks have complete headers, and every rule for a
+// header is checked, so a wrong commit or time from the core is found.
+use crate::{
+    Res,
+    bft_state::Executor,
+    bft_types::{
+        Block, BlockId, ChainState, Held, PartSet, Timeouts, Validators, Vote, read_stamp, stamp,
+    },
+    bft_votes, consensus,
+    proposer::Committee,
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    square::merkle,
+    wire,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+pub const GENESIS: i128 = 1_700_000_000_000_000_000;
+
+// A crash at a chosen operation. Each operation can fail before or after it
+// has its effect, and everything after that fails too.
+#[derive(Clone, Default)]
+pub struct Fuse(Arc<Mutex<(usize, Option<usize>, bool)>>);
+impl Fuse {
+    pub fn new(at: Option<usize>) -> Self {
+        Self(Arc::new(Mutex::new((0, at, false))))
+    }
+    fn get(&self) -> MutexGuard<'_, (usize, Option<usize>, bool)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn hit(&self) -> Res<()> {
+        let mut state = self.get();
+        state.2 |= state.1 == Some(state.0);
+        state.0 += 1;
+        if state.2 { Err("crashed") } else { Ok(()) }
+    }
+    pub fn run<T>(&self, action: impl FnOnce() -> Res<T>) -> Res<T> {
+        self.hit()?;
+        let result = action()?;
+        self.hit()?;
+        Ok(result)
+    }
+    pub fn blown(&self) -> bool {
+        self.get().2
+    }
+    pub fn count(&self) -> usize {
+        self.get().0
+    }
+}
+
+pub struct Saved {
+    pub held: Held,
+    pub commit: Vec<u8>,
+    pub extended: bool,
+}
+
+// What survives a crash of one node.
+pub struct Disk {
+    pub state: ChainState,
+    // The set after the one in the state.
+    next: Vec<u8>,
+    last_id: BlockId,
+    pub blocks: BTreeMap<i64, Saved>,
+    // The height and hash of the application.
+    pub app: (i64, Vec<u8>),
+    // How often the application executed each height.
+    pub executed: BTreeMap<i64, usize>,
+    history: BTreeMap<i64, (i128, Arc<Validators>)>,
+    pool: BTreeMap<Vec<u8>, i64>,
+    pub punished: BTreeSet<Vec<u8>>,
+}
+
+fn encoded_key(public: &[u8]) -> Vec<u8> {
+    message(1, public)
+}
+fn update(public: &[u8], power: i64) -> Vec<u8> {
+    let mut out = message(1, &encoded_key(public));
+    integer(&mut out, 2, power as usize);
+    out
+}
+fn root(leaves: &[Vec<u8>]) -> Vec<u8> {
+    if leaves.is_empty() {
+        hash(vec![])
+    } else {
+        merkle(leaves)
+    }
+}
+// Remove the extensions from an ExtendedCommit.
+fn plain(commit: &[u8]) -> Res<Vec<u8>> {
+    let m = Msg::parse(commit)?;
+    let mut out = vec![];
+    integer(&mut out, 1, m.n(1));
+    integer(&mut out, 2, m.n(2));
+    if !commit.is_empty() {
+        bytes(&mut out, 3, m.b(3));
+    }
+    for raw in m.many(4) {
+        let s = Msg::parse(raw)?;
+        let mut sig = vec![];
+        integer(&mut sig, 1, s.n(1));
+        wire::field(&mut sig, 18, s.b(2));
+        bytes(&mut sig, 3, s.b(3));
+        wire::field(&mut sig, 34, s.b(4));
+        bytes(&mut out, 4, &sig);
+    }
+    Ok(out)
+}
+
+impl Disk {
+    pub fn new(
+        members: &[(Vec<u8>, i64)],
+        timeouts: Timeouts,
+        extension_height: i64,
+        app_version: usize,
+    ) -> Res<Self> {
+        let updates: Vec<Vec<u8>> = members.iter().map(|m| update(&m.0, m.1)).collect();
+        let first = Committee::genesis(updates.iter().map(|u| &u[..]).collect())?.encode();
+        let app_hash = hash(b"genesis".to_vec());
+        Ok(Self {
+            state: ChainState {
+                chain: b"bft-test".to_vec(),
+                initial_height: 1,
+                last_height: 0,
+                app_version,
+                app_hash: app_hash.clone(),
+                validators: Arc::new(Validators::decode(&first)?),
+                last_validators: Arc::new(Validators::decode(&[])?),
+                max_bytes: 4 << 20,
+                evidence_bytes: 1 << 20,
+                extension_height,
+                timeouts,
+            },
+            next: Committee::rotate(&first, 1)?,
+            last_id: BlockId::default(),
+            blocks: BTreeMap::new(),
+            app: (0, app_hash),
+            executed: BTreeMap::new(),
+            history: BTreeMap::new(),
+            pool: BTreeMap::new(),
+            punished: BTreeSet::new(),
+        })
+    }
+    fn header(&self, data: &[u8], evidence: &[u8], commit: &[u8], proposer: &[u8]) -> Res<Vec<u8>> {
+        let s = &self.state;
+        let mut version = message(1, &[]);
+        version.clear();
+        integer(&mut version, 1, 11);
+        integer(&mut version, 2, s.app_version);
+        let mut h = message(1, &version);
+        bytes(&mut h, 2, &s.chain);
+        integer(&mut h, 3, s.last_height as usize + 1);
+        bytes(&mut h, 4, &stamp(self.time(commit)?));
+        bytes(&mut h, 5, &self.last_id.encode());
+        bytes(&mut h, 6, &consensus::commit(&Msg::parse(commit)?)?);
+        bytes(&mut h, 7, data);
+        for (tag, set) in [(8, s.validators.encode()), (9, &self.next[..])] {
+            bytes(&mut h, tag, &consensus::set_root(&Msg::parse(set)?)?);
+        }
+        bytes(&mut h, 10, &hash(b"params".to_vec()));
+        bytes(&mut h, 11, &s.app_hash);
+        bytes(&mut h, 12, &hash(vec![]));
+        bytes(&mut h, 13, evidence);
+        bytes(&mut h, 14, proposer);
+        Ok(h)
+    }
+    fn time(&self, commit: &[u8]) -> Res<i128> {
+        if self.state.last_height == 0 {
+            return Ok(GENESIS);
+        }
+        let mut times = vec![];
+        for vote in bft_votes::commit_votes(commit, false)? {
+            let i = vote.index as usize;
+            let member = self.state.last_validators.members.get(i).ok_or("index")?;
+            let seconds = vote.time.div_euclid(1_000_000_000) as i64;
+            let nanos = vote.time.rem_euclid(1_000_000_000) as usize;
+            times.push((seconds, nanos, member.power));
+        }
+        let (s, n) = consensus::weighted_median(&mut times, self.state.last_validators.total);
+        Ok(s as i128 * 1_000_000_000 + n as i128)
+    }
+    // A block for the next height. `commit` is an ExtendedCommit or a Commit.
+    pub fn block(&self, commit: &[u8], proposer: &[u8], txs: &[Vec<u8>]) -> Res<Vec<u8>> {
+        let commit = plain(commit)?;
+        let mut evidence = vec![];
+        for (item, height) in &self.pool {
+            if *height <= self.state.last_height
+                && !self.punished.contains(item)
+                && evidence.len() < 2000
+            {
+                bytes(&mut evidence, 1, item);
+            }
+        }
+        let mut data = vec![];
+        for tx in txs {
+            bytes(&mut data, 1, tx);
+        }
+        integer(&mut data, 5, 1);
+        let digest = hash(data.clone());
+        bytes(&mut data, 6, &digest);
+        let header = self.header(
+            &digest,
+            &crate::block::evidence(&evidence)?,
+            &commit,
+            proposer,
+        )?;
+        let mut out = message(1, &header);
+        bytes(&mut out, 2, &data);
+        bytes(&mut out, 3, &evidence);
+        bytes(&mut out, 4, &commit);
+        crate::canon::block(out)
+    }
+    fn validate(&self, block: &Block) -> Res<()> {
+        let m = Msg::parse(&block.raw)?;
+        let header = Msg::parse(m.b(1))?;
+        let data = Msg::parse(m.b(2))?;
+        let mut unsigned = vec![];
+        for tx in data.many(1) {
+            bytes(&mut unsigned, 1, tx);
+        }
+        integer(&mut unsigned, 5, 1);
+        if self.state.validators.position(header.b(14)).is_none() {
+            return Err("unknown proposer");
+        }
+        let expected = self.header(
+            &hash(unsigned),
+            &crate::block::evidence(m.b(3))?,
+            m.b(4),
+            header.b(14),
+        )?;
+        if m.b(1) != expected {
+            return Err("wrong header");
+        }
+        if self.state.last_height > 0 {
+            let set = Msg::parse(self.state.last_validators.encode())?;
+            let mut req = message(1, self.state.last_validators.encode());
+            bytes(&mut req, 2, m.b(4));
+            integer(&mut req, 3, self.state.last_height as usize);
+            bytes(&mut req, 4, &self.last_id.encode());
+            consensus::verify(
+                &Msg::parse(&req)?,
+                &self.state.chain,
+                &consensus::set_root(&set)?,
+            )?;
+        }
+        let mut seen = BTreeSet::new();
+        for item in Msg::parse(m.b(3))?.many(1) {
+            if self.punished.contains(item) || !seen.insert(item) {
+                return Err("repeated evidence");
+            }
+            self.check_evidence(item)?;
+        }
+        Ok(())
+    }
+    fn check_evidence(&self, item: &[u8]) -> Res<()> {
+        let e = Msg::parse(Msg::parse(item)?.b(1))?;
+        let (a, b) = (Vote::decode(e.b(1))?, Vote::decode(e.b(2))?);
+        let (time, set) = self.history.get(&a.height).ok_or("unknown height")?;
+        let member = set
+            .members
+            .iter()
+            .find(|m| m.address == a.address)
+            .ok_or("unknown validator")?;
+        let same =
+            (a.height, a.round, a.kind, &a.address) == (b.height, b.round, b.kind, &b.address);
+        if !same
+            || a.id == b.id
+            || !bft_votes::verify(&a, &self.state.chain, &member.key)
+            || !bft_votes::verify(&b, &self.state.chain, &member.key)
+            || e.n(3) as i64 != set.total
+            || e.n(4) as i64 != member.power
+            || read_stamp(e.b(5))? != *time
+        {
+            return Err("wrong evidence");
+        }
+        Ok(())
+    }
+    fn conflict(&mut self, a: &Vote, b: &Vote) {
+        // The set of this height is not in the history yet.
+        let set = if a.height == self.state.last_height + 1 {
+            &self.state.validators
+        } else if let Some((_, set)) = self.history.get(&a.height) {
+            set
+        } else {
+            return;
+        };
+        let Some(member) = set.members.iter().find(|m| m.address == a.address) else {
+            return;
+        };
+        let mut votes = [a.encode(), b.encode()];
+        votes.sort_by_key(|v| crate::block::vote_key(v).unwrap_or_default());
+        let mut e = message(1, &votes[0]);
+        bytes(&mut e, 2, &votes[1]);
+        integer(&mut e, 3, set.total as usize);
+        integer(&mut e, 4, member.power as usize);
+        self.pool.insert(e, a.height);
+        self.date_evidence();
+    }
+    // The evidence contains the time of the block at its height, so it is
+    // complete only after that block.
+    fn date_evidence(&mut self) {
+        for (raw, height) in std::mem::take(&mut self.pool) {
+            let complete =
+                Msg::parse(&raw).is_ok_and(|m| m.many(1).len() == 1 && m.many(2).is_empty());
+            match self.history.get(&height) {
+                Some((time, _)) if !complete => {
+                    let mut e = raw;
+                    bytes(&mut e, 5, &stamp(*time));
+                    self.pool.insert(message(1, &e), height);
+                }
+                _ => {
+                    self.pool.insert(raw, height);
+                }
+            }
+        }
+    }
+    // Execute a stored block. A crash can come after the application commits
+    // and before the state is saved.
+    pub fn apply(&mut self, held: &Held, fuse: &Fuse) -> Res<ChainState> {
+        let height = held.block.height;
+        if height != self.state.last_height + 1 || !self.blocks.contains_key(&height) {
+            return Err("block applied out of order");
+        }
+        let m = Msg::parse(&held.block.raw)?;
+        if self.app.0 < height {
+            fuse.run(|| {
+                let mut input = self.app.1.clone();
+                input.extend_from_slice(m.b(2));
+                self.app = (height, hash(input));
+                *self.executed.entry(height).or_default() += 1;
+                Ok(())
+            })?;
+        }
+        fuse.run(|| {
+            let mut next = Committee::restore(&self.next)?;
+            // Change one power at each height, so that the sets differ.
+            let member = &self.state.validators.members
+                [height as usize % self.state.validators.members.len()];
+            let key = Msg::parse(&member.key)?;
+            let change = update(key.b(1), 100 + height % 3);
+            next.advance(vec![&change])?;
+            let validators = Arc::new(Validators::decode(&self.next)?);
+            self.next = next.encode();
+            self.history
+                .insert(height, (held.block.time, self.state.validators.clone()));
+            for item in Msg::parse(m.b(3))?.many(1) {
+                self.punished.insert(item.to_vec());
+            }
+            self.last_id = held.id();
+            self.state.last_validators = self.state.validators.clone();
+            self.state.validators = validators;
+            self.state.last_height = height;
+            self.state.app_hash = self.app.1.clone();
+            self.date_evidence();
+            Ok(())
+        })?;
+        Ok(self.state.clone())
+    }
+    // The start handshake: finish a block that was stored but not applied.
+    pub fn recover(&mut self, fuse: &Fuse) -> Res<ChainState> {
+        let height = self.state.last_height + 1;
+        if let Some(saved) = self.blocks.get(&height) {
+            let held = saved.held.clone();
+            self.apply(&held, fuse)?;
+        }
+        Ok(self.state.clone())
+    }
+}
+
+pub type Shared = Arc<Mutex<Disk>>;
+pub fn open(disk: &Shared) -> MutexGuard<'_, Disk> {
+    disk.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct Memory {
+    pub disk: Shared,
+    pub fuse: Fuse,
+    // The size of the transaction in our blocks.
+    pub payload: usize,
+    // The application rejects a block of these heights and proposer.
+    pub reject: Vec<(i64, Vec<u8>)>,
+    // The calls, for the scenario tests.
+    pub calls: Arc<Mutex<Vec<String>>>,
+}
+impl Memory {
+    fn note(&self, call: String) {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(call);
+    }
+}
+pub fn extension(vote: &Vote) -> Vec<u8> {
+    format!("extension {} {}", vote.height, vote.round).into_bytes()
+}
+impl Executor for Memory {
+    fn propose(
+        &mut self,
+        state: &ChainState,
+        height: i64,
+        commit: &[u8],
+        proposer: &[u8],
+    ) -> Res<Vec<u8>> {
+        self.note(format!("propose {height}"));
+        let disk = open(&self.disk);
+        if state.last_height != disk.state.last_height || height != state.last_height + 1 {
+            return Err("proposal for a wrong height");
+        }
+        if height > 1 {
+            let extended = state.extensions(height - 1);
+            for raw in Msg::parse(commit)?.many(4) {
+                let sig = Msg::parse(raw)?;
+                if (extended && sig.n(1) == 2) == sig.b(6).is_empty() {
+                    return Err("commit with wrong extensions");
+                }
+            }
+        }
+        let mut tx = format!("{height} ").into_bytes();
+        tx.extend_from_slice(proposer);
+        tx.resize(self.payload.max(tx.len()), 7);
+        self.fuse.run(|| disk.block(commit, proposer, &[tx]))
+    }
+    fn validate(&mut self, _state: &ChainState, block: &Block) -> Res<()> {
+        self.fuse.hit()?;
+        open(&self.disk).validate(block)
+    }
+    fn process(&mut self, _state: &ChainState, block: &Block) -> Res<bool> {
+        self.note(format!("process {}", block.height));
+        self.fuse.hit()?;
+        let m = Msg::parse(&block.raw)?;
+        let proposer = Msg::parse(m.b(1))?.b(14).to_vec();
+        Ok(!self.reject.contains(&(block.height, proposer)))
+    }
+    fn extend(&mut self, _state: &ChainState, vote: &Vote, block: &Block) -> Res<Vec<u8>> {
+        self.note(format!("extend {}", vote.height));
+        if block.hash != vote.id.hash {
+            return Err("extension for another block");
+        }
+        self.fuse.run(|| Ok(extension(vote)))
+    }
+    fn verify_extension(&mut self, vote: &Vote) -> Res<bool> {
+        self.note(format!("verify {} {}", vote.height, vote.index));
+        self.fuse.hit()?;
+        Ok(vote.extension == extension(vote))
+    }
+    fn store_height(&self) -> i64 {
+        open(&self.disk).blocks.keys().last().copied().unwrap_or(0)
+    }
+    fn save(&mut self, held: &Held, commit: &[u8], extended: bool) -> Res<()> {
+        let height = held.block.height;
+        let mut disk = open(&self.disk);
+        // The parts must join to the block, as a real store cuts them.
+        if held.parts.data().as_ref() != Some(&held.block.raw) {
+            return Err("parts of another block");
+        }
+        let split = PartSet::split(&held.block.raw)?;
+        if split.header != held.parts.header {
+            return Err("wrong part header");
+        }
+        self.fuse.run(|| {
+            let saved = Saved {
+                held: held.clone(),
+                commit: commit.to_vec(),
+                extended,
+            };
+            if disk.blocks.insert(height, saved).is_some() {
+                return Err("block stored twice");
+            }
+            Ok(())
+        })
+    }
+    fn apply(&mut self, _state: &ChainState, held: &Held) -> Res<ChainState> {
+        self.note(format!("apply {}", held.block.height));
+        open(&self.disk).apply(held, &self.fuse)
+    }
+    fn seen_commit(&self, height: i64, extended: bool) -> Res<Option<Vec<u8>>> {
+        let disk = open(&self.disk);
+        let Some(saved) = disk.blocks.get(&height) else {
+            return Ok(None);
+        };
+        if saved.extended != extended {
+            return Err("commit of another type");
+        }
+        Ok(Some(saved.commit.clone()))
+    }
+    fn header_app_hash(&self, height: i64) -> Res<Option<Vec<u8>>> {
+        let disk = open(&self.disk);
+        let Some(saved) = disk.blocks.get(&height) else {
+            return Ok(None);
+        };
+        let m = Msg::parse(&saved.held.block.raw)?;
+        Ok(Some(Msg::parse(m.b(1))?.b(11).to_vec()))
+    }
+    fn conflict(&mut self, first: &Vote, second: &Vote) {
+        self.note(format!("conflict {} {}", first.height, first.index));
+        open(&self.disk).conflict(first, second);
+    }
+}

@@ -1,0 +1,540 @@
+// The consensus write-ahead log in the format of celestia-core.
+//
+// A record is a CRC-32C, a length and a TimedWALMessage. Records go to a head
+// file. A full head is renamed to `<head>.000`, `<head>.001` and so on, and the
+// oldest files are deleted. #ENDHEIGHT marks that the block store has a block.
+use crate::{
+    Res,
+    bft_types::{Message, SECOND, read_stamp, stamp},
+    proto::{Msg, bytes, integer, message},
+    ticker::Timeout,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufReader, Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+// The limits of the autofile group in Go.
+pub const HEAD_BYTES: u64 = 10 << 20;
+pub const TOTAL_BYTES: u64 = 1 << 30;
+const BUFFER: usize = 40960;
+const FLUSH: i128 = 2 * SECOND;
+
+pub enum Record {
+    // A new step: height, round and name. Replay ignores it.
+    Step(i64, i32, String),
+    // A message and its peer. Our own messages have no peer.
+    Message(String, Message),
+    Timeout(Timeout),
+    EndHeight(i64),
+}
+impl Record {
+    pub fn encode(&self, time: i128) -> Vec<u8> {
+        let mut body = vec![];
+        let tag = match self {
+            Self::Step(height, round, name) => {
+                integer(&mut body, 1, *height as usize);
+                integer(&mut body, 2, *round as i64 as usize);
+                crate::wire::field(&mut body, 26, name.as_bytes());
+                1
+            }
+            Self::Message(peer, value) => {
+                bytes(&mut body, 1, &value.encode());
+                crate::wire::field(&mut body, 18, peer.as_bytes());
+                2
+            }
+            Self::Timeout(value) => {
+                body = value.encode();
+                3
+            }
+            Self::EndHeight(height) => {
+                integer(&mut body, 1, *height as usize);
+                4
+            }
+        };
+        let mut out = message(1, &stamp(time));
+        bytes(&mut out, 2, &message(tag, &body));
+        out
+    }
+    pub fn decode(raw: &[u8]) -> Res<(i128, Self)> {
+        let m = Msg::parse(raw)?;
+        let time = read_stamp(m.b(1))?;
+        let envelope = Msg::parse(m.b(2))?;
+        let (tag, body) = envelope
+            .last_message(&[1, 2, 3, 4])
+            .ok_or("nil WAL message")?;
+        let v = Msg::parse(body)?;
+        let text =
+            |raw: &[u8]| String::from_utf8(raw.to_vec()).map_err(|_| "invalid text in WAL message");
+        let record = match tag {
+            1 => Self::Step(v.n(1) as i64, v.n(2) as i32, text(v.b(3))?),
+            2 => Self::Message(text(v.b(2))?, Message::decode(v.b(1))?),
+            3 => Self::Timeout(Timeout::decode(&v)?.ok_or("invalid timeout")?),
+            _ => Self::EndHeight(v.n(1) as i64),
+        };
+        Ok((time, record))
+    }
+}
+
+pub enum WalError {
+    // The log is damaged. Repair can make it readable again.
+    Damaged(String),
+    Io(&'static str),
+}
+
+// The log as the state machine sees it.
+pub trait Wal: Send {
+    // Append records. They can stay in memory until the next sync.
+    fn write(&mut self, time: i128, records: &[Record]) -> Res<()>;
+    // Make everything written so far durable. A signature may leave the node
+    // only after this succeeds.
+    fn sync(&mut self) -> Res<()>;
+    // Find the end marker of a height, and return the records after it. Damage
+    // before the marker does not matter.
+    fn after(&mut self, height: i64) -> Result<Option<Box<dyn Records>>, WalError>;
+    // Drop the damaged tail of the log, and keep a copy of it.
+    fn repair(&mut self) -> Res<()>;
+    // Called often. Sync records that have waited for too long.
+    fn maintain(&mut self, now: i128) -> Res<()>;
+}
+
+// The records after an end marker, in the order they were written. Records
+// that are written while this is in use do not appear.
+pub trait Records {
+    fn next(&mut self) -> Result<Option<Record>, WalError>;
+}
+
+// Own block parts pass through the log, so the checksum must be fast. The
+// tables let it take eight bytes at once.
+#[derive(Clone)]
+struct Checksum(Vec<[u32; 256]>);
+impl Checksum {
+    fn new() -> Self {
+        let mut tables = vec![[0u32; 256]; 8];
+        for i in 0..256 {
+            // The checksum of one byte, without the initial and final flips.
+            let mut sum = i as u32;
+            for _ in 0..8 {
+                sum = (sum >> 1) ^ if sum & 1 != 0 { 0x82f63b78 } else { 0 };
+            }
+            tables[0][i] = sum;
+        }
+        for t in 1..8 {
+            for i in 0..256 {
+                let last = tables[t - 1][i];
+                tables[t][i] = (last >> 8) ^ tables[0][(last & 255) as usize];
+            }
+        }
+        Self(tables)
+    }
+    fn sum(&self, data: &[u8]) -> u32 {
+        let mut sum = !0u32;
+        let mut chunks = data.chunks_exact(8);
+        for c in &mut chunks {
+            let low = sum ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            sum = 0;
+            for i in 0..4 {
+                sum ^= self.0[7 - i][(low >> (8 * i)) as usize & 255];
+                sum ^= self.0[3 - i][c[4 + i] as usize];
+            }
+        }
+        for b in chunks.remainder() {
+            sum = (sum >> 8) ^ self.0[0][((sum ^ *b as u32) & 255) as usize];
+        }
+        !sum
+    }
+}
+
+// Read the files of a group as one stream. Records can cross files.
+struct Reader {
+    // The rotated files with the number of bytes to read from each.
+    files: Vec<(PathBuf, u64)>,
+    next: usize,
+    // The head is open from the start, because a rotation can rename it.
+    head: Option<std::io::Take<File>>,
+    current: Option<BufReader<std::io::Take<File>>>,
+    checksum: Checksum,
+    // The bytes consumed so far.
+    pos: u64,
+}
+impl Reader {
+    fn fill(&mut self, out: &mut [u8]) -> Result<usize, WalError> {
+        let mut done = 0;
+        while done < out.len() {
+            if self.current.is_none() {
+                let Some((path, size)) = self.files.get(self.next) else {
+                    let Some(head) = self.head.take() else {
+                        break;
+                    };
+                    self.current = Some(BufReader::new(head));
+                    continue;
+                };
+                self.next += 1;
+                let file = match File::open(path) {
+                    Ok(f) => f,
+                    // Someone removed an old file. Go reads it as empty.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return Err(WalError::Io("cannot open consensus WAL")),
+                };
+                self.current = Some(BufReader::new(file.take(*size)));
+            }
+            let Some(file) = &mut self.current else {
+                break;
+            };
+            match file.read(&mut out[done..]) {
+                Ok(0) => self.current = None,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(WalError::Io("cannot read consensus WAL")),
+            }
+        }
+        self.pos += done as u64;
+        Ok(done)
+    }
+    // None is the end. The flag tells whether the stream stopped inside a
+    // checksum. Go takes that as a clean end, but then appends after it.
+    fn read(&mut self) -> Result<Result<(i128, Record), bool>, WalError> {
+        let mut sum = [0; 4];
+        let n = self.fill(&mut sum)?;
+        if n < 4 {
+            return Ok(Err(n > 0));
+        }
+        let mut len = [0; 4];
+        if self.fill(&mut len)? < 4 {
+            return Err(WalError::Damaged("failed to read length: EOF".into()));
+        }
+        let len = u32::from_be_bytes(len) as usize;
+        let max = crate::wal::MAX;
+        if len > max {
+            return Err(WalError::Damaged(format!(
+                "length {len} exceeded maximum possible value of {max} bytes"
+            )));
+        }
+        if len == 0 {
+            return Err(WalError::Damaged(
+                "failed to read data: given empty slice (read: 0, wanted: 0)".into(),
+            ));
+        }
+        let mut raw = vec![0; len];
+        let n = self.fill(&mut raw)?;
+        if n < len {
+            return Err(WalError::Damaged(format!(
+                "failed to read data: EOF (read: {n}, wanted: {len})"
+            )));
+        }
+        let (read, actual) = (u32::from_be_bytes(sum), self.checksum.sum(&raw));
+        if read != actual {
+            return Err(WalError::Damaged(format!(
+                "checksums do not match: read: {read}, actual: {actual}"
+            )));
+        }
+        Record::decode(&raw)
+            .map(Ok)
+            .map_err(|e| WalError::Damaged(format!("failed to convert from proto: {e}")))
+    }
+}
+impl Records for Reader {
+    fn next(&mut self) -> Result<Option<Record>, WalError> {
+        match self.read()? {
+            Ok((_, record)) => Ok(Some(record)),
+            Err(false) => Ok(None),
+            Err(true) => Err(WalError::Damaged("incomplete checksum".into())),
+        }
+    }
+}
+
+pub struct FileWal {
+    head: PathBuf,
+    file: File,
+    buffer: Vec<u8>,
+    // The size of the head on disk, and the part of it that is durable.
+    size: u64,
+    synced: u64,
+    // The rotated files, oldest first.
+    old: Vec<(usize, u64)>,
+    limits: (u64, u64),
+    since: Option<i128>,
+    failed: bool,
+    checksum: Checksum,
+}
+
+fn indexed(head: &Path, index: usize) -> PathBuf {
+    let mut name = head.as_os_str().to_owned();
+    name.push(format!(".{index:03}"));
+    PathBuf::from(name)
+}
+fn open(head: &Path) -> Res<(File, u64)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(head)
+        .map_err(|_| "cannot open consensus WAL")?;
+    let size = file
+        .metadata()
+        .map_err(|_| "cannot read consensus WAL size")?
+        .len();
+    Ok((file, size))
+}
+
+impl FileWal {
+    pub fn open(head: &Path, limits: (u64, u64), now: i128) -> Res<Self> {
+        let dir = head.parent().ok_or("invalid consensus WAL path")?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| "cannot create consensus WAL directory")?;
+        let prefix = head
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("invalid consensus WAL path")?;
+        let mut old = vec![];
+        for entry in fs::read_dir(dir).map_err(|_| "cannot read consensus WAL directory")? {
+            let entry = entry.map_err(|_| "cannot read consensus WAL directory")?;
+            let name = entry.file_name();
+            let index = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(prefix)?.strip_prefix('.'))
+                .filter(|n| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse().ok());
+            if let Some(index) = index {
+                let size = entry
+                    .metadata()
+                    .map_err(|_| "cannot read consensus WAL size")?
+                    .len();
+                old.push((index, size));
+            }
+        }
+        old.sort();
+        let (file, size) = open(head)?;
+        let mut wal = Self {
+            head: head.to_path_buf(),
+            file,
+            buffer: vec![],
+            size,
+            synced: size,
+            old,
+            limits,
+            since: None,
+            failed: false,
+            checksum: Checksum::new(),
+        };
+        wal.sync_directory()?;
+        wal.start(now)?;
+        wal.prune()?;
+        Ok(wal)
+    }
+    // A new log starts with the end of height 0. Go also writes this marker
+    // when only the head is empty, and then hides the records of height 1.
+    fn start(&mut self, now: i128) -> Res<()> {
+        if self.size == 0 && self.old.is_empty() {
+            self.write(now, &[Record::EndHeight(0)])?;
+            self.sync()?;
+        }
+        Ok(())
+    }
+    fn sync_directory(&self) -> Res<()> {
+        let dir = match self.head.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| "cannot sync consensus WAL directory")
+    }
+    fn flush(&mut self) -> Res<()> {
+        if self.failed {
+            return Err("consensus WAL failed before");
+        }
+        // A failed write can leave half a record, so nothing may follow it.
+        self.failed = true;
+        self.file
+            .write_all(&self.buffer)
+            .map_err(|_| "cannot write consensus WAL")?;
+        self.failed = false;
+        self.size += self.buffer.len() as u64;
+        self.buffer.clear();
+        Ok(())
+    }
+    // Go checks the sizes every five seconds. Checking on each write keeps the
+    // bound without a timer.
+    fn rotate(&mut self) -> Res<()> {
+        self.sync()?;
+        self.failed = true;
+        let index = self.old.last().map_or(0, |f| f.0 + 1);
+        fs::rename(&self.head, indexed(&self.head, index))
+            .map_err(|_| "cannot rotate consensus WAL")?;
+        self.old.push((index, self.size));
+        (self.file, self.size) = open(&self.head)?;
+        self.synced = self.size;
+        self.sync_directory()?;
+        self.failed = false;
+        self.prune()
+    }
+    fn prune(&mut self) -> Res<()> {
+        while self.limits.1 > 0 && !self.old.is_empty() && self.total() >= self.limits.1 {
+            match fs::remove_file(indexed(&self.head, self.old[0].0)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err("cannot remove old consensus WAL");
+                }
+                _ => {}
+            }
+            self.old.remove(0);
+        }
+        Ok(())
+    }
+    pub fn total(&self) -> u64 {
+        self.size + self.old.iter().map(|f| f.1).sum::<u64>()
+    }
+    pub fn first(&self) -> usize {
+        self.old.first().map_or(0, |f| f.0)
+    }
+    // The head and its durable size. Crash tests damage what follows.
+    pub fn durable(&self) -> (PathBuf, u64) {
+        (self.head.clone(), self.synced)
+    }
+    fn reader(&self, from: usize) -> Res<Reader> {
+        let head = File::open(&self.head).map_err(|_| "cannot open consensus WAL")?;
+        Ok(Reader {
+            files: self.old[from..]
+                .iter()
+                .map(|f| (indexed(&self.head, f.0), f.1))
+                .collect(),
+            next: 0,
+            head: Some(head.take(self.size)),
+            current: None,
+            checksum: self.checksum.clone(),
+            pos: 0,
+        })
+    }
+    fn search(&mut self, height: i64) -> Result<Option<Reader>, WalError> {
+        self.flush().map_err(WalError::Io)?;
+        let mut last = -1;
+        // The marker is usually near the end, so start with the newest file.
+        for from in (0..=self.old.len()).rev() {
+            let mut reader = self.reader(from).map_err(WalError::Io)?;
+            loop {
+                match reader.read() {
+                    Ok(Ok((_, Record::EndHeight(h)))) => {
+                        last = h;
+                        if h == height {
+                            return Ok(Some(reader));
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Ok(_) | Err(WalError::Damaged(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if last > 0 && last < height {
+                break;
+            }
+        }
+        Ok(None)
+    }
+    // The encoded records after a marker, and the damage that ends them.
+    pub fn dump(&mut self, height: i64) -> Res<Option<(Vec<u8>, Option<String>)>> {
+        let mut reader = match self.search(height) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(None),
+            Err(_) => return Err("cannot search consensus WAL"),
+        };
+        let mut out = vec![];
+        loop {
+            match reader.read() {
+                Ok(Ok((time, record))) => self.frame(time, &record, &mut out)?,
+                Ok(Err(_)) => return Ok(Some((out, None))),
+                Err(WalError::Damaged(e)) => return Ok(Some((out, Some(e)))),
+                Err(WalError::Io(e)) => return Err(e),
+            }
+        }
+    }
+    fn frame(&self, time: i128, record: &Record, out: &mut Vec<u8>) -> Res<()> {
+        let raw = record.encode(time);
+        if raw.len() > crate::wal::MAX {
+            return Err("oversized WAL message");
+        }
+        out.extend_from_slice(&self.checksum.sum(&raw).to_be_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        out.extend_from_slice(&raw);
+        Ok(())
+    }
+}
+impl Wal for FileWal {
+    fn write(&mut self, time: i128, records: &[Record]) -> Res<()> {
+        for record in records {
+            let mut raw = vec![];
+            self.frame(time, record, &mut raw)?;
+            self.buffer.extend_from_slice(&raw);
+            self.since.get_or_insert(time);
+            if self.buffer.len() >= BUFFER {
+                self.flush()?;
+            }
+            if self.limits.0 > 0 && self.size + self.buffer.len() as u64 >= self.limits.0 {
+                self.rotate()?;
+            }
+        }
+        Ok(())
+    }
+    fn sync(&mut self) -> Res<()> {
+        self.flush()?;
+        if self.synced < self.size {
+            // After a failed fsync the kernel can drop the data. A second
+            // fsync would then report success for records that are lost.
+            self.failed = true;
+            self.file
+                .sync_all()
+                .map_err(|_| "cannot sync consensus WAL")?;
+            self.failed = false;
+            self.synced = self.size;
+        }
+        self.since = None;
+        Ok(())
+    }
+    fn after(&mut self, height: i64) -> Result<Option<Box<dyn Records>>, WalError> {
+        Ok(match self.search(height)? {
+            Some(reader) => Some(Box::new(reader)),
+            None => None,
+        })
+    }
+    fn repair(&mut self) -> Res<()> {
+        self.sync()?;
+        let mut reader = self.reader(self.old.len())?;
+        let mut good = 0;
+        loop {
+            match reader.read() {
+                Ok(Ok(_)) => good = reader.pos,
+                Err(WalError::Io(e)) => return Err(e),
+                _ => break,
+            }
+        }
+        if good == self.size {
+            return Ok(());
+        }
+        // Go rewrites the head from the copy. Cutting it keeps the good
+        // records when the node stops during the repair.
+        let mut copy = self.head.as_os_str().to_owned();
+        copy.push(".CORRUPTED");
+        fs::copy(&self.head, copy).map_err(|_| "cannot copy damaged consensus WAL")?;
+        self.file
+            .set_len(good)
+            .and_then(|_| self.file.sync_all())
+            .map_err(|_| "cannot repair consensus WAL")?;
+        self.size = good;
+        self.synced = good;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i128);
+        self.start(now)
+    }
+    fn maintain(&mut self, now: i128) -> Res<()> {
+        if self.since.is_some_and(|t| now - t >= FLUSH) {
+            return self.sync();
+        }
+        Ok(())
+    }
+}

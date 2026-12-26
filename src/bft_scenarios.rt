@@ -1,0 +1,1187 @@
+// Scenarios for one consensus core. The test plays the three other validators.
+// Most of them follow a test in consensus/state_test.go of celestia-core.
+use crate::{
+    Res,
+    bft_memory::{self as memory, Disk, Fuse, GENESIS, Memory, Shared},
+    bft_sim::{Liar, Time},
+    bft_state::*,
+    bft_types::{
+        Block, BlockId, ChainState, Held, Message, PRECOMMIT, PREVOTE, PartHeader, PartSet,
+        Proposal, SECOND, Timeouts, Vote,
+    },
+    bft_wal::{FileWal, Record, Wal},
+    privval,
+    sha256::hash,
+};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+const MS: i128 = 1_000_000;
+const CHAIN: &[u8] = b"bft-test";
+type Outcome = Result<(), String>;
+
+#[derive(Clone)]
+struct Setup {
+    // We are the proposer of this round of height 1.
+    leads: i32,
+    extensions: i64,
+    delay: i64,
+    config: Config,
+    reject: bool,
+    max_bytes: i64,
+}
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            leads: 3,
+            extensions: 0,
+            delay: 0,
+            config: Config::default(),
+            reject: false,
+            max_bytes: 4 << 20,
+        }
+    }
+}
+
+struct Stage {
+    setup: Setup,
+    dir: std::path::PathBuf,
+    clock: Time,
+    seeds: Vec<Vec<u8>>,
+    // Our position in the validator set.
+    us: usize,
+    disk: Shared,
+    calls: Arc<Mutex<Vec<String>>>,
+    core: Option<Core<'static>>,
+    events: Vec<Event>,
+}
+
+fn check(good: bool, what: &str) -> Outcome {
+    if good { Ok(()) } else { Err(what.to_string()) }
+}
+fn same<T: PartialEq + std::fmt::Debug>(got: T, want: T, what: &str) -> Outcome {
+    if got == want {
+        return Ok(());
+    }
+    Err(format!("{what}: got {got:?}, want {want:?}"))
+}
+fn address(seed: &[u8]) -> Vec<u8> {
+    hash(Liar::new(seed).public())[..20].to_vec()
+}
+
+impl Stage {
+    fn new(setup: Setup, dir: &Path) -> Res<Self> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(|_| "cannot create directory")?;
+        let mut seeds: Vec<Vec<u8>> = (0..4)
+            .map(|i| hash(format!("key {i}").into_bytes()))
+            .collect();
+        let keys: Vec<_> = seeds.iter().map(|s| (Liar::new(s).public(), 100)).collect();
+        let timeouts = Timeouts {
+            propose: 3 * SECOND as i64,
+            propose_delta: SECOND as i64,
+            prevote: SECOND as i64,
+            prevote_delta: SECOND as i64,
+            precommit: SECOND as i64,
+            precommit_delta: SECOND as i64,
+            commit: SECOND as i64,
+            delayed_precommit: setup.delay,
+        };
+        let mut disk = Disk::new(&keys, timeouts, setup.extensions, 9)?;
+        disk.state.max_bytes = setup.max_bytes;
+        // Sort the keys as the validators.
+        let set = disk.state.validators.clone();
+        seeds.sort_by_key(|s| set.position(&address(s)));
+        let us = if setup.leads == 0 {
+            set.proposer
+        } else {
+            set.rotate(setup.leads)?.proposer
+        };
+        privval::create(&dir.join("signer"), CHAIN, &seeds[us])?;
+        let mut stage = Self {
+            setup,
+            dir: dir.to_path_buf(),
+            clock: Time(Arc::new(Mutex::new(GENESIS + SECOND)), 0),
+            seeds,
+            us,
+            disk: Arc::new(Mutex::new(disk)),
+            calls: Arc::default(),
+            core: None,
+            events: vec![],
+        };
+        stage.restart()?;
+        Ok(stage)
+    }
+    fn restart(&mut self) -> Res<()> {
+        self.core = None;
+        let state = memory::open(&self.disk).recover(&Fuse::default())?;
+        let path = self.dir.join("signer");
+        let reject = if self.setup.reject {
+            let seeds = self.seeds.iter();
+            seeds.map(|s| (state.last_height + 1, address(s))).collect()
+        } else {
+            vec![]
+        };
+        let parts = Parts {
+            clock: Box::new(self.clock.clone()),
+            wal: Box::new(FileWal::open(&self.log(), (0, 0), self.clock.now())?),
+            signer: Some(Box::new(privval::Signer::open(&path, CHAIN)?)),
+            propagator: Box::new(NoPropagator),
+            executor: Box::new(Memory {
+                disk: self.disk.clone(),
+                fuse: Fuse::default(),
+                payload: 0,
+                reject,
+                calls: self.calls.clone(),
+            }),
+        };
+        let mut core = Core::new(self.setup.config.clone(), state, parts)?;
+        core.start()?;
+        self.core = Some(core);
+        self.collect();
+        Ok(())
+    }
+    fn log(&self) -> std::path::PathBuf {
+        self.dir.join("wal/wal")
+    }
+    fn core(&mut self) -> Res<&mut Core<'static>> {
+        self.core.as_mut().ok_or("no core")
+    }
+    fn collect(&mut self) {
+        if let Some(core) = &mut self.core {
+            self.events.extend(core.take_events());
+        }
+    }
+    fn state(&self) -> ChainState {
+        memory::open(&self.disk).state.clone()
+    }
+    fn at(&mut self, round: i32, step: usize) -> Outcome {
+        let (_, r, s) = self.core()?.position();
+        same((r, s), (round, step), "round and step")
+    }
+    fn pass(&mut self, time: i128) -> Res<()> {
+        let now = self.clock.now() + time;
+        self.clock.set(now);
+        self.core()?.tick();
+        self.collect();
+        Ok(())
+    }
+    // Wait for the next timeout.
+    fn expire(&mut self) -> Res<()> {
+        let deadline = self.core()?.deadline().ok_or("no timeout")?;
+        let now = self.clock.now();
+        self.pass((deadline - now).max(0))
+    }
+    fn give(&mut self, message: Message) -> Res<bool> {
+        let message = Message::receive(&message.encode())?;
+        let taken = self.core()?.receive("peer", message);
+        self.collect();
+        Ok(taken)
+    }
+    fn others(&self) -> Vec<usize> {
+        (0..4).filter(|i| *i != self.us).collect()
+    }
+    fn leader(&self, round: i32) -> Res<usize> {
+        let set = self.state().validators;
+        Ok(if round == 0 {
+            set.proposer
+        } else {
+            set.rotate(round)?.proposer
+        })
+    }
+    // A valid block for the current height.
+    fn block(&mut self, tx: &[u8]) -> Res<Held> {
+        let commit = match self.core()?.last_commit() {
+            Some(set) => set.commit(true)?,
+            None => vec![],
+        };
+        let proposer = address(&self.seeds[self.leader(0)?]);
+        let raw = memory::open(&self.disk).block(&commit, &proposer, &[tx.to_vec()])?;
+        hold(raw, &self.state())
+    }
+    fn vote_for(&self, who: usize, kind: usize, round: i32, id: &BlockId) -> Res<Vote> {
+        let state = self.state();
+        let mut vote = Vote {
+            kind,
+            height: state.last_height + 1,
+            round,
+            id: id.clone(),
+            time: self.clock.now() + who as i128,
+            address: address(&self.seeds[who]),
+            index: who as i32,
+            ..Vote::default()
+        };
+        let extended = kind == PRECOMMIT && !id.nil() && state.extensions(vote.height);
+        if extended {
+            vote.extension = memory::extension(&vote);
+        }
+        let mut vote = Vote::decode(&Liar::new(&self.seeds[who]).sign(&vote.encode(), false)?)?;
+        if !extended {
+            vote.extension_signature.clear();
+        }
+        Ok(vote)
+    }
+    fn votes(&mut self, who: &[usize], kind: usize, round: i32, id: &BlockId) -> Res<()> {
+        for i in who {
+            let vote = self.vote_for(*i, kind, round, id)?;
+            self.give(Message::Vote(Arc::new(vote)))?;
+        }
+        Ok(())
+    }
+    fn proposal(&self, round: i32, pol_round: i32, id: &BlockId) -> Res<Proposal> {
+        let proposal = Proposal {
+            height: self.state().last_height + 1,
+            round,
+            pol_round,
+            id: id.clone(),
+            time: self.clock.now(),
+            signature: vec![],
+        };
+        let seed = &self.seeds[self.leader(round)?];
+        Proposal::decode(&Liar::new(seed).sign(&proposal.encode(), true)?)
+    }
+    fn parts(&mut self, round: i32, held: &Held) -> Res<()> {
+        let height = self.state().last_height + 1;
+        for i in 0..held.parts.header.total {
+            let part = held.parts.part(i).ok_or("part")?.clone();
+            self.give(Message::Part(height, round, part))?;
+        }
+        Ok(())
+    }
+    fn propose(&mut self, round: i32, pol_round: i32, held: &Held) -> Res<()> {
+        let proposal = self.proposal(round, pol_round, &held.id())?;
+        self.give(Message::Proposal(Arc::new(proposal)))?;
+        self.parts(round, held)
+    }
+    // Our votes since the last call.
+    fn voted(&mut self) -> Vec<(usize, i32, BlockId)> {
+        let mut out = vec![];
+        for event in &self.events {
+            if let Event::Broadcast(Message::Vote(v)) = event {
+                out.push((v.kind, v.round, v.id.clone()));
+            }
+        }
+        self.events.clear();
+        out
+    }
+    fn expect(&mut self, want: &[(usize, i32, &BlockId)], what: &str) -> Outcome {
+        let want: Vec<_> = want.iter().map(|v| (v.0, v.1, v.2.clone())).collect();
+        same(self.voted(), want, what)
+    }
+    fn proposals(&self) -> Vec<Arc<Proposal>> {
+        let mut out = vec![];
+        for event in &self.events {
+            if let Event::Broadcast(Message::Proposal(p)) = event {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
+    fn calls(&self, prefix: &str) -> usize {
+        let calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        calls.iter().filter(|c| c.starts_with(prefix)).count()
+    }
+    fn blamed(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| matches!(e, Event::BadPeer(_)))
+            .count()
+    }
+    // Commit the block of the first round with the votes of the others.
+    fn commit(&mut self, tx: &[u8]) -> Res<Held> {
+        if self.core()?.position().2 == NEW_HEIGHT {
+            self.expire()?;
+        }
+        let others = self.others();
+        let held = self.block(tx)?;
+        self.propose(0, -1, &held)?;
+        self.votes(&others, PREVOTE, 0, &held.id())?;
+        self.votes(&others, PRECOMMIT, 0, &held.id())?;
+        Ok(held)
+    }
+    // Lock us on a new block in round 0, and go to round 1.
+    fn lock(&mut self) -> Result<Held, String> {
+        self.expire()?;
+        let nil = BlockId::default();
+        let others = self.others();
+        let held = self.block(b"first")?;
+        let id = held.id();
+        self.propose(0, -1, &held)?;
+        self.votes(&others[..2], PREVOTE, 0, &id)?;
+        self.expect(&[(PREVOTE, 0, &id), (PRECOMMIT, 0, &id)], "locking")?;
+        self.votes(&others[1..], PRECOMMIT, 0, &nil)?;
+        self.at(0, PRECOMMIT_WAIT)?;
+        self.expire()?;
+        self.at(1, PROPOSE)?;
+        Ok(held)
+    }
+}
+fn hold(raw: Vec<u8>, state: &ChainState) -> Res<Held> {
+    Ok(Held {
+        parts: Arc::new(PartSet::split(&raw)?),
+        block: Arc::new(Block::decode(raw, state.limits())?),
+    })
+}
+fn locked(s: &mut Stage) -> Option<(i32, BlockId)> {
+    s.core().ok()?.locked().map(|l| (l.0, l.1.clone()))
+}
+
+// TestStateFullRound2, and the start of the next height at its time.
+fn full_round(s: &mut Stage) -> Outcome {
+    s.at(0, NEW_HEIGHT)?;
+    s.expire()?;
+    s.at(0, PROPOSE)?;
+    let others = s.others();
+    let held = s.block(b"tx")?;
+    let id = held.id();
+    s.propose(0, -1, &held)?;
+    s.at(0, PREVOTED)?;
+    s.expect(&[(PREVOTE, 0, &id)], "prevote")?;
+    s.votes(&others[..2], PREVOTE, 0, &id)?;
+    s.at(0, PRECOMMITTED)?;
+    s.expect(&[(PRECOMMIT, 0, &id)], "precommit")?;
+    s.votes(&others[..1], PRECOMMIT, 0, &id)?;
+    same(s.core()?.position().0, 1, "height with two precommits")?;
+    s.votes(&others[1..2], PRECOMMIT, 0, &id)?;
+    same(s.core()?.position(), (2, 0, NEW_HEIGHT), "after the commit")?;
+    same(s.calls("apply"), 1, "applied blocks")?;
+    // A late precommit still counts for the last commit.
+    let set = s.core()?.last_commit().ok_or("last commit")?;
+    same(set.votes().count(), 3, "last precommits")?;
+    let state = s.state();
+    let mut vote = s.vote_for(others[2], PRECOMMIT, 0, &id)?;
+    vote.height = state.last_height;
+    let signed = Liar::new(&s.seeds[others[2]]).sign(&vote.encode(), false)?;
+    let mut vote = Vote::decode(&signed)?;
+    vote.extension_signature.clear();
+    s.give(Message::Vote(Arc::new(vote)))?;
+    let set = s.core()?.last_commit().ok_or("last commit")?;
+    check(set.all(), "late precommit was lost")?;
+    let now = s.clock.now();
+    let deadline = s.core()?.deadline();
+    same(deadline, Some(now + SECOND), "commit timeout")?;
+    s.expire()?;
+    same(s.core()?.position(), (2, 0, PROPOSE), "next height")
+}
+
+// TestStateEnterProposeYesPrivValidator.
+fn own_proposal(s: &mut Stage) -> Outcome {
+    s.expire()?;
+    s.at(0, PREVOTED)?;
+    let proposals = s.proposals();
+    same(proposals.len(), 1, "proposals")?;
+    let id = proposals[0].id.clone();
+    s.expect(&[(PREVOTE, 0, &id)], "vote for our block")
+}
+
+// TestStateFullRoundNil and TestWaitingTimeoutProposeOnNewRound.
+fn no_proposal(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let others = s.others();
+    s.expire()?;
+    s.expire()?;
+    s.at(0, PREVOTED)?;
+    s.expect(&[(PREVOTE, 0, &nil)], "nil prevote")?;
+    s.votes(&others[..2], PREVOTE, 0, &nil)?;
+    s.at(0, PRECOMMITTED)?;
+    s.expect(&[(PRECOMMIT, 0, &nil)], "nil precommit")?;
+    // TestWaitingTimeoutOnNilPolka.
+    s.votes(&others[..2], PRECOMMIT, 0, &nil)?;
+    s.at(0, PRECOMMIT_WAIT)?;
+    s.expire()?;
+    s.at(1, PROPOSE)?;
+    // The propose timeout of round 1 is one delta longer.
+    let now = s.clock.now();
+    same(s.core()?.deadline(), Some(now + 4 * SECOND), "timeout")?;
+    s.expire()?;
+    s.at(1, PREVOTED)
+}
+
+// TestStateBadProposal.
+fn bad_proposal(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    s.expire()?;
+    let good = s.block(b"tx")?;
+    // A block with another app hash.
+    let mut state = s.state();
+    std::mem::swap(
+        &mut memory::open(&s.disk).state.app_hash,
+        &mut state.app_hash,
+    );
+    memory::open(&s.disk).state.app_hash = hash(b"wrong".to_vec());
+    let bad = s.block(b"tx")?;
+    memory::open(&s.disk).state.app_hash = hash(b"genesis".to_vec());
+    check(good.id() != bad.id(), "blocks must differ")?;
+    // Proposals from the wrong validator or with a wrong signature are ignored.
+    let mut forged = s.proposal(0, -1, &good.id())?;
+    forged.signature[0] ^= 1;
+    s.give(Message::Proposal(Arc::new(forged)))?;
+    let mut other = s.proposal(1, -1, &good.id())?;
+    other.round = 0;
+    s.give(Message::Proposal(Arc::new(other)))?;
+    check(s.core()?.proposal().is_none(), "forged proposal accepted")?;
+    s.propose(0, -1, &bad)?;
+    s.expect(&[(PREVOTE, 0, &nil)], "prevote for a bad block")
+}
+
+// TestProcessProposalAccept, the rejecting part.
+fn rejected_proposal(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    s.expire()?;
+    let held = s.block(b"tx")?;
+    s.propose(0, -1, &held)?;
+    same(s.calls("process"), 1, "calls of ProcessProposal")?;
+    s.expect(&[(PREVOTE, 0, &nil)], "prevote for a rejected block")
+}
+
+// TestStateOversizedBlock. The limit of the state is below one part.
+fn oversized_block(s: &mut Stage) -> Outcome {
+    s.expire()?;
+    let held = s.block(&[1; 70_000])?;
+    let proposal = s.proposal(0, -1, &held.id())?;
+    s.give(Message::Proposal(Arc::new(proposal)))?;
+    check(s.core()?.proposal().is_none(), "too many parts accepted")?;
+    let held = s.block(&[1; 40_000])?;
+    s.propose(0, -1, &held)?;
+    check(s.core()?.proposal().is_some(), "proposal refused")?;
+    s.at(0, PROPOSE)?;
+    s.expire()?;
+    s.expect(&[(PREVOTE, 0, &BlockId::default())], "prevote")
+}
+
+// TestStateLockNoPOL: a locked validator prevotes its block only.
+fn lock_without_majority(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let id = s.lock()?.id();
+    let others = s.others();
+    s.expire()?;
+    s.expect(&[(PREVOTE, 1, &id)], "locked prevote")?;
+    let second = s.block(b"second")?.id();
+    s.votes(&others[..1], PREVOTE, 1, &second)?;
+    s.votes(&others[1..2], PREVOTE, 1, &nil)?;
+    s.at(1, PREVOTE_WAIT)?;
+    s.expire()?;
+    s.expect(&[(PRECOMMIT, 1, &nil)], "precommit")?;
+    same(locked(s), Some((0, id)), "lock")
+}
+
+// TestStateLockPOLRelock: a later majority moves the lock to its block.
+fn relock(s: &mut Stage) -> Outcome {
+    let first = s.lock()?.id();
+    let others = s.others();
+    let held = s.block(b"second")?;
+    let id = held.id();
+    s.propose(1, -1, &held)?;
+    s.expect(&[(PREVOTE, 1, &first)], "locked prevote")?;
+    s.votes(&others, PREVOTE, 1, &id)?;
+    s.expect(&[(PRECOMMIT, 1, &id)], "precommit for the new block")?;
+    same(locked(s), Some((1, id.clone())), "lock")?;
+    s.votes(&others[..2], PRECOMMIT, 1, &id)?;
+    same(s.state().last_height, 1, "height")
+}
+
+// TestStateLockPOLUnlock: a nil majority releases the lock.
+fn unlock_by_nil(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let held = s.lock()?;
+    let others = s.others();
+    s.expire()?;
+    s.expect(&[(PREVOTE, 1, &held.id())], "locked prevote")?;
+    s.votes(&others, PREVOTE, 1, &nil)?;
+    s.expect(&[(PRECOMMIT, 1, &nil)], "precommit")?;
+    same(locked(s), None, "lock")
+}
+
+// TestStateLockPOLUnlockOnUnknownBlock: the majority has another block.
+fn unlock_by_unknown(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    s.lock()?;
+    let others = s.others();
+    let held = s.block(b"unknown")?;
+    s.expire()?;
+    s.voted();
+    s.votes(&others, PREVOTE, 1, &held.id())?;
+    same(locked(s), None, "lock")?;
+    s.expire()?;
+    s.expect(&[(PRECOMMIT, 1, &nil)], "precommit")?;
+    let want = Some(held.parts.header.clone());
+    same(s.core()?.parts().map(|p| p.header.clone()), want, "parts")
+}
+
+// TestStateLockPOLSafety1: old prevotes do not move a later lock.
+fn old_majority(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let others = s.others();
+    s.expire()?;
+    let old = s.block(b"old")?;
+    // The others prevoted this block in round 0, and we did not see it.
+    s.expire()?;
+    s.expect(&[(PREVOTE, 0, &nil)], "nil prevote")?;
+    s.votes(&others[..2], PRECOMMIT, 0, &nil)?;
+    s.votes(&others[2..], PRECOMMIT, 0, &nil)?;
+    s.expire()?;
+    s.at(1, PROPOSE)?;
+    let new = s.block(b"new")?;
+    let id = new.id();
+    s.propose(1, -1, &new)?;
+    s.votes(&others[..2], PREVOTE, 1, &id)?;
+    s.votes(&others, PRECOMMIT, 1, &nil)?;
+    s.expire()?;
+    s.at(2, PROPOSE)?;
+    s.voted();
+    same(locked(s), Some((1, id.clone())), "lock")?;
+    s.votes(&others, PREVOTE, 0, &old.id())?;
+    same(locked(s), Some((1, id.clone())), "lock after old votes")?;
+    s.expire()?;
+    s.expect(&[(PREVOTE, 2, &id)], "locked prevote")
+}
+
+// TestProposeValidBlock: after an unlock we propose the valid block again.
+fn propose_valid_block(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let held = s.lock()?;
+    let others = s.others();
+    s.expire()?;
+    s.votes(&others, PREVOTE, 1, &nil)?;
+    s.votes(&others, PRECOMMIT, 1, &nil)?;
+    s.voted();
+    s.expire()?;
+    s.at(2, PREVOTED)?;
+    let proposals = s.proposals();
+    same(proposals.len(), 1, "proposals")?;
+    same(&proposals[0].id, &held.id(), "proposed block")?;
+    same(proposals[0].pol_round, 0, "majority round")
+}
+
+// TestSetValidBlockOnDelayedPrevote.
+fn delayed_prevote(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let others = s.others();
+    s.expire()?;
+    let held = s.block(b"tx")?;
+    let id = held.id();
+    s.propose(0, -1, &held)?;
+    s.votes(&others[..1], PREVOTE, 0, &id)?;
+    s.votes(&others[1..2], PREVOTE, 0, &nil)?;
+    s.expire()?;
+    s.expect(&[(PREVOTE, 0, &id), (PRECOMMIT, 0, &nil)], "votes")?;
+    s.votes(&others[2..], PREVOTE, 0, &id)?;
+    check(has_valid(s, &id), "no valid block event")?;
+    same(locked(s), None, "lock")
+}
+fn has_valid(s: &Stage, id: &BlockId) -> bool {
+    s.events
+        .iter()
+        .any(|e| matches!(e, Event::ValidBlock { parts, .. } if *parts == id.parts))
+}
+
+// TestSetValidBlockOnDelayedProposal.
+fn delayed_proposal(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let others = s.others();
+    s.expire()?;
+    s.expire()?;
+    s.expect(&[(PREVOTE, 0, &nil)], "nil prevote")?;
+    let held = s.block(b"tx")?;
+    let id = held.id();
+    s.votes(&others, PREVOTE, 0, &id)?;
+    check(has_valid(s, &id), "no valid block event")?;
+    s.expect(&[], "votes before the timeout")?;
+    s.at(0, PREVOTE_WAIT)?;
+    s.expire()?;
+    s.expect(&[(PRECOMMIT, 0, &nil)], "nil precommit")?;
+    s.propose(0, -1, &held)?;
+    // We can propose this block in our round.
+    s.votes(&others, PRECOMMIT, 0, &nil)?;
+    s.expire()?;
+    s.at(1, PREVOTED)?;
+    same(
+        s.proposals().first().map(|p| p.pol_round),
+        Some(0),
+        "majority round",
+    )
+}
+
+// TestRoundSkipOnNilPolkaFromHigherRound and TestWaitingTimeoutProposeOnNewRound.
+fn round_skip(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let others = s.others();
+    s.expire()?;
+    s.votes(&others, PREVOTE, 2, &nil)?;
+    s.at(2, PROPOSE)?;
+    s.expire()?;
+    s.at(2, PRECOMMITTED)?;
+    s.expect(&[(PREVOTE, 2, &nil), (PRECOMMIT, 2, &nil)], "votes")?;
+    s.votes(&others, PRECOMMIT, 4, &nil)?;
+    s.at(4, PRECOMMIT_WAIT)?;
+    s.expect(&[(PRECOMMIT, 4, &nil)], "votes in round 4")?;
+    s.expire()?;
+    check(s.core()?.position().1 == 5, "round after the wait")
+}
+
+// TestEmitNewValidBlockEventOnCommitWithoutBlock.
+fn commit_without_block(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let held = s.block(b"tx")?;
+    s.votes(&others, PRECOMMIT, 0, &held.id())?;
+    s.at(0, COMMIT)?;
+    check(has_valid(s, &held.id()), "no valid block event")?;
+    // Nothing moves a node out of the commit step but the block.
+    s.votes(&others, PREVOTE, 1, &BlockId::default())?;
+    s.votes(&others, PRECOMMIT, 1, &BlockId::default())?;
+    s.at(0, COMMIT)?;
+    s.parts(0, &held)?;
+    same(s.state().last_height, 1, "height")
+}
+
+// TestCommitFromPreviousRound.
+fn commit_of_old_round(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    s.votes(&others, PREVOTE, 1, &BlockId::default())?;
+    s.at(1, PROPOSE)?;
+    let held = s.block(b"tx")?;
+    s.votes(&others, PRECOMMIT, 0, &held.id())?;
+    s.at(1, COMMIT)?;
+    s.parts(0, &held)?;
+    same(s.state().last_height, 1, "height")?;
+    let set = s.core()?.last_commit().ok_or("last commit")?;
+    same(set.round, 0, "round of the commit")
+}
+
+// TestStateOutputVoteStats and the tests of invalid signatures.
+fn peers(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let id = s.block(b"tx")?.id();
+    s.votes(&others[..1], PREVOTE, 0, &id)?;
+    let useful = |s: &Stage| {
+        let useful = |e: &&Event| matches!(e, Event::Useful { part: false, .. });
+        s.events.iter().filter(useful).count()
+    };
+    same(useful(s), 1, "useful votes")?;
+    s.votes(&others[..1], PREVOTE, 0, &id)?;
+    same(useful(s), 1, "useful votes after a copy")?;
+    let good = s.vote_for(others[1], PREVOTE, 0, &id)?;
+    let mut bad = good.clone();
+    bad.signature[3] ^= 1;
+    s.give(Message::Vote(Arc::new(bad.clone())))?;
+    same(s.blamed(), 1, "blamed peers")?;
+    // Votes of other heights and wrong indexes are not punished.
+    bad.height = 7;
+    s.give(Message::Vote(Arc::new(bad)))?;
+    let mut lost = good.clone();
+    lost.index = 50;
+    s.give(Message::Vote(Arc::new(lost)))?;
+    let mut moved = good;
+    moved.index = others[0] as i32;
+    s.give(Message::Vote(Arc::new(moved)))?;
+    // TestStatePrecommitBeforeInitialHeightIgnored.
+    let mut early = s.vote_for(others[1], PRECOMMIT, 0, &id)?;
+    early.height = 0;
+    let _ = s.core()?.receive("peer", Message::Vote(Arc::new(early)));
+    s.collect();
+    same(s.blamed(), 1, "blamed peers")?;
+    // A validator that votes twice is reported.
+    s.votes(&others[..1], PREVOTE, 0, &BlockId::default())?;
+    same(s.calls("conflict"), 1, "reported conflicts")
+}
+
+// TestExtendVoteCalledWhenEnabled and TestVerifyVoteExtensionNotCalledOnAbsentPrecommit.
+fn extensions(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let held = s.block(b"tx")?;
+    let id = held.id();
+    s.propose(0, -1, &held)?;
+    s.votes(&others, PREVOTE, 0, &id)?;
+    same(s.calls("extend"), 1, "calls of ExtendVote")?;
+    // The application refuses this extension. The peer is not to blame.
+    let mut vote = s.vote_for(others[0], PRECOMMIT, 0, &id)?;
+    vote.extension = b"bad".to_vec();
+    let raw = Liar::new(&s.seeds[others[0]]).sign(&vote.encode(), false)?;
+    s.give(Message::Vote(Arc::new(Vote::decode(&raw)?)))?;
+    same(s.calls("verify"), 1, "calls of VerifyVoteExtension")?;
+    // An extension with a wrong signature does not reach the application.
+    let mut vote = s.vote_for(others[0], PRECOMMIT, 0, &id)?;
+    vote.extension_signature[0] ^= 1;
+    s.give(Message::Vote(Arc::new(vote)))?;
+    same(s.calls("verify"), 1, "calls after a wrong signature")?;
+    same(s.blamed(), 0, "blamed peers")?;
+    let set = s.core()?.votes().set(0, PRECOMMIT).ok_or("precommits")?;
+    same(set.votes().count(), 1, "counted precommits")?;
+    s.votes(&others[1..], PRECOMMIT, 0, &id)?;
+    same(s.calls("verify"), 3, "calls for good votes")?;
+    same(s.state().last_height, 1, "height")?;
+    // The next proposal needs the extended commit, also after a restart.
+    s.restart()?;
+    let set = s.core()?.last_commit().ok_or("last commit")?;
+    check(
+        set.votes().all(|v| !v.extension_signature.is_empty()),
+        "extensions were not stored",
+    )
+}
+
+// TestVoteExtensionEnableHeight: before the height, extensions are refused.
+fn early_extension(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let held = s.block(b"tx")?;
+    let mut vote = s.vote_for(others[0], PRECOMMIT, 0, &held.id())?;
+    vote.extension = b"early".to_vec();
+    let raw = Liar::new(&s.seeds[others[0]]).sign(&vote.encode(), false)?;
+    s.give(Message::Vote(Arc::new(Vote::decode(&raw)?)))?;
+    let counted = s
+        .core()?
+        .votes()
+        .set(0, PRECOMMIT)
+        .map(|v| v.votes().count());
+    check(counted.unwrap_or(0) == 0, "early extension accepted")?;
+    s.commit(b"tx")?;
+    same(s.calls("extend"), 0, "calls of ExtendVote")
+}
+
+// The precommit waits until a fixed time after the start of the height.
+fn delayed_precommit(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let start = s.clock.now();
+    let held = s.block(b"tx")?;
+    let id = held.id();
+    s.propose(0, -1, &held)?;
+    s.expect(&[(PREVOTE, 0, &id)], "prevote")?;
+    s.votes(&others[..2], PREVOTE, 0, &id)?;
+    s.expect(&[], "votes during the wait")?;
+    same(s.core()?.deadline(), Some(start + 6 * SECOND), "deadline")?;
+    // Later messages wait in a queue with a limit.
+    let first = s.vote_for(others[0], PRECOMMIT, 0, &id)?;
+    let second = s.vote_for(others[1], PRECOMMIT, 0, &id)?;
+    check(s.give(Message::Vote(Arc::new(first)))?, "queue is full")?;
+    check(
+        s.give(Message::Vote(Arc::new(second.clone())))?,
+        "queue is full",
+    )?;
+    check(
+        !s.give(Message::Vote(Arc::new(second)))?,
+        "queue has no limit",
+    )?;
+    s.pass(5 * SECOND)?;
+    s.expect(&[], "votes before the deadline")?;
+    s.expire()?;
+    s.expect(&[(PRECOMMIT, 0, &id)], "precommit")?;
+    same(s.state().last_height, 1, "height")
+}
+
+// The wait has no purpose when the others decided. Without this, a node that is
+// a few blocks behind waits as long for each old block as the others need to
+// make a new one, and stays behind.
+fn decided_in_delay(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let start = s.clock.now();
+    let held = s.block(b"tx")?;
+    let id = held.id();
+    s.propose(0, -1, &held)?;
+    s.expect(&[(PREVOTE, 0, &id)], "prevote")?;
+    s.votes(&others[..2], PREVOTE, 0, &id)?;
+    // A wrong signature does not count.
+    let mut lie = s.vote_for(others[0], PRECOMMIT, 0, &id)?;
+    lie.signature[0] ^= 1;
+    s.give(Message::Vote(Arc::new(lie)))?;
+    s.votes(&others[1..], PRECOMMIT, 0, &id)?;
+    s.core()?.tick();
+    s.collect();
+    same(s.state().last_height, 0, "height after two votes")?;
+    s.votes(&others[..1], PRECOMMIT, 0, &id)?;
+    s.core()?.tick();
+    s.collect();
+    s.expect(&[(PRECOMMIT, 0, &id)], "precommit")?;
+    same(s.state().last_height, 1, "height")?;
+    same(s.clock.now(), start, "time")
+}
+fn decided_before_delay(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let start = s.clock.now();
+    let held = s.block(b"tx")?;
+    let id = held.id();
+    s.votes(&others, PRECOMMIT, 0, &id)?;
+    s.parts(0, &held)?;
+    same(s.state().last_height, 1, "height")?;
+    same(s.clock.now(), start, "time")
+}
+
+// A stop during the wait loses no prevote and signs no precommit.
+fn restart_in_delay(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let held = s.block(b"tx")?;
+    let id = held.id();
+    let proposal = s.proposal(0, -1, &id)?;
+    s.votes(&others, PREVOTE, 0, &id)?;
+    s.give(Message::Proposal(Arc::new(proposal)))?;
+    s.parts(0, &held)?;
+    s.expect(&[(PREVOTE, 0, &id)], "prevote before the wait")?;
+    s.restart()?;
+    same(locked(s), None, "lock")?;
+    let set = s.core()?.votes().set(0, PREVOTE).ok_or("prevotes")?;
+    same(set.votes().count(), 1, "prevotes after the restart")
+}
+
+// TestCheckDoubleSigningRisk.
+fn double_sign_risk(s: &mut Stage) -> Outcome {
+    s.commit(b"tx")?;
+    s.setup.config.double_sign_check = 5;
+    let mine = s.us as i32;
+    let set = s.core()?.last_commit().ok_or("last commit")?;
+    check(set.votes().any(|v| v.index == mine), "our vote is missing")?;
+    same(
+        s.restart(),
+        Err("this key signed a recent block"),
+        "start after a recent signature",
+    )
+}
+
+// Without empty blocks, a block needs a transaction or a new app hash.
+fn no_empty_blocks(s: &mut Stage) -> Outcome {
+    // The first block, and the one that proves its app hash.
+    s.commit(b"one")?;
+    s.expire()?;
+    same(s.core()?.position(), (2, 0, PROPOSE), "proof block")?;
+    // Keep the app hash, so that the third block is not a proof block.
+    let held = s.block(b"two")?;
+    let others = s.others();
+    s.propose(0, -1, &held)?;
+    s.votes(&others, PREVOTE, 0, &held.id())?;
+    s.votes(&others, PRECOMMIT, 0, &held.id())?;
+    same(s.state().last_height, 2, "height")?;
+    let hash = {
+        let disk = memory::open(&s.disk);
+        let saved = disk.blocks.get(&2).ok_or("block")?;
+        let m = crate::proto::Msg::parse(&saved.held.block.raw)?;
+        crate::proto::Msg::parse(m.b(1))?.b(11).to_vec()
+    };
+    {
+        let mut disk = memory::open(&s.disk);
+        disk.state.app_hash = hash.clone();
+        disk.app.1 = hash;
+    }
+    s.restart()?;
+    s.expire()?;
+    same(s.core()?.position(), (3, 0, NEW_ROUND), "wait")?;
+    same(s.core()?.deadline(), None, "timeout")?;
+    s.core()?.transactions();
+    same(s.core()?.position(), (3, 0, PROPOSE), "after a transaction")
+}
+
+fn skip_commit_wait(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let held = s.block(b"tx")?;
+    s.votes(&others, PREVOTE, 0, &held.id())?;
+    s.propose(0, -1, &held)?;
+    s.votes(&others[..2], PRECOMMIT, 0, &held.id())?;
+    same(
+        s.core()?.position(),
+        (2, 0, NEW_HEIGHT),
+        "after three votes",
+    )
+}
+
+// Go loses the lock in a restart, because the log has only our messages.
+fn lock_after_restart(s: &mut Stage) -> Outcome {
+    let held = s.lock()?;
+    let id = held.id();
+    let others = s.others();
+    // The log syncs the timeout of round 0 after two seconds.
+    s.pass(2 * SECOND)?;
+    s.restart()?;
+    s.at(1, PROPOSE)?;
+    same(locked(s), Some((0, id.clone())), "lock")?;
+    let other = s.block(b"second")?;
+    s.propose(1, -1, &other)?;
+    s.expect(&[(PREVOTE, 1, &id)], "locked prevote")?;
+    s.votes(&others, PREVOTE, 1, &other.id())?;
+    s.expect(
+        &[(PRECOMMIT, 1, &other.id())],
+        "precommit for the new block",
+    )
+}
+
+// The replay of our own proposal gives the lock its block.
+fn own_block_after_restart(s: &mut Stage) -> Outcome {
+    let others = s.others();
+    s.expire()?;
+    let id = s.proposals().first().ok_or("proposal")?.id.clone();
+    s.votes(&others[..2], PREVOTE, 0, &id)?;
+    s.expect(&[(PREVOTE, 0, &id), (PRECOMMIT, 0, &id)], "votes")?;
+    s.restart()?;
+    s.voted();
+    same(locked(s), Some((0, id.clone())), "lock")?;
+    s.votes(&others[..2], PRECOMMIT, 0, &id)?;
+    same(s.state().last_height, 1, "height")
+}
+
+// The log can end in the middle of a record, or miss the last end marker.
+fn damaged_log(s: &mut Stage) -> Outcome {
+    let id = s.lock()?.id();
+    let mut data = std::fs::read(s.log()).map_err(|_| "read")?;
+    data.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    std::fs::write(s.log(), &data).map_err(|_| "write")?;
+    s.restart()?;
+    same(locked(s), Some((0, id)), "lock after a repair")?;
+    check(s.dir.join("wal/wal.CORRUPTED").exists(), "no copy")?;
+    // Damage in a rotated file cannot be repaired, as in Go.
+    s.core = None;
+    let mut data = std::fs::read(s.log()).map_err(|_| "read")?;
+    let end = data.len() - 9;
+    data[end] ^= 1;
+    std::fs::write(s.dir.join("wal/wal.000"), &data).map_err(|_| "write")?;
+    std::fs::write(s.log(), []).map_err(|_| "write")?;
+    same(
+        s.restart(),
+        Err("consensus WAL stays damaged after a repair"),
+        "start with a damaged old file",
+    )
+}
+
+// Block sync commits blocks that the log does not know.
+fn missing_marker(s: &mut Stage) -> Outcome {
+    s.commit(b"one")?;
+    s.core = None;
+    std::fs::remove_file(s.log()).map_err(|_| "remove")?;
+    s.restart()?;
+    s.expire()?;
+    let held = s.block(b"two")?;
+    let others = s.others();
+    s.propose(0, -1, &held)?;
+    s.votes(&others[..2], PREVOTE, 0, &held.id())?;
+    let lock = locked(s);
+    check(lock.is_some(), "no lock")?;
+    s.restart()?;
+    same(locked(s), lock, "lock after the next restart")
+}
+
+// The log ends this height, but the store does not have its block.
+fn early_marker(s: &mut Stage) -> Outcome {
+    s.lock()?;
+    s.core = None;
+    let mut wal = FileWal::open(&s.log(), (0, 0), 0)?;
+    wal.write(0, &[Record::EndHeight(1)])?;
+    wal.sync()?;
+    drop(wal);
+    s.restart()?;
+    // The signer still protects us, without the votes from the log.
+    s.at(0, NEW_HEIGHT)?;
+    s.voted();
+    s.expire()?;
+    s.expire()?;
+    s.expect(&[], "second prevote")
+}
+
+// A peer can open two rounds, and its claims do not contradict.
+fn catch_up_rounds(s: &mut Stage) -> Outcome {
+    let nil = BlockId::default();
+    let others = s.others();
+    s.expire()?;
+    for round in [9, 11, 13] {
+        s.votes(&others[..1], PREVOTE, round, &nil)?;
+    }
+    let votes = s.core()?.votes();
+    let open: Vec<_> = votes.sets().map(|v| v.round).collect();
+    same(open, vec![9, 11], "open rounds")?;
+    let id = s.block(b"tx")?.id();
+    s.core()?.claim("peer", 1, 0, PREVOTE, &id)?;
+    check(
+        s.core()?.claim("peer", 1, 0, PREVOTE, &nil).is_err(),
+        "second claim accepted",
+    )?;
+    s.core()?.claim("peer", 1, 1000, PREVOTE, &nil)?;
+    same(s.core()?.votes().sets().count(), 3, "sets after claims")
+}
+
+// The propagator can have the parts before the proposal arrives.
+struct Early(PartSet, Arc<Mutex<Vec<String>>>);
+impl Propagator for Early {
+    fn parts(&self, height: i64, round: i32) -> Option<PartSet> {
+        (height == 1 && round == 0).then(|| self.0.clone())
+    }
+    fn fetch(&mut self, height: i64, round: i32, _parts: &PartHeader) {
+        self.note(format!("fetch {height} {round}"));
+    }
+    fn prune(&mut self, height: i64) {
+        self.note(format!("prune {height}"));
+    }
+    fn catching_up(&self) -> bool {
+        true
+    }
+}
+impl Early {
+    fn note(&self, call: String) {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).push(call);
+    }
+}
+fn propagator(s: &mut Stage) -> Outcome {
+    let held = s.block(b"tx")?;
+    let calls = Arc::default();
+    s.core = None;
+    let path = s.dir.join("signer");
+    let parts = Parts {
+        clock: Box::new(s.clock.clone()),
+        wal: Box::new(FileWal::open(&s.log(), (0, 0), 0)?),
+        signer: Some(Box::new(privval::Signer::open(&path, CHAIN)?)),
+        propagator: Box::new(Early((*held.parts).clone(), Arc::clone(&calls))),
+        executor: Box::new(Memory {
+            disk: s.disk.clone(),
+            fuse: Fuse::default(),
+            payload: 0,
+            reject: vec![],
+            calls: s.calls.clone(),
+        }),
+    };
+    let mut core = Core::new(Config::default(), s.state(), parts)?;
+    core.start()?;
+    s.core = Some(core);
+    s.collect();
+    s.expire()?;
+    let id = held.id();
+    let others = s.others();
+    let proposal = s.proposal(0, -1, &id)?;
+    s.give(Message::Proposal(Arc::new(proposal)))?;
+    s.expect(&[(PREVOTE, 0, &id)], "prevote with the early parts")?;
+    // The delay does not apply while the propagator catches up.
+    s.votes(&others[..2], PREVOTE, 0, &id)?;
+    s.expect(&[(PRECOMMIT, 0, &id)], "precommit")?;
+    s.votes(&others[..2], PRECOMMIT, 0, &id)?;
+    let calls = calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    same(calls, vec!["prune 1".to_string()], "calls")
+}
+
+type Test = (&'static str, Setup, fn(&mut Stage) -> Outcome);
+fn tests() -> Vec<Test> {
+    let plain = Setup::default;
+    let leads = |round| Setup {
+        leads: round,
+        ..Setup::default()
+    };
+    let with = |config| Setup {
+        config,
+        ..Setup::default()
+    };
+    let delay = Setup {
+        delay: 6 * SECOND as i64,
+        config: Config {
+            queue: 2,
+            ..Config::default()
+        },
+        ..Setup::default()
+    };
+    let wait = Setup {
+        delay: 6 * SECOND as i64,
+        ..Setup::default()
+    };
+    vec![
+        ("full round", plain(), full_round),
+        ("own proposal", leads(0), own_proposal),
+        ("no proposal", plain(), no_proposal),
+        ("bad proposal", plain(), bad_proposal),
+        (
+            "rejected proposal",
+            Setup {
+                reject: true,
+                ..plain()
+            },
+            rejected_proposal,
+        ),
+        (
+            "oversized block",
+            Setup {
+                max_bytes: 30_000,
+                ..plain()
+            },
+            oversized_block,
+        ),
+        ("lock without majority", plain(), lock_without_majority),
+        ("relock", plain(), relock),
+        ("unlock by nil", plain(), unlock_by_nil),
+        ("unlock by unknown block", plain(), unlock_by_unknown),
+        ("old majority", plain(), old_majority),
+        ("propose valid block", leads(2), propose_valid_block),
+        ("delayed prevote", plain(), delayed_prevote),
+        ("delayed proposal", leads(1), delayed_proposal),
+        ("round skip", plain(), round_skip),
+        ("commit without block", plain(), commit_without_block),
+        ("commit of old round", plain(), commit_of_old_round),
+        ("peers", plain(), peers),
+        (
+            "extensions",
+            Setup {
+                extensions: 1,
+                ..plain()
+            },
+            extensions,
+        ),
+        (
+            "early extension",
+            Setup {
+                extensions: 2,
+                ..plain()
+            },
+            early_extension,
+        ),
+        ("delayed precommit", delay.clone(), delayed_precommit),
+        ("restart in delay", delay.clone(), restart_in_delay),
+        ("decided in delay", wait.clone(), decided_in_delay),
+        ("decided before delay", wait, decided_before_delay),
+        ("propagator", delay, propagator),
+        ("double sign risk", plain(), double_sign_risk),
+        (
+            "no empty blocks",
+            with(Config {
+                empty_blocks: false,
+                ..Config::default()
+            }),
+            no_empty_blocks,
+        ),
+        (
+            "skip commit wait",
+            with(Config {
+                skip_commit_wait: true,
+                ..Config::default()
+            }),
+            skip_commit_wait,
+        ),
+        ("lock after restart", plain(), lock_after_restart),
+        ("own block after restart", leads(0), own_block_after_restart),
+        ("damaged log", plain(), damaged_log),
+        ("missing marker", plain(), missing_marker),
+        ("early marker", plain(), early_marker),
+        ("catch-up rounds", plain(), catch_up_rounds),
+    ]
+}
+
+pub fn run(root: &str) -> Result<Vec<u8>, String> {
+    let dir = Path::new(root).join("scenario");
+    let mut out = String::new();
+    let mut failed = 0;
+    for (name, setup, test) in tests() {
+        let result = Stage::new(setup, &dir)
+            .map_err(str::to_string)
+            .and_then(|mut stage| test(&mut stage));
+        match result {
+            Ok(()) => out.push_str(&format!("ok {name}\n")),
+            Err(why) => {
+                failed += 1;
+                eprintln!("FAILED {name}: {why}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    if failed > 0 {
+        return Err(format!("{failed} scenarios failed"));
+    }
+    Ok(out.into_bytes())
+}

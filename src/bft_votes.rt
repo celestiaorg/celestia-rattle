@@ -1,0 +1,415 @@
+// Vote sets that own their votes. They follow types/vote_set.go and
+// consensus/types/height_vote_set.go of celestia-core.
+use crate::{
+    Res,
+    bft_types::{BlockId, PRECOMMIT, PREVOTE, Validators, Vote, ZERO_TIME, read_stamp, stamp},
+    bits::Bits,
+    proto::{Msg, bytes, integer},
+    validator, wire,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+pub enum VoteError {
+    // The signature is wrong. An honest peer never relays such a vote.
+    Signature,
+    Extension,
+    // The peer already opened its two catch-up rounds.
+    Unwanted,
+    Other(&'static str),
+    // The validator voted for two blocks. This is the earlier vote.
+    Conflict(Arc<Vote>),
+}
+// Whether the vote was counted. A conflicting vote can be counted when a
+// peer claimed a majority for its block.
+pub type Added = (bool, Option<VoteError>);
+
+#[derive(Default)]
+struct Tally {
+    claimed: bool,
+    votes: BTreeMap<usize, Arc<Vote>>,
+    power: i64,
+}
+
+// A height ends with its votes, so this only stops a peer that comes back
+// under many names.
+const MAX_PEERS: usize = 1000;
+
+// The votes of one height, round and type.
+pub struct VoteSet {
+    chain: Arc<Vec<u8>>,
+    pub height: i64,
+    pub round: i32,
+    pub kind: usize,
+    extended: bool,
+    validators: Arc<Validators>,
+    votes: Vec<Option<Arc<Vote>>>,
+    power: i64,
+    majority: Option<BlockId>,
+    blocks: BTreeMap<BlockId, Tally>,
+    claims: BTreeMap<String, BlockId>,
+}
+
+pub fn verify(vote: &Vote, chain: &[u8], key: &[u8]) -> bool {
+    signature(vote, chain, key, false) == Ok(true)
+}
+pub fn verify_extension(vote: &Vote, chain: &[u8], key: &[u8]) -> bool {
+    signature(vote, chain, key, true) == Ok(true)
+}
+fn signature(vote: &Vote, chain: &[u8], key: &[u8], extension: bool) -> Res<bool> {
+    let doc = validator::canonical(&vote.encode(), chain, extension)?;
+    let signature = if extension {
+        &vote.extension_signature
+    } else {
+        &vote.signature
+    };
+    Ok(crate::votes::verify(
+        &Msg::parse(key)?,
+        &vote.address,
+        &doc,
+        signature,
+    ))
+}
+
+fn refused(why: &'static str) -> Added {
+    (false, Some(VoteError::Other(why)))
+}
+
+impl VoteSet {
+    // An extended set demands a signed extension on each precommit for a block.
+    pub fn new(
+        chain: &Arc<Vec<u8>>,
+        height: i64,
+        round: i32,
+        kind: usize,
+        extended: bool,
+        validators: &Arc<Validators>,
+    ) -> Self {
+        Self {
+            chain: chain.clone(),
+            height,
+            round,
+            kind,
+            extended: extended && kind == PRECOMMIT,
+            validators: validators.clone(),
+            votes: vec![None; validators.members.len()],
+            power: 0,
+            majority: None,
+            blocks: BTreeMap::new(),
+            claims: BTreeMap::new(),
+        }
+    }
+    pub fn majority(&self) -> Option<&BlockId> {
+        self.majority.as_ref()
+    }
+    // More than two thirds of the power voted, for any mix of blocks.
+    pub fn quorum(&self) -> bool {
+        self.power > self.validators.total * 2 / 3
+    }
+    pub fn all(&self) -> bool {
+        self.power == self.validators.total
+    }
+    pub fn power(&self) -> i64 {
+        self.power
+    }
+    pub fn vote(&self, index: usize) -> Option<&Arc<Vote>> {
+        self.votes.get(index)?.as_ref()
+    }
+    pub fn votes(&self) -> impl Iterator<Item = &Arc<Vote>> {
+        self.votes.iter().flatten()
+    }
+    pub fn bits(&self) -> Bits {
+        let mut bits = Bits::new(self.votes.len());
+        for (i, vote) in self.votes.iter().enumerate() {
+            if vote.is_some() {
+                bits.set(i);
+            }
+        }
+        bits
+    }
+    pub fn block_bits(&self, id: &BlockId) -> Option<Bits> {
+        let mut bits = Bits::new(self.votes.len());
+        for i in self.blocks.get(id)?.votes.keys() {
+            bits.set(*i);
+        }
+        Some(bits)
+    }
+    // The votes for each block, also the conflicting ones of a peer's claim.
+    pub fn tallies(&self) -> impl Iterator<Item = (&BlockId, Bits)> {
+        self.blocks.keys().filter_map(|id| Some((id, self.block_bits(id)?)))
+    }
+    // Remember that a peer saw a majority for a block. Each peer has one
+    // claim, so a peer cannot make this set track many blocks.
+    pub fn claim(&mut self, peer: &str, id: &BlockId) -> Res<()> {
+        if let Some(old) = self.claims.get(peer) {
+            if old != id {
+                return Err("conflicting majority claim");
+            }
+            return Ok(());
+        }
+        if self.claims.len() >= MAX_PEERS {
+            return Err("too many majority claims");
+        }
+        self.claims.insert(peer.to_string(), id.clone());
+        self.blocks.entry(id.clone()).or_default().claimed = true;
+        Ok(())
+    }
+    pub fn add(&mut self, vote: &Arc<Vote>) -> Added {
+        if vote.height != self.height || vote.round != self.round || vote.kind != self.kind {
+            return refused("unexpected step");
+        }
+        let index = vote.index as usize;
+        let Some(member) = self
+            .validators
+            .members
+            .get(index)
+            .filter(|_| vote.index >= 0)
+        else {
+            return refused("invalid validator index");
+        };
+        if member.address != vote.address {
+            return refused("invalid validator address");
+        }
+        // The vote of a conflict can be here without being in its block.
+        let known = self.votes[index]
+            .as_ref()
+            .filter(|old| old.id == vote.id)
+            .or_else(|| self.blocks.get(&vote.id)?.votes.get(&index));
+        if let Some(old) = known {
+            if old.signature == vote.signature {
+                return (false, None);
+            }
+            return refused("non-deterministic signature");
+        }
+        if !verify(vote, &self.chain, &member.key) {
+            return (false, Some(VoteError::Signature));
+        }
+        if self.extended {
+            if !vote.id.nil() && !verify_extension(vote, &self.chain, &member.key) {
+                return (false, Some(VoteError::Extension));
+            }
+        } else if !vote.extension.is_empty() || !vote.extension_signature.is_empty() {
+            return refused("unexpected vote extension");
+        }
+        let power = member.power;
+        self.count(vote, index, power)
+    }
+    fn count(&mut self, vote: &Arc<Vote>, index: usize, power: i64) -> Added {
+        let conflict = self.votes[index].clone();
+        if conflict.is_none() || self.majority.as_ref() == Some(&vote.id) {
+            self.votes[index] = Some(vote.clone());
+        }
+        if conflict.is_none() {
+            self.power += power;
+        } else if !self.blocks.get(&vote.id).is_some_and(|b| b.claimed) {
+            return (false, conflict.map(VoteError::Conflict));
+        }
+        let block = self.blocks.entry(vote.id.clone()).or_default();
+        block.votes.insert(index, vote.clone());
+        block.power += power;
+        if self.majority.is_none() && block.power > self.validators.total * 2 / 3 {
+            self.majority = Some(vote.id.clone());
+            // The commit must show the votes for the block that won.
+            for (i, vote) in &block.votes {
+                self.votes[*i] = Some(vote.clone());
+            }
+        }
+        (true, conflict.map(VoteError::Conflict))
+    }
+    // The encoded Commit or ExtendedCommit for the block that won.
+    pub fn commit(&self, extended: bool) -> Res<Vec<u8>> {
+        let id = self.majority().ok_or("no majority")?;
+        if self.kind != PRECOMMIT || id.nil() {
+            return Err("no commit");
+        }
+        let mut out = vec![];
+        integer(&mut out, 1, self.height as usize);
+        integer(&mut out, 2, self.round as usize);
+        bytes(&mut out, 3, &id.encode());
+        for slot in &self.votes {
+            let vote = slot.as_ref().filter(|v| v.id.nil() || v.id == *id);
+            let mut entry = vec![];
+            if let Some(vote) = vote {
+                integer(&mut entry, 1, if vote.id.nil() { 3 } else { 2 });
+                bytes(&mut entry, 2, &vote.address);
+                bytes(&mut entry, 3, &stamp(vote.time));
+                bytes(&mut entry, 4, &vote.signature);
+                if extended {
+                    wire::field(&mut entry, 42, &vote.extension);
+                    wire::field(&mut entry, 50, &vote.extension_signature);
+                }
+            } else {
+                integer(&mut entry, 1, 1);
+                bytes(&mut entry, 3, &stamp(ZERO_TIME));
+            }
+            bytes(&mut out, 4, &entry);
+        }
+        Ok(out)
+    }
+    // Rebuild the last precommits from a stored commit. All signatures are
+    // checked again, so a damaged store cannot reach a proposal.
+    pub fn restore(
+        chain: &Arc<Vec<u8>>,
+        commit: &[u8],
+        extended: bool,
+        validators: &Arc<Validators>,
+    ) -> Res<Self> {
+        let votes = commit_votes(commit, extended)?;
+        let m = Msg::parse(commit)?;
+        let (height, round) = (m.n(1) as i64, m.n(2) as i32);
+        let mut set = Self::new(chain, height, round, PRECOMMIT, extended, validators);
+        for vote in votes {
+            vote.check()?;
+            if !matches!(set.add(&Arc::new(vote)), (true, None)) {
+                return Err("invalid stored commit");
+            }
+        }
+        if !set.majority().is_some_and(|id| !id.nil()) {
+            return Err("stored commit without majority");
+        }
+        Ok(set)
+    }
+}
+
+// The precommits that a commit holds. Peers that are behind need them.
+pub fn commit_votes(commit: &[u8], extended: bool) -> Res<Vec<Vote>> {
+    let m = Msg::parse(commit)?;
+    let id = BlockId::decode(m.b(3))?;
+    let mut out = vec![];
+    for (i, raw) in m.many(4).into_iter().enumerate() {
+        let s = Msg::parse(raw)?;
+        if s.n(1) == 1 {
+            continue;
+        }
+        let mut vote = Vote {
+            kind: PRECOMMIT,
+            height: m.n(1) as i64,
+            round: m.n(2) as i32,
+            time: read_stamp(s.b(3))?,
+            address: s.b(2).to_vec(),
+            index: i as i32,
+            signature: s.b(4).to_vec(),
+            ..Vote::default()
+        };
+        if s.n(1) == 2 {
+            vote.id = id.clone();
+        }
+        if extended {
+            vote.extension = s.b(5).to_vec();
+            vote.extension_signature = s.b(6).to_vec();
+        }
+        out.push(vote);
+    }
+    Ok(out)
+}
+
+// All votes of one height. A set is made when its first vote arrives, so a
+// large round number does not allocate the rounds below it.
+pub struct HeightVotes {
+    chain: Arc<Vec<u8>>,
+    height: i64,
+    extended: bool,
+    validators: Arc<Validators>,
+    round: i32,
+    // Rounds 0 to `high` are open. A peer can open two more.
+    high: i32,
+    opened: BTreeSet<i32>,
+    peers: BTreeMap<String, usize>,
+    sets: BTreeMap<(i32, usize), VoteSet>,
+}
+impl HeightVotes {
+    pub fn new(
+        chain: &Arc<Vec<u8>>,
+        height: i64,
+        extended: bool,
+        validators: &Arc<Validators>,
+    ) -> Self {
+        Self {
+            chain: chain.clone(),
+            height,
+            extended,
+            validators: validators.clone(),
+            round: 0,
+            high: 0,
+            opened: BTreeSet::new(),
+            peers: BTreeMap::new(),
+            sets: BTreeMap::new(),
+        }
+    }
+    pub fn advance(&mut self, round: i32) {
+        self.round = round;
+        self.high = self.high.max(round);
+    }
+    pub fn tracks(&self, round: i32) -> bool {
+        (0..=self.high).contains(&round) || self.opened.contains(&round)
+    }
+    // An empty set, which this struct does not hold.
+    pub fn fresh(&self, round: i32, kind: usize) -> VoteSet {
+        VoteSet::new(
+            &self.chain,
+            self.height,
+            round,
+            kind,
+            self.extended,
+            &self.validators,
+        )
+    }
+    fn open(&mut self, round: i32, kind: usize) -> &mut VoteSet {
+        self.sets.entry((round, kind)).or_insert_with(|| {
+            VoteSet::new(
+                &self.chain,
+                self.height,
+                round,
+                kind,
+                self.extended,
+                &self.validators,
+            )
+        })
+    }
+    pub fn add(&mut self, vote: &Arc<Vote>, peer: &str) -> Added {
+        if !matches!(vote.kind, PREVOTE | PRECOMMIT) || vote.round < 0 {
+            return (false, None);
+        }
+        if !self.tracks(vote.round) {
+            if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(peer) {
+                return (false, Some(VoteError::Unwanted));
+            }
+            let used = self.peers.entry(peer.to_string()).or_default();
+            if *used >= 2 {
+                return (false, Some(VoteError::Unwanted));
+            }
+            *used += 1;
+            self.opened.insert(vote.round);
+        }
+        self.open(vote.round, vote.kind).add(vote)
+    }
+    pub fn claim(&mut self, round: i32, kind: usize, peer: &str, id: &BlockId) -> Res<()> {
+        if !matches!(kind, PREVOTE | PRECOMMIT) {
+            return Err("invalid vote type");
+        }
+        if !self.tracks(round) {
+            return Ok(());
+        }
+        self.open(round, kind).claim(peer, id)
+    }
+    // None also stands for a set without votes.
+    pub fn set(&self, round: i32, kind: usize) -> Option<&VoteSet> {
+        self.sets.get(&(round, kind))
+    }
+    pub fn take(&mut self, round: i32, kind: usize) -> Option<VoteSet> {
+        self.sets.remove(&(round, kind))
+    }
+    pub fn sets(&self) -> impl Iterator<Item = &VoteSet> {
+        self.sets.values()
+    }
+    // The latest round with a prevote majority, up to the current one.
+    pub fn majority_round(&self) -> Option<i32> {
+        self.sets
+            .range(..=(self.round, PRECOMMIT))
+            .rev()
+            .find(|((_, kind), set)| *kind == PREVOTE && set.majority().is_some())
+            .map(|((round, _), _)| *round)
+    }
+}
