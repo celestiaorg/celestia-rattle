@@ -1,0 +1,230 @@
+// The execution of one transaction, as BaseApp of cosmos-sdk v0.46 does it.
+use crate::{
+    amino::quote,
+    proto::{bytes, integer},
+    txdecode,
+    v046_ante::{self as ante, Tx},
+    v046_authz as authz,
+    v046_ctx::{Ctx, Event, Go, Meter, Stop, any, sdk, sdk_stop},
+    v046_msgs as msgs, v046_params as params,
+};
+use std::collections::BTreeMap;
+
+// What a transaction leaves in the response.
+struct Outcome {
+    wanted: usize,
+    // The gas of the transaction, or nothing if Go shows the gas of the block.
+    used: Option<usize>,
+    events: Vec<Event>,
+    // The data and the log.
+    result: Go<(Vec<u8>, String)>,
+    // If the gas is already in the meter of the block.
+    counted: bool,
+}
+impl Outcome {
+    fn early(wanted: usize, why: Stop) -> Self {
+        Self {
+            wanted,
+            used: None,
+            events: vec![],
+            result: Err(why),
+            counted: false,
+        }
+    }
+}
+
+fn decode_error(log: String) -> Stop {
+    if log.ends_with(": tx parse error") {
+        return Stop::Error(2, b"sdk", log);
+    }
+    let inner = log.strip_prefix("recovered: ").unwrap_or(&log);
+    match inner.strip_suffix(": panic") {
+        Some(why) => Stop::Panic(why.into()),
+        None => Stop::Error(1, b"undefined", log),
+    }
+}
+fn check(tx: &Tx) -> Go<()> {
+    if tx.msgs.is_empty() {
+        return sdk(18, "must contain at least one message");
+    }
+    for (url, value) in &tx.msgs {
+        msgs::validate(url, value)?;
+    }
+    Ok(())
+}
+fn charge_block(block: &mut Meter, wanted: usize, spent: &Meter) -> Go<()> {
+    match block.charge(spent.to_limit(), "block gas meter") {
+        Err(Stop::Gas(place)) => sdk(11, ante::out_of_gas(place, wanted, spent.used)),
+        other => other,
+    }
+}
+
+// The events of each message, by type in byte order.
+fn log(messages: &[Vec<Event>]) -> String {
+    let mut rows = vec![];
+    for (i, events) in messages.iter().enumerate() {
+        let mut kinds: BTreeMap<&[u8], Vec<String>> = BTreeMap::new();
+        for event in events {
+            let list = kinds.entry(&event.kind).or_default();
+            for (key, value) in &event.attrs {
+                let mut fields = vec![];
+                if !key.is_empty() {
+                    fields.push(format!("\"key\":{}", quote(key)));
+                }
+                if !value.is_empty() {
+                    fields.push(format!("\"value\":{}", quote(value)));
+                }
+                list.push(format!("{{{}}}", fields.join(",")));
+            }
+        }
+        let mut out = vec![];
+        for (kind, list) in kinds {
+            let kind = match kind {
+                b"" => String::new(),
+                kind => format!("\"type\":{},", quote(kind)),
+            };
+            let list = match list.is_empty() {
+                true => "null".into(),
+                false => format!("[{}]", list.join(",")),
+            };
+            out.push(format!("{{{kind}\"attributes\":{list}}}"));
+        }
+        let events = match out.is_empty() {
+            true => "null".into(),
+            false => format!("[{}]", out.join(",")),
+        };
+        rows.push(format!("{{\"msg_index\":{i},\"events\":{events}}}"));
+    }
+    format!("[{}]", rows.join(","))
+}
+
+fn run_messages(ctx: &mut Ctx, tx: &Tx) -> Go<(Vec<u8>, Vec<Vec<Event>>)> {
+    let mut data = vec![];
+    let mut logs = vec![];
+    for (i, (url, value)) in tx.msgs.iter().enumerate() {
+        ctx.events = vec![Event::new(b"message", &[(b"action", url)])];
+        let response = authz::route(ctx, url, value)
+            .map_err(|why| why.wrap(&format!("failed to execute message; message index: {i}")))?;
+        bytes(&mut data, 2, &any(&[url, &b"Response"[..]].concat(), &response));
+        logs.push(std::mem::take(&mut ctx.events));
+    }
+    Ok((data, logs))
+}
+fn run(ctx: &mut Ctx, block: &mut Meter, raw: &[u8]) -> Outcome {
+    let decoded = match txdecode::decoded(raw, true) {
+        Ok(decoded) => decoded,
+        Err(why) => return Outcome::early(0, decode_error(why)),
+    };
+    let tx = match Tx::parse(&decoded) {
+        Ok(tx) => tx,
+        Err(why) => return Outcome::early(0, why),
+    };
+    if let Err(why) = check(&tx) {
+        return Outcome::early(0, why);
+    }
+    if let Err(why) = ante::gatekeeper(ctx.version, &tx.msgs, 0) {
+        return Outcome::early(usize::MAX, why);
+    }
+    let mark = ctx.mark();
+    if let Err(why) = ante::run(ctx, &tx) {
+        ctx.revert(&mark);
+        let panicked = matches!(why, Stop::Panic(_));
+        let mut out = Outcome::early(if panicked { 0 } else { tx.gas() }, why);
+        if !panicked {
+            out.used = Some(ctx.gas.used);
+        }
+        return out;
+    }
+    let mut out = Outcome {
+        wanted: tx.gas(),
+        used: None,
+        events: std::mem::take(&mut ctx.events),
+        result: Err(Stop::Broken("no result")),
+        counted: false,
+    };
+    let mark = ctx.mark();
+    let mut done = run_messages(ctx, &tx);
+    if let Err(Stop::Gas(place)) = done {
+        let text = ante::out_of_gas(place, out.wanted, ctx.gas.used);
+        done = Err(sdk_stop(11, text));
+    }
+    if done.is_ok() {
+        out.counted = true;
+        if let Err(why) = charge_block(block, out.wanted, &ctx.gas) {
+            done = Err(why);
+        }
+    }
+    out.used = Some(ctx.gas.used);
+    match done {
+        Ok((data, logs)) => {
+            let log = log(&logs);
+            out.events.extend(logs.into_iter().flatten());
+            out.result = Ok((data, log));
+        }
+        Err(why) => {
+            ctx.revert(&mark);
+            out.result = Err(why);
+        }
+    }
+    out
+}
+
+// The code, codespace, data and log of a result.
+type Verdict = (usize, &'static [u8], Vec<u8>, String);
+fn verdict(result: Go<(Vec<u8>, String)>) -> Go<Verdict> {
+    Ok(match result {
+        Ok((data, log)) => (0, b"", data, log),
+        Err(Stop::Error(code, space, log)) => (code, space, vec![], log),
+        Err(Stop::Panic(why)) => {
+            (111_222, b"undefined", vec![], format!("recovered: {why}: panic"))
+        }
+        Err(Stop::Gas(_)) => return Err(Stop::Broken("out of gas outside of a transaction")),
+        Err(why) => return Err(why),
+    })
+}
+
+// Returns the ExecTxResult. Its events are also events of the block.
+pub fn deliver(ctx: &mut Ctx, block: &mut Meter, raw: &[u8], events: &mut Vec<Event>) -> Go<Vec<u8>> {
+    // Go loads the parameters for each transaction, on the meter of the block.
+    params::consensus(ctx)?;
+    let outer = ctx.gas.clone();
+    let mut out;
+    let mut spent = outer.clone();
+    if block.used > block.limit {
+        out = Outcome::early(0, sdk_stop(11, "no block gas left to run tx"));
+        spent.used = 0;
+    } else {
+        let before = std::mem::take(&mut ctx.events);
+        ctx.tx = raw.to_vec();
+        out = run(ctx, block, raw);
+        if out.used.is_some() {
+            spent = ctx.gas.clone();
+        }
+        ctx.gas = outer;
+        ctx.events = before;
+        ctx.tx.clear();
+        if !out.counted {
+            if let Err(why) = charge_block(block, out.wanted, &spent) {
+                out.result = Err(why);
+            }
+        }
+    }
+    let (code, space, data, log) = verdict(out.result)?;
+    let mut all = vec![];
+    integer(&mut all, 1, code);
+    for (field, value) in [(2, data), (3, txdecode::go_bytes(&log))] {
+        if !value.is_empty() {
+            bytes(&mut all, field, &value);
+        }
+    }
+    integer(&mut all, 5, out.wanted);
+    integer(&mut all, 6, spent.used);
+    for event in &out.events {
+        bytes(&mut all, 7, &event.encode());
+    }
+    if !space.is_empty() {
+        bytes(&mut all, 8, space);
+    }
+    events.append(&mut out.events);
+    Ok(all)
+}

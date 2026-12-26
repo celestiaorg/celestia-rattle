@@ -219,6 +219,8 @@ pub struct App {
     times: Vec<usize>,
     node_status: Vec<Vec<u8>>,
     keep_recent: usize,
+    // Executes app versions 1 to 3.
+    old: Option<crate::v046_app::Engine>,
 }
 
 fn app_version(params: &[u8]) -> Res<usize> {
@@ -315,6 +317,7 @@ impl App {
             times: Vec::new(),
             node_status: Vec::new(),
             keep_recent: 0,
+            old: None,
         }
     }
 
@@ -4513,6 +4516,102 @@ impl App {
         Ok(())
     }
 
+    // InitChain of app versions 1 to 3, which run in their own engine.
+    fn old_init(&mut self, req: &Msg) -> Res<Vec<u8>> {
+        let (engine, stores, updates) =
+            crate::v046_app::Engine::init(req, &mut self.exception_detail)?;
+        let mut out = vec![];
+        for update in updates {
+            bytes(&mut out, 2, &update);
+        }
+        let mut out = request_validators(out, req, &mut self.exception_detail)?;
+        let time = Msg::parse(req.b(1))?;
+        (self.now, self.now_nanos) = (time.n(1), time.n(2));
+        self.chain = req.b(2).to_vec();
+        self.genesis = req.b(1).to_vec();
+        self.params = engine.params.clone();
+        self.stores = stores;
+        self.old = Some(engine);
+        self.initialized = true;
+        bytes(&mut out, 3, &self.committed);
+        Ok(out)
+    }
+    fn old_finalize(&mut self, req: &Msg) -> Res<Vec<u8>> {
+        if !self.initialized || !self.pending.is_empty() || req.n(5) != self.height + 1 {
+            return Err("unexpected FinalizeBlock");
+        }
+        let before: Vec<usize> = self.stores.iter().map(|s| s.tree.root).collect();
+        let mut engine = self.old.take().unwrap_or_else(crate::v046_app::Engine::new);
+        self.exception_detail.clear();
+        let version = crate::release::version();
+        let done = engine.finalize(
+            &mut self.stores,
+            req,
+            &self.chain,
+            version,
+            &mut self.exception_detail,
+        );
+        self.old = Some(engine);
+        let block = match done {
+            Ok(block) => block,
+            Err(why) => {
+                self.stores.truncate(before.len());
+                for (store, root) in self.stores.iter_mut().zip(before) {
+                    store.tree.root = root;
+                }
+                return Err(why);
+            }
+        };
+        for name in block.removed {
+            if let Some(i) = self.stores.iter().position(|s| s.name == name) {
+                self.stores.remove(i);
+                // Each version has the roots in the order of the stores.
+                for roots in &mut self.history {
+                    if i < roots.len() {
+                        roots.remove(i);
+                    }
+                }
+            }
+        }
+        for store in &mut self.stores {
+            store.tree.genesis_flushed = true;
+        }
+        let time = Msg::parse(req.b(6))?;
+        self.pending_header = (time.n(1), time.n(2), req.n(5));
+        self.pending_reset = block.next.is_some();
+        self.node_status.push(if self.pending_reset {
+            Self::reset_header(self.height + 1)
+        } else {
+            Self::node_header(self.height + 1, req.b(6), &self.committed, req.b(7))
+        });
+        self.pending = app_hash(&mut self.stores);
+        let mut out = block.response;
+        bytes(&mut out, 5, &self.pending);
+        bytes(&mut out, 6, &timeouts());
+        Ok(out)
+    }
+    // The part of Commit that later versions do not have.
+    fn old_commit(&mut self) -> Res<()> {
+        let Some(engine) = &self.old else {
+            return Ok(());
+        };
+        if engine.params.is_empty() {
+            return Err("commit without finalized block");
+        }
+        self.params = engine.params.clone();
+        if !crate::release::is_v046(app_version(&self.params)?) {
+            self.old = None;
+            let stake = &self
+                .stores
+                .iter()
+                .find(|s| s.name == b"staking")
+                .ok_or("missing staking")?
+                .tree;
+            self.validators = Some(crate::staking::Set::restore(stake)?);
+        }
+        Ok(())
+    }
+
     fn finalize(&mut self, req: &Msg, delta: Option<&[u8]>) -> Res<Vec<u8>> {
         if (!self.initialized || self.missing_minter)
             && self.simulation
@@ -4724,6 +4823,13 @@ impl App {
                     return Err("chain already initialized");
                 }
                 let consensus = Msg::parse(req.b(3))?;
+                let version = Msg::parse(consensus.b(4))?.n(1);
+                if crate::release::is_v046(version) && crate::verifier().is_some() {
+                    crate::release::enter(version);
+                    self.exception_detail.clear();
+                    self.exception_bytes.clear();
+                    return Ok(message(6, &self.old_init(&req)?));
+                }
                 let genesis_seconds = Msg::parse(req.b(1))?.n(1);
                 self.exception_detail.clear();
                 self.exception_bytes.clear();
@@ -5075,6 +5181,7 @@ impl App {
                 if self.pending.is_empty() {
                     self.stage_genesis()?;
                 }
+                self.old_commit()?;
                 self.committed = std::mem::take(&mut self.pending);
                 self.height += 1;
                 (self.now, self.now_nanos, self.check_height) = self.pending_header;
