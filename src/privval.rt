@@ -11,7 +11,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 unsafe extern "C" {
@@ -40,40 +40,114 @@ fn record(chain: &[u8], public: &[u8], signed: &[u8]) -> Vec<u8> {
     data
 }
 
-fn init(path: &Path, chain: &[u8]) -> Res<()> {
+// Make a validator directory from a key seed, and return the public key.
+pub fn create(path: &Path, chain: &[u8], seed: &[u8]) -> Res<Vec<u8>> {
+    create_at(path, chain, seed, &[])
+}
+// `signed` is the last message that this key signed.
+fn create_at(path: &Path, chain: &[u8], seed: &[u8], signed: &[u8]) -> Res<Vec<u8>> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(path)
         .map_err(|_| "validator directory must be new")?;
     write(&path.join(".gitignore"), b"*\n")?;
-    let mut pair = [0u8; 64];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut pair[..32]))
-        .map_err(|_| "entropy unavailable")?;
-    let (seed, key) = pair.split_at_mut(32);
-    if !consensus_public(seed, key) {
+    let mut public = [0u8; 32];
+    if seed.len() != 32 || !consensus_public(seed, &mut public) {
         return Err("cannot derive validator key");
     }
+    let mut pair = seed.to_vec();
+    pair.extend_from_slice(&public);
     write(&path.join("key"), &pair)?;
-    write(&path.join("state"), &record(chain, &pair[32..], &[]))?;
+    write(&path.join("state"), &record(chain, &public, signed))?;
     File::open(path)
         .and_then(|f| f.sync_all())
         .map_err(|_| "cannot sync validator directory")?;
+    Ok(public.to_vec())
+}
+
+fn init(path: &Path, chain: &[u8]) -> Res<()> {
+    let mut seed = [0u8; 32];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .map_err(|_| "entropy unavailable")?;
+    let public = create(path, chain, &seed)?;
     std::io::stdout()
-        .write_all(&pair[32..])
+        .write_all(&public)
         .map_err(|_| "cannot return validator public key")
 }
 
-pub struct Signer<'a> {
-    path: &'a Path,
+fn quoted<'a>(object: &'a [u8], name: &[u8]) -> Res<&'a [u8]> {
+    crate::json::text(crate::json::get(object, name)?)
+}
+// Import the key file and the state file of a Go validator. The state has the
+// last message that it signed, and this validator must not contradict that.
+pub fn import(dir: &str, chain: &str, key: &str, state: &str) -> Res<()> {
+    let load = |path: &str| fs::read(path).map_err(|_| "cannot read validator file");
+    let (key, state) = (load(key)?, load(state)?);
+    let pair = quoted(crate::json::get(&key, b"priv_key")?, b"value")?;
+    let pair = crate::auth::unbase64(pair)?;
+    let mut public = [0u8; 32];
+    if pair.len() != 64 || !consensus_public(&pair[..32], &mut public) || pair[32..] != public {
+        return Err("invalid validator key");
+    }
+    let number = |raw: &[u8]| {
+        let text = std::str::from_utf8(raw).ok();
+        let value = text.and_then(|t| t.trim_matches('"').parse::<usize>().ok());
+        value.ok_or("invalid validator state")
+    };
+    let height = number(crate::json::get(&state, b"height")?)?;
+    let round = number(crate::json::get(&state, b"round")?)?;
+    let step = number(crate::json::get(&state, b"step")?)?;
+    let mut signed = vec![];
+    if height != 0 {
+        let doc = quoted(&state, b"signbytes")?;
+        let doc = wire::hex(std::str::from_utf8(doc).map_err(|_| "invalid validator state")?)?;
+        let doc = wire::Reader { rest: &doc }.bytes()?.to_vec();
+        let doc = Msg::parse(&doc)?;
+        let signature = crate::auth::unbase64(quoted(&state, b"signature")?)?;
+        integer(&mut signed, 1, doc.n(1));
+        integer(&mut signed, 2, height);
+        integer(&mut signed, 3, round);
+        // Only a proposal has a field 4 that is a number.
+        integer(&mut signed, 4, doc.n(4));
+        for tag in 4..=6 {
+            // Field 6 of a vote is the chain ID.
+            if !doc.many(tag).is_empty() && !(tag == 6 && step != 1) {
+                bytes(&mut signed, tag, doc.b(tag));
+            }
+        }
+        bytes(&mut signed, if step == 1 { 7 } else { 8 }, &signature);
+        let vote = Msg::parse(&signed)?;
+        if step == 3 && !validator::block(vote.b(4))?.is_empty() {
+            let mut extension = vec![0; 64];
+            let text = validator::extension(&vote, chain.as_bytes());
+            if !consensus_sign(&pair, &text, &mut extension) {
+                return Err("validator signature failed");
+            }
+            bytes(&mut signed, 10, &extension);
+        }
+        let mut last = Last::default();
+        last.verify(&Msg::parse(&signed)?, chain.as_bytes(), &public)
+            .map_err(|_| "the last signature does not fit the key and the chain")?;
+        if last.pos != (height, round, step) {
+            return Err("invalid step in the validator state");
+        }
+    }
+    create_at(Path::new(dir), chain.as_bytes(), &pair[..32], &signed)?;
+    println!("imported {}, last signature at height {height}", crate::block::hex(&public));
+    Ok(())
+}
+
+pub struct Signer {
+    path: PathBuf,
     dir: File,
-    chain: &'a [u8],
+    chain: Vec<u8>,
     pair: Vec<u8>,
     last: Last,
     wal: Option<crate::signer_wal::Log>,
 }
-impl<'a> Signer<'a> {
-    pub fn open(path: &'a Path, chain: &'a [u8]) -> Res<Self> {
+impl Signer {
+    pub fn open(path: &Path, chain: &[u8]) -> Res<Self> {
         let dir = File::open(path).map_err(|_| "missing validator directory")?;
         dir.try_lock().map_err(|_| "validator directory locked")?;
         for name in ["", "key", "state"] {
@@ -105,9 +179,9 @@ impl<'a> Signer<'a> {
                 .map_err(|_| "invalid last signature")?;
         }
         Ok(Self {
-            path,
+            path: path.into(),
             dir,
-            chain,
+            chain: chain.to_vec(),
             pair,
             last,
             wal: None,
@@ -120,8 +194,12 @@ impl<'a> Signer<'a> {
         }
         Ok(sig)
     }
+    // A signer for messages that are neither votes nor proposals.
+    pub fn raw(&self) -> RawSigner {
+        RawSigner(self.pair.clone())
+    }
     fn persist(&self, signed: &[u8]) -> Res<()> {
-        self.replace("state", &record(self.chain, &self.pair[32..], signed))
+        self.replace("state", &record(&self.chain, &self.pair[32..], signed))
     }
     pub fn public(&self) -> &[u8] {
         &self.pair[32..]
@@ -129,7 +207,7 @@ impl<'a> Signer<'a> {
     pub fn start_wal(&mut self, tip: usize) -> Res<()> {
         self.wal = Some(crate::signer_wal::Log::open(
             &self.path.join("consensus.wal"),
-            self.chain,
+            &self.chain,
             self.public(),
             &self.last,
             tip,
@@ -147,7 +225,7 @@ impl<'a> Signer<'a> {
     pub fn consensus(&mut self, raw: &[u8], proposal: bool) -> Res<Vec<u8>> {
         let tag = if proposal { 5 } else { 3 };
         let mut body = message(1, raw);
-        bytes(&mut body, 2, self.chain);
+        bytes(&mut body, 2, &self.chain);
         let reply = self.request(&message(tag, &body))?;
         let signed = Msg::parse(Msg::parse(&reply)?.b(tag + 1))?;
         if !signed.b(2).is_empty() {
@@ -159,7 +237,7 @@ impl<'a> Signer<'a> {
         Ok(signed.b(1).to_vec())
     }
     pub fn save_round(&self, raw: &[u8]) -> Res<()> {
-        self.replace("round", &record(self.chain, self.public(), raw))
+        self.replace("round", &record(&self.chain, self.public(), raw))
     }
     pub fn load_round(&self) -> Res<Vec<u8>> {
         let data = match fs::read(self.path.join("round")) {
@@ -168,7 +246,7 @@ impl<'a> Signer<'a> {
             Err(_) => return Err("cannot read validator round"),
         };
         let raw = Msg::parse(&data)?.b(3);
-        if data != record(self.chain, self.public(), raw) {
+        if data != record(&self.chain, self.public(), raw) {
             return Err("damaged validator round");
         }
         Ok(raw.to_vec())
@@ -227,7 +305,7 @@ impl<'a> Signer<'a> {
         id.check_tags(&[10, 18], &[])?;
         Msg::parse(id.b(2))?.check_tags(&[8, 18], &[])?;
         Msg::parse(m.b(bid + 1))?.check_tags(&[8, 16], &[])?;
-        let mut next = match self.last.prepare(&m, self.chain) {
+        let mut next = match self.last.prepare(&m, &self.chain) {
             Ok(n) => n,
             Err(e) => {
                 return Ok(error(&format!(
@@ -248,7 +326,7 @@ impl<'a> Signer<'a> {
             bytes(&mut out, bid, m.b(bid));
         }
         if !m.many(bid + 1).is_empty()
-            || validator::canonical(req.b(1), self.chain, false)? != next.doc
+            || validator::canonical(req.b(1), &self.chain, false)? != next.doc
         {
             bytes(&mut out, bid + 1, &next.time);
         }
@@ -263,7 +341,7 @@ impl<'a> Signer<'a> {
                 bytes(
                     &mut out,
                     10,
-                    &self.sign(&validator::extension(&m, self.chain))?,
+                    &self.sign(&validator::extension(&m, &self.chain))?,
                 );
             }
         }
@@ -296,4 +374,18 @@ pub fn run(dir: &str, chain: &[u8], create: bool) -> Res<()> {
             .map_err(|_| "privval output error")?;
     }
     Ok(())
+}
+
+// Signs compact blocks for block propagation. The prefix keeps it from signing
+// anything that counts as a vote, because it does not record what it signs.
+pub struct RawSigner(Vec<u8>);
+impl RawSigner {
+    pub fn sign(&self, data: &[u8]) -> Res<Vec<u8>> {
+        let mut sig = vec![0; 64];
+        if !data.starts_with(b"COMET::RAW_BYTES::SIGN") || !consensus_sign(&self.0, data, &mut sig)
+        {
+            return Err("cannot sign raw bytes");
+        }
+        Ok(sig)
+    }
 }
