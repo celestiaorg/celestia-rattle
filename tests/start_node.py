@@ -25,7 +25,8 @@ def start(home, *args):
         node = Rattle(proc, None)
 
         def text():
-            return (home / "node.log").read_text()[begin:]
+            # The last line can be incomplete.
+            return (home / "node.log").read_text()[begin:].rpartition("\n")[0]
 
         def ready():
             assert proc.poll() is None, text()[-2000:]

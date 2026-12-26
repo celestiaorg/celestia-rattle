@@ -41,7 +41,7 @@ def rattle(home, *args):
 
         def lines():
             assert proc.poll() is None, (home / "node.log").read_text()[-2000:]
-            text = (home / "node.log").read_text()[start:].splitlines()
+            text = (home / "node.log").read_text()[start:].rpartition("\n")[0].splitlines()
             return [s for s in text if s.startswith("127.0.0.1:")]
 
         try:
