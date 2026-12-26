@@ -4009,16 +4009,18 @@ retention heights and journal recovery against celestia-rs.
 
 ## Older app versions
 
-`src/release.rt` holds the rules that depend on the app version, and
-`src/upgrades.rt` the upgrades to versions 5, 6, 8 and 9. The node executes
+`src/release.rt` holds the rules that depend on the app version,
+`src/v046_to_v4.rt` the upgrade to version 4, and `src/upgrades.rt` the upgrades
+to versions 5, 6, 8 and 9. The node executes
 blocks of app versions 5 to 11. For versions before 9 it only follows the
 chain: it does not propose blocks or check proposals like the old releases.
 
-Run `python3 tests/go_replay.py` to execute recorded Go blocks of versions 4
+Run `python3 tests/go_replay.py` to execute recorded Go blocks of versions 1
 to 11, with each upgrade, and compare the results, events, validator updates,
 parameters and the content of every store. Set `CELESTIA_REPLAYS` to a
-checkout of celestia-rs. The trees do not have the shape of the trees in Go, so
-this test does not compare roots.
+checkout of celestia-rs. The recordings that go back to a genesis also compare
+the root of each store and the app hash. The others start from the pairs of a
+state, whose trees do not have the shape of the trees in Go.
 
 `segment` executes a range of blocks from Mainnet without a network. It takes
 a Go snapshot or a genesis file, and reads the chain state and block sync
