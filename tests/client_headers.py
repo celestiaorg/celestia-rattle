@@ -23,10 +23,19 @@ def replace(raw, field, value):
     )
 
 
-def samples():
+def signed_header():
     cases = corpus("light/verifier")["cases"]
     c = next(c for c in cases if not c["err"] and c["label"].endswith("/valid"))
-    raw = bytes.fromhex(c["untrusted"])
+    return bytes.fromhex(c["untrusted"])
+
+
+def valid_header():
+    raw = signed_header()
+    return raw + msg(3, num(2, 1)) + msg(4, dict(fields(raw))[2])
+
+
+def samples():
+    raw = signed_header()
     block = dict(fields(raw))
     signed, vals = block[1], block[2]
     h, commit = (dict(fields(signed))[i] for i in (1, 2))
