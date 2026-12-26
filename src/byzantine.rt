@@ -1,0 +1,1230 @@
+// A validator that attacks its network, for tests/byzantine.py. It is a start
+// node whose proposals and votes are changed after the honest code made them.
+// It exists only in the test program, and reads its orders from the file in
+// BYZ_ORDERS: one attack per line. Each attack takes one proposal or vote.
+use crate::{
+    Res,
+    bft_reactor::Consensus,
+    bft_state::{Executor, Parts, Propagator, Signer},
+    bft_types::{
+        Block, BlockId, ChainState, Held, Message, PREVOTE, PartHeader, PartSet, Proposal, Vote,
+    },
+    block::{self, hex},
+    channels,
+    p2p::Feed,
+    prop_wire::{Compact, Haves, Packet, Wants, encode_part},
+    proto::{Msg, bytes, integer, message},
+    sha256::hash,
+    validator,
+    wire::{Reader, frame, number},
+};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+// One encoded field: its number and all its bytes.
+#[derive(Clone)]
+struct Piece(usize, Vec<u8>);
+fn cut(raw: &[u8]) -> Vec<Piece> {
+    let mut reader = Reader { rest: raw };
+    let mut out = vec![];
+    while !reader.rest.is_empty() {
+        let before = reader.rest;
+        let tag = reader.number().unwrap();
+        reader.skip(tag).unwrap();
+        let size = before.len() - reader.rest.len();
+        out.push(Piece(tag >> 3, before[..size].to_vec()));
+    }
+    out
+}
+fn join(pieces: &[Piece]) -> Vec<u8> {
+    pieces.iter().flat_map(|p| p.1.clone()).collect()
+}
+// Replace all fields with this number.
+fn put(raw: &[u8], id: usize, field: Vec<u8>) -> Vec<u8> {
+    let mut pieces = cut(raw);
+    pieces.retain(|p| p.0 != id);
+    let at = pieces.iter().position(|p| p.0 > id).unwrap_or(pieces.len());
+    pieces.insert(at, Piece(id, field));
+    join(&pieces)
+}
+fn put_bytes(raw: &[u8], id: usize, data: &[u8]) -> Vec<u8> {
+    put(raw, id, message(id, data))
+}
+fn put_number(raw: &[u8], id: usize, n: usize) -> Vec<u8> {
+    let mut field = vec![];
+    integer(&mut field, id, n);
+    put(raw, id, field)
+}
+// A length or number with two bytes more than it needs.
+fn long(n: usize) -> Vec<u8> {
+    let mut out = vec![];
+    number(&mut out, n);
+    *out.last_mut().unwrap() |= 128;
+    out.extend([128, 0]);
+    out
+}
+
+struct Parsed {
+    header: Vec<u8>,
+    data: Vec<u8>,
+    evidence: Vec<u8>,
+    commit: Vec<u8>,
+}
+impl Parsed {
+    fn new(raw: &[u8]) -> Self {
+        let m = Msg::parse(raw).unwrap();
+        Self {
+            header: m.b(1).to_vec(),
+            data: m.b(2).to_vec(),
+            evidence: m.b(3).to_vec(),
+            commit: m.b(4).to_vec(),
+        }
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut out = message(1, &self.header);
+        bytes(&mut out, 2, &self.data);
+        bytes(&mut out, 3, &self.evidence);
+        bytes(&mut out, 4, &self.commit);
+        out
+    }
+    fn head(mut self, id: usize, data: &[u8]) -> Vec<u8> {
+        self.header = put_bytes(&self.header, id, data);
+        self.encode()
+    }
+    // Another commit, with the right hash in the header.
+    fn last(mut self, commit: Vec<u8>) -> Vec<u8> {
+        let root = crate::consensus::commit(&Msg::parse(&commit).unwrap());
+        self.commit = commit;
+        self.head(6, &root.unwrap_or(vec![7; 32]))
+    }
+    fn root(mut self, root: &[u8], width: usize) -> Vec<u8> {
+        self.data = put_number(&put_bytes(&self.data, 6, root), 5, width);
+        self.head(7, root)
+    }
+    // Other transactions, with the right square if there is one.
+    fn txs(mut self, txs: &[Vec<u8>]) -> Vec<u8> {
+        let mut stream = vec![];
+        self.data = vec![];
+        for tx in txs {
+            frame(&mut stream, tx);
+            bytes(&mut self.data, 1, tx);
+        }
+        let square = crate::builder::build(&stream, 128, 64, "construct").and_then(|ods| {
+            let width = crate::square::dimensions(ods.len() / 512, 64)?.0;
+            Ok((crate::square::header(&ods, true)?, width))
+        });
+        let (root, width) = square.unwrap_or((vec![9; 32], 2));
+        self.root(&root, width)
+    }
+    fn list(&self) -> Vec<Vec<u8>> {
+        let data = Msg::parse(&self.data).unwrap();
+        data.many(1).into_iter().map(|t| t.to_vec()).collect()
+    }
+    fn proven(mut self, evidence: Vec<u8>) -> Vec<u8> {
+        let root = block::evidence(&evidence).unwrap_or(vec![7; 32]);
+        self.evidence = evidence;
+        self.head(13, &root)
+    }
+}
+
+struct Key {
+    pair: Vec<u8>,
+    chain: Vec<u8>,
+}
+impl Key {
+    fn sign(&self, doc: &[u8]) -> Vec<u8> {
+        let mut signature = vec![0; 64];
+        assert!(crate::privval::consensus_sign(
+            &self.pair,
+            doc,
+            &mut signature
+        ));
+        signature
+    }
+    fn vote(&self, mut vote: Vote) -> Vote {
+        let doc = validator::canonical(&vote.encode(), &self.chain, false).unwrap();
+        vote.signature = self.sign(&doc);
+        vote
+    }
+}
+fn block_id(byte: u8) -> BlockId {
+    BlockId {
+        hash: vec![byte; 32],
+        parts: PartHeader {
+            total: 1,
+            root: vec![byte; 32],
+        },
+    }
+}
+
+fn commit_with(commit: &[u8], change: impl Fn(usize, Vec<u8>) -> Vec<u8>) -> Vec<u8> {
+    let mut index = 0;
+    let mut pieces = cut(commit);
+    for piece in pieces.iter_mut().filter(|p| p.0 == 4) {
+        let body = Msg::parse(&piece.1).unwrap().b(4).to_vec();
+        piece.1 = message(4, &change(index, body));
+        index += 1;
+    }
+    join(&pieces)
+}
+
+// Change a proposal. The first group is valid in Go, the others are not.
+fn forge(attack: &str, raw: &[u8], votes: &[Vote]) -> Vec<u8> {
+    let p = Parsed::new(raw);
+    let extra = |raw: &[u8]| [raw, &[0xf2, 1, 3, 1, 2, 3, 0x80, 2, 5][..]].concat();
+    let number = |id: usize, n: usize| {
+        let mut p = Parsed::new(raw);
+        p.header = put_number(&p.header, id, n);
+        p.encode()
+    };
+    let header = Msg::parse(&p.header).unwrap();
+    match attack {
+        "unknown-block" => extra(raw),
+        "unknown-header" => Parsed {
+            header: extra(&p.header),
+            ..p
+        }
+        .encode(),
+        "unknown-deep" => {
+            let commit = commit_with(&p.commit, |_, sig| extra(&sig));
+            let data = extra(&p.data);
+            Parsed {
+                commit: extra(&commit),
+                data,
+                evidence: extra(&p.evidence),
+                ..p
+            }
+            .encode()
+        }
+        "split-header" => {
+            let pieces = cut(&p.header);
+            let (a, b) = pieces.split_at(6);
+            let mut out = message(1, &join(b));
+            out.extend(message(1, &join(a)));
+            out.extend(cut(raw)[1..].iter().flat_map(|p| p.1.clone()));
+            out
+        }
+        "long-numbers" => {
+            let mut out = vec![];
+            for (id, part) in [
+                (1, &p.header),
+                (2, &p.data),
+                (3, &p.evidence),
+                (4, &p.commit),
+            ] {
+                out.extend(long(id * 8 + 2));
+                out.extend(long(part.len()));
+                out.extend(part);
+            }
+            out
+        }
+        "defaults" => {
+            // Zero numbers and empty bytes that a Go node leaves out.
+            let commit = commit_with(&p.commit, |_, sig| [&[8, 0, 34, 0][..], &sig[..]].concat());
+            let mut header = vec![24, 0, 90, 0];
+            header.extend(&p.header);
+            let commit = [&[8, 0, 16, 0][..], &commit[..]].concat();
+            Parsed {
+                header,
+                commit,
+                data: [&[40, 0][..], &p.data[..]].concat(),
+                ..p
+            }
+            .encode()
+        }
+        "reordered" => join(&cut(raw).into_iter().rev().collect::<Vec<_>>()),
+        "no-evidence" => join(
+            &cut(raw)
+                .into_iter()
+                .filter(|p| p.0 != 3)
+                .collect::<Vec<_>>(),
+        ),
+        "override" => {
+            let mut fake = message(2, b"another-chain");
+            integer(&mut fake, 3, 77);
+            Parsed {
+                header: [fake, p.header].concat(),
+                ..p
+            }
+            .encode()
+        }
+        "large" => {
+            let mut out = raw.to_vec();
+            bytes(&mut out, 9, &[5; 300_000]);
+            out
+        }
+        "round" => p.head(14, &votes[0].address),
+
+        "time-later" | "time-earlier" | "time-far" => {
+            let time = Msg::parse(header.b(4)).unwrap();
+            let (mut s, mut ns) = (time.n(1), time.n(2));
+            match attack {
+                "time-later" => ns += 1,
+                "time-earlier" => ns -= 1,
+                _ => s += 3600,
+            }
+            let mut time = vec![];
+            integer(&mut time, 1, s);
+            integer(&mut time, 2, ns);
+            p.head(4, &time)
+        }
+        "app-hash" => p.head(11, &[1; 32]),
+        "app-hash-long" => p.head(11, &[1; 5000]),
+        "results" => p.head(12, &[1; 32]),
+        "validators" => p.head(8, &[1; 32]),
+        "next-validators" => p.head(9, &[1; 32]),
+        "consensus-hash" => p.head(10, &[1; 32]),
+        "data-hash" => p.head(7, &[1; 32]),
+        "evidence-hash" => p.head(13, &[1; 32]),
+        "commit-hash" => p.head(6, &[1; 32]),
+        "proposer" => p.head(14, &[1; 20]),
+        "proposer-short" => p.head(14, &[1; 19]),
+        "chain" => p.head(2, b"another-chain"),
+        "height" => number(3, header.n(3) + 1),
+        "height-negative" => number(3, usize::MAX),
+        "height-zero" => number(3, 0),
+        "parent" => p.head(5, &block_id(3).encode()),
+        "app-version" => p.head(1, &[8, 11, 16, 12]),
+        "block-version" => p.head(1, &[8, 12, 16, 11]),
+        "commit-signature" => {
+            let commit = commit_with(&p.commit, |i, mut sig| {
+                if i == 0 && sig.len() > 60 {
+                    *sig.last_mut().unwrap() ^= 1;
+                }
+                sig
+            });
+            p.last(commit)
+        }
+        "commit-absent" => {
+            let commit = commit_with(&p.commit, |i, sig| if i < 2 { vec![8, 1] } else { sig });
+            p.last(commit)
+        }
+        "commit-short" => {
+            let mut pieces = cut(&p.commit);
+            pieces.pop();
+            p.last(join(&pieces))
+        }
+        "commit-long" => {
+            let commit = [&p.commit[..], &[34, 2, 8, 1]].concat();
+            p.last(commit)
+        }
+        "commit-round" => {
+            let round = Msg::parse(&p.commit).unwrap().n(2);
+            let commit = put_number(&p.commit, 2, round + 1);
+            p.last(commit)
+        }
+        "commit-height" => {
+            let commit = put_number(&p.commit, 1, header.n(3) + 5);
+            p.last(commit)
+        }
+        "commit-address" => {
+            let commit = commit_with(&p.commit, |_, sig| {
+                if sig.len() > 20 {
+                    put_bytes(&sig, 2, &[4; 20])
+                } else {
+                    sig
+                }
+            });
+            p.last(commit)
+        }
+        "commit-flag" => {
+            let commit = commit_with(&p.commit, |_, sig| put_number(&sig, 1, 9));
+            p.last(commit)
+        }
+        "no-commit" => join(&cut(raw)[..3]),
+        "garbage" => vec![0xff; 1000],
+        "empty-block" => vec![8, 0],
+
+        // The application decides about these.
+        "root" => {
+            let width = Msg::parse(&p.data).unwrap().n(5);
+            p.root(&[8; 32], width)
+        }
+        "no-root" => {
+            let txs = p.list();
+            let mut p = p;
+            p.data = vec![];
+            txs.iter().for_each(|t| bytes(&mut p.data, 1, t));
+            let leaves: Vec<_> = txs.iter().map(|t| block::tx_hash(t)).collect();
+            let root = if leaves.is_empty() {
+                hash(vec![])
+            } else {
+                crate::square::merkle(&leaves)
+            };
+            p.head(7, &root)
+        }
+        "square-size" | "square-zero" | "square-huge" => {
+            let mut p = p;
+            let width = Msg::parse(&p.data).unwrap().n(5);
+            let width = match attack {
+                "square-size" => width * 2,
+                "square-zero" => 0,
+                _ => usize::MAX,
+            };
+            p.data = put_number(&p.data, 5, width);
+            p.encode()
+        }
+        "tx-garbage" => p.txs(&[vec![0xff; 100]]),
+        "tx-empty" => p.txs(&[vec![]]),
+        "tx-zeros" => p.txs(&[vec![0; 3000]]),
+        "tx-many-bad" => p.txs(&vec![vec![1, 2, 3]; 1000]),
+        "tx-too-many" => p.txs(&vec![vec![1, 2, 3]; 1001]),
+        "tx-huge" => p.txs(&[vec![10; 3 << 20]]),
+        "tx-blob" => {
+            // A blob transaction whose blob nobody pays for.
+            let mut blob = message(1, &[&[0; 18][..], &[7; 10]].concat());
+            bytes(&mut blob, 2, &[1; 600]);
+            let mut tx = message(1, &[1, 2, 3]);
+            bytes(&mut tx, 2, &blob);
+            bytes(&mut tx, 3, b"BLOB");
+            p.txs(&[tx])
+        }
+        "tx-twice" => {
+            let mut txs = p.list();
+            if txs.is_empty() {
+                txs.push(vec![1, 2, 3]);
+            }
+            txs.extend(txs.clone());
+            p.txs(&txs)
+        }
+        "tx-changed" => {
+            let mut txs = p.list();
+            for tx in &mut txs {
+                let last = tx.len() / 2;
+                tx[last] ^= 1;
+            }
+            txs.push(vec![7; 9]);
+            p.txs(&txs)
+        }
+
+        "evidence-power" | "evidence-twice" => {
+            let mut item = message(1, &votes[0].encode());
+            bytes(&mut item, 2, &votes[1].encode());
+            item.extend([24, 1, 32, 1]);
+            bytes(&mut item, 5, header.b(4));
+            let item = message(1, &message(1, &item));
+            p.proven(if attack == "evidence-twice" {
+                item.repeat(2)
+            } else {
+                item
+            })
+        }
+        "evidence-empty" => p.proven(message(1, &[])),
+        "evidence-large" => p.proven(message(1, &message(1, &[0x5a; 100]).repeat(20_000))),
+        _ => panic!("unknown attack {attack}"),
+    }
+}
+
+// What a node knows of a block two heights later.
+#[derive(Default)]
+struct Past {
+    header: Vec<u8>,
+    validators: Vec<u8>,
+    commit: Vec<u8>,
+}
+impl Past {
+    fn light(&self) -> Vec<u8> {
+        let mut signed = message(1, &self.header);
+        bytes(&mut signed, 2, &self.commit);
+        let mut block = message(1, &signed);
+        bytes(&mut block, 2, &self.validators);
+        block
+    }
+}
+// Evidence of an attack on light clients. BYZ_KEYS names the directories of
+// all validators, because this needs a third of the power, or two thirds.
+fn light_attack(attack: &str, past: &BTreeMap<i64, Past>, height: i64, chain: &[u8]) -> Vec<u8> {
+    let dirs = std::env::var("BYZ_KEYS").unwrap();
+    let keys = dirs.lines().map(|dir| Key {
+        pair: std::fs::read(format!("{dir}/key")).unwrap(),
+        chain: chain.to_vec(),
+    });
+    let mut keys: Vec<Key> = keys.collect();
+    // The first validator is always honest.
+    keys.remove(0);
+    let lunatic = attack == "lunatic";
+    if lunatic {
+        // The attacker and one other are enough for a set of their own.
+        keys.remove(1);
+    }
+    let (common, trusted) = (&past[&(height - 4)], &past[&(height - 3)]);
+    let mut fake = Past {
+        header: trusted.header.clone(),
+        validators: trusted.validators.clone(),
+        commit: vec![],
+    };
+    let owner = |address: &[u8]| {
+        keys.iter()
+            .find(|k| hash(k.pair[32..].to_vec())[..20] == *address)
+    };
+    let set = Msg::parse(&trusted.validators).unwrap();
+    if lunatic {
+        let mut own = vec![];
+        for raw in set.many(1) {
+            let v = Msg::parse(raw).unwrap();
+            if owner(v.b(1)).is_some() {
+                let mut entry = message(1, v.b(2));
+                integer(&mut entry, 2, v.n(3));
+                own.push(entry);
+            }
+        }
+        let own = own.iter().map(|v| v.as_slice()).collect();
+        let own = crate::proposer::Committee::genesis(own).unwrap();
+        fake.header = put_bytes(&fake.header, 8, &own.root());
+        fake.header = put_bytes(&fake.header, 11, &[6; 32]);
+        fake.validators = own.encode();
+    } else {
+        fake.header = put_bytes(&fake.header, 7, &[6; 32]);
+    }
+    let header = Msg::parse(&fake.header).unwrap();
+    let mut id = block_id(4);
+    id.hash = crate::light::header_hash(&header);
+    let round = Msg::parse(&trusted.commit).unwrap().n(2);
+    integer(&mut fake.commit, 1, header.n(3));
+    integer(&mut fake.commit, 2, round);
+    bytes(&mut fake.commit, 3, &id.encode());
+    for raw in Msg::parse(&fake.validators).unwrap().many(1) {
+        let address = Msg::parse(raw).unwrap().b(1).to_vec();
+        let mut sig = vec![8, 1];
+        if let Some(key) = owner(&address) {
+            let vote = key.vote(Vote {
+                kind: crate::bft_types::PRECOMMIT,
+                height: height - 3,
+                round: round as i32,
+                id: id.clone(),
+                time: crate::bft_types::read_stamp(header.b(4)).unwrap(),
+                ..Vote::default()
+            });
+            sig = vec![8, 2];
+            bytes(&mut sig, 2, &address);
+            bytes(&mut sig, 3, header.b(4));
+            bytes(&mut sig, 4, &vote.signature);
+        }
+        bytes(&mut fake.commit, 4, &sig);
+    }
+    let basis = [&common.light()[..], &trusted.light()[..]];
+    message(
+        1,
+        &crate::light_client::evidence(&fake.light(), &basis).unwrap(),
+    )
+}
+
+// The orders that are left.
+struct Orders {
+    path: PathBuf,
+    done: Mutex<usize>,
+}
+impl Orders {
+    fn next(&self, kinds: &[&str]) -> Option<String> {
+        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let mut done = self.done.lock().unwrap();
+        let line = text.lines().nth(*done)?;
+        let (kind, attack) = line.split_once(' ')?;
+        if !kinds.contains(&kind) {
+            return None;
+        }
+        *done += 1;
+        Some(attack.to_string())
+    }
+}
+
+struct Crooked {
+    inner: Box<dyn Executor>,
+    orders: Arc<Orders>,
+    key: Arc<Key>,
+    own: Vec<Vec<u8>>,
+    past: BTreeMap<i64, Past>,
+}
+impl Executor for Crooked {
+    fn propose(
+        &mut self,
+        state: &ChainState,
+        height: i64,
+        commit: &[u8],
+        proposer: &[u8],
+    ) -> Res<Vec<u8>> {
+        let raw = self.inner.propose(state, height, commit, proposer)?;
+        let Some(attack) = self.orders.next(&["propose"]) else {
+            return Ok(raw);
+        };
+        // Two votes of this validator for the same step.
+        let vote = |byte| {
+            let index = state.validators.position(proposer).unwrap_or(0);
+            self.key.vote(Vote {
+                kind: PREVOTE,
+                height: height - 1,
+                id: block_id(byte),
+                address: proposer.to_vec(),
+                index: index as i32,
+                ..Vote::default()
+            })
+        };
+        let mut votes = [vote(1), vote(2)];
+        if attack == "round" {
+            // Any validator can be named as the proposer.
+            let other = state
+                .validators
+                .members
+                .iter()
+                .find(|m| m.address != proposer);
+            votes[0].address = other.unwrap().address.clone();
+        }
+        let forged = match attack.as_str() {
+            "lunatic" | "equivocation" => {
+                let chain = &self.key.chain;
+                Parsed::new(&raw).proven(light_attack(&attack, &self.past, height, chain))
+            }
+            _ => forge(&attack, &raw, &votes),
+        };
+        let hash = Block::decode(forged.clone(), state.limits()).map(|b| b.hash);
+        let shown = hash.as_ref().map_or("none".into(), |h| hex(h));
+        let honest = Block::decode(raw.clone(), state.limits())?.hash;
+        eprintln!("byz propose {attack} {height} {shown} {}", hex(&honest));
+        match hash {
+            Ok(hash) => {
+                self.own.push(hash);
+                Ok(forged)
+            }
+            // The core cannot propose it, so send it without the core.
+            Err(_) => {
+                UNREADABLE.lock().unwrap().replace(forged);
+                Ok(raw)
+            }
+        }
+    }
+    fn validate(&mut self, state: &ChainState, block: &Block) -> Res<()> {
+        let checked = self.inner.validate(state, block);
+        if self.own.contains(&block.hash) {
+            eprintln!("byz validate {} {checked:?}", block.height);
+            return Ok(());
+        }
+        checked
+    }
+    fn process(&mut self, state: &ChainState, block: &Block) -> Res<bool> {
+        if self.own.contains(&block.hash) {
+            return Ok(true);
+        }
+        self.inner.process(state, block)
+    }
+    fn extend(&mut self, state: &ChainState, vote: &Vote, block: &Block) -> Res<Vec<u8>> {
+        self.inner.extend(state, vote, block)
+    }
+    fn verify_extension(&mut self, vote: &Vote) -> Res<bool> {
+        self.inner.verify_extension(vote)
+    }
+    fn store_height(&self) -> i64 {
+        self.inner.store_height()
+    }
+    fn save(&mut self, block: &Held, commit: &[u8], extended: bool) -> Res<()> {
+        self.inner.save(block, commit, extended)
+    }
+    fn apply(&mut self, state: &ChainState, block: &Held) -> Res<ChainState> {
+        let height = block.block.height;
+        let raw = Msg::parse(&block.block.raw)?;
+        if let Some(parent) = self.past.get_mut(&(height - 1)) {
+            parent.commit = raw.b(4).to_vec();
+        }
+        let past = Past {
+            header: raw.b(1).to_vec(),
+            validators: state.validators.encode().to_vec(),
+            commit: vec![],
+        };
+        self.past.insert(height, past);
+        self.inner.apply(state, block)
+    }
+    fn seen_commit(&self, height: i64, extended: bool) -> Res<Option<Vec<u8>>> {
+        self.inner.seen_commit(height, extended)
+    }
+    fn header_app_hash(&self, height: i64) -> Res<Option<Vec<u8>>> {
+        self.inner.header_app_hash(height)
+    }
+    fn conflict(&mut self, first: &Vote, second: &Vote) {
+        self.inner.conflict(first, second)
+    }
+}
+// Bytes of a proposal that no node can decode.
+static UNREADABLE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+struct Broadcast {
+    feed: std::sync::Weak<Feed>,
+}
+impl Broadcast {
+    fn send(&self, channel: u8, raw: &[u8]) {
+        let Some(feed) = self.feed.upgrade() else {
+            return;
+        };
+        let raw = Arc::new(raw.to_vec());
+        for peer in feed.peers() {
+            peer.try_send(channel, &raw);
+        }
+    }
+}
+
+struct Liar {
+    inner: Box<dyn Propagator>,
+    orders: Arc<Orders>,
+    key: Arc<Key>,
+    out: Broadcast,
+}
+impl Propagator for Liar {
+    fn start(&mut self) {
+        self.inner.start()
+    }
+    fn round(&mut self, height: i64, round: i32, proposer: &[u8]) {
+        self.inner.round(height, round, proposer)
+    }
+    fn propose(&mut self, proposal: &Proposal, parts: &PartSet, block: &Block) -> Res<()> {
+        let sign = |mut proposal: Proposal| {
+            let doc = validator::canonical(&proposal.encode(), &self.key.chain, false).unwrap();
+            proposal.signature = self.key.sign(&doc);
+            proposal
+        };
+        if let Some(raw) = UNREADABLE.lock().unwrap().take() {
+            let parts = PartSet::split(&raw)?;
+            let mut other = proposal.clone();
+            other.id.parts = parts.header.clone();
+            return self.inner.propose(&sign(other), &parts, block);
+        }
+        let Some(attack) = self.orders.next(&["compact"]) else {
+            return self.inner.propose(proposal, parts, block);
+        };
+        eprintln!(
+            "byz compact {attack} {} {}",
+            proposal.height,
+            hex(&block.hash)
+        );
+        if let Some(skip) = ["both-even", "both-odd"].iter().position(|a| *a == attack) {
+            // Two whole blocks for one round. Some peers get only the second.
+            let mut raw = parts.data().ok_or("incomplete")?;
+            bytes(&mut raw, 9, b"another encoding");
+            let second = PartSet::split(&raw)?;
+            let mut other = proposal.clone();
+            other.id.parts = second.header.clone();
+            let mut offer = compact(&sign(other), &second)?;
+            offer.signature = self.key.sign(&offer.document(&self.key.chain));
+            let haves = Haves {
+                height: proposal.height,
+                round: proposal.round,
+                parts: (0..second.header.total)
+                    .map(|i| (i, offer.hashes[i].to_vec()))
+                    .collect(),
+            };
+            let mut packets = vec![offer.encode(), haves.encode()];
+            for i in 0..second.header.total {
+                let part = second.part(i).ok_or("incomplete")?;
+                let (height, round) = (proposal.height, proposal.round);
+                packets.push(encode_part(height, round, i, &part.data, &[]).to_vec());
+            }
+            let peers = self
+                .out
+                .feed
+                .upgrade()
+                .map(|f| f.peers())
+                .unwrap_or_default();
+            let mut sent = Ok(());
+            for (i, raw) in packets.into_iter().enumerate() {
+                if i == 2 {
+                    sent = self.inner.propose(proposal, parts, block);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let raw = Arc::new(raw);
+                for peer in peers.iter().skip(skip).step_by(2) {
+                    peer.try_send(channels::PARTS.id, &raw);
+                }
+            }
+            return sent;
+        }
+        let mut compact = compact(proposal, parts)?;
+        let total = parts.header.total;
+        let mut honest = true;
+        match attack.as_str() {
+            // The hashes of parts that do not match the block ID.
+            "hashes" => compact.hashes[0] = [3; 32],
+            "parity-hashes" => compact.hashes[total] = [3; 32],
+            "parity-root" => compact.parity_root = [3; 32],
+            "last" => compact.last = 1,
+            "last-zero" => compact.last = 0,
+            "last-large" => compact.last = u32::MAX as usize,
+            // Transactions in places where they are not.
+            "ranges" => {
+                for tx in &mut compact.txs {
+                    tx.start += 7;
+                    tx.end += 7;
+                }
+            }
+            "ranges-far" => {
+                for tx in &mut compact.txs {
+                    tx.start = u32::MAX as usize - 9;
+                    tx.end = u32::MAX as usize;
+                }
+            }
+            "ranges-unknown" => compact.txs.iter_mut().for_each(|t| t.key = [1; 32]),
+            "short" => {
+                compact.hashes.pop();
+            }
+            "total" => {
+                compact.proposal.id.parts.total = 1 << 20;
+                compact.proposal = sign(compact.proposal);
+            }
+            "total-huge" => {
+                compact.proposal.id.parts.total = u32::MAX as usize;
+                compact.proposal = sign(compact.proposal);
+            }
+            "nil" => {
+                compact.proposal.id = BlockId::default();
+                compact.hashes.clear();
+                compact.proposal = sign(compact.proposal);
+            }
+            "pol" => {
+                compact.proposal.pol_round = compact.proposal.round + 3;
+                compact.proposal = sign(compact.proposal);
+            }
+            "time" => {
+                compact.proposal.time += 86_400_000_000_000;
+                compact.proposal = sign(compact.proposal);
+            }
+            // The compact block is signed, but its proposal is not.
+            "unsigned-proposal" => compact.proposal.signature[5] ^= 1,
+            "unsigned" => honest = false,
+            "two" => {}
+            _ => panic!("unknown attack {attack}"),
+        }
+        let doc = compact.document(&self.key.chain);
+        compact.signature = self.key.sign(&doc);
+        if !honest {
+            compact.signature[3] ^= 1;
+        }
+        let raw = compact.encode();
+        let split = attack == "two";
+        if split {
+            // A second proposal for the same round, whose block we do not have.
+            // Only every other peer hears of it first.
+            compact.proposal.id.hash = vec![5; 32];
+            compact.proposal = sign(compact.proposal);
+            let doc = compact.document(&self.key.chain);
+            compact.signature = self.key.sign(&doc);
+            let other = Arc::new(compact.encode());
+            if let Some(feed) = self.out.feed.upgrade() {
+                for peer in feed.peers().iter().step_by(2) {
+                    peer.try_send(channels::PARTS.id, &other);
+                }
+            }
+        } else {
+            self.out.send(channels::PARTS.id, &raw);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        self.inner.propose(proposal, parts, block)
+    }
+    fn fetch(&mut self, height: i64, round: i32, parts: &PartHeader) {
+        self.inner.fetch(height, round, parts)
+    }
+    fn limit(&mut self, max_bytes: i64) {
+        self.inner.limit(max_bytes)
+    }
+    fn prune(&mut self, height: i64) {
+        self.inner.prune(height)
+    }
+    fn catching_up(&self) -> bool {
+        self.inner.catching_up()
+    }
+    fn parts(&self, height: i64, round: i32) -> Option<PartSet> {
+        self.inner.parts(height, round)
+    }
+}
+// The honest compact block, without its signature.
+fn compact(proposal: &Proposal, parts: &PartSet) -> Res<Compact> {
+    let n = parts.header.total;
+    let raw = parts.data().ok_or("incomplete")?;
+    let mut data = raw.clone();
+    data.resize(2 * n * 65536, 0);
+    let mut flags = vec![1; n];
+    flags.resize(2 * n, 0);
+    crate::propagation::restore(&mut data, &flags)?;
+    let mut hashes = vec![];
+    for i in 0..2 * n {
+        let end = if i < n {
+            raw.len().min((i + 1) * 65536)
+        } else {
+            (i + 1) * 65536
+        };
+        hashes.push(crate::square::digest(0, &data[i * 65536..end], &[]));
+    }
+    let set = crate::propagation::proof_set(&hashes[n..])?;
+    let root = Msg::parse(&set)?.b(1).to_vec();
+    Ok(Compact {
+        parity_root: root.try_into().unwrap(),
+        txs: crate::prop_wire::ranges(&raw)?,
+        signature: vec![],
+        proposal: proposal.clone(),
+        last: raw.len() - (n - 1) * 65536,
+        hashes: hashes.into_iter().map(|h| h.try_into().unwrap()).collect(),
+    })
+}
+
+struct Forger {
+    inner: Box<dyn Signer>,
+    orders: Arc<Orders>,
+    key: Arc<Key>,
+    out: Broadcast,
+}
+impl Signer for Forger {
+    fn public(&self) -> Vec<u8> {
+        self.inner.public()
+    }
+    fn sign(&mut self, raw: &[u8], proposal: bool) -> Res<Vec<u8>> {
+        if proposal {
+            return self.inner.sign(raw, true);
+        }
+        let mut vote = Vote::decode(raw)?;
+        let kind = if vote.kind == PREVOTE {
+            "prevote"
+        } else {
+            "precommit"
+        };
+        let Some(attack) = self.orders.next(&["vote", kind]) else {
+            return self.inner.sign(raw, false);
+        };
+        eprintln!("byz vote {attack} {} {} {kind}", vote.height, vote.round);
+        const YEAR: i128 = 365 * 86_400_000_000_000;
+        let mut copies = vec![];
+        match attack.as_str() {
+            // Votes that are valid in Go, whatever their time is.
+            "time-future" => vote.time += YEAR,
+            "time-end" => vote.time = 253_402_300_799_999_999_999,
+            "time-past" => vote.time -= 50 * YEAR,
+            "time-zero" => vote.time = crate::bft_types::ZERO_TIME,
+            "nil" => vote.id = BlockId::default(),
+            "unknown-block" => vote.id = block_id(6),
+            "same-hash" => vote.id.parts = block_id(6).parts,
+            // Votes that are not valid, before the honest vote.
+            "height" => copies.push(Vote {
+                height: vote.height + 1,
+                ..vote.clone()
+            }),
+            "rounds" => {
+                for round in 1..200 {
+                    copies.push(Vote {
+                        round: vote.round + round,
+                        ..vote.clone()
+                    });
+                }
+            }
+            "index" => copies.push(Vote {
+                index: vote.index ^ 1,
+                ..vote.clone()
+            }),
+            "index-large" => copies.push(Vote {
+                index: i32::MAX,
+                ..vote.clone()
+            }),
+            "address" => copies.push(Vote {
+                address: vec![1; 20],
+                ..vote.clone()
+            }),
+            "bad-signature" => copies.push(vote.clone()),
+            // Two votes in one step, which costs this validator its stake.
+            "double" => copies.push(Vote {
+                id: block_id(6),
+                ..vote.clone()
+            }),
+            _ => panic!("unknown attack {attack}"),
+        }
+        for copy in copies {
+            let mut copy = self.key.vote(copy);
+            if attack == "bad-signature" {
+                copy.signature[9] ^= 1;
+            }
+            let message = Message::Vote(Arc::new(copy)).encode();
+            self.out.send(channels::VOTE.id, &message);
+        }
+        if attack == "double" {
+            // Every node must see both votes before the round is over.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let vote = self.key.vote(vote);
+        self.out.send(
+            channels::VOTE.id,
+            &Message::Vote(Arc::new(vote.clone())).encode(),
+        );
+        if vote.id == Vote::decode(raw)?.id {
+            return Ok(vote.encode());
+        }
+        // The core refuses a vote for something else.
+        Err("this vote was forged")
+    }
+}
+
+// What the validators voted, for the test to compare.
+fn watch(consensus: Arc<Consensus>) {
+    let mut shown = BTreeMap::new();
+    loop {
+        std::thread::sleep(Duration::from_millis(15));
+        let board = consensus.board();
+        for ((round, kind), votes) in &board.votes {
+            let row = votes.votes.iter().map(|v| match v {
+                None => "-".to_string(),
+                Some(v) if v.id.nil() => "nil".to_string(),
+                Some(v) => format!("{}.{}", hex(&v.id.hash), hex(&v.id.parts.root[..3])),
+            });
+            let row = row.collect::<Vec<_>>().join(" ");
+            let key = (board.height, *round, *kind);
+            if shown.get(&key) != Some(&row) {
+                eprintln!("byz seen {} {round} {kind} {row}", board.height);
+                shown.insert(key, row);
+            }
+        }
+        shown.retain(|k, _| k.0 + 5 > board.height);
+    }
+}
+
+// Packets that need no turn as a proposer or voter.
+fn packets(attack: &str, height: i64, round: i32) -> Vec<(u8, Vec<u8>)> {
+    let part = |index, data: &[u8], proof: &[u8]| {
+        (
+            channels::PARTS.id,
+            encode_part(height, round, index, data, proof).to_vec(),
+        )
+    };
+    let ones = |n: usize| {
+        let mut bits = crate::bits::Bits::new(n);
+        (0..n).for_each(|i| bits.set(i));
+        bits
+    };
+    match attack {
+        "parts-wrong" => (0..300).map(|i| part(i, &[9; 65536], &[])).collect(),
+        "parts-far" => vec![
+            part(u32::MAX as usize, &[9; 100], &[]),
+            part(4097, &[9; 100], &[]),
+            part(0, &[], &[]),
+        ],
+        "parts-large" => vec![part(0, &[9; 65537], &[])],
+        "parts-proof" => {
+            let data = [9; 100];
+            let mut proof = vec![8, 1, 16, 0];
+            bytes(&mut proof, 3, &crate::square::digest(0, &data, &[]));
+            vec![part(0, &data, &proof)]
+        }
+        "haves" => (0..20)
+            .map(|r| {
+                let haves = Haves {
+                    height,
+                    round: round + r,
+                    parts: (0..4098).map(|i| (i, vec![1; 32])).collect(),
+                };
+                (channels::PARTS.id, haves.encode())
+            })
+            .collect(),
+        "wants" => (0..500)
+            .map(|i| {
+                let wants = Wants {
+                    parts: ones(100),
+                    height: 1 + i % height,
+                    round: 0,
+                    prove: true,
+                    missing: 100,
+                };
+                (channels::WANTS.id, wants.encode())
+            })
+            .collect(),
+        "steps" => vec![
+            (
+                channels::STATE.id,
+                message(1, &[8, 0xff, 0xff, 0xff, 0xff, 7, 24, 3]),
+            ),
+            (channels::STATE.id, message(1, &[8, 5, 24, 99])),
+        ],
+        "noise" => channels::ALL
+            .iter()
+            .flat_map(|c| {
+                let noise = crate::node_key::random().unwrap();
+                [
+                    (c.id, noise.to_vec()),
+                    (c.id, vec![]),
+                    (c.id, message(1, &noise)),
+                ]
+            })
+            .collect(),
+        "evidence" => {
+            let mut item = vec![];
+            bytes(&mut item, 1, &[1, 2, 3]);
+            vec![
+                (channels::EVIDENCE.id, message(1, &message(1, &item))),
+                (channels::EVIDENCE.id, vec![0x5a; 1000]),
+            ]
+        }
+        _ => panic!("unknown attack {attack}"),
+    }
+}
+fn flood(orders: Arc<Orders>, out: Broadcast, consensus: Arc<Consensus>) {
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let Some(attack) = orders.next(&["packet"]) else {
+            continue;
+        };
+        let board = consensus.board();
+        eprintln!("byz packet {attack} {}", board.height);
+        for (channel, raw) in packets(&attack, board.height, board.round) {
+            out.send(channel, &raw);
+        }
+        // The peers may drop us. Come back before the next attack.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+pub fn arm(
+    parts: Parts<'static>,
+    feed: &Arc<Feed>,
+    consensus: &Arc<Consensus>,
+    dir: Option<&str>,
+) -> Parts<'static> {
+    let (Ok(path), Some(dir)) = (std::env::var("BYZ_ORDERS"), dir) else {
+        return parts;
+    };
+    let state = std::fs::read(format!("{dir}/state")).unwrap();
+    let key = Arc::new(Key {
+        pair: std::fs::read(format!("{dir}/key")).unwrap(),
+        chain: Msg::parse(&state).unwrap().b(1).to_vec(),
+    });
+    let orders = Arc::new(Orders {
+        path: path.into(),
+        done: Mutex::new(0),
+    });
+    let out = || Broadcast {
+        feed: Arc::downgrade(feed),
+    };
+    let seen = consensus.clone();
+    std::thread::spawn(move || watch(seen));
+    let (list, sender, seen) = (orders.clone(), out(), consensus.clone());
+    std::thread::spawn(move || flood(list, sender, seen));
+    let signer = parts.signer.unwrap();
+    Parts {
+        clock: parts.clock,
+        wal: parts.wal,
+        signer: Some(Box::new(Forger {
+            inner: signer,
+            orders: orders.clone(),
+            key: key.clone(),
+            out: out(),
+        })),
+        propagator: Box::new(Liar {
+            inner: parts.propagator,
+            orders: orders.clone(),
+            key: key.clone(),
+            out: out(),
+        }),
+        executor: Box::new(Crooked {
+            inner: parts.executor,
+            orders,
+            key,
+            own: vec![],
+            past: BTreeMap::new(),
+        }),
+    }
+}
+
+// The start command inside the test program. BYZ_ARGS has its arguments.
+#[test]
+#[ignore = "tests/byzantine.py runs this"]
+fn byzantine_node() {
+    let args = std::env::var("BYZ_ARGS").unwrap();
+    let args: Vec<String> = args.lines().map(|a| a.to_string()).collect();
+    crate::start::run_with(&args, arm).unwrap();
+}
+
+// Replay the blocks of a stopped node in BYZ_HOME. Before each block with
+// transactions, ask the application about many damaged versions of it. It must
+// refuse them without an error, and without a change of its state.
+#[test]
+#[ignore = "tests/byzantine.py runs this"]
+fn damaged_proposals_are_refused() {
+    use crate::ledger::{Ledger, Origin};
+    let source = PathBuf::from(std::env::var("BYZ_HOME").unwrap());
+    let rounds: usize = std::env::var("BYZ_ROUNDS").map_or(200, |n| n.parse().unwrap());
+    let document = std::fs::read(source.join("config/genesis.json")).unwrap();
+    let framed = crate::genesis_doc::request(&document, &[]).unwrap();
+    let request = Reader { rest: &framed }.bytes().unwrap().to_vec();
+    let init = Msg::parse(&request).unwrap().b(5).to_vec();
+    let chain = Msg::parse(&init).unwrap().b(2).to_vec();
+    let home = std::env::temp_dir().join(format!("damaged-{}", std::process::id()));
+    let serve = |app, chain: &crate::chain::Chain| {
+        let pool = crate::mempool::Pool::new(&[])?;
+        crate::rpc::Server::observer(app, pool, Some(&document), None, None, &chain.validators())
+    };
+    let origin = Some(Origin::Genesis(request));
+    let options = crate::ledger::Options::default();
+    let (mut ledger, mut server) = Ledger::open(&home, &chain, origin, options, serve).unwrap();
+    let files = crate::block_files::BlockFiles::open(&source.join("data/blocks"), 1000).unwrap();
+    let mut state = 1u64;
+    let mut random = move |n: usize| {
+        // Numerical Recipes' generator is good enough to choose damage.
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % n.max(1)
+    };
+    let (mut asked, mut accepted) = (0, 0);
+    for height in 1..=files.tip() {
+        let raw = files.place(height).unwrap().read().unwrap();
+        let record = Msg::parse(&raw).unwrap();
+        let whole = record.b(1).to_vec();
+        let txs = Parsed::new(&whole).list();
+        for _ in 0..if txs.is_empty() { 0 } else { rounds } {
+            let mut bad = txs.clone();
+            let i = random(bad.len());
+            match random(8) {
+                0 => {
+                    let at = random(bad[i].len());
+                    bad[i].truncate(at);
+                }
+                1 => bad.push(txs[random(txs.len())].clone()),
+                2 => {
+                    let at = random(bad[i].len());
+                    let more: Vec<u8> = (0..random(40)).map(|_| random(256) as u8).collect();
+                    bad[i].splice(at..at, more);
+                }
+                3 => {
+                    // A field twice, or out of its place.
+                    let mut pieces = std::panic::catch_unwind(|| cut(&txs[i])).unwrap();
+                    let piece = pieces[random(pieces.len())].clone();
+                    pieces.insert(random(pieces.len()), piece);
+                    bad[i] = join(&pieces);
+                }
+                4 => bad.reverse(),
+                _ => {
+                    for _ in 0..1 + random(3) {
+                        let at = random(bad[i].len());
+                        bad[i][at] = random(256) as u8;
+                    }
+                }
+            }
+            if bad == txs {
+                continue;
+            }
+            let forged = Parsed::new(&whole).txs(&bad);
+            let mut other = message(1, &forged);
+            bytes(&mut other, 2, record.b(2));
+            // The square is checked first. Ask the application in any case.
+            let proposal = match ledger.check(&Msg::parse(&other).unwrap()) {
+                Ok(ready) => ready,
+                Err(_) => continue,
+            };
+            asked += 1;
+            let app = &mut server.app;
+            // An error would count as a refusal, so ask without the ledger.
+            let answer = app.handle(proposal.request(), None);
+            assert!(answer.is_ok(), "{:?} {}", answer.err(), hex(&bad.concat()));
+            accepted += ledger.process(app, &proposal) as usize;
+        }
+        let ready = ledger.check(&record).unwrap();
+        assert!(ledger.process(&mut server.app, &ready));
+        ledger.store(&raw).unwrap();
+        ledger.apply(&mut server, ready, raw.clone()).unwrap();
+    }
+    std::fs::remove_dir_all(home).unwrap();
+    println!("asked {asked}, accepted {accepted}");
+    assert!(asked > 0);
+}
