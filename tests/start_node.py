@@ -45,6 +45,10 @@ def start(home, *args):
             proc.wait()
 
 
+METHODS = ("block", "header", "commit", "block_results", "validators", "consensus_params",
+           "signed_block")
+
+
 def options(go):
     return [f"--persistent-peers={go.address}", "--addr-book-strict=false",
             "--allow-duplicate-ip=true", "--p2p-laddr=127.0.0.1:0", "--rpc-port=0"]
@@ -52,7 +56,9 @@ def options(go):
 
 def cut(home, count):
     """Remove the end of the newest state log, as if a crash had lost it."""
-    path = max((home / "data/state").glob("log-*"))
+    logs = (home / "data/state").glob("log-*")
+    # A node that did not commit a block after its start leaves a short log.
+    path = max(log for log in logs if log.stat().st_size > 200)
     with path.open("r+b") as f:
         f.truncate(max(path.stat().st_size - count, 0))
 
@@ -78,11 +84,36 @@ def main():
                 wait("catch up", lambda: node.height() >= go.height() - 1)
                 same_hashes(go, node, 1, node.height())
                 reached = app_hash(node, go)
+                every = {}
+                for height in range(1, reached + 1):
+                    for method in METHODS:
+                        path = f"{method}?height={height}"
+                        every[method, height] = node.rpc(path)
+                        # This Go node does not keep results.
+                        if method != "block_results" and height < reached:
+                            assert every[method, height] == go.rpc(path), path
                 status = node.rpc("status")
                 assert status["sync_info"]["earliest_block_height"] == "1", status
                 assert int(node.rpc("net_info")["n_peers"]) == 1
+            # Only a few blocks are in memory, but clients get all of them.
+            with start(home, *args, "--rpc-blocks=3") as node:
+                wait("RPC", node.ready)
+                wait("catch up", lambda: node.height() >= go.height() - 1)
+                old = node.height() - 4
+                assert int(node.rpc("status")["sync_info"]["earliest_block_height"]) > old
+                for height in (1, 2, 3, old - 1, old):
+                    for method in METHODS:
+                        ours = node.rpc(f"{method}?height={height}")
+                        assert ours == every[method, height], (method, height, ours)
             # The state log can lose blocks that are stored elsewhere.
             crash = tmp / "crash"
+            copytree(home, crash)
+            start_log = max((crash / "data/state").glob("log-*"))
+            # A crash can also leave a new log without its first bytes.
+            (start_log.parent / f"log-{int(start_log.name[4:]) + 1000:020}").touch()
+            with start(crash, *args) as node:
+                wait("RPC", node.ready)
+            subprocess.run(["rm", "-r", crash], check=True)
             for loss in (1, 40, 1000):
                 copytree(home, crash)
                 cut(crash, loss)

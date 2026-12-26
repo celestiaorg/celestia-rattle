@@ -2283,7 +2283,7 @@ file in `--genesis`. All options for peers above work here too.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--min-retain-blocks` | 3000 | Blocks on disk for other nodes. 0 keeps all. |
-| `--rpc-blocks`, `--rpc-bytes` | 1000, 512 MiB | Blocks in memory for the RPC server |
+| `--rpc-blocks`, `--rpc-bytes` | 1000, 512 MiB | Blocks in memory for searches, subscriptions and proofs. The RPC server reads older blocks from disk by height. |
 | `--keep-versions` | 100 | Application versions for queries |
 | `--validator=DIR` | off | Vote and propose with the key in this directory |
 | `--double-sign-check-height` | 0 | Do not start if the key signed one of this many last blocks |
