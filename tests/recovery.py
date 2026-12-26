@@ -1,4 +1,7 @@
-"""Compare axis recovery with celestia-rs Leopard after differential.sh builds it."""
+"""Compare the extension and recovery of squares with celestia-rs.
+
+Build its code with tests/leopard_oracle.sh first.
+"""
 from random import Random
 from subprocess import check_output, run
 from protocol import frame
@@ -15,7 +18,8 @@ for n in (1, 2, 4, 8, 16, 32, 64, 128):
     w = 2 * n
     ods = b"".join(i.to_bytes(29, "big") + rng.randbytes(483) for i in range(n*n))
     digest = check_output(["./celestia", "hash"], input=ods).hex()
-    eds = check_output(["target/reference"], input=ods)
+    eds = check_output(["target/leopard_oracle"], input=ods)
+    assert check_output(["./celestia", "extend"], input=ods) == eds, n
     cells = [frame(eds[i:i+512]) for i in range(0, len(eds), 512)]
     # Recover using parity alone, then arbitrary sets of exactly n points.
     sets = [{i*w+j for i in range(n, w) for j in range(n, w)},
@@ -26,7 +30,7 @@ for n in (1, 2, 4, 8, 16, 32, 64, 128):
                     | {n-1} | {i*w+n-1 for i in range(n, w-1)})
     for known in sets:
         data = b"".join(c if i in known else b"\0" for i,c in enumerate(cells))
-        reference = check_output(["target/reference", str(w)], input=data)
+        reference = check_output(["target/leopard_oracle", str(w)], input=data)
         result = check_output(["./celestia", "recover", digest], input=data)
         assert result == reference == eds, n
     if n == 4:
