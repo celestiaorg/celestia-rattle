@@ -20,6 +20,7 @@ import sys
 from cryptography.hazmat.primitives.asymmetric import ec
 
 import import_hyper
+import old_messages
 import proven_state
 from commit_vectors import exe
 from go_vectors import RECORDS, text
@@ -55,7 +56,11 @@ def schema():
     return out
 
 
-TYPES = schema()
+# The releases in the fixtures do not register the types of cosmos-sdk v0.46.
+TYPES = [
+    (name, 0 if name in old_messages.MESSAGES else flags, members)
+    for name, flags, members in schema()
+]
 INDEX = {name: i for i, (name, _, _) in enumerate(TYPES)}
 MESSAGES = [
     i
