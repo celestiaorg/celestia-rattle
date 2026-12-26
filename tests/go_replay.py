@@ -331,14 +331,14 @@ class Recording:
             answers.append(fields(run.stdout[at:at + size]))
             at += size
         answers = iter(answers)
-        state, mine, hashes = None, b"", {}
+        state = None
         for height in range(first, last + 1):
             if each or height == first:
                 start = next(answers, {4: [b"no answer"]})
                 if 4 in start:
                     yield height, [text(start, 4)]
                     return
-                state, mine = {k: v for k, v in self.states[height - 1].items()}, one(start, 2)
+                state = dict(self.states[height - 1])
             answer = next(answers, {4: [b"no answer"]})
             if 4 in answer:
                 yield height, [text(answer, 4)]
@@ -347,20 +347,11 @@ class Recording:
                 return
             response = one(fields(one(answer, 1)), 21)
             out = compare_response(response, self.results[height])
-            # Staking keeps the header, which has the app hash of Go in the
-            # recording and the one of this program in the store.
-            hashes[mine] = bytes.fromhex(self.blocks[height]["block"]["header"]["app_hash"])
             for raw in answer.get(3, []):
                 s = fields(raw)
                 name = one(s, 1).decode()
                 kv = [fields(p) for p in s.get(2, [])]
                 state[name] = {one(p, 1): one(p, 2) for p in kv}
-                if name == "staking":
-                    for key, value in state[name].items():
-                        found = one(fields(one(fields(value), 1)), 11) if key[0] == 0x50 else b""
-                        if found in hashes:
-                            state[name][key] = value.replace(found, hashes[found])
-            mine = one(fields(response), 5)
             names = self.names(height)
             if one(answer, 5, 0) != len(names):
                 out.append(f"{one(answer, 5, 0)} stores, go {len(names)}")
