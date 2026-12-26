@@ -1,0 +1,253 @@
+// The messages that wait for the consensus thread. Each peer has its own
+// bounded queue, and the thread takes one message from each in turn. A peer
+// that sends too much therefore delays only itself.
+use crate::{Res, bft_types::*, mconn::lock};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Condvar, Mutex, MutexGuard},
+    time::Duration,
+};
+
+// An honest peer sends only what we lack at one height, so it stays below
+// these. One message is always admitted.
+const COUNT: usize = 1000;
+const BYTES: usize = 4 << 20;
+// The propagation reactor delivers whole blocks. It shares their memory.
+const OWN_COUNT: usize = 3 * MAX_PARTS;
+const OWN_BYTES: usize = 3 * MAX_BLOCK as usize;
+
+pub enum Input {
+    Message(String, Message),
+    // A peer has a majority for a block: height, round, type and block.
+    Claim(String, i64, i32, usize, BlockId),
+    // The mempool has transactions.
+    Transactions,
+    // Block sync is done.
+    Switch(Box<ChainState>),
+}
+impl Input {
+    fn size(&self) -> usize {
+        match self {
+            Self::Message(_, message) => message.size(),
+            _ => 256,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    inputs: VecDeque<Input>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct State {
+    peers: BTreeMap<String, Queue>,
+    // The peers with messages, the next one first.
+    turn: VecDeque<String>,
+    transactions: bool,
+    switch: Option<Box<ChainState>>,
+    closed: bool,
+}
+
+#[derive(Default)]
+pub struct Inbox {
+    state: Mutex<State>,
+    arrived: Condvar,
+    room: Condvar,
+}
+
+fn wait<'a, T>(
+    signal: &Condvar,
+    guard: MutexGuard<'a, T>,
+    limit: Duration,
+    blocked: impl FnMut(&mut T) -> bool,
+) -> MutexGuard<'a, T> {
+    match signal.wait_timeout_while(guard, limit, blocked) {
+        Ok((guard, _)) => guard,
+        Err(poisoned) => poisoned.into_inner().0,
+    }
+}
+
+impl Inbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn add(&self, peer: &str) {
+        lock(&self.state).peers.entry(peer.into()).or_default();
+    }
+    // The messages of a peer that is gone are not worth their memory. The
+    // other peers have the same votes.
+    pub fn remove(&self, peer: &str) {
+        let mut state = lock(&self.state);
+        state.peers.remove(peer);
+        state.turn.retain(|p| p != peer);
+        drop(state);
+        self.room.notify_all();
+    }
+    // Queue the message of a peer that was added, or of this node with an
+    // empty name. A full queue makes only this sender wait. An error means
+    // that there was no room in time, and that the message is lost.
+    pub fn push(&self, peer: &str, input: Input, patience: Duration) -> Res<()> {
+        let size = input.size();
+        let (count, bytes) = if peer.is_empty() {
+            (OWN_COUNT, OWN_BYTES)
+        } else {
+            (COUNT, BYTES)
+        };
+        let full = |q: &Queue| {
+            q.inputs.len() >= count || (q.bytes + size > bytes && !q.inputs.is_empty())
+        };
+        let mut state = lock(&self.state);
+        if peer.is_empty() && !state.closed {
+            state.peers.entry(String::new()).or_default();
+        }
+        state = wait(&self.room, state, patience, |s| {
+            !s.closed && s.peers.get(peer).is_some_and(full)
+        });
+        if state.closed {
+            return Ok(());
+        }
+        let Some(queue) = state.peers.get_mut(peer) else {
+            return Err("unknown consensus peer");
+        };
+        if full(queue) {
+            return Err("too many consensus messages");
+        }
+        queue.bytes += size;
+        queue.inputs.push_back(input);
+        if queue.inputs.len() == 1 {
+            state.turn.push_back(peer.into());
+        }
+        drop(state);
+        self.arrived.notify_one();
+        Ok(())
+    }
+    pub fn transactions(&self) {
+        lock(&self.state).transactions = true;
+        self.arrived.notify_one();
+    }
+    pub fn switch(&self, chain: ChainState) {
+        lock(&self.state).switch = Some(Box::new(chain));
+        self.arrived.notify_one();
+    }
+    // Wake everyone. The consensus thread and the senders then stop.
+    pub fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.peers.clear();
+        state.turn.clear();
+        drop(state);
+        self.arrived.notify_all();
+        self.room.notify_all();
+    }
+    pub fn is_closed(&self) -> bool {
+        lock(&self.state).closed
+    }
+
+    // The next input, or None when none comes in time.
+    pub fn take(&self, limit: Duration) -> Option<Input> {
+        let state = lock(&self.state);
+        let mut state = wait(&self.arrived, state, limit, |s| {
+            !s.closed && s.switch.is_none() && !s.transactions && s.turn.is_empty()
+        });
+        if state.closed {
+            return None;
+        }
+        if let Some(chain) = state.switch.take() {
+            return Some(Input::Switch(chain));
+        }
+        if std::mem::take(&mut state.transactions) {
+            return Some(Input::Transactions);
+        }
+        let peer = state.turn.pop_front()?;
+        let queue = state.peers.get_mut(&peer)?;
+        let input = queue.inputs.pop_front()?;
+        queue.bytes -= input.size();
+        if !queue.inputs.is_empty() {
+            state.turn.push_back(peer);
+        }
+        drop(state);
+        self.room.notify_all();
+        Some(input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Arc, thread, time::Instant};
+
+    fn vote(round: i32, extension: usize) -> Input {
+        let vote = Vote {
+            round,
+            extension: vec![0; extension],
+            ..Vote::default()
+        };
+        Input::Message(String::new(), Message::Vote(Arc::new(vote)))
+    }
+    fn next(inbox: &Inbox) -> Option<i32> {
+        match inbox.take(Duration::ZERO)? {
+            Input::Message(_, Message::Vote(vote)) => Some(vote.round),
+            _ => None,
+        }
+    }
+    const NOW: Duration = Duration::ZERO;
+
+    #[test]
+    fn peers_take_turns_and_only_the_full_one_is_refused() {
+        let inbox = Inbox::new();
+        inbox.add("a");
+        inbox.add("b");
+        for i in 0..COUNT as i32 {
+            inbox.push("a", vote(i, 0), NOW).unwrap();
+        }
+        assert!(inbox.push("a", vote(0, 0), NOW).is_err());
+        inbox.push("b", vote(-1, 0), NOW).unwrap();
+        inbox.push("b", vote(-2, 0), NOW).unwrap();
+        let order: Vec<_> = (0..5).filter_map(|_| next(&inbox)).collect();
+        assert_eq!(order, [0, -1, 1, -2, 2]);
+        inbox.push("a", vote(0, 0), NOW).unwrap();
+        inbox.remove("a");
+        assert_eq!(next(&inbox), None);
+        assert!(inbox.push("a", vote(0, 0), NOW).is_err());
+    }
+
+    #[test]
+    fn bytes_are_bounded_but_one_message_always_fits() {
+        let inbox = Inbox::new();
+        inbox.add("a");
+        inbox.push("a", vote(1, 2 * BYTES), NOW).unwrap();
+        assert!(inbox.push("a", vote(2, 0), NOW).is_err());
+        assert_eq!(next(&inbox), Some(1));
+        inbox.push("a", vote(3, BYTES / 2), NOW).unwrap();
+        assert!(inbox.push("a", vote(4, BYTES / 2), NOW).is_err());
+        assert_eq!(next(&inbox), Some(3));
+        inbox.push("a", vote(5, BYTES / 2), NOW).unwrap();
+    }
+
+    #[test]
+    fn a_sender_waits_for_room_and_stops_with_the_inbox() {
+        let inbox = Arc::new(Inbox::new());
+        inbox.add("a");
+        for i in 0..COUNT as i32 {
+            inbox.push("a", vote(i, 0), NOW).unwrap();
+        }
+        for close in [false, true] {
+            let sender = inbox.clone();
+            let work = move || sender.push("a", vote(9, 0), Duration::from_secs(60));
+            let work = thread::spawn(work);
+            thread::sleep(Duration::from_millis(50));
+            assert!(!work.is_finished());
+            if close {
+                inbox.close();
+            } else {
+                assert_eq!(next(&inbox), Some(0));
+            }
+            work.join().unwrap().unwrap();
+        }
+        let start = Instant::now();
+        assert!(inbox.take(Duration::from_secs(60)).is_none() && inbox.is_closed());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+}

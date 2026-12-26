@@ -1,0 +1,1551 @@
+// The consensus reactor: it connects the consensus core to the peer network
+// on channels 0x20 to 0x23, as consensus/reactor.go of celestia-core.
+//
+// One thread owns the core and runs `drive`. It executes blocks, so nothing
+// here waits for it. The threads of the peers put messages into the inbox and
+// read the board, a copy of what the core shows to peers. Another thread per
+// peer sends what that peer misses.
+use crate::{
+    Res,
+    bft_inbox::{Inbox, Input},
+    bft_packet::Packet,
+    bft_state::{
+        Clock, Core, Event, NEW_HEIGHT, PRECOMMIT_WAIT, PREVOTE_WAIT, PROPOSE, SystemClock,
+    },
+    bft_types::{
+        BlockId, ChainState, MAX_PARTS, Message, PRECOMMIT, PREVOTE, PartSet, Proposal, Vote,
+    },
+    bft_votes::{VoteSet, commit_votes},
+    bits::Bits,
+    channels::{DATA, STATE, VOTE, VOTE_BITS},
+    mconn::{Channel, lock},
+    peer_state::Peer as Position,
+    proto::Msg,
+    switch::{Peer, Reactor, Switch, jitter, spawn},
+};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+// How long a peer that fills its queue waits before it is disconnected. Its
+// messages are then sent again, because the connection starts from nothing.
+const PATIENCE: Duration = Duration::from_secs(10);
+// The core syncs its log at least this often.
+const TICK: Duration = Duration::from_secs(1);
+// A peer that contributed this much gets a better place in the address book.
+const GOOD: usize = 10_000;
+// Stored commits and blocks that are kept for peers that are behind.
+const COMMITS: usize = 32;
+const BLOCKS: usize = 2;
+
+// The blocks that this node stored.
+pub trait Records: Send + Sync {
+    // The lowest and the highest height, or zeros.
+    fn range(&self) -> (i64, i64);
+    // The record of a height, with the fields: block (1), validators (2),
+    // Commit (3) and ExtendedCommit (6).
+    fn record(&self, height: i64) -> Res<Option<Vec<u8>>>;
+}
+
+pub struct Options {
+    // Wait for `switch_to_consensus`, because block sync runs first.
+    pub wait_sync: bool,
+    // Send and receive blocks on channel 0x21 (Go: enable_legacy_block_prop).
+    // Without it, blocks come only from the propagation reactor.
+    pub legacy_blocks: bool,
+    pub initial_height: i64,
+    // How long to wait when a peer needs nothing.
+    pub gossip_sleep: Duration,
+    // How often to tell a peer which blocks have a majority.
+    pub query_sleep: Duration,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            wait_sync: false,
+            legacy_blocks: false,
+            initial_height: 1,
+            gossip_sleep: Duration::from_millis(100),
+            query_sleep: Duration::from_secs(2),
+        }
+    }
+}
+
+// The votes of one round and type, or of a stored commit.
+pub struct Votes {
+    pub height: i64,
+    pub round: i32,
+    pub kind: usize,
+    pub votes: Vec<Option<Arc<Vote>>>,
+    pub have: Bits,
+    pub majority: Option<BlockId>,
+    blocks: Vec<(BlockId, Bits)>,
+}
+impl Votes {
+    fn new(set: &VoteSet) -> Self {
+        let have = set.bits();
+        Self {
+            height: set.height,
+            round: set.round,
+            kind: set.kind,
+            votes: (0..have.size()).map(|i| set.vote(i).cloned()).collect(),
+            have,
+            majority: set.majority().cloned(),
+            blocks: set.tallies().map(|(id, bits)| (id.clone(), bits)).collect(),
+        }
+    }
+    fn stored(raw: &[u8], extended: bool) -> Res<Self> {
+        let m = Msg::parse(raw)?;
+        let mut votes = vec![None; m.many(4).len()];
+        let mut have = Bits::new(votes.len());
+        for vote in commit_votes(raw, extended)? {
+            let index = vote.index as usize;
+            have.set(index);
+            votes[index] = Some(Arc::new(vote));
+        }
+        Ok(Self {
+            height: m.n(1) as i64,
+            round: m.n(2) as i32,
+            kind: PRECOMMIT,
+            votes,
+            have,
+            majority: Some(BlockId::decode(m.b(3))?),
+            blocks: vec![],
+        })
+    }
+    fn is_commit(&self) -> bool {
+        self.kind == PRECOMMIT && self.majority.is_some()
+    }
+}
+
+// What the core shows to peers.
+#[derive(Clone, Default)]
+pub struct Board {
+    pub height: i64,
+    pub round: i32,
+    pub step: usize,
+    // When this round started, in nanoseconds since 1970.
+    pub start: i128,
+    // The round of the last commit, or -1.
+    pub last_round: i32,
+    pub validators: usize,
+    extension_height: i64,
+    pub proposal: Option<Arc<Proposal>>,
+    pub parts: Option<Arc<PartSet>>,
+    pub votes: BTreeMap<(i32, usize), Arc<Votes>>,
+    pub last_commit: Option<Arc<Votes>>,
+}
+impl Board {
+    fn set(&self, round: i32, kind: usize) -> Option<&Arc<Votes>> {
+        self.votes.get(&(round, kind))
+    }
+    fn majority(&self, round: i32, kind: usize) -> Option<&BlockId> {
+        self.set(round, kind)?.majority.as_ref()
+    }
+    fn extended(&self, height: i64) -> bool {
+        self.extension_height > 0 && height >= self.extension_height
+    }
+    fn packet(&self) -> Arc<Vec<u8>> {
+        let step = Packet::Step {
+            height: self.height,
+            round: self.round,
+            step: self.step,
+            seconds: ((SystemClock.now() - self.start) / 1_000_000_000) as i64,
+            last_round: self.last_round,
+        };
+        Arc::new(step.encode())
+    }
+
+    // The updates, on the consensus thread.
+
+    fn step(&mut self, event: &Event) {
+        if let Event::Step {
+            height,
+            round,
+            step,
+            start,
+            last_round,
+        } = event
+        {
+            self.height = *height;
+            self.round = *round;
+            self.step = *step;
+            self.start = *start;
+            self.last_round = *last_round;
+        }
+    }
+    fn load(&mut self, core: &Core) {
+        self.step(&core.step());
+        self.validators = core.state().validators.members.len();
+        self.extension_height = core.state().extension_height;
+        self.votes.clear();
+        for set in core.votes().sets() {
+            self.votes
+                .insert((set.round, set.kind), Arc::new(Votes::new(set)));
+        }
+        self.last_commit = core.last_commit().map(|set| Arc::new(Votes::new(set)));
+        self.load_block(core);
+    }
+    fn load_block(&mut self, core: &Core) {
+        self.proposal = core.proposal().cloned();
+        self.parts = match (self.parts.take(), core.parts()) {
+            // Parts are only added, so an equal count means no change.
+            (Some(old), Some(new)) if old.header == new.header && old.size() == new.size() => {
+                Some(old)
+            }
+            (_, new) => new.map(|p| Arc::new(p.clone())),
+        };
+    }
+    fn load_votes(&mut self, core: &Core, vote: &Vote) {
+        if vote.height == self.height {
+            if let Some(set) = core.votes().set(vote.round, vote.kind) {
+                self.votes
+                    .insert((vote.round, vote.kind), Arc::new(Votes::new(set)));
+            }
+        } else if vote.height + 1 == self.height {
+            self.last_commit = core.last_commit().map(|set| Arc::new(Votes::new(set)));
+        }
+    }
+}
+
+// What we know about one peer.
+struct Link {
+    peer: Arc<Peer>,
+    position: Mutex<Position>,
+    // The peer does not know our step.
+    step_due: AtomicBool,
+    // The peer sent something that can make it need more.
+    moved: AtomicBool,
+}
+
+// Stored blocks for peers that are behind.
+struct Archive {
+    records: Arc<dyn Records>,
+    commits: Mutex<BTreeMap<i64, Option<Arc<Votes>>>>,
+    blocks: Mutex<BTreeMap<i64, Arc<PartSet>>>,
+}
+impl Archive {
+    fn has(&self, height: i64) -> bool {
+        let (base, tip) = self.records.range();
+        base > 0 && (base..=tip).contains(&height)
+    }
+    fn commit(&self, height: i64, extended: bool) -> Option<Arc<Votes>> {
+        let mut commits = lock(&self.commits);
+        if let Some(found) = commits.get(&height) {
+            return found.clone();
+        }
+        let raw = self.records.record(height).ok()??;
+        let record = Msg::parse(&raw).ok()?;
+        let commit = record.b(if extended { 6 } else { 3 });
+        let commit = (!commit.is_empty())
+            .then(|| Votes::stored(commit, extended).ok())
+            .flatten()
+            .map(Arc::new);
+        // Drop the height that is farthest from the ones that peers need now.
+        if commits.len() >= COMMITS {
+            let (low, high) = (commits.keys().next(), commits.keys().next_back());
+            let far = |h: Option<&i64>| h.map_or(0, |h| h.abs_diff(height));
+            if far(low) > far(high) {
+                commits.pop_first();
+            } else {
+                commits.pop_last();
+            }
+        }
+        commits.insert(height, commit.clone());
+        commit
+    }
+    fn block(&self, height: i64) -> Option<Arc<PartSet>> {
+        let mut blocks = lock(&self.blocks);
+        if let Some(found) = blocks.get(&height) {
+            return Some(found.clone());
+        }
+        let raw = self.records.record(height).ok()??;
+        let record = Msg::parse(&raw).ok()?;
+        let parts = Arc::new(PartSet::split(record.b(1)).ok()?);
+        if blocks.len() >= BLOCKS {
+            blocks.pop_first();
+        }
+        blocks.insert(height, parts.clone());
+        Some(parts)
+    }
+}
+
+pub struct Consensus {
+    options: Options,
+    inbox: Inbox,
+    // The number counts the changes.
+    board: Mutex<(u64, Arc<Board>)>,
+    changed: Condvar,
+    links: Mutex<BTreeMap<String, Arc<Link>>>,
+    archive: Archive,
+    // Set until the core starts. Votes and blocks are then ignored.
+    waiting: AtomicBool,
+    switch: Mutex<Weak<Switch>>,
+    own: Mutex<Weak<Consensus>>,
+    // Called with the ID of a peer that contributed a lot.
+    good: Mutex<Option<Box<dyn Fn(&str) + Send>>>,
+}
+
+// A random choice of the bits that are set.
+fn pick(bits: &Bits) -> Option<usize> {
+    let ones: Vec<usize> = bits.ones().collect();
+    if ones.is_empty() {
+        return None;
+    }
+    ones.get(random() % ones.len()).copied()
+}
+// SplitMix64. It only spreads the load, so it needs no secret.
+fn random() -> usize {
+    use std::sync::atomic::AtomicU64;
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    if STATE.load(Ordering::Relaxed) == 0 {
+        let seed = SystemClock.now() as u64 ^ jitter(1 << 40).as_millis() as u64;
+        STATE.store(seed, Ordering::Relaxed);
+    }
+    let mut z = STATE.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    (z ^ (z >> 31)) as usize
+}
+
+impl Consensus {
+    pub fn new(options: Options, records: Arc<dyn Records>) -> Arc<Self> {
+        let this = Arc::new(Self {
+            options,
+            inbox: Inbox::new(),
+            board: Mutex::new((0, Arc::new(Board::default()))),
+            changed: Condvar::new(),
+            links: Mutex::new(BTreeMap::new()),
+            archive: Archive {
+                records,
+                commits: Mutex::new(BTreeMap::new()),
+                blocks: Mutex::new(BTreeMap::new()),
+            },
+            waiting: AtomicBool::new(true),
+            switch: Mutex::new(Weak::new()),
+            own: Mutex::default(),
+            good: Mutex::new(None),
+        });
+        *lock(&this.own) = Arc::downgrade(&this);
+        this
+    }
+
+    // For the other reactors and the RPC server.
+
+    pub fn board(&self) -> Arc<Board> {
+        lock(&self.board).1.clone()
+    }
+    // Whether the core did not start yet.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::Acquire)
+    }
+    // Give the core a message that came another way, such as a block part from
+    // the propagation reactor. An empty peer stands for this node. This waits
+    // only while the queue of that peer is full.
+    pub fn deliver(&self, peer: &str, message: Message) -> Res<()> {
+        if self.is_waiting() {
+            return Ok(());
+        }
+        let input = Input::Message(peer.into(), message);
+        self.inbox.push(peer, input, PATIENCE)
+    }
+    // The mempool has transactions. This matters without empty blocks.
+    pub fn transactions(&self) {
+        self.inbox.transactions();
+    }
+    // Block sync reached this state. The core starts from it.
+    pub fn switch_to_consensus(&self, state: ChainState) {
+        self.inbox.switch(state);
+    }
+    // The height of a peer, for the evidence reactor.
+    pub fn peer_height(&self, id: &str) -> Option<i64> {
+        let link = lock(&self.links).get(id).cloned()?;
+        let height = lock(&link.position).height;
+        Some(height)
+    }
+    // The entry of a peer in dump_consensus_state.
+    pub fn peer_json(&self, id: &str) -> Option<Res<String>> {
+        let link = lock(&self.links).get(id).cloned()?;
+        let json = lock(&link.position).json();
+        Some(json)
+    }
+    pub fn on_good_peer(&self, action: Box<dyn Fn(&str) + Send>) {
+        *lock(&self.good) = Some(action);
+    }
+
+    // The consensus thread.
+
+    // Run the core until this reactor stops. The caller gets the events that
+    // do not concern peers. An error means that consensus cannot go on.
+    pub fn drive(&self, core: &mut Core, on: &mut dyn FnMut(Event)) -> Result<(), String> {
+        let result = self.run(core, on);
+        // Nobody takes messages any more, so ignore them.
+        self.waiting.store(true, Ordering::Release);
+        result
+    }
+    fn run(&self, core: &mut Core, on: &mut dyn FnMut(Event)) -> Result<(), String> {
+        let clock = SystemClock;
+        let mut board = Board::default();
+        board.load(core);
+        self.show(&board);
+        if self.options.wait_sync {
+            loop {
+                match self.inbox.take(TICK) {
+                    Some(Input::Switch(state)) => {
+                        core.switch(*state)?;
+                        break;
+                    }
+                    _ if self.inbox.is_closed() => return Ok(()),
+                    _ => {}
+                }
+            }
+            board.load(core);
+            self.show(&board);
+        }
+        let started = core.start();
+        self.waiting.store(false, Ordering::Release);
+        self.publish(core, &mut board, true, on);
+        started.map_err(|e| core.failure().unwrap_or(e).to_string())?;
+        let mut ticked = Instant::now();
+        // A message that the core had no room for.
+        let mut held: Option<(String, Message)> = None;
+        while !self.inbox.is_closed() {
+            if let Some(why) = core.failure() {
+                return Err(why.into());
+            }
+            let due = core.deadline().map_or(TICK, |deadline| {
+                let left = (deadline - clock.now()).clamp(0, TICK.as_nanos() as i128);
+                Duration::from_nanos(left as u64)
+            });
+            let wait = due.min(TICK.saturating_sub(ticked.elapsed()));
+            if wait.is_zero() {
+                core.tick();
+                ticked = Instant::now();
+                self.publish(core, &mut board, true, on);
+                continue;
+            }
+            if let Some((peer, message)) = held.take() {
+                // Only a delayed precommit fills the core, and a tick ends it.
+                if !core.receive(&peer, message.clone()) {
+                    held = Some((peer, message));
+                    std::thread::sleep(wait.min(Duration::from_millis(10)));
+                    continue;
+                }
+                self.publish(core, &mut board, true, on);
+            }
+            match self.inbox.take(wait) {
+                Some(Input::Message(peer, message)) => {
+                    if !core.receive(&peer, message.clone()) {
+                        held = Some((peer, message));
+                        continue;
+                    }
+                    if let Message::Vote(vote) = &message {
+                        board.load_votes(core, vote);
+                    }
+                    self.publish(core, &mut board, false, on);
+                }
+                Some(Input::Claim(peer, height, round, kind, id)) => {
+                    self.claim(core, &peer, height, round, kind, id);
+                }
+                Some(Input::Transactions) => {
+                    core.transactions();
+                    self.publish(core, &mut board, false, on);
+                }
+                // The core is already running.
+                Some(Input::Switch(_)) | None => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn show(&self, board: &Board) {
+        let mut shown = lock(&self.board);
+        *shown = (shown.0 + 1, Arc::new(board.clone()));
+        drop(shown);
+        self.changed.notify_all();
+    }
+    // Copy the changes to the board, and tell the peers about them.
+    fn publish(&self, core: &mut Core, board: &mut Board, all: bool, on: &mut dyn FnMut(Event)) {
+        let events = core.take_events();
+        if all || events.iter().any(|e| matches!(e, Event::Step { .. })) {
+            board.load(core);
+        } else {
+            board.load_block(core);
+            for event in &events {
+                if let Event::Vote(vote) = event {
+                    board.load_votes(core, vote);
+                }
+            }
+        }
+        // A peer that hears of a step can ask for it at once.
+        self.show(board);
+        for event in events {
+            match event {
+                Event::Step { .. } => {
+                    let mut at = board.clone();
+                    at.step(&event);
+                    self.broadcast(at.packet(), true);
+                }
+                Event::Vote(vote) => {
+                    let has = Packet::HasVote {
+                        height: vote.height,
+                        round: vote.round,
+                        kind: vote.kind,
+                        index: vote.index as usize,
+                    };
+                    self.broadcast(Arc::new(has.encode()), false);
+                }
+                Event::ValidBlock {
+                    height,
+                    round,
+                    parts,
+                    have,
+                    commit,
+                } => {
+                    let valid = Packet::ValidBlock {
+                        height,
+                        round,
+                        parts,
+                        have,
+                        commit,
+                    };
+                    self.broadcast(Arc::new(valid.encode()), false);
+                }
+                // The threads of the peers send our messages from the board.
+                Event::Broadcast(_) => {}
+                Event::Useful { peer, part } => self.useful(&peer, part),
+                Event::BadPeer(id) => {
+                    if let Some(link) = lock(&self.links).get(&id) {
+                        link.peer.stop("invalid consensus vote");
+                    }
+                }
+                other => on(other),
+            }
+        }
+    }
+    fn broadcast(&self, message: Arc<Vec<u8>>, step: bool) {
+        for link in lock(&self.links).values() {
+            // Go waits for a slow peer. Here its own thread sends the last step
+            // later, and the other messages only save bandwidth.
+            if !link.peer.try_send(STATE.id, &message) && step {
+                link.step_due.store(true, Ordering::Release);
+            }
+        }
+    }
+    fn useful(&self, id: &str, part: bool) {
+        let Some(link) = lock(&self.links).get(id).cloned() else {
+            return;
+        };
+        let mut position = lock(&link.position);
+        let count = if part {
+            &mut position.parts_seen
+        } else {
+            &mut position.votes_seen
+        };
+        *count += 1;
+        if *count % GOOD == 0
+            && let Some(action) = &*lock(&self.good)
+        {
+            action(id);
+        }
+    }
+    // Answer a peer's majority with the votes that we have for its block.
+    fn claim(
+        &self,
+        core: &mut Core,
+        peer: &str,
+        height: i64,
+        round: i32,
+        kind: usize,
+        id: BlockId,
+    ) {
+        let Some(link) = lock(&self.links).get(peer).cloned() else {
+            return;
+        };
+        if core.position().0 != height {
+            return;
+        }
+        match core.claim(peer, height, round, kind, &id) {
+            Err(why) => link.peer.stop(why),
+            Ok(votes) => {
+                let reply = Packet::VoteBits {
+                    height,
+                    round,
+                    kind,
+                    id,
+                    votes: votes.unwrap_or_default(),
+                };
+                link.peer.try_send(VOTE_BITS.id, &Arc::new(reply.encode()));
+            }
+        }
+    }
+
+    // The threads of the peers.
+
+    // Wait until the board or the peer changes, or for the gossip interval.
+    fn rest(&self, link: &Link, seen: u64) {
+        let guard = lock(&self.board);
+        let _ = self
+            .changed
+            .wait_timeout_while(guard, self.options.gossip_sleep, |board| {
+                board.0 == seen && !link.moved.load(Ordering::Acquire)
+            });
+        link.moved.store(false, Ordering::Release);
+    }
+    fn running(&self, link: &Link) -> bool {
+        link.peer.is_running() && !self.inbox.is_closed()
+    }
+    fn gossip_votes(&self, link: &Link) {
+        let mut query = 0;
+        let mut query_at = Instant::now();
+        while self.running(link) {
+            let (seen, board) = {
+                let board = lock(&self.board);
+                (board.0, board.1.clone())
+            };
+            if !self.is_waiting() && link.step_due.swap(false, Ordering::AcqRel) {
+                link.peer.send(STATE.id, &board.packet());
+            }
+            if Instant::now() >= query_at {
+                let asked = self.query(link, &board, query);
+                query = (query + 1) % 4;
+                if asked || query == 0 {
+                    query_at = Instant::now() + self.options.query_sleep;
+                }
+                continue;
+            }
+            if !self.send_vote(link, &board) {
+                self.rest(link, seen);
+            }
+        }
+    }
+    // Send one vote that the peer needs. False means that it needs none.
+    fn send_vote(&self, link: &Link, board: &Board) -> bool {
+        let at = lock(&link.position).clone();
+        let send = |votes: Option<&Arc<Votes>>| votes.is_some_and(|v| self.pick_vote(link, v));
+        if board.height == at.height && self.votes_for_height(link, board, &at) {
+            return true;
+        }
+        if at.height != 0 && board.height == at.height + 1 && send(board.last_commit.as_ref()) {
+            return true;
+        }
+        if at.height != 0 && board.height >= at.height + 2 && self.archive.has(at.height) {
+            let extended = board.extended(at.height);
+            return send(self.archive.commit(at.height, extended).as_ref());
+        }
+        false
+    }
+    fn votes_for_height(&self, link: &Link, board: &Board, at: &Position) -> bool {
+        let send = |votes: Option<&Arc<Votes>>| votes.is_some_and(|v| self.pick_vote(link, v));
+        let known = at.round != -1 && at.round <= board.round;
+        let pol = || at.pol_round != -1 && send(board.set(at.pol_round, PREVOTE));
+        at.step == NEW_HEIGHT && send(board.last_commit.as_ref())
+            || at.step <= PROPOSE && known && pol()
+            || at.step <= PREVOTE_WAIT && known && send(board.set(at.round, PREVOTE))
+            || at.step <= PRECOMMIT_WAIT && known && send(board.set(at.round, PRECOMMIT))
+            // A valid block can still need the prevotes of this round.
+            || known && send(board.set(at.round, PREVOTE))
+            || pol()
+    }
+    fn pick_vote(&self, link: &Link, votes: &Votes) -> bool {
+        let missing = lock(&link.position).missing(
+            votes.height,
+            votes.round,
+            votes.kind,
+            votes.is_commit(),
+            &votes.have,
+        );
+        let Some(vote) = pick(&missing).and_then(|i| votes.votes[i].as_ref()) else {
+            return false;
+        };
+        let message = Arc::new(Message::Vote(vote.clone()).encode());
+        if !link.peer.send(VOTE.id, &message) {
+            return false;
+        }
+        let mut position = lock(&link.position);
+        if let Some(bits) = position.votes(vote.height, vote.round, vote.kind) {
+            bits.set(vote.index as usize);
+        }
+        true
+    }
+    // Tell the peer about a majority. It answers with the votes that it has.
+    fn query(&self, link: &Link, board: &Board, query: usize) -> bool {
+        let at = lock(&link.position).clone();
+        let (round, kind) = match query {
+            0 => (at.round, PREVOTE),
+            1 => (at.round, PRECOMMIT),
+            2 => (at.pol_round, PREVOTE),
+            _ => (at.catch_round, PRECOMMIT),
+        };
+        if round < 0 || at.height <= 0 {
+            return false;
+        }
+        let found = if query < 3 {
+            if board.height != at.height {
+                return false;
+            }
+            board.majority(round, kind).map(|id| (round, id.clone()))
+        } else if self.archive.has(at.height) {
+            let commit = self
+                .archive
+                .commit(at.height, board.extended(at.height))
+                .and_then(|c| Some((c.round, c.majority.clone()?)));
+            commit
+        } else {
+            None
+        };
+        let Some((round, id)) = found else {
+            return false;
+        };
+        let packet = Packet::Majority {
+            height: at.height,
+            round,
+            kind,
+            id,
+        };
+        link.peer.try_send(STATE.id, &Arc::new(packet.encode()));
+        true
+    }
+
+    fn gossip_blocks(&self, link: &Link) {
+        while self.running(link) {
+            let (seen, board) = {
+                let board = lock(&self.board);
+                (board.0, board.1.clone())
+            };
+            if !self.send_block(link, &board) {
+                self.rest(link, seen);
+            }
+        }
+    }
+    fn send(&self, link: &Link, packet: Packet) -> bool {
+        link.peer.send(DATA.id, &Arc::new(packet.encode()))
+    }
+    fn send_part(&self, link: &Link, at: &Position, set: &PartSet, position: (i64, i32)) -> bool {
+        let Some(part) = pick(&at.parts.missing(&set.bits())).and_then(|i| set.part(i)) else {
+            return false;
+        };
+        let message = Message::Part(position.0, position.1, part.clone());
+        let sent = self.send(link, Packet::Core(message));
+        if sent {
+            let mut now = lock(&link.position);
+            if (now.height, now.round) == (at.height, at.round) {
+                now.parts.set(part.index);
+            }
+        }
+        sent
+    }
+    // Send a part or a proposal. False means that the peer needs none.
+    fn send_block(&self, link: &Link, board: &Board) -> bool {
+        let at = lock(&link.position).clone();
+        let same = |set: &PartSet| set.header.total == at.total && set.header.root == at.hash;
+        if let Some(set) = board.parts.as_ref().filter(|set| same(set))
+            && self.send_part(link, &at, set, (board.height, board.round))
+        {
+            return true;
+        }
+        if at.height > 0 && at.height < board.height && self.archive.has(at.height) {
+            if at.parts.empty() {
+                let extended = board.extended(at.height);
+                let commit = self.archive.commit(at.height, extended);
+                let Some(id) = commit.and_then(|c| c.majority.clone()) else {
+                    return false;
+                };
+                let mut now = lock(&link.position);
+                if now.height == at.height {
+                    now.init_parts(id.parts.total, &id.parts.root, None);
+                }
+                return true;
+            }
+            if at.parts.count() == at.parts.size() {
+                return false;
+            }
+            return self
+                .archive
+                .block(at.height)
+                .filter(|set| same(set))
+                .is_some_and(|set| self.send_part(link, &at, &set, (at.height, at.round)));
+        }
+        if (board.height, board.round) != (at.height, at.round) || at.proposal {
+            return false;
+        }
+        let Some(proposal) = &board.proposal else {
+            return false;
+        };
+        if !self.send(link, Packet::Core(Message::Proposal(proposal.clone()))) {
+            return false;
+        }
+        lock(&link.position).mark_proposal(
+            proposal.height,
+            proposal.round,
+            proposal.pol_round,
+            proposal.id.parts.total,
+            &proposal.id.parts.root,
+        );
+        // The peer can then send us the prevotes that we lack.
+        if proposal.pol_round >= 0
+            && let Some(set) = board.set(proposal.pol_round, PREVOTE)
+        {
+            let pol = Packet::Pol {
+                height: board.height,
+                round: proposal.pol_round,
+                votes: set.have.clone(),
+            };
+            self.send(link, pol);
+        }
+        true
+    }
+
+    // The packets of a peer, on its reader thread.
+
+    fn state_packet(&self, link: &Link, packet: Packet) -> Res<()> {
+        let mut at = lock(&link.position);
+        match packet {
+            Packet::Step {
+                height,
+                round,
+                step,
+                seconds,
+                last_round,
+            } => {
+                let first = self.options.initial_height;
+                if height < first || (height == first) != (last_round == -1) {
+                    return Err("invalid height or last commit round");
+                }
+                let now = (SystemClock.now() / 1_000_000_000) as i64;
+                // The start time is only for information.
+                let seconds = seconds.clamp(-1_000_000_000, 1_000_000_000);
+                at.advance(height, round, step, last_round, seconds, now)?;
+            }
+            Packet::ValidBlock {
+                height,
+                round,
+                parts,
+                have,
+                commit,
+            } => {
+                if height == at.height && (round == at.round || commit) {
+                    at.total = parts.total;
+                    at.hash = parts.root;
+                    at.parts = have;
+                }
+            }
+            Packet::HasVote {
+                height,
+                round,
+                kind,
+                index,
+            } => {
+                if height == at.height {
+                    self.ensure(&mut at);
+                    if let Some(bits) = at.votes(height, round, kind) {
+                        bits.set(index);
+                    }
+                }
+                return Ok(());
+            }
+            Packet::Majority {
+                height,
+                round,
+                kind,
+                id,
+            } => {
+                drop(at);
+                if self.is_waiting() || self.board().height != height {
+                    return Ok(());
+                }
+                let peer = link.peer.id.clone();
+                let claim = Input::Claim(peer, height, round, kind, id);
+                return self.inbox.push(&link.peer.id, claim, PATIENCE);
+            }
+            _ => return Ok(()),
+        }
+        drop(at);
+        self.wake(link);
+        Ok(())
+    }
+    // Make room for the votes of the heights that we know the size of.
+    fn ensure(&self, at: &mut Position) {
+        let board = self.board();
+        if board.validators > 0 {
+            at.ensure(board.height, board.validators);
+        }
+        if let Some(last) = &board.last_commit {
+            at.ensure(board.height - 1, last.votes.len());
+        }
+    }
+    fn wake(&self, link: &Link) {
+        link.moved.store(true, Ordering::Release);
+        // Without this lock, a thread between its check and its sleep would
+        // miss the signal.
+        drop(lock(&self.board));
+        self.changed.notify_all();
+    }
+}
+
+impl Reactor for Consensus {
+    fn channels(&self) -> Vec<Channel> {
+        let mut channels = vec![STATE, VOTE, VOTE_BITS];
+        if self.options.legacy_blocks {
+            channels.push(DATA);
+        }
+        channels
+    }
+    fn start(&self, switch: &Arc<Switch>) -> Res<()> {
+        *lock(&self.switch) = Arc::downgrade(switch);
+        Ok(())
+    }
+    fn stop(&self) {
+        self.inbox.close();
+        self.changed.notify_all();
+    }
+    fn add_peer(&self, peer: &Arc<Peer>) {
+        let link = Arc::new(Link {
+            peer: peer.clone(),
+            position: Mutex::new(Position::new()),
+            step_due: AtomicBool::new(true),
+            moved: AtomicBool::new(false),
+        });
+        self.inbox.add(&peer.id);
+        lock(&self.links).insert(peer.id.clone(), link.clone());
+        let Some(own) = lock(&self.own).upgrade() else {
+            return;
+        };
+        let (reactor, l) = (own.clone(), link.clone());
+        let mut started = spawn("vote gossip", move || reactor.gossip_votes(&l));
+        if self.options.legacy_blocks && peer.has_channel(DATA.id) {
+            started = started.and_then(|_| {
+                let l = link.clone();
+                spawn("block gossip", move || own.gossip_blocks(&l))
+            });
+        }
+        if started.is_err() {
+            peer.stop("cannot start a thread");
+        }
+    }
+    fn remove_peer(&self, peer: &Arc<Peer>, _: &str) {
+        if let Some(link) = lock(&self.links).remove(&peer.id) {
+            self.wake(&link);
+        }
+        self.inbox.remove(&peer.id);
+    }
+    fn receive(&self, channel: u8, peer: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
+        let packet = Packet::decode(&raw)?;
+        let Some(link) = lock(&self.links).get(&peer.id).cloned() else {
+            return Ok(());
+        };
+        if channel == STATE.id {
+            return self.state_packet(&link, packet);
+        }
+        if self.is_waiting() {
+            return Ok(());
+        }
+        let mut at = lock(&link.position);
+        let message = match (channel, packet) {
+            (0x21, Packet::Core(Message::Proposal(p))) => {
+                let parts = &p.id.parts;
+                at.mark_proposal(p.height, p.round, p.pol_round, parts.total, &parts.root);
+                Message::Proposal(p)
+            }
+            (
+                0x21,
+                Packet::Pol {
+                    height,
+                    round,
+                    votes,
+                },
+            ) => {
+                if height == at.height && round == at.pol_round {
+                    at.pol = votes;
+                }
+                drop(at);
+                self.wake(&link);
+                return Ok(());
+            }
+            (0x21, Packet::Core(Message::Part(height, round, part))) => {
+                if (height, round) == (at.height, at.round) && part.index < MAX_PARTS {
+                    at.parts.set(part.index);
+                }
+                Message::Part(height, round, part)
+            }
+            (0x22, Packet::Core(Message::Vote(vote))) => {
+                self.ensure(&mut at);
+                if let Some(bits) = at.votes(vote.height, vote.round, vote.kind) {
+                    bits.set(vote.index as usize);
+                }
+                Message::Vote(vote)
+            }
+            (
+                0x23,
+                Packet::VoteBits {
+                    height,
+                    round,
+                    kind,
+                    id,
+                    votes,
+                },
+            ) => {
+                let board = self.board();
+                let ours = board
+                    .set(round, kind)
+                    .filter(|_| board.height == height)
+                    .and_then(|set| set.blocks.iter().find(|(block, _)| *block == id));
+                if let Some(bits) = at.votes(height, round, kind) {
+                    bits.update(&votes, ours.map(|(_, bits)| bits));
+                }
+                drop(at);
+                self.wake(&link);
+                return Ok(());
+            }
+            // Go only logs a packet on the wrong channel.
+            _ => return Ok(()),
+        };
+        drop(at);
+        self.deliver(&peer.id, message)
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::{
+        bft_evidence::{Evidence, Point, Pool},
+        bft_memory::{self as memory, Disk, Memory},
+        bft_state::{self as state, NoPropagator, Parts},
+        bft_types::Timeouts,
+        bft_wal::FileWal,
+        privval,
+        switch::tests::{address, config, wait},
+    };
+    use std::{path::PathBuf, thread::JoinHandle};
+
+    const CHAIN: &[u8] = b"bft-test";
+    const MS: i64 = 1_000_000;
+
+    type Chain = Arc<Mutex<BTreeMap<i64, (BlockId, Vec<u8>)>>>;
+
+    pub struct Net {
+        pub dir: PathBuf,
+        keys: Vec<(Vec<u8>, i64)>,
+        extensions: i64,
+        payload: usize,
+        chain: Chain,
+    }
+    pub struct Node {
+        pub disk: memory::Shared,
+        pub reactor: Arc<Consensus>,
+        pub switch: Arc<Switch>,
+        thread: JoinHandle<Result<(), String>>,
+        pair: crate::node_key::Pair,
+        pause: Arc<Mutex<Duration>>,
+        pub pool: Arc<Pool>,
+    }
+
+    // The state after the last block, with short ages for evidence.
+    pub fn point(disk: &Disk) -> Point {
+        let height = disk.state.last_height;
+        let time = disk.blocks.get(&height).map_or(0, |saved| {
+            let block = Msg::parse(&saved.held.block.raw).unwrap();
+            let header = Msg::parse(block.b(1)).unwrap();
+            crate::bft_types::read_stamp(header.b(4)).unwrap()
+        });
+        Point {
+            chain: CHAIN.to_vec(),
+            height,
+            time,
+            max_age_blocks: 1000,
+            max_age: 1_000_000_000_000,
+        }
+    }
+
+    impl Net {
+        pub fn new(name: &str, validators: usize, extensions: i64, payload: usize) -> Self {
+            let dir = format!("bft-net-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let key = |i: usize| {
+                let path = dir.join(format!("signer{i}"));
+                (
+                    privval::create(&path, CHAIN, &[i as u8 + 1; 32]).unwrap(),
+                    100,
+                )
+            };
+            Self {
+                keys: (0..validators).map(key).collect(),
+                dir,
+                extensions,
+                payload,
+                chain: Chain::default(),
+            }
+        }
+        fn disk(&self) -> memory::Shared {
+            let timeouts = Timeouts {
+                propose: 1000 * MS,
+                propose_delta: 200 * MS,
+                prevote: 200 * MS,
+                prevote_delta: 100 * MS,
+                precommit: 200 * MS,
+                precommit_delta: 100 * MS,
+                commit: 20 * MS,
+                delayed_precommit: 0,
+            };
+            let disk = Disk::new(&self.keys, timeouts, self.extensions, 9).unwrap();
+            Arc::new(Mutex::new(disk))
+        }
+        pub fn node(&self, i: usize) -> Node {
+            self.start(i, self.disk(), None, |_| {})
+        }
+        // Start a node. One beyond the validators has no key and only follows.
+        fn start(
+            &self,
+            i: usize,
+            disk: memory::Shared,
+            pair: Option<crate::node_key::Pair>,
+            change: impl FnOnce(&mut Options),
+        ) -> Node {
+            let mut options = Options {
+                legacy_blocks: true,
+                gossip_sleep: Duration::from_millis(20),
+                query_sleep: Duration::from_millis(250),
+                ..Options::default()
+            };
+            change(&mut options);
+            let reactor = Consensus::new(options, Arc::new(disk.clone()));
+            let mut network = config();
+            network.pair = pair.unwrap_or(network.pair);
+            let pair = network.pair;
+            let start = point(&memory::open(&disk));
+            let file = self.dir.join(format!("evidence{i}"));
+            let pool = Pool::open(&file, start, Arc::new(disk.clone())).unwrap();
+            let r = Arc::downgrade(&reactor);
+            let height = move |id: &str| r.upgrade()?.peer_height(id);
+            let evidence = Evidence::new(pool.clone(), Arc::new(height));
+            let switch = Switch::start(network, vec![reactor.clone(), evidence]).unwrap();
+            let pause = Arc::new(Mutex::new(Duration::ZERO));
+            let (r, d, p) = (reactor.clone(), disk.clone(), pause.clone());
+            let (chain, payload) = (self.chain.clone(), self.payload);
+            let (evidence, stored) = (pool.clone(), disk.clone());
+            let wal = self.dir.join(format!("wal{i}"));
+            let signer = self.dir.join(format!("signer{i}"));
+            let thread = std::thread::spawn(move || {
+                let fuse = memory::Fuse::new(None);
+                let state = memory::open(&d).recover(&fuse).unwrap();
+                std::fs::create_dir_all(&wal).unwrap();
+                let wal = FileWal::open(&wal.join("wal"), (1 << 20, 1 << 24), 0).unwrap();
+                let signer = signer
+                    .exists()
+                    .then(|| privval::Signer::open(&signer, CHAIN).unwrap());
+                let parts = Parts {
+                    clock: Box::new(SystemClock),
+                    wal: Box::new(wal),
+                    signer: signer.map(|s| Box::new(s) as Box<dyn state::Signer>),
+                    propagator: Box::new(NoPropagator),
+                    executor: Box::new(Memory {
+                        disk: d,
+                        fuse,
+                        payload,
+                        reject: vec![],
+                        calls: Arc::default(),
+                    }),
+                };
+                let mut core = Core::new(state::Config::default(), state, parts).unwrap();
+                r.drive(&mut core, &mut |event| {
+                    if let Event::Committed {
+                        height,
+                        id,
+                        app_hash,
+                    } = event
+                    {
+                        let block = (id, app_hash);
+                        let mut chain = lock(&chain);
+                        assert!(*chain.entry(height).or_insert(block.clone()) == block);
+                        drop(chain);
+                        let disk = memory::open(&stored);
+                        let block = disk.blocks[&height].held.block.raw.clone();
+                        let point = point(&disk);
+                        drop(disk);
+                        let list = Msg::parse(&block).unwrap().b(3);
+                        evidence.update(point, list).unwrap();
+                        std::thread::sleep(*lock(&p));
+                    }
+                })
+            });
+            Node {
+                disk,
+                reactor,
+                switch,
+                thread,
+                pair,
+                pause,
+                pool,
+            }
+        }
+    }
+    impl Drop for Net {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Node {
+        pub fn height(&self) -> i64 {
+            memory::open(&self.disk).state.last_height
+        }
+        fn dial(&self, other: &Node) {
+            self.switch.dial(&address(&other.switch)).unwrap();
+        }
+        pub fn stop(self) -> (memory::Shared, crate::node_key::Pair) {
+            self.switch.stop();
+            self.thread.join().unwrap().unwrap();
+            (self.disk, self.pair)
+        }
+    }
+    pub fn mesh(nodes: &[Node]) {
+        for (i, a) in nodes.iter().enumerate() {
+            for b in &nodes[..i] {
+                a.dial(b);
+            }
+        }
+    }
+    pub fn reach(nodes: &[Node], height: i64) {
+        // This is slow when many tests share a disk, so only a stop fails.
+        let mut last = (Instant::now(), -1);
+        while !nodes.iter().all(|n| n.height() >= height) {
+            let least = nodes.iter().map(Node::height).min().unwrap();
+            if least > last.1 {
+                last = (Instant::now(), least);
+            }
+            if last.0.elapsed() > Duration::from_secs(20) {
+                for node in nodes {
+                    let b = node.reactor.board();
+                    eprintln!(
+                        "{} at {}/{}/{}",
+                        node.switch.id(),
+                        b.height,
+                        b.round,
+                        b.step
+                    );
+                    for peer in node.switch.peers() {
+                        eprintln!("  {:?}", node.reactor.peer_json(&peer.id));
+                    }
+                }
+                panic!("no progress to height {height}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn nodes_commit_many_heights() {
+        let net = Net::new("many", 4, 5, 200_000);
+        let nodes: Vec<_> = (0..4).map(|i| net.node(i)).collect();
+        mesh(&nodes);
+        reach(&nodes, 30);
+        assert!(nodes.iter().all(|n| n.switch.peers().len() == 3));
+        nodes.into_iter().for_each(|n| drop(n.stop()));
+    }
+
+    // Blocks and votes must also pass through nodes in the middle.
+    #[test]
+    fn a_chain_of_connections_is_enough() {
+        let net = Net::new("line", 4, 0, 100_000);
+        let nodes: Vec<_> = (0..6).map(|i| net.node(i)).collect();
+        for pair in nodes.windows(2) {
+            pair[0].dial(&pair[1]);
+        }
+        reach(&nodes, 10);
+        nodes.into_iter().for_each(|n| drop(n.stop()));
+    }
+
+    // Peers that are far ahead send old blocks and commits, with extensions.
+    #[test]
+    fn a_late_node_catches_up() {
+        for extensions in [0, 3] {
+            let net = Net::new(&format!("late{extensions}"), 4, extensions, 150_000);
+            let mut nodes: Vec<_> = (0..3).map(|i| net.node(i)).collect();
+            mesh(&nodes);
+            reach(&nodes, 15);
+            let late = [net.node(3), net.node(4)];
+            for node in &late {
+                node.dial(&nodes[0]);
+                node.dial(&nodes[1]);
+            }
+            nodes.extend(late);
+            let height = nodes[0].height();
+            reach(&nodes, height + 10);
+            nodes.into_iter().for_each(|n| drop(n.stop()));
+        }
+    }
+
+    // Without channel 0x21, votes pass but blocks need the propagation reactor.
+    #[test]
+    fn a_node_without_the_block_channel_gets_votes() {
+        let net = Net::new("votes", 2, 0, 1000);
+        let nodes = [net.node(0), net.node(1)];
+        mesh(&nodes);
+        let other = net.start(2, net.disk(), None, |o| o.legacy_blocks = false);
+        other.dial(&nodes[0]);
+        reach(&nodes, 5);
+        wait("commit", || {
+            other.reactor.board().step == state::COMMIT && other.switch.peers().len() == 1
+        });
+        assert!(other.height() == 0);
+        assert!(other.reactor.board().parts.is_some());
+        nodes.into_iter().for_each(|n| drop(n.stop()));
+        other.stop();
+    }
+
+    // Without this validator there is no majority, so it must vote again.
+    #[test]
+    fn a_node_restarts() {
+        let net = Net::new("restart", 2, 2, 1000);
+        let mut nodes: Vec<_> = [2, 0, 1].iter().map(|i| net.node(*i)).collect();
+        mesh(&nodes);
+        for round in 1..4 {
+            reach(&nodes, 5 * round);
+            let (disk, pair) = nodes.pop().unwrap().stop();
+            let height = memory::open(&disk).state.last_height;
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(nodes.iter().all(|n| n.height() <= height + 1));
+            let node = net.start(1, disk, Some(pair), |_| {});
+            nodes.iter().for_each(|n| node.dial(n));
+            nodes.push(node);
+        }
+        reach(&nodes, 20);
+        nodes.into_iter().for_each(|n| drop(n.stop()));
+    }
+
+    // Block sync ends at some height, and consensus continues from there.
+    #[test]
+    fn a_node_starts_after_block_sync() {
+        let net = Net::new("sync", 4, 2, 1000);
+        let mut nodes: Vec<_> = (0..3).map(|i| net.node(i)).collect();
+        mesh(&nodes);
+        let disk = net.disk();
+        let node = net.start(3, disk.clone(), None, |o| o.wait_sync = true);
+        nodes.iter().for_each(|n| node.dial(n));
+        reach(&nodes, 10);
+        assert!(node.height() == 0 && node.reactor.is_waiting());
+        assert_eq!(nodes[0].reactor.peer_height(node.switch.id()), Some(0));
+        let state = {
+            let source = memory::open(&nodes[0].disk);
+            let mut disk = memory::open(&disk);
+            for (height, saved) in source.blocks.range(..=8) {
+                let saved = memory::Saved {
+                    held: saved.held.clone(),
+                    commit: saved.commit.clone(),
+                    extended: saved.extended,
+                };
+                let held = saved.held.clone();
+                disk.blocks.insert(*height, saved);
+                disk.apply(&held, &memory::Fuse::new(None)).unwrap();
+            }
+            disk.state.clone()
+        };
+        node.reactor.switch_to_consensus(state);
+        nodes.push(node);
+        reach(&nodes, 20);
+        nodes.into_iter().for_each(|n| drop(n.stop()));
+    }
+
+    // Reader threads must not wait for a slow application.
+    #[test]
+    fn a_slow_node_still_answers() {
+        let net = Net::new("slow", 4, 0, 1000);
+        let nodes: Vec<_> = (0..4).map(|i| net.node(i)).collect();
+        mesh(&nodes);
+        reach(&nodes, 3);
+        *lock(&nodes[3].pause) = Duration::from_secs(8);
+        let height = nodes[0].height();
+        reach(&nodes[..3], height + 20);
+        let slow = &nodes[3];
+        assert!(slow.height() + 5 < nodes[0].height());
+        // It saw the steps of its peers while its own core was busy.
+        let near = nodes[0].height();
+        wait("steps", || {
+            slow.reactor.peer_height(nodes[0].switch.id()) >= Some(near)
+        });
+        assert_eq!(slow.switch.peers().len(), 3);
+        *lock(&nodes[3].pause) = Duration::ZERO;
+        let height = nodes[0].height();
+        reach(&nodes, height + 5);
+        nodes.into_iter().for_each(|n| drop(n.stop()));
+    }
+
+    // A peer that records packets, for tests of single messages.
+    struct Probe(Mutex<Vec<(u8, Vec<u8>)>>);
+    impl Reactor for Probe {
+        fn channels(&self) -> Vec<Channel> {
+            vec![STATE, VOTE, VOTE_BITS, DATA]
+        }
+        fn receive(&self, channel: u8, _: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
+            lock(&self.0).push((channel, raw));
+            Ok(())
+        }
+    }
+    struct Client {
+        probe: Arc<Probe>,
+        switch: Arc<Switch>,
+    }
+    impl Client {
+        fn new(node: &Node) -> Self {
+            let probe = Arc::new(Probe(Mutex::new(vec![])));
+            let switch = Switch::start(config(), vec![probe.clone()]).unwrap();
+            switch.dial(&address(&node.switch)).unwrap();
+            Self { probe, switch }
+        }
+        fn send(&self, channel: u8, packet: &Packet) {
+            self.switch.broadcast(channel, packet.encode());
+        }
+        // Wait for a packet, and return what the test makes of it.
+        fn find<T>(&self, what: &str, test: impl Fn(u8, Packet) -> Option<T>) -> T {
+            let look = || {
+                let log = lock(&self.probe.0);
+                log.iter()
+                    .find_map(|(channel, raw)| test(*channel, Packet::decode(raw).unwrap()))
+            };
+            wait(what, || look().is_some());
+            look().unwrap()
+        }
+        // Send, and expect the node to disconnect.
+        fn expel(self, channel: u8, raws: Vec<Vec<u8>>) {
+            for raw in raws {
+                self.switch.broadcast(channel, raw);
+            }
+            wait("disconnect", || self.switch.peers().is_empty());
+            self.switch.stop();
+        }
+        fn step(&self, height: i64, round: i32, step: usize) {
+            let packet = Packet::Step {
+                height,
+                round,
+                step,
+                seconds: 0,
+                last_round: if height == 1 { -1 } else { 0 },
+            };
+            self.send(STATE.id, &packet);
+        }
+    }
+    fn block_id(byte: u8) -> BlockId {
+        BlockId {
+            hash: vec![byte; 32],
+            parts: crate::bft_types::PartHeader {
+                total: 1,
+                root: vec![byte; 32],
+            },
+        }
+    }
+
+    #[test]
+    fn packets_are_answered_as_go_does() {
+        // One of two validators proposes and prevotes, and then waits.
+        let net = Net::new("packets", 2, 0, 1000);
+        let nodes = [net.node(0), net.node(1)];
+        let board = |i: usize| nodes[i].reactor.board();
+        wait("votes", || board(0).votes.len() + board(1).votes.len() > 0);
+        let i = (0..2).find(|i| board(*i).proposal.is_some()).unwrap();
+        let node = &nodes[i];
+        let client = Client::new(node);
+        // A new peer hears our step first.
+        client.find("step", |channel, packet| match packet {
+            Packet::Step { height, round, .. } => {
+                assert_eq!((channel, height, round), (0x20, 1, 0));
+                Some(())
+            }
+            _ => None,
+        });
+        assert_eq!(lock(&client.probe.0).len(), 1);
+        // A peer at our height gets the proposal, its parts and our prevote.
+        client.step(1, 0, 3);
+        let proposal = client.find("proposal", |_, packet| match packet {
+            Packet::Core(Message::Proposal(proposal)) => Some(proposal),
+            _ => None,
+        });
+        let part = client.find("part", |channel, packet| match packet {
+            Packet::Core(Message::Part(1, 0, part)) => Some((channel, part.index)),
+            _ => None,
+        });
+        assert_eq!(part, (0x21, 0));
+        let vote = client.find("vote", |channel, packet| match packet {
+            Packet::Core(Message::Vote(vote)) => Some((channel, vote)),
+            _ => None,
+        });
+        assert!(vote.0 == 0x22 && vote.1.id == proposal.id && vote.1.kind == PREVOTE);
+        // The answer to a majority names our votes for that block.
+        let claim = |round, id: &BlockId| Packet::Majority {
+            height: 1,
+            round,
+            kind: PREVOTE,
+            id: id.clone(),
+        };
+        let answer = |id: &BlockId| {
+            client.find("bits", |channel, packet| match packet {
+                Packet::VoteBits { id: got, votes, .. } if got == *id => {
+                    assert_eq!(channel, 0x23);
+                    Some(votes.ones().collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+        };
+        client.send(STATE.id, &claim(0, &proposal.id));
+        assert_eq!(answer(&proposal.id), [vote.1.index as usize]);
+        client.send(STATE.id, &claim(1, &block_id(1)));
+        assert!(answer(&block_id(1)).is_empty());
+        // Nothing is sent twice.
+        let count = |tag: usize| {
+            let log = lock(&client.probe.0);
+            let has = |raw: &[u8]| !Msg::parse(raw).unwrap().many(tag).is_empty();
+            log.iter().filter(|(_, raw)| has(raw)).count()
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!([3, 5, 6].map(count), [1, 1, 1]);
+        // Go ignores a packet on a wrong channel, and other heights.
+        client.send(VOTE.id, &claim(0, &block_id(2)));
+        let mut other = claim(0, &block_id(2));
+        if let Packet::Majority { height, .. } = &mut other {
+            *height = 2;
+        }
+        client.send(STATE.id, &other);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(client.switch.peers().len(), 1);
+        // A second block for the same votes is a lie.
+        client.expel(STATE.id, vec![claim(0, &block_id(2)).encode()]);
+
+        let step = |height, last_round| {
+            let packet = Packet::Step {
+                height,
+                round: 0,
+                step: 1,
+                seconds: 0,
+                last_round,
+            };
+            vec![packet.encode()]
+        };
+        for bad in [
+            step(0, -1),
+            step(1, 0),
+            step(2, -1),
+            vec![vec![1, 2, 3]],
+            vec![vec![]],
+        ] {
+            Client::new(node).expel(STATE.id, bad);
+        }
+        // A vote with a wrong signature.
+        let mut forged = Vote::clone(&vote.1);
+        forged.signature = vec![1; 64];
+        forged.id = BlockId::default();
+        forged.index = 1 - vote.1.index;
+        let state = memory::open(&node.disk).state.clone();
+        forged.address = state.validators.members[forged.index as usize]
+            .address
+            .clone();
+        let raw = Message::Vote(Arc::new(forged)).encode();
+        Client::new(node).expel(VOTE.id, vec![raw]);
+        nodes.into_iter().for_each(|n| drop(n.stop()));
+    }
+}

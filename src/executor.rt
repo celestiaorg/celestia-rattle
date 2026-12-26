@@ -1,0 +1,317 @@
+// What the consensus core asks for in a real node: blocks from the mempool,
+// checks and execution by the application, and the stored chain.
+use crate::{
+    Res,
+    bft_evidence::{Point, Pool},
+    bft_reactor::Records,
+    bft_state::Executor,
+    bft_types::{Block, ChainState, Held, Part, PartHeader, PartSet, Timeouts, Validators, Vote},
+    block::tx_hash,
+    block_files::BlockFiles,
+    ledger::{Ledger, Ready},
+    mconn::lock,
+    peer_link::Shared,
+    promise::timestamp,
+    prop_reactor::Blocks,
+    proto::{Msg, bytes, message},
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+// Blocks that are split into parts for peers that are behind.
+const SPLIT: usize = 4;
+
+// The stored chain for the threads of the peers.
+pub struct Store {
+    blocks: Arc<Mutex<BlockFiles>>,
+    headers: Arc<Mutex<BlockFiles>>,
+    split: Mutex<BTreeMap<i64, Arc<PartSet>>>,
+}
+impl Store {
+    pub fn new(ledger: &Ledger) -> Arc<Self> {
+        Arc::new(Self {
+            blocks: ledger.blocks.clone(),
+            headers: ledger.headers.clone(),
+            split: Mutex::default(),
+        })
+    }
+    fn keep(&self, height: i64, parts: Arc<PartSet>) {
+        let mut split = lock(&self.split);
+        split.insert(height, parts);
+        if split.len() > SPLIT {
+            // The newest blocks are asked for most.
+            split.pop_first();
+        }
+    }
+    fn parts(&self, height: i64) -> Option<Arc<PartSet>> {
+        if let Some(found) = lock(&self.split).get(&height) {
+            return Some(found.clone());
+        }
+        let raw = read(&self.blocks, height).ok()??;
+        let block = Msg::parse(&raw).ok()?.b(1).to_vec();
+        let parts = Arc::new(PartSet::split(&block).ok()?);
+        self.keep(height, parts.clone());
+        Some(parts)
+    }
+}
+fn read(files: &Mutex<BlockFiles>, height: i64) -> Res<Option<Vec<u8>>> {
+    // Read the file without the lock.
+    let place = usize::try_from(height)
+        .ok()
+        .and_then(|h| lock(files).place(h));
+    place.map(|p| p.read()).transpose()
+}
+impl Records for Store {
+    fn range(&self) -> (i64, i64) {
+        let blocks = lock(&self.blocks);
+        (blocks.base() as i64, blocks.tip() as i64)
+    }
+    fn record(&self, height: i64) -> Res<Option<Vec<u8>>> {
+        match read(&self.blocks, height)? {
+            Some(found) => Ok(Some(found)),
+            // Evidence can be older than the blocks that we keep.
+            None => read(&self.headers, height),
+        }
+    }
+}
+impl Blocks for Store {
+    fn header(&self, height: i64) -> Option<PartHeader> {
+        Some(self.parts(height)?.header.clone())
+    }
+    fn part(&self, height: i64, index: usize) -> Option<Part> {
+        let parts = self.parts(height)?;
+        parts.part(index).map(|p| (**p).clone())
+    }
+}
+
+// The state that the core needs, from an encoded tendermint.state.State.
+pub fn chain_state(raw: &[u8]) -> Res<ChainState> {
+    let s = Msg::parse(raw)?;
+    let params = Msg::parse(s.b(10))?;
+    let times = Msg::parse(s.b(15))?;
+    let time = |tag| -> Res<i64> {
+        let d = Msg::parse(times.b(tag))?;
+        let seconds = (d.n(1) as i64).checked_mul(1_000_000_000);
+        seconds
+            .and_then(|s| s.checked_add(d.n(2) as i64))
+            .ok_or("invalid timeout")
+    };
+    Ok(ChainState {
+        chain: s.b(2).to_vec(),
+        initial_height: s.n(14).max(1) as i64,
+        last_height: s.n(3) as i64,
+        app_version: Msg::parse(params.b(4))?.n(1),
+        app_hash: s.b(13).to_vec(),
+        validators: Arc::new(Validators::decode(s.b(7))?),
+        last_validators: Arc::new(Validators::decode(s.b(8))?),
+        max_bytes: Msg::parse(params.b(1))?.n(1) as i64,
+        evidence_bytes: Msg::parse(params.b(2))?.n(3) as i64,
+        extension_height: Msg::parse(params.b(5))?.n(1) as i64,
+        timeouts: Timeouts {
+            propose: time(1)?,
+            commit: time(2)?,
+            propose_delta: time(3)?,
+            prevote: time(4)?,
+            prevote_delta: time(5)?,
+            precommit: time(6)?,
+            precommit_delta: time(7)?,
+            delayed_precommit: time(8)?,
+        },
+    })
+}
+// The same state for the evidence pool.
+pub fn point(raw: &[u8]) -> Res<Point> {
+    let s = Msg::parse(raw)?;
+    let limits = Msg::parse(Msg::parse(s.b(10))?.b(2))?;
+    let age = timestamp(&Msg::parse(limits.b(2))?)?;
+    Ok(Point {
+        chain: s.b(2).to_vec(),
+        height: s.n(3) as i64,
+        time: timestamp(&Msg::parse(s.b(5))?)?,
+        max_age_blocks: limits.n(1) as i64,
+        max_age: i64::try_from(age).map_err(|_| "invalid evidence age")?,
+    })
+}
+
+// Called with the height and the transactions of each new block.
+pub type Applied = Box<dyn Fn(i64, Vec<[u8; 32]>) + Send>;
+
+pub struct Node {
+    pub ledger: Arc<Mutex<Ledger>>,
+    pub server: Shared,
+    pub evidence: Arc<Pool>,
+    pub store: Arc<Store>,
+    pub applied: Applied,
+    // The blocks of this height that passed the checks.
+    ready: Vec<Ready>,
+    // The record of the block that is stored and not yet executed.
+    saved: Option<(i64, Vec<u8>)>,
+}
+
+// Split an ExtendedCommit into the Commit and its extensions.
+fn split(commit: &[u8]) -> Res<(Vec<u8>, Vec<Vec<u8>>)> {
+    let m = Msg::parse(commit)?;
+    let mut plain = vec![];
+    crate::proto::integer(&mut plain, 1, m.n(1));
+    crate::proto::integer(&mut plain, 2, m.n(2));
+    bytes(&mut plain, 3, m.b(3));
+    let mut extensions = vec![];
+    for raw in m.many(4) {
+        let s = Msg::parse(raw)?;
+        let mut sig = vec![];
+        crate::proto::integer(&mut sig, 1, s.n(1));
+        crate::wire::field(&mut sig, 18, s.b(2));
+        bytes(&mut sig, 3, s.b(3));
+        crate::wire::field(&mut sig, 34, s.b(4));
+        bytes(&mut plain, 4, &sig);
+        let mut extension = message(1, s.b(5));
+        bytes(&mut extension, 2, s.b(6));
+        extensions.push(extension);
+    }
+    Ok((plain, extensions))
+}
+
+impl Node {
+    pub fn new(
+        ledger: Arc<Mutex<Ledger>>,
+        server: Shared,
+        evidence: Arc<Pool>,
+        store: Arc<Store>,
+        applied: Applied,
+    ) -> Self {
+        Self {
+            ledger,
+            server,
+            evidence,
+            store,
+            applied,
+            ready: vec![],
+            saved: None,
+        }
+    }
+    fn check(&self, ledger: &Ledger, block: &Block) -> Res<Ready> {
+        if block.height != ledger.chain.height() as i64 {
+            return Err("block for another height");
+        }
+        let mut record = message(1, &block.raw);
+        bytes(&mut record, 2, &ledger.chain.validators());
+        ledger.check(&Msg::parse(&record)?)
+    }
+    fn take(&mut self, ledger: &Ledger, block: &Block) -> Res<Ready> {
+        match self.ready.iter().position(|r| r.hash == block.hash) {
+            Some(i) => Ok(self.ready.swap_remove(i)),
+            None => self.check(ledger, block),
+        }
+    }
+}
+
+impl Executor for Node {
+    fn propose(
+        &mut self,
+        state: &ChainState,
+        height: i64,
+        commit: &[u8],
+        proposer: &[u8],
+    ) -> Res<Vec<u8>> {
+        let ledger = lock(&self.ledger);
+        if height != ledger.chain.height() as i64 {
+            return Err("proposal for another height");
+        }
+        let (plain, mut extensions) = split(commit)?;
+        if !state.extensions(height - 1) {
+            extensions.clear();
+        }
+        let evidence = self.evidence.pending(state.evidence_bytes);
+        let mut server = lock(&self.server);
+        let mut build = |list| ledger.propose(&mut server, proposer, &plain, &extensions, list);
+        match build(&evidence) {
+            Err(why) if !evidence.is_empty() => {
+                eprintln!("cannot propose with evidence: {why}");
+                build(&[])
+            }
+            built => built,
+        }
+    }
+    fn validate(&mut self, _: &ChainState, block: &Block) -> Res<()> {
+        if self.ready.iter().any(|r| r.hash == block.hash) {
+            return Ok(());
+        }
+        let ready = self.check(&lock(&self.ledger), block)?;
+        // Two rounds are the usual limit. An old block is only checked again.
+        if self.ready.len() >= SPLIT {
+            self.ready.remove(0);
+        }
+        self.ready.push(ready);
+        Ok(())
+    }
+    fn process(&mut self, _: &ChainState, block: &Block) -> Res<bool> {
+        let shared = self.ledger.clone();
+        let ledger = lock(&shared);
+        let ready = self.take(&ledger, block)?;
+        let accepted = ledger.process(&mut lock(&self.server).app, &ready);
+        self.ready.push(ready);
+        accepted
+    }
+    // The application has no handlers for extensions, so it uses the defaults
+    // of the SDK: an empty extension, and every extension is valid.
+    fn extend(&mut self, _: &ChainState, _: &Vote, _: &Block) -> Res<Vec<u8>> {
+        Ok(vec![])
+    }
+    fn verify_extension(&mut self, _: &Vote) -> Res<bool> {
+        Ok(true)
+    }
+    fn store_height(&self) -> i64 {
+        let tip = lock(&self.store.blocks).tip();
+        tip.max(lock(&self.ledger).height()) as i64
+    }
+    fn save(&mut self, held: &Held, commit: &[u8], extended: bool) -> Res<()> {
+        let mut ledger = lock(&self.ledger);
+        let mut record = message(1, &held.parts.data().ok_or("incomplete block")?);
+        bytes(&mut record, 2, &ledger.chain.validators());
+        if extended {
+            bytes(&mut record, 3, &split(commit)?.0);
+            bytes(&mut record, 6, commit);
+        } else {
+            bytes(&mut record, 3, commit);
+        }
+        ledger.store(&record)?;
+        self.store.keep(held.block.height, held.parts.clone());
+        self.saved = Some((held.block.height, record));
+        Ok(())
+    }
+    fn apply(&mut self, _: &ChainState, held: &Held) -> Res<ChainState> {
+        let shared = self.ledger.clone();
+        let mut ledger = lock(&shared);
+        let height = held.block.height;
+        let ready = self.take(&ledger, &held.block)?;
+        self.ready.clear();
+        let record = match self.saved.take() {
+            Some((h, record)) if h == height => record,
+            _ => read(&self.store.blocks, height)?.ok_or("block is not stored")?,
+        };
+        ledger.apply(&mut lock(&self.server), ready, record)?;
+        let state = ledger.state()?;
+        drop(ledger);
+        let block = Msg::parse(&held.block.raw)?;
+        self.evidence.update(point(&state)?, block.b(3))?;
+        let txs = Msg::parse(block.b(2))?.many(1);
+        let keys = txs.into_iter().filter_map(|t| tx_hash(t).try_into().ok());
+        (self.applied)(height, keys.collect());
+        chain_state(&state)
+    }
+    fn seen_commit(&self, height: i64, extended: bool) -> Res<Option<Vec<u8>>> {
+        lock(&self.ledger).commit(height as usize, extended)
+    }
+    fn header_app_hash(&self, height: i64) -> Res<Option<Vec<u8>>> {
+        let Some(raw) = read(&self.store.headers, height)? else {
+            return Ok(None);
+        };
+        let block = Msg::parse(Msg::parse(&raw)?.b(1))?;
+        Ok(Some(Msg::parse(block.b(1))?.b(11).to_vec()))
+    }
+    fn conflict(&mut self, first: &Vote, second: &Vote) {
+        self.evidence.report(first, second);
+    }
+}

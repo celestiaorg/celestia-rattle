@@ -1,23 +1,44 @@
-// The start command: one node that follows the network.
+// The start command: one node of the network. It fetches the blocks that it
+// misses, and then takes part in consensus.
 use crate::{
     Res,
     abci::App,
+    bft_evidence::{self, Evidence},
+    bft_reactor::{self, Consensus},
+    bft_state::{self, Core, Event, Parts, SystemClock},
+    bft_wal::FileWal,
+    cat_reactor::{self, Cat, Driver, Owner},
     chain::Chain,
+    executor::{self, Store},
     ledger::{self, Ledger, Origin},
     mconn::lock,
     p2p::{self, Feed},
     peer_link::Shared,
-    proto::{Msg, integer, message},
+    privval,
+    prop_reactor::{self, Propagation},
+    proto::{Msg, bytes, integer, message},
     rpc::Server,
     state_sync,
+    switch::{Reactor, spawn},
 };
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, sync_channel},
+    },
     time::Duration,
 };
 
 const WAIT: Duration = Duration::from_secs(1);
+// How long the mempool may keep the application at a time, and how long it
+// then leaves it to the others.
+const SLICE: Duration = Duration::from_millis(20);
+const PAUSE: Duration = Duration::from_millis(1);
+// The largest age of what we tell about the heights of peers.
+const TICK: Duration = Duration::from_millis(50);
+// Go's limits for one file of the consensus log, and for all of them.
+const WAL: (u64, u64) = (10 << 20, 1 << 30);
 
 #[derive(Default)]
 struct Options {
@@ -28,6 +49,10 @@ struct Options {
     grpc_port: Option<u16>,
     minimum_gas_price: Option<u128>,
     stop_height: Option<usize>,
+    // A directory with the key of a validator.
+    validator: Option<String>,
+    consensus: bft_state::Config,
+    legacy_blocks: bool,
     // Make a snapshot for peers every this many blocks.
     snapshot_interval: Option<usize>,
     snapshot_keep: Option<usize>,
@@ -58,6 +83,11 @@ impl Options {
                     o.minimum_gas_price = Some(crate::mint::amount(&price)?);
                 }
                 "--stop-height" => o.stop_height = Some(number(value)?),
+                "--validator" => o.validator = Some(value.into()),
+                "--double-sign-check-height" => {
+                    o.consensus.double_sign_check = number(value)? as i64
+                }
+                "--legacy-blocks" => o.legacy_blocks = value == "true",
                 "--snapshot-interval" => o.snapshot_interval = Some(number(value)?.max(1)),
                 "--snapshot-keep-recent" => o.snapshot_keep = Some(number(value)?),
                 "--keep-versions" => o.ledger.versions = number(value)?.max(1),
@@ -79,28 +109,33 @@ impl Options {
     }
 }
 
-struct Node {
-    ledger: Ledger,
-    server: Shared,
-    feed: Feed,
+// Work for the thread of the mempool.
+enum Note {
+    // A client added a transaction: its key, signer and sequence number.
+    Added([u8; 32], Vec<u8>, u64),
+    // A block was executed: its height and transactions.
+    Committed(i64, Vec<[u8; 32]>),
 }
+type Notes = Arc<Mutex<Vec<Note>>>;
 
-// The server describes this node to its clients.
-fn describe(server: &mut Server, node: &[u8], catching_up: bool) -> Res<()> {
-    let mut config = message(1, node);
-    if catching_up {
-        integer(&mut config, 3, 1);
-    }
-    server.describe(config)
+struct Node {
+    ledger: Arc<Mutex<Ledger>>,
+    server: Shared,
+    feed: Arc<Feed>,
+    consensus: Arc<Consensus>,
+    propagation: Arc<Propagation>,
+    evidence: Arc<bft_evidence::Pool>,
+    store: Arc<Store>,
+    notes: Notes,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    signer: Option<privval::Signer>,
 }
 
 impl Node {
     fn open(options: &Options) -> Res<Self> {
         let home = Path::new(&options.home);
-        let peers = |chain: &[u8], version| {
-            p2p::Options::parse(home, chain, version, &options.p2p)
-        };
-        let mut feed = None;
+        let peers =
+            |chain: &[u8], version| p2p::Options::parse(home, chain, version, &options.p2p);
         let mut origin = None;
         let mut document = None;
         let chain;
@@ -110,9 +145,8 @@ impl Node {
             if !Ledger::adopted(home) {
                 let mut saved = state_sync::load(home)?;
                 if saved.is_none() {
-                    let open = Feed::open(peers(&chain, 0)?, true)?;
-                    state_sync::run(&trust, &open.snapshots, home)?;
-                    feed = Some(open);
+                    let feed = Feed::open(peers(&chain, 0)?, true)?;
+                    state_sync::run(&trust, &feed.snapshots, home)?;
                     saved = state_sync::load(home)?;
                 }
                 let saved = saved.ok_or("missing state sync checkpoint")?;
@@ -135,6 +169,11 @@ impl Node {
             origin = Some(Origin::Genesis(request));
             document = Some(raw);
         }
+        // Lock the key first, so that a second node with it stops here.
+        let signer = match &options.validator {
+            Some(path) => Some(privval::Signer::open(Path::new(path), &chain)?),
+            None => None,
+        };
         let price = options.minimum_gas_price;
         let serve = |mut app: App, chain: &Chain| {
             app.node_price = price;
@@ -142,11 +181,8 @@ impl Node {
             let set = chain.validators();
             Server::observer(app, pool, document.as_deref(), None, None, &set)
         };
-        let (ledger, mut server) = Ledger::open(home, &chain, origin, options.ledger.clone(), serve)?;
-        let feed = match feed {
-            Some(open) => open,
-            None => Feed::open(peers(&chain, ledger.chain.version()?)?, false)?,
-        };
+        let (ledger, mut server) =
+            Ledger::open(home, &chain, origin, options.ledger.clone(), serve)?;
         if options.snapshot_interval.is_some() {
             let name = std::str::from_utf8(&chain).map_err(|_| "invalid chain ID")?;
             let keep = options.snapshot_keep.unwrap_or(2);
@@ -156,25 +192,152 @@ impl Node {
             server.snapshots = Some(sync);
         }
         eprintln!("state at height {}", ledger.height());
+
+        let state = ledger.state()?;
+        let store = Store::new(&ledger);
+        let evidence = bft_evidence::Pool::open(
+            &home.join("data/evidence"),
+            executor::point(&state)?,
+            store.clone(),
+        )?;
+        // A crash can come after a block and before the pool knows of it.
+        if let Some(record) = ledger.ctx.history.last() {
+            let block = Msg::parse(Msg::parse(record)?.b(1))?;
+            evidence.update(executor::point(&state)?, block.b(3))?;
+        }
+        let consensus = Consensus::new(
+            bft_reactor::Options {
+                legacy_blocks: options.legacy_blocks,
+                ..Default::default()
+            },
+            store.clone(),
+        );
+        let pool = server.pool.as_mut().ok_or("missing mempool")?;
+        if let Some(pending) = &mut pool.evidence {
+            pending.shared = Some(evidence.clone());
+        }
+        let notes = Notes::default();
+        let (wake, awake) = sync_channel(1);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            // A full channel already wakes the thread.
+            let _ = wake.try_send(());
+        });
+        let (added, waker) = (notes.clone(), wake.clone());
+        pool.on_added(Box::new(move |key, signer, sequence| {
+            if let Ok(key) = key.try_into() {
+                lock(&added).push(Note::Added(key, signer.to_vec(), sequence as u64));
+                waker();
+            }
+        }));
+        let options_p2p = peers(&chain, ledger.chain.version()?)?;
+        let waker = wake.clone();
+        let (cat, driver) = Cat::new(cat_reactor::Config {
+            view: pool.view(),
+            salt: crate::node_key::id(&options_p2p.switch.pair[32..]).into_bytes(),
+            max_bytes: 400 << 20,
+            max_tx: 8 << 20,
+            wake: Box::new(move || waker()),
+        });
+        let propagation = propagation(&ledger, pool.view(), &store, &consensus, signer.as_ref())?;
+        let known = Arc::downgrade(&consensus);
+        let height = move |id: &str| known.upgrade()?.peer_height(id);
+        let reactors: Vec<Arc<dyn Reactor>> = vec![
+            consensus.clone(),
+            propagation.clone(),
+            cat.clone(),
+            Evidence::new(evidence.clone(), Arc::new(height)),
+        ];
+        let feed = Arc::new(Feed::join(options_p2p, false, reactors)?);
         let server = Arc::new(Mutex::new(server));
         feed.attach(&server);
         feed.sync.archive(ledger.blocks.clone());
-        feed.sync.begin(ledger.chain.height());
-        describe(&mut lock(&server), &feed.info(), true)?;
-        Ok(Self {
-            ledger,
+        let node = Self {
+            ledger: Arc::new(Mutex::new(ledger)),
             server,
             feed,
+            consensus,
+            propagation,
+            evidence,
+            store,
+            notes,
+            wake,
+            signer,
+        };
+        node.describe(true)?;
+        node.mempool(cat, driver, awake)?;
+        Ok(node)
+    }
+
+    // The server describes this node to its clients.
+    fn describe(&self, catching_up: bool) -> Res<()> {
+        let mut config = message(1, &self.feed.info());
+        if let Some(signer) = &self.signer {
+            bytes(&mut config, 2, &message(1, signer.public()));
+        }
+        if catching_up {
+            integer(&mut config, 3, 1);
+        }
+        lock(&self.server).describe(config)
+    }
+
+    // The thread that adds the transactions of peers to the pool, and tells
+    // them about ours.
+    fn mempool(&self, cat: Arc<Cat>, mut driver: Driver, awake: Receiver<()>) -> Res<()> {
+        let (server, notes) = (self.server.clone(), self.notes.clone());
+        let feed = Arc::downgrade(&self.feed);
+        let (consensus, propagation) = (self.consensus.clone(), self.propagation.clone());
+        spawn("mempool", move || {
+            loop {
+                let _ = awake.recv_timeout(TICK);
+                let Some(feed) = feed.upgrade() else {
+                    return;
+                };
+                for peer in feed.peers() {
+                    if let Some(height) = consensus.peer_height(&peer.id) {
+                        cat.peer_height(&peer.id, height);
+                        propagation.peer_height(&peer.id, height);
+                    }
+                }
+                drop(feed);
+                let mut more = true;
+                while more {
+                    let mut locked = lock(&server);
+                    let Server { app, pool, .. } = &mut *locked;
+                    let Some(pool) = pool else {
+                        return;
+                    };
+                    let mut owner = Owner { app, pool };
+                    let work = std::mem::take(&mut *lock(&notes));
+                    for note in work {
+                        match note {
+                            Note::Added(key, signer, sequence) => {
+                                driver.submitted(&mut owner, &key, &signer, sequence)
+                            }
+                            Note::Committed(height, keys) => {
+                                driver.committed(&mut owner, height, &keys)
+                            }
+                        }
+                    }
+                    more = driver.drive(&mut owner, SLICE);
+                    drop(locked);
+                    std::thread::sleep(PAUSE);
+                }
+            }
         })
+    }
+
+    fn height(&self) -> usize {
+        lock(&self.ledger).height()
     }
 
     // Wait for a block, check it and execute it. A bad one costs its senders
     // their connection.
-    fn step(&mut self) -> Res<()> {
+    fn fetch(&self) -> Res<()> {
         let Some(pair) = self.feed.sync.pair(WAIT) else {
             return Ok(());
         };
-        let (ready, record) = match self.ledger.vet(&pair.first, &pair.second) {
+        let mut ledger = lock(&self.ledger);
+        let (ready, record) = match ledger.vet(&pair.first, &pair.second) {
             Ok(checked) => checked,
             Err(reason) => {
                 self.feed.sync.reject(reason);
@@ -182,19 +345,97 @@ impl Node {
             }
         };
         let mut server = lock(&self.server);
-        if !self.ledger.process(&mut server.app, &ready)? {
+        if !ledger.process(&mut server.app, &ready)? {
             drop(server);
             self.feed.sync.reject("the application rejects the block");
             return Ok(());
         }
-        self.ledger.store(&record)?;
-        self.ledger.apply(&mut server, ready, record)?;
+        ledger.store(&record)?;
+        let evidence = Msg::parse(Msg::parse(&record)?.b(1))?.b(3).to_vec();
+        ledger.apply(&mut server, ready, record)?;
         drop(server);
+        self.evidence
+            .update(executor::point(&ledger.state()?)?, &evidence)?;
         self.feed.sync.applied(&pair);
         Ok(())
     }
 
-    fn serve(&self, options: &Options) -> Res<()> {
+    // Whether block sync has nothing to do. A chain with one validator has no
+    // other node that could have more blocks.
+    fn caught_up(&self) -> Res<bool> {
+        if self.feed.sync.is_caught_up() {
+            return Ok(true);
+        }
+        let Some(signer) = &self.signer else {
+            return Ok(false);
+        };
+        let raw = lock(&self.ledger).chain.validators();
+        let set = Msg::parse(&raw)?;
+        let own = message(1, signer.public());
+        Ok(set.many(1).len() == 1 && Msg::parse(set.b(1))?.b(2) == own)
+    }
+
+    // Take part in consensus until the stop height or an error.
+    fn consensus(mut self, options: &Options, mut serving: bool) -> Result<(), String> {
+        let raw = lock(&self.ledger).state()?;
+        let state = executor::chain_state(&raw)?;
+        let mut propagator = prop_reactor::Consensus(self.propagation.clone());
+        bft_state::Propagator::prune(&mut propagator, state.last_height);
+        let (notes, wake) = (self.notes.clone(), self.wake.clone());
+        let applied = move |height, keys| {
+            lock(&notes).push(Note::Committed(height, keys));
+            wake();
+        };
+        let node = executor::Node::new(
+            self.ledger.clone(),
+            self.server.clone(),
+            self.evidence.clone(),
+            self.store.clone(),
+            Box::new(applied),
+        );
+        let clock = SystemClock;
+        let log = Path::new(&options.home).join("data/consensus/wal");
+        let now = bft_state::Clock::now(&clock);
+        let parts = Parts {
+            clock: Box::new(clock),
+            wal: Box::new(FileWal::open(&log, WAL, now)?),
+            signer: match self.signer.take() {
+                Some(signer) => Some(Box::new(signer)),
+                None => None,
+            },
+            propagator: Box::new(propagator),
+            executor: Box::new(node),
+        };
+        let mut core = Core::new(options.consensus.clone(), state, parts)?;
+        serving = serving || self.serve_once(options)?;
+        let mut trouble = None;
+        let result = self.consensus.drive(&mut core, &mut |event| match event {
+            Event::Committed { height, .. } => {
+                if !serving {
+                    match self.serve_once(options) {
+                        Ok(started) => serving = started,
+                        Err(why) => {
+                            trouble = Some(why);
+                            Reactor::stop(&*self.consensus);
+                        }
+                    }
+                }
+                if options.stop_height.is_some_and(|h| height >= h as i64) {
+                    Reactor::stop(&*self.consensus);
+                }
+            }
+            Event::Warning(why) => eprintln!("consensus: {why}"),
+            _ => {}
+        });
+        result?;
+        trouble.map_or(Ok(()), |why| Err(why.into()))
+    }
+
+    // The server cannot describe a chain without a block.
+    fn serve_once(&self, options: &Options) -> Res<bool> {
+        if !lock(&self.ledger).has_blocks() {
+            return Ok(false);
+        }
         if let Some(port) = &options.rpc_port {
             eprint!("rpc ");
             crate::http::observer(port, self.server.clone(), false)?;
@@ -207,27 +448,65 @@ impl Node {
             eprint!("grpc ");
             crate::grpc::observer(port, self.server.clone())?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-pub fn run(args: &[String]) -> Res<()> {
+// Block propagation with a thread that gives its results to consensus.
+fn propagation(
+    ledger: &Ledger,
+    view: crate::mempool::View,
+    store: &Arc<Store>,
+    consensus: &Arc<Consensus>,
+    signer: Option<&privval::Signer>,
+) -> Res<Arc<Propagation>> {
+    let state = executor::chain_state(&ledger.state()?)?;
+    let (deliver, received) = prop_reactor::queue(5000);
+    let target = Arc::downgrade(consensus);
+    spawn("block parts", move || {
+        while let Ok(delivery) = received.recv() {
+            // Nothing sends such a message again, so keep trying.
+            loop {
+                let Some(consensus) = target.upgrade() else {
+                    return;
+                };
+                let message = delivery.message.clone();
+                if consensus.deliver(&delivery.peer, message).is_ok() {
+                    break;
+                }
+            }
+        }
+    })?;
+    let raw = signer.map(|s| s.raw());
+    Ok(Propagation::new(prop_reactor::Config {
+        chain: state.chain.clone(),
+        committed: state.last_height,
+        max_bytes: state.max_bytes(),
+        blocks: store.clone(),
+        transaction: Box::new(move |key| view.get(key)),
+        sign: match raw {
+            Some(raw) => Some(Box::new(move |document| raw.sign(document))),
+            None => None,
+        },
+        deliver,
+    }))
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
     let options = Options::parse(args)?;
-    let mut node = Node::open(&options)?;
-    let done = |node: &Node| options.stop_height.is_some_and(|h| node.ledger.height() >= h);
+    let node = Node::open(&options)?;
     let mut serving = false;
-    let mut behind = true;
-    while !done(&node) {
-        // The server cannot describe a chain without a block.
-        if !serving && node.ledger.has_blocks() {
-            node.serve(&options)?;
-            serving = true;
+    let begin = lock(&node.ledger).chain.height();
+    node.feed.sync.begin(begin);
+    while !node.caught_up()? {
+        if options.stop_height.is_some_and(|h| node.height() >= h) {
+            return Ok(());
         }
-        node.step()?;
-        if behind == node.feed.sync.is_caught_up() {
-            behind = !behind;
-            describe(&mut lock(&node.server), &node.feed.info(), behind)?;
-        }
+        serving = serving || node.serve_once(&options)?;
+        node.fetch()?;
     }
-    Ok(())
+    eprintln!("consensus at height {}", node.height() + 1);
+    node.feed.sync.end();
+    node.describe(false)?;
+    node.consensus(&options, serving)
 }

@@ -1,0 +1,226 @@
+// A command that follows a chain with the consensus reactor, without the
+// application. It checks everything in a block except the results of its
+// transactions. tests/bft_go.py uses it with real Go nodes.
+use crate::{
+    Res,
+    bft_evidence::{Evidence, Point, Pool},
+    bft_reactor::{self as reactor, Consensus, Records},
+    bft_state::{Config, Core, Event, Executor, NoPropagator, Parts, SystemClock},
+    bft_types::{Block, BlockId, ChainState, Held, Timeouts, Validators, Vote, read_stamp},
+    bft_votes::VoteSet,
+    bft_wal::FileWal,
+    mconn::lock,
+    p2p::Options,
+    proposer::Committee,
+    proto::{Msg, bytes, message},
+    sync_reactor::Sync,
+};
+use std::{
+    collections::BTreeMap,
+    io::BufRead,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+// Records of the blocks: block (1), validators (2) and commit (3). This keeps
+// everything in memory, which is enough for a test.
+#[derive(Default)]
+struct Store(Mutex<BTreeMap<i64, Vec<u8>>>);
+impl Records for Store {
+    fn range(&self) -> (i64, i64) {
+        let blocks = lock(&self.0);
+        let end = |h: Option<&i64>| h.copied().unwrap_or(0);
+        (end(blocks.keys().next()), end(blocks.keys().next_back()))
+    }
+    fn record(&self, height: i64) -> Res<Option<Vec<u8>>> {
+        Ok(lock(&self.0).get(&height).cloned())
+    }
+}
+
+struct Follower {
+    store: Arc<Store>,
+    pool: Arc<Pool>,
+    sync: Arc<Sync>,
+    last_id: BlockId,
+    seen: Vec<u8>,
+}
+impl Executor for Follower {
+    fn propose(&mut self, _: &ChainState, _: i64, _: &[u8], _: &[u8]) -> Res<Vec<u8>> {
+        Err("a follower cannot propose")
+    }
+    fn validate(&mut self, state: &ChainState, block: &Block) -> Res<()> {
+        let m = Msg::parse(&block.raw)?;
+        let h = Msg::parse(m.b(1))?;
+        crate::block::check(&m).map_err(|_| "invalid block")?;
+        if block.height != state.last_height + 1
+            || h.b(2) != state.chain
+            || BlockId::decode(h.b(5))? != self.last_id
+            || h.b(8) != crate::consensus::set_root(&Msg::parse(state.validators.encode())?)?
+        {
+            return Err("header does not follow the chain");
+        }
+        if state.last_height > 0 {
+            let chain = Arc::new(state.chain.clone());
+            let set = VoteSet::restore(&chain, m.b(4), false, &state.last_validators)?;
+            if set.majority() != Some(&self.last_id) || set.height != state.last_height {
+                return Err("commit for another block");
+            }
+        }
+        self.pool.check(m.b(3))
+    }
+    fn process(&mut self, _: &ChainState, _: &Block) -> Res<bool> {
+        Ok(true)
+    }
+    fn extend(&mut self, _: &ChainState, _: &Vote, _: &Block) -> Res<Vec<u8>> {
+        Err("a follower cannot vote")
+    }
+    fn verify_extension(&mut self, _: &Vote) -> Res<bool> {
+        Ok(true)
+    }
+    fn store_height(&self) -> i64 {
+        self.store.range().1
+    }
+    fn save(&mut self, _: &Held, commit: &[u8], extended: bool) -> Res<()> {
+        // `apply` stores the block, because it has the validators.
+        if extended {
+            return Err("vote extensions are not supported here");
+        }
+        self.seen = commit.to_vec();
+        Ok(())
+    }
+    fn apply(&mut self, state: &ChainState, held: &Held) -> Res<ChainState> {
+        let height = held.block.height;
+        let m = Msg::parse(&held.block.raw)?;
+        let mut record = message(1, &held.parts.data().ok_or("incomplete block")?);
+        bytes(&mut record, 2, state.validators.encode());
+        bytes(&mut record, 3, &self.seen);
+        lock(&self.store.0).insert(height, record);
+        self.sync.serve(height as usize, &held.block.raw, &[]);
+        let time = read_stamp(Msg::parse(m.b(1))?.b(4))?;
+        self.pool.update(point(state, height, time), m.b(3))?;
+        self.last_id = held.id();
+        Ok(ChainState {
+            last_height: height,
+            last_validators: state.validators.clone(),
+            validators: Arc::new(state.validators.rotate(1)?),
+            ..state.clone()
+        })
+    }
+    fn seen_commit(&self, _: i64, _: bool) -> Res<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn header_app_hash(&self, _: i64) -> Res<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn conflict(&mut self, first: &Vote, second: &Vote) {
+        self.pool.report(first, second);
+    }
+}
+fn point(state: &ChainState, height: i64, time: i128) -> Point {
+    Point {
+        chain: state.chain.clone(),
+        height,
+        time,
+        max_age_blocks: 404_400,
+        max_age: 337 * 3600 * 1_000_000_000,
+    }
+}
+
+fn unhex(text: &str) -> Res<Vec<u8>> {
+    let digits: Option<Vec<u32>> = text.chars().map(|c| c.to_digit(16)).collect();
+    let digits = digits.filter(|d| d.len() % 2 == 0).ok_or("invalid hex")?;
+    let pairs = digits.chunks(2).map(|p| (p[0] * 16 + p[1]) as u8);
+    Ok(pairs.collect())
+}
+
+// Follow a chain from genesis. Print one line for each block. A line with two
+// encoded votes on the standard input reports a conflict to the evidence pool.
+pub fn run(args: &[String]) -> Result<(), String> {
+    let [home, chain, version, validators, rest @ ..] = args else {
+        return Err("usage: bft-follow HOME CHAIN_ID APP_VERSION KEY:POWER,... [OPTION]...".into());
+    };
+    let home = Path::new(home);
+    let mut updates = vec![];
+    for item in validators.split(',') {
+        let (key, power) = item.split_once(':').ok_or("invalid validator")?;
+        let mut update = message(1, &message(1, &unhex(key)?));
+        let power = power.parse().map_err(|_| "invalid power")?;
+        crate::proto::integer(&mut update, 2, power);
+        updates.push(update);
+    }
+    let set = Committee::genesis(updates.iter().map(|u| &u[..]).collect())?.encode();
+    let state = ChainState {
+        chain: chain.as_bytes().to_vec(),
+        initial_height: 1,
+        last_height: 0,
+        app_version: version.parse().map_err(|_| "invalid app version")?,
+        app_hash: vec![],
+        validators: Arc::new(Validators::decode(&set)?),
+        last_validators: Arc::new(Validators::decode(&[])?),
+        max_bytes: -1,
+        evidence_bytes: 1 << 20,
+        extension_height: 0,
+        timeouts: Timeouts::default(),
+    };
+    let mut network = Options::new(home, chain)?;
+    network.switch.app_version = state.app_version;
+    let mut options = reactor::Options::default();
+    for argument in rest {
+        if argument == "--legacy-blocks=true" {
+            options.legacy_blocks = true;
+        } else if !network.set(argument)? {
+            return Err(format!("unknown option {argument}"));
+        }
+    }
+    let store = Arc::new(Store::default());
+    let consensus = Consensus::new(options, store.clone());
+    let start = point(&state, 0, 0);
+    let pool = Pool::open(&home.join("evidence"), start, store.clone())?;
+    let known = Arc::downgrade(&consensus);
+    let height = move |id: &str| known.upgrade()?.peer_height(id);
+    let evidence = Evidence::new(pool.clone(), Arc::new(height));
+    let sync = Sync::new();
+    let (switch, _pex) = network.start(vec![consensus.clone(), evidence, sync.clone()])?;
+    println!("{}", switch.address());
+
+    let reports = pool.clone();
+    crate::switch::spawn("reports", move || {
+        for line in std::io::stdin().lock().lines().map_while(|l| l.ok()) {
+            let vote = |raw: Option<&str>| Vote::decode(&unhex(raw?).ok()?).ok();
+            let mut words = line.split(' ');
+            match (vote(words.next()), vote(words.next())) {
+                (Some(a), Some(b)) => reports.report(&a, &b),
+                _ => eprintln!("invalid report"),
+            }
+        }
+    })?;
+    let parts = Parts {
+        clock: Box::new(SystemClock),
+        wal: Box::new(FileWal::open(&home.join("wal"), (10 << 20, 1 << 30), 0)?),
+        signer: None,
+        propagator: Box::new(NoPropagator),
+        executor: Box::new(Follower {
+            store: store.clone(),
+            pool,
+            sync,
+            last_id: BlockId::default(),
+            seen: vec![],
+        }),
+    };
+    let mut core = Core::new(Config::default(), state, parts)?;
+    let ran = consensus.drive(&mut core, &mut |event| match event {
+        Event::Committed { height, id, .. } => {
+            let evidence = store.record(height).ok().flatten().map_or(0, |record| {
+                let block = Msg::parse(&record).and_then(|r| Msg::parse(r.b(1)));
+                block.map_or(0, |b| b.b(3).len())
+            });
+            let hash = crate::block::hex(&id.hash);
+            let root = crate::block::hex(&id.parts.root);
+            println!("{height} {hash} {root} {evidence}");
+        }
+        Event::Warning(why) => eprintln!("warning: {why}"),
+        _ => {}
+    });
+    switch.stop();
+    ran
+}

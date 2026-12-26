@@ -36,6 +36,9 @@ def start(home, *args):
         node.text, node.ready = text, ready
         try:
             yield node
+        except BaseException:
+            print(f"log of {home}:\n{text()[-3000:]}")
+            raise
         finally:
             proc.kill()
             proc.wait()
@@ -67,7 +70,7 @@ def main():
             wait("Go blocks", lambda: go.height() >= 25, 120)
             # Stop at random moments of the catch-up.
             for _ in range(25):
-                with start(home, *args):
+                with start(home, *args, "--rpc-blocks=4"):
                     sleep(random.uniform(0.02, 0.5))
             with start(home, *args) as node:
                 wait("RPC", node.ready)
