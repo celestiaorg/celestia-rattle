@@ -256,7 +256,9 @@ def check(net, parameters="spend"):
             codes.append(13)
         return cases, codes, lambda h: queries
 
-    replies = compare(net, scenario, configure)
+    replies = compare(net, scenario, configure, reference=parameters != "spend")
+    if replies is None:
+        return
     events = [
         data
         for q, r, _ in replies

@@ -1,0 +1,545 @@
+// Mempool and proposal policy of celestia-app v11.0.3 (sdk_message_gas.go,
+// module_query_safe.go, deterministic_msgs.go and pfm_memo_limits.go).
+// CheckTx and PrepareProposal apply it. A block may hold such a transaction, so
+// ProcessProposal and FinalizeBlock must not.
+use crate::{Res, json, proto::Msg};
+
+const GAS_PER_MESSAGE: usize = 5000;
+const MEMO: usize = 32768;
+const DEPTH: usize = 16;
+// The largest valid ICS-20 fields, escaped as JSON, plus 1 KiB.
+const PACKET_DATA: usize = 6 * (MEMO + 2048 + 1023 + 78 + (16 << 10)) + (1 << 10);
+const UPDATE_GOV: &[u8] = b"/cosmos.gov.v1.MsgUpdateParams";
+
+// The weight is the number of messages that count against the block limit.
+pub fn message_gas(tx: &Msg, weight: usize) -> Res<Option<String>> {
+    let gas = Msg::parse(Msg::parse(tx.b(2))?.b(2))?.n(2);
+    let required = weight.saturating_sub(1).saturating_mul(GAS_PER_MESSAGE);
+    Ok((gas < required).then(|| {
+        format!(
+            "tx counts {weight} SDK messages and needs a gas limit of at least {required}, got {gas}: out of gas"
+        )
+    }))
+}
+
+// The two policies walk the messages separately, so the first one wins.
+pub fn messages(items: &[&[u8]]) -> Res<Option<String>> {
+    for check in [query_requests, deterministic] {
+        for item in items {
+            let any = Msg::read(item, true)?;
+            if let Some(why) = check(&any)? {
+                return Ok(Some(format!("{why}: invalid request")));
+            }
+            let field = match any.b(1) {
+                crate::authz::EXEC => 2,
+                crate::gov::SUBMIT => 1,
+                _ => continue,
+            };
+            // The ante handler rejects deeper messages.
+            for inner in Msg::read(any.b(2), true)?.many(field) {
+                if let Some(why) = check(&Msg::read(inner, true)?)? {
+                    return Ok(Some(format!("{why}: invalid request")));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn query_requests(any: &Msg) -> Res<Option<String>> {
+    if any.b(1) != crate::ibc::SAFE_QUERY {
+        return Ok(None);
+    }
+    let n = Msg::read(any.b(2), true)?.many(2).len();
+    Ok((n > 1).then(|| format!("MsgModuleQuerySafe has {n} requests, limit is 1")))
+}
+
+fn deterministic(any: &Msg) -> Res<Option<String>> {
+    if any.b(1) == UPDATE_GOV {
+        let params = Msg::read(Msg::read(any.b(2), true)?.b(2), true)?;
+        let Some(period) = params.many(2).pop() else {
+            return Ok(None);
+        };
+        let period = Msg::read(period, true)?;
+        let time = period.n(1) as i64 as i128 * 1_000_000_000 + period.n(2) as i32 as i128;
+        return Ok((time <= 0).then(|| "gov max_deposit_period must be positive".into()));
+    }
+    if any.b(1) != crate::ibc::RECV {
+        return Ok(None);
+    }
+    let packet = Msg::read(Msg::read(any.b(2), true)?.b(1), true)?;
+    if packet.b(4) != b"transfer" {
+        return Ok(None);
+    }
+    let name = |field| {
+        let raw = packet.b(field);
+        let mut text = raw[..raw.len().min(64)].to_vec();
+        if raw.len() > 64 {
+            text.extend_from_slice(b"...")
+        }
+        quote(&text)
+    };
+    Ok(packet_data(packet.b(6)).err().map(|why| {
+        format!(
+            "unsupported packet-forward memo in packet {} from {}/{} to {}/{}: {why}",
+            packet.n(1),
+            name(2),
+            name(3),
+            name(4),
+            name(5)
+        )
+    }))
+}
+
+// Quote a string as the %q verb of Go, except for rare characters that Go
+// counts as not printable.
+fn quote(raw: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for part in raw.utf8_chunks() {
+        for c in part.valid().chars() {
+            match c {
+                '"' | '\\' => out.extend(['\\', c]),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\x07' => out.push_str("\\a"),
+                '\x08' => out.push_str("\\b"),
+                '\x0b' => out.push_str("\\v"),
+                '\x0c' => out.push_str("\\f"),
+                '\0'..='\x1f' | '\x7f' => out.push_str(&format!("\\x{:02x}", c as u32)),
+                '\u{80}'..='\u{a0}'
+                | '\u{ad}'
+                | '\u{2000}'..='\u{200f}'
+                | '\u{2028}'..='\u{202f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+                _ => out.push(c),
+            }
+        }
+        for b in part.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn packet_data(raw: &[u8]) -> Result<(), String> {
+    if raw.len() > PACKET_DATA {
+        return Err(format!("packet data is longer than {PACKET_DATA} bytes"));
+    }
+    let names = ["amount", "denom", "memo", "receiver", "sender"];
+    let mut seen = [false; 5];
+    let mut error = None;
+    for (key, _) in scan(raw).members {
+        match names.iter().position(|name| matches(key, name).0) {
+            Some(i) if seen[i] => error = Some(format!("packet data holds \"{}\" twice", names[i])),
+            Some(i) => seen[i] = true,
+            None => error = Some("packet data holds a key other than the ICS-20 fields".into()),
+        }
+    }
+    if let Some(why) = error {
+        return Err(why);
+    }
+    match crate::ibc::transfer_fields(raw) {
+        ([_, _, _, _, memo], Ok(())) => forward_memo(&memo),
+        _ => Ok(()),
+    }
+}
+
+fn forward_memo(memo: &[u8]) -> Result<(), String> {
+    let fail = |why: &str| Err(why.to_string());
+    let top = scan(memo);
+    let mut forward = &memo[..0];
+    let mut count = 0;
+    let mut variant = false;
+    for &(key, value) in &top.members {
+        match matches(key, "forward") {
+            (true, _) => {
+                count += 1;
+                forward = value
+            }
+            (_, similar) => variant |= similar,
+        }
+    }
+    // The middleware forwards only a memo with a "forward" key that is not null.
+    if !top.object || count == 0 || (count == 1 && forward == b"null") {
+        return Ok(());
+    }
+    if top.depth > DEPTH {
+        return Err(format!("memo nests deeper than {DEPTH} levels"));
+    }
+    let Ok(doc) = crate::json_compact::scan(memo) else {
+        return Ok(());
+    };
+    if count > 1 {
+        return fail("duplicate key \"forward\"");
+    }
+    if variant {
+        return fail("a key other than \"forward\" must not match \"forward\" ignoring case");
+    }
+    if memo.len() > MEMO {
+        return Err(format!("memo is longer than {MEMO} bytes"));
+    }
+    if std::str::from_utf8(memo).is_err() || lone_surrogate(memo) {
+        return fail("memo must be valid UTF-8 without lone surrogate escapes");
+    }
+    if !within_limits(&doc, true) {
+        return Err(format!(
+            "memo repeats a key, nests deeper than {DEPTH} levels, or has a forward.next that is not null, an object, or a string holding a JSON object"
+        ));
+    }
+
+    let metadata = scan(forward);
+    if !metadata.object {
+        return fail("forward must be a JSON object");
+    }
+    let names = ["receiver", "port", "channel", "timeout", "retries", "next"];
+    let mut fields: [Option<&[u8]>; 6] = [None; 6];
+    let mut error = None;
+    for &(key, value) in &metadata.members {
+        for (field, name) in fields.iter_mut().zip(names) {
+            match matches(key, name) {
+                (true, _) if field.is_some() => error = Some(format!("duplicate key \"{name}\"")),
+                (true, _) => *field = Some(value),
+                (_, true) => {
+                    error = Some(format!(
+                        "a key other than \"{name}\" must not match \"{name}\" ignoring case"
+                    ))
+                }
+                _ => (),
+            }
+        }
+    }
+    if let Some(why) = error {
+        return Err(why);
+    }
+    for (field, name) in fields[..3].iter().zip(names) {
+        if field.is_some_and(|value| value[0] != b'"') {
+            return Err(format!("forward.{name} must be a string"));
+        }
+    }
+    let number = fields[3].filter(|value| value[0] == b'-' || value[0].is_ascii_digit());
+    if fields[3].is_some_and(|value| number.is_none() && value[0] != b'"') {
+        return fail("forward.timeout must be a string or a number");
+    }
+    if fields[4].is_some_and(|v| v != b"null" && !v.iter().all(|b| b.is_ascii_digit())) {
+        return fail("forward.retries must be a non-negative integer");
+    }
+    let invalid = "invalid forward metadata";
+    let mut names = [vec![], vec![], vec![]];
+    for (name, field) in names.iter_mut().zip(fields) {
+        if let Some(raw) = field {
+            *name = json::go_unescape(raw)?;
+        }
+    }
+    if crate::ibc::route_error(names)?.is_some() {
+        return fail(invalid);
+    }
+    let finite = |raw| {
+        String::from_utf8_lossy(raw)
+            .parse()
+            .is_ok_and(f64::is_finite)
+    };
+    let timeout = fields[3].is_none_or(|raw| match number {
+        Some(_) => finite(raw),
+        None => crate::ibc::sdk_duration(raw).is_ok(),
+    });
+    let retries = fields[4]
+        .is_none_or(|raw| raw == b"null" || String::from_utf8_lossy(raw).parse::<u8>().is_ok());
+    if !timeout || !retries {
+        return fail(invalid);
+    }
+    if let Some(next) = fields[5].filter(|value| value[0] == b'"') {
+        // The middleware writes the text of the string as the next memo.
+        let next = json::go_unescape(next)?;
+        if crate::json_compact::scan(&next).is_err() || lone_surrogate(&next) {
+            return fail("forward.next must be JSON");
+        }
+    }
+    if let Some(raw) = number {
+        let time = String::from_utf8_lossy(raw).parse().unwrap_or(f64::NAN);
+        let limit = 9223372036854775808.0;
+        if !(time >= -limit && time < limit && time == time.trunc()) {
+            return fail("forward.timeout must be an integer in the int64 range");
+        }
+    }
+    Ok(())
+}
+
+// The depth is bounded here: the caller has checked it for the outer memo, and
+// a deeper string memo stops the walk at the limit.
+fn within_limits(doc: &crate::json_compact::Document, forward: bool) -> bool {
+    let mut pending = vec![(0, 1, forward, false)];
+    while let Some((node, depth, fold, metadata)) = pending.pop() {
+        let raw = doc.raw(node);
+        if !matches!(raw[0], b'{' | b'[') {
+            continue;
+        }
+        if depth > DEPTH {
+            return false;
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for &child in doc.children(node) {
+            let mut inner = false;
+            if raw[0] == b'{' {
+                let Ok(mut key) = json::go_unescape(doc.key(child)) else {
+                    return false;
+                };
+                if fold {
+                    key = crate::letters::fold(&String::from_utf8_lossy(&key)).into_bytes();
+                }
+                if metadata && key == b"NEXT" && !next_within_limits(doc.raw(child)) {
+                    return false;
+                }
+                inner = forward && depth == 1 && key == b"FORWARD";
+                if !keys.insert(key) {
+                    return false;
+                }
+            }
+            let object = inner && doc.raw(child)[0] == b'{';
+            pending.push((child, depth + 1, object, object));
+        }
+    }
+    true
+}
+fn next_within_limits(raw: &[u8]) -> bool {
+    match raw[0] {
+        b'n' | b'{' => true,
+        b'"' => {
+            let Ok(text) = json::go_unescape(raw) else {
+                return false;
+            };
+            // The middleware cannot encode other text and returns an error.
+            crate::json_compact::scan(&text).map_or(true, |doc| {
+                doc.raw(0)[0] == b'{' && within_limits(&doc, false)
+            })
+        }
+        _ => false,
+    }
+}
+
+struct Scan<'a> {
+    object: bool,
+    depth: usize,
+    members: Vec<(&'a [u8], &'a [u8])>,
+}
+// Read the members of an object from text that need not be valid JSON, in one
+// pass. The keys keep their escapes and have no quotes.
+fn scan(raw: &[u8]) -> Scan<'_> {
+    let mut result = Scan {
+        object: false,
+        depth: 0,
+        members: vec![],
+    };
+    let mut i = skip_space(raw, 0);
+    if raw.get(i) != Some(&b'{') {
+        return result;
+    }
+    result.object = true;
+    result.depth = 1;
+    loop {
+        i = skip_space(raw, i + 1);
+        if raw.get(i) != Some(&b'"') {
+            return result;
+        }
+        let end = skip_string(raw, i);
+        let key = &raw[i + 1..(end - 1).max(i + 1)];
+        i = skip_space(raw, end);
+        if raw.get(i) != Some(&b':') {
+            return result;
+        }
+        let start = skip_space(raw, i + 1);
+        let (end, depth) = skip_value(raw, start);
+        result.depth = result.depth.max(1 + depth);
+        if start < end {
+            let blank = |b: &&u8| matches!(b, 9 | 10 | 13 | 32);
+            let tail = raw[start..end].iter().rev().take_while(blank).count();
+            result.members.push((key, &raw[start..end - tail]));
+        }
+        i = skip_space(raw, end);
+        if raw.get(i) != Some(&b',') {
+            return result;
+        }
+    }
+}
+fn skip_value(raw: &[u8], mut i: usize) -> (usize, usize) {
+    let mut level = 0;
+    let mut depth = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'"' => {
+                i = skip_string(raw, i);
+                if level == 0 {
+                    return (i, depth);
+                }
+                continue;
+            }
+            b'{' | b'[' => {
+                level += 1;
+                depth = depth.max(level);
+            }
+            b'}' | b']' if level == 0 => return (i, depth),
+            b'}' | b']' => {
+                level -= 1;
+                if level == 0 {
+                    return (i + 1, depth);
+                }
+            }
+            b',' if level == 0 => return (i, depth),
+            _ => (),
+        }
+        i += 1;
+    }
+    (raw.len(), depth)
+}
+fn skip_string(raw: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < raw.len() {
+        match raw[i] {
+            b'\\' => i += 1,
+            b'"' => return i + 1,
+            _ => (),
+        }
+        i += 1;
+    }
+    raw.len()
+}
+fn skip_space(raw: &[u8], mut i: usize) -> usize {
+    while matches!(raw.get(i), Some(9 | 10 | 13 | 32)) {
+        i += 1;
+    }
+    i
+}
+
+// Whether a key is the name, and whether it is like the name for a decoder
+// that ignores case, '_' and '-'.
+fn matches(key: &[u8], name: &str) -> (bool, bool) {
+    let mut exact = name.chars();
+    let mut similar = name.chars();
+    let mut result = (true, true);
+    let mut i = 0;
+    while i < key.len() && (result.0 || result.1) {
+        let (c, n) = rune(key, i);
+        i += n;
+        result.0 = result.0 && exact.next() == Some(c);
+        if result.1 && c != '_' && c != '-' {
+            // Two characters outside ASCII fold to a letter.
+            let folded = match c {
+                'ſ' => 's',
+                '\u{212a}' => 'k',
+                _ => c.to_ascii_lowercase(),
+            };
+            result.1 = similar.next() == Some(folded);
+        }
+    }
+    (
+        result.0 && exact.next().is_none(),
+        result.1 && similar.next().is_none(),
+    )
+}
+// One character of an escaped string and its length, as Go decodes it.
+fn rune(raw: &[u8], i: usize) -> (char, usize) {
+    const BAD: char = char::REPLACEMENT_CHARACTER;
+    if raw[i] != b'\\' {
+        let end = raw.len().min(i + 4);
+        let valid = match std::str::from_utf8(&raw[i..end]) {
+            Ok(text) => Some(text),
+            Err(e) => std::str::from_utf8(&raw[i..i + e.valid_up_to()]).ok(),
+        };
+        return match valid.and_then(|text| text.chars().next()) {
+            Some(c) => (c, c.len_utf8()),
+            None => (BAD, 1),
+        };
+    }
+    match raw.get(i + 1) {
+        None => (BAD, 1),
+        Some(b'u') => {
+            let first = unit(raw, i + 2);
+            if !(0xd800..0xe000).contains(&first) {
+                return (char::from_u32(first).unwrap_or(BAD), 6);
+            }
+            if first < 0xdc00 && raw.get(i + 6..i + 8) == Some(b"\\u") {
+                let second = unit(raw, i + 8);
+                if (0xdc00..0xe000).contains(&second) {
+                    let code = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                    return (char::from_u32(code).unwrap_or(BAD), 12);
+                }
+            }
+            (BAD, 6)
+        }
+        Some(b'b') => ('\u{8}', 2),
+        Some(b'f') => ('\u{c}', 2),
+        Some(b'n') => ('\n', 2),
+        Some(b'r') => ('\r', 2),
+        Some(b't') => ('\t', 2),
+        Some(&c) => (c as char, 2),
+    }
+}
+fn unit(raw: &[u8], i: usize) -> u32 {
+    raw.get(i..i + 4)
+        .filter(|hex| hex.iter().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|hex| std::str::from_utf8(hex).ok())
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or(0xfffd)
+}
+fn lone_surrogate(raw: &[u8]) -> bool {
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let end = skip_string(raw, i);
+        let text = &raw[i + 1..(end - 1).max(i + 1)];
+        let mut j = 0;
+        while j < text.len() {
+            if text[j] != b'\\' {
+                j += 1;
+                continue;
+            }
+            let surrogate =
+                text.get(j + 1) == Some(&b'u') && (0xd800..0xe000).contains(&unit(text, j + 2));
+            let (_, n) = rune(text, j);
+            if surrogate && n != 12 {
+                return true;
+            }
+            j += if surrogate { n } else { 2 };
+        }
+        i = end;
+    }
+    false
+}
+
+// The ante handler of v10 and v11 refuses deposits that v11 would have to
+// migrate, but only outside of blocks.
+pub fn escrow(body: &Msg) -> Res<Option<(usize, String)>> {
+    for item in body.many(1) {
+        let any = Msg::read(item, true)?;
+        if any.b(1) != crate::fibre::DEPOSIT {
+            continue;
+        }
+        let deposit = Msg::read(any.b(2), true)?;
+        let signer = deposit.b(1);
+        let own = crate::address::encode(&crate::bank::account(signer)?);
+        if signer != own.as_slice() {
+            return Ok(Some((
+                7,
+                format!(
+                    "signer {} is not canonical, use {}: invalid address",
+                    String::from_utf8_lossy(signer),
+                    String::from_utf8_lossy(&own)
+                ),
+            )));
+        }
+        let denom = Msg::read(deposit.b(2), true)?.b(1);
+        if denom != b"utia" {
+            return Ok(Some((
+                10,
+                format!(
+                    "escrow deposits must be in utia, got {}: invalid coins",
+                    String::from_utf8_lossy(denom)
+                ),
+            )));
+        }
+    }
+    Ok(None)
+}

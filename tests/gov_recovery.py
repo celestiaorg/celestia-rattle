@@ -17,9 +17,10 @@ from signed_scenario import compare
 def run(net, mode):
     start = 1791955755 if net == "empty" else 1792048738
     gov = bech32(sha256(b"gov").digest()[:20]).decode()
-    solo = mode in ("solo", "same_key", "short")
+    solo = mode in ("solo", "same_key", "short", "solo_other")
+    other = mode in ("other", "solo_other")
     subject = "06-solomachine-1" if solo else "07-tendermint-0"
-    sub = subject[:-1] + "2"
+    sub = "06-solomachine-2" if solo != other else "07-tendermint-2"
     validator = None
 
     def configure(g, a, b):
@@ -76,6 +77,13 @@ def run(net, mode):
             genesis["clients_metadata"].append(
                 {"client_id": sub, "client_metadata": metadata}
             )
+        if other:
+            # The substitute has the other type, and a larger height.
+            new = deepcopy(genesis["clients"][1 - idx]["client_state"])
+            tendermint = genesis["clients"][0]["client_state"]
+            if mode == "other":
+                tendermint["chain_id"] = "example"
+                tendermint["latest_height"] = {"revision_height": "5"}
         genesis["clients"].append({"client_id": sub, "client_state": new})
 
         def recover(x, y):
@@ -117,7 +125,9 @@ def run(net, mode):
             lambda h: probes,
         )
 
-    records = compare(net, scenario, configure)
+    records = compare(net, scenario, configure, reference=False)
+    if records is None:
+        return
     passed = [
         b"proposal_passed" in e
         for q, r, _ in records
@@ -147,5 +157,7 @@ if __name__ == "__main__":
             "solo",
             "same_key",
             "short",
+            "other",
+            "solo_other",
         ):
             run(net, case)

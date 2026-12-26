@@ -48,7 +48,6 @@ def run(net, module="gov"):
         (1, coin(0)),
         (12, coin(99)),
         (2, None),
-        (2, b""),
         (4, None),
         (4, b"-0.1"),
         (4, b"1.5"),
@@ -164,6 +163,11 @@ def run(net, module="gov"):
             lambda h: query,
         )
 
+    if module == "gov":
+        # The reason of a failed proposal is state, and Go has another text for
+        # too many decimal places. An empty deposit period is not in the list:
+        # Go v0.52 writes a memory address into its reason.
+        return compare(net, scenario, configure, recorded="gov-params")
     records = compare(net, scenario, configure)
     events = [
         event

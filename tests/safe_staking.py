@@ -52,7 +52,7 @@ def run(net, mode):
                 [1] * len(items),
                 lambda h: [],
             )
-        pub = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        pub = ed25519.Ed25519PrivateKey.from_private_bytes(bytes(32)).public_key().public_bytes_raw()
         start = [tx(1, 0, register(b, pub)), tx(0, 0, delegate(a, op, 500000))]
         queries = [
             q(b"Validator", src),
@@ -96,7 +96,7 @@ def run(net, mode):
         ]
         return cases, [0] * (len(items) + 4), lambda h: []
 
-    compare(net, scenario, configure)
+    compare(net, scenario, configure, recorded=f"safe-staking-{mode}")
 
 
 if __name__ == "__main__":

@@ -175,14 +175,20 @@ def run(
     alter=None,
     payload=data,
     customize=None,
+    ack=None,
+    channels=None,
+    forwarded=True,
+    **recording,
 ):
     now = 1800000000000000000 if expired else 1750000000000000000
-    key = Ed25519PrivateKey.generate()
+    key = Ed25519PrivateKey.from_private_bytes(bytes(32))
     pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
     def configure(g, a, b):
         escrow(g, a, b, pub, now, amount, payload)
-        if direct_ack is not None:
+        if channels:
+            channels(g["ibc"]["channel_genesis"]["channels"])
+        if direct_ack is not None or not forwarded:
             return
         original = data(a, b"not-local" if fallback else b, amount)
         record = dict(
@@ -216,7 +222,7 @@ def run(
             now,
             timeout,
             amount,
-            direct_ack,
+            ack or direct_ack,
             on_close,
             alter,
             payload=payload,
@@ -253,7 +259,9 @@ def run(
 
         return [[], [tx(0, 0, item)], []], [5 if expired else expected], queries
 
-    records = compare(net, scenario, configure)
+    records = compare(net, scenario, configure, **recording)
+    if recording:
+        return records
     if sweep:
         from gas_steps import second_block
 

@@ -1,7 +1,12 @@
 //! C ABI for verification, local consensus signing and protocol adapters.
+use curve25519_dalek::{
+    edwards::{CompressedEdwardsY, EdwardsPoint},
+    scalar::Scalar,
+    traits::IsIdentity,
+};
 use k256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use ripemd::Ripemd160;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 /// Verify a Cosmos secp256k1 address and compact low-S signature.
 ///
@@ -31,6 +36,10 @@ pub unsafe extern "C" fn verify_cosmos_direct(
             std::slice::from_raw_parts(sig, sig_len),
         )
     };
+    // The library also reads the compact form of SEC1, which Go refuses.
+    if !matches!(pk[0], 2 | 3) {
+        return false;
+    }
     let Ok(key) = VerifyingKey::from_sec1_bytes(pk) else {
         return false;
     };
@@ -42,6 +51,47 @@ pub unsafe extern "C" fn verify_cosmos_direct(
     }
     let expected = Ripemd160::digest(Sha256::digest(pk));
     expected[..] == *addr && key.verify(data, &signature).is_ok()
+}
+
+/// Verify a compact low-S secp256k1 signature of any key that Go can parse.
+/// A solo machine may use an uncompressed or hybrid key.
+///
+/// # Safety
+/// Rattle supplies immutable borrowed key, signing document and signature
+/// slices for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify_secp256k1(
+    key: *const u8,
+    key_len: usize,
+    doc: *const u8,
+    doc_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> bool {
+    if !matches!(key_len, 33 | 65) || sig_len != 64 || doc_len == 0 {
+        return false;
+    }
+    let (key, doc, sig) = unsafe {
+        (
+            std::slice::from_raw_parts(key, key_len),
+            std::slice::from_raw_parts(doc, doc_len),
+            std::slice::from_raw_parts(sig, sig_len),
+        )
+    };
+    let mut key = key.to_vec();
+    match (key.len(), key[0]) {
+        (33, 2 | 3) | (65, 4) => (),
+        // The hybrid prefix repeats the parity of the second coordinate.
+        (65, prefix @ (6 | 7)) if key[64] & 1 == prefix & 1 => key[0] = 4,
+        _ => return false,
+    }
+    let Ok(key) = VerifyingKey::from_sec1_bytes(&key) else {
+        return false;
+    };
+    let Ok(signature) = Signature::from_slice(sig) else {
+        return false;
+    };
+    signature.normalize_s().is_none() && key.verify(doc, &signature).is_ok()
 }
 
 /// Derive the Cosmos address of a compressed secp256k1 key.
@@ -64,7 +114,46 @@ pub unsafe extern "C" fn cosmos_address(
     true
 }
 
-/// Verify a validator's Ed25519 signature over the raw Fibre document.
+// The parts of an Ed25519 check that every caller shares. A and R may use
+// noncanonical encodings, as in Go. S must be below the group order.
+struct Ed25519Check {
+    expected: EdwardsPoint,
+    r: [u8; 32],
+}
+
+/// Compute R' = [S]B - [k]A for a borrowed key, message and signature.
+///
+/// # Safety
+/// All three inputs are immutable Rattle slices valid during the call.
+unsafe fn ed25519_check(
+    pk: *const u8,
+    pk_len: usize,
+    data: *const u8,
+    data_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> Option<Ed25519Check> {
+    if pk_len != 32 || sig_len != 64 || data_len == 0 {
+        return None;
+    }
+    let pk = unsafe { *pk.cast::<[u8; 32]>() };
+    let data = unsafe { std::slice::from_raw_parts(data, data_len) };
+    let sig = unsafe { std::slice::from_raw_parts(sig, sig_len) };
+    let r: [u8; 32] = sig[..32].try_into().ok()?;
+    let s: Option<Scalar> = Scalar::from_canonical_bytes(sig[32..].try_into().ok()?).into();
+    let a = CompressedEdwardsY(pk).decompress()?;
+    let digest = Sha512::new()
+        .chain_update(r)
+        .chain_update(pk)
+        .chain_update(data)
+        .finalize();
+    let k = Scalar::from_bytes_mod_order_wide(&digest.into());
+    let expected = EdwardsPoint::vartime_double_scalar_mul_basepoint(&k, &-a, &s?);
+    Some(Ed25519Check { expected, r })
+}
+
+/// Verify a CometBFT Ed25519 signature with the ZIP-215 rules, which
+/// celestia-core uses for votes, headers and secret connections.
 ///
 /// # Safety
 /// All three inputs are immutable Rattle slices valid during the call.
@@ -77,17 +166,32 @@ pub unsafe extern "C" fn validator_signature(
     sig: *const u8,
     sig_len: usize,
 ) -> bool {
-    if pk_len != 32 || sig_len != 64 || data_len == 0 {
-        return false;
-    }
-    let pk = unsafe { &*pk.cast::<[u8; 32]>() };
-    let data = unsafe { std::slice::from_raw_parts(data, data_len) };
-    let sig = unsafe { &*sig.cast::<[u8; 64]>() };
-    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(pk) else {
+    let check = unsafe { ed25519_check(pk, pk_len, data, data_len, sig, sig_len) };
+    let Some(check) = check else {
         return false;
     };
-    key.verify_strict(data, &ed25519_dalek::Signature::from_bytes(sig))
-        .is_ok()
+    // The cofactor clears small-order components of A and R.
+    CompressedEdwardsY(check.r)
+        .decompress()
+        .is_some_and(|r| (r - check.expected).mul_by_cofactor().is_identity())
+}
+
+/// Verify a validator's signature over a Fibre promise. Settlement calls
+/// Go's crypto/ed25519, which has no cofactor and compares R as bytes.
+///
+/// # Safety
+/// All three inputs are immutable Rattle slices valid during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fibre_signature(
+    pk: *const u8,
+    pk_len: usize,
+    data: *const u8,
+    data_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> bool {
+    let check = unsafe { ed25519_check(pk, pk_len, data, data_len, sig, sig_len) };
+    check.is_some_and(|c| c.expected.compress().to_bytes() == c.r)
 }
 
 /// Hyperlane message and Merkle tree hashing.
@@ -171,51 +275,44 @@ pub unsafe extern "C" fn verify_sp1(
     code
 }
 
-/// Check a single ICS23 existence or nonexistence proof. The caller
-/// checks the path and chains the store root to the trusted app hash.
+/// Hash data with an ICS23 operation and return the digest length. Return
+/// zero for operations that the Go implementation does not support.
 ///
 /// # Safety
-/// Each input is a borrowed Rattle slice valid throughout this call.
+/// Rattle supplies disjoint slices, and the output holds 64 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn verify_ics23(
-    proof: *const u8,
-    n: usize,
-    spec: *const u8,
-    s: usize,
-    root: *const u8,
-    r: usize,
-    key: *const u8,
-    k: usize,
-    value: *const u8,
-    v: usize,
-) -> bool {
-    use ics23::HostFunctionsManager as Host;
-    use prost::Message;
-    if n == 0 || s == 0 || r != 32 || k == 0 {
-        return false;
+pub unsafe extern "C" fn ics23_hash(
+    op: usize,
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    use blake2::{Blake2b512, Blake2s256};
+    use sha2::{Sha512, Sha512_256};
+    if cap != 64 {
+        return 0;
     }
-    let (proof, spec, root, key) = unsafe {
-        (
-            std::slice::from_raw_parts(proof, n),
-            std::slice::from_raw_parts(spec, s),
-            std::slice::from_raw_parts(root, r).to_vec(),
-            std::slice::from_raw_parts(key, k),
-        )
+    let data = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
     };
-    let Ok(proof) = ics23::CommitmentProof::decode(proof) else {
-        return false;
+    let out = unsafe { std::slice::from_raw_parts_mut(out, cap) };
+    let mut put = |hash: &[u8]| {
+        out[..hash.len()].copy_from_slice(hash);
+        hash.len()
     };
-    let Ok(spec) = ics23::ProofSpec::decode(spec) else {
-        return false;
-    };
-    if spec != ics23::iavl_spec() && spec != ics23::tendermint_spec() {
-        return false;
+    match op {
+        1 => put(&Sha256::digest(data)),
+        2 => put(&Sha512::digest(data)),
+        4 => put(&Ripemd160::digest(data)),
+        5 => put(&Ripemd160::digest(Sha256::digest(data))),
+        6 => put(&Sha512_256::digest(data)),
+        7 => put(&Blake2b512::digest(data)),
+        8 => put(&Blake2s256::digest(data)),
+        _ => 0,
     }
-    if v == 0 {
-        return ics23::verify_non_membership::<Host>(&proof, &spec, &root, key);
-    }
-    let value = unsafe { std::slice::from_raw_parts(value, v) };
-    ics23::verify_membership::<Host>(&proof, &spec, &root, key, value)
 }
 
 /// Decode a compressed SEC1 P-256 public key for the SDK interface registry.
@@ -224,9 +321,12 @@ pub unsafe extern "C" fn verify_ics23(
 /// The Rattle caller provides a readable borrowed slice for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valid_p256(data: *const u8, len: usize) -> bool {
-    len == 33
-        && p256::PublicKey::from_sec1_bytes(unsafe { std::slice::from_raw_parts(data, len) })
-            .is_ok()
+    if len != 33 {
+        return false;
+    }
+    let data = unsafe { std::slice::from_raw_parts(data, len) };
+    // Go does not read the compact form of SEC1.
+    matches!(data[0], 2 | 3) && p256::PublicKey::from_sec1_bytes(data).is_ok()
 }
 
 /// Verify the SDK's fixed width, low-S P-256 signature.
@@ -253,6 +353,9 @@ pub unsafe extern "C" fn verify_p256(
             std::slice::from_raw_parts(sig, sig_len),
         )
     };
+    if !matches!(key[0], 2 | 3) {
+        return false;
+    }
     let Ok(public) = p256::ecdsa::VerifyingKey::from_sec1_bytes(key) else {
         return false;
     };
@@ -471,39 +574,6 @@ pub unsafe extern "C" fn eth_signer(
     true
 }
 
-/// Calculate a candidate root for one ICS23 existence proof. The caller
-/// verifies each key/value binding and compares the final root to consensus.
-///
-/// # Safety
-/// Input and output must be disjoint slices valid for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ics23_subroot(
-    data: *const u8,
-    len: usize,
-    out: *mut u8,
-    cap: usize,
-) -> bool {
-    use ics23::{HostFunctionsManager, commitment_proof::Proof};
-    use prost::Message;
-    if len == 0 || cap != 32 {
-        return false;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    let Ok(proof) = ics23::CommitmentProof::decode(bytes) else {
-        return false;
-    };
-    let Some(Proof::Exist(existence)) = proof.proof else {
-        return false;
-    };
-    let Ok(root) = ics23::calculate_existence_root::<HostFunctionsManager>(&existence) else {
-        return false;
-    };
-    if root.len() != cap {
-        return false;
-    }
-    unsafe { std::slice::from_raw_parts_mut(out, cap) }.copy_from_slice(&root);
-    true
-}
 mod transport;
 
 /// RFC 6455 opening handshake. SHA-1 is required by this wire format.

@@ -95,6 +95,44 @@ pub fn hex(b: &[u8]) -> Vec<u8> {
     }
     out
 }
+fn string(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).into_owned()
+}
+// The text of a Go panic that stops a handler.
+pub fn panic(err: &str) -> Option<&'static str> {
+    match err {
+        "nil integer" => Some("runtime error: invalid memory address or nil pointer dereference"),
+        "SDK number out of range" => Some("integer overflow"),
+        _ => None,
+    }
+}
+
+// Decoding leaves an omitted integer nil. Go panics when it is first used.
+fn int(raw: &[u8]) -> Res<Value> {
+    if raw.is_empty() {
+        return Err("nil integer");
+    }
+    Value::digits(&crate::txdecode::canonical_int(raw)?, false)
+}
+// sdk.NewCoins drops a zero coin and panics on any other invalid one.
+fn coin_set(gas: &RefCell<Meter>, coin: &Msg) -> Res<Value> {
+    let n = int(coin.b(2))?;
+    if n.zero() {
+        return Ok(n);
+    }
+    let name = string(coin.b(1));
+    let shown = format!("{}{name}", n.text(false));
+    let reason = if bank::denom(coin.b(1)).is_err() {
+        format!("invalid denom: {name}")
+    } else if n.cmp(&Value::default()).is_lt() {
+        format!("coin {shown} amount is not positive")
+    } else {
+        return Ok(n);
+    };
+    Err(gas
+        .borrow_mut()
+        .reject(111222, format!("invalid coin set {shown}: {reason}")))
+}
 pub fn text(raw: &[u8]) -> Res<&str> {
     std::str::from_utf8(raw).map_err(|_| "invalid Hyperlane string")
 }
@@ -166,6 +204,20 @@ impl Kv<'_, '_> {
             .borrow_mut()
             .read(k.len(), v.unwrap_or_default().len())?;
         v.map(|v| v.to_vec()).ok_or("missing Hyperlane record")
+    }
+    // Reads a record whose absence the message server reports in its own words.
+    fn lookup(
+        &mut self,
+        k: &[u8],
+        why: &mut Option<String>,
+        missing: impl Fn() -> String,
+    ) -> Res<Vec<u8>> {
+        self.get(k).map_err(|e| {
+            if e == "missing Hyperlane record" {
+                *why = Some(missing());
+            }
+            e
+        })
     }
     pub fn values(&mut self, prefix: &[u8]) -> Res<Vec<Vec<u8>>> {
         let mut items = vec![];
@@ -249,7 +301,9 @@ fn mailbox(
     let mut i = 0;
     if !create {
         i = id(m.b(2))?;
-        raw = core.get(&key(&[0, 1], i))?;
+        raw = core.lookup(&key(&[0, 1], i), why, || {
+            format!("failed to find mailbox with id: {}", string(m.b(2)))
+        })?;
         if Msg::parse(&raw)?.b(2) != owner {
             *why = Some(format!(
                 "{} does not own mailbox with id {}",
@@ -277,9 +331,9 @@ fn mailbox(
                 0 => 5,
                 3 => 4,
                 4 => 1,
-                _ => return Err("unknown hook type"),
+                _ => 0,
             };
-            core.has(&key(&[2, sub], number))
+            sub != 0 && core.has(&key(&[2, sub], number))
         };
         if !exists {
             *why = Some(format!(
@@ -309,14 +363,19 @@ fn mailbox(
             ],
         );
     } else {
+        let renounce = m.n(7) != 0;
+        if renounce && !m.b(6).is_empty() {
+            *why = Some("cannot set new owner and renounce ownership at the same time".into());
+            return Err("conflicting mailbox owner");
+        }
         if !m.b(6).is_empty() {
-            crate::bank::account(m.b(6))?;
+            if crate::bank::account(m.b(6)).is_err() {
+                *why = Some("invalid new owner".into());
+                return Err("invalid mailbox owner");
+            }
             next_owner = m.b(6);
         }
-        if m.n(7) != 0 {
-            if !m.b(6).is_empty() {
-                return Err("conflicting mailbox owner");
-            }
+        if renounce {
             next_owner = &[];
         }
         event(
@@ -460,6 +519,9 @@ fn manage(
     Ok(vec![])
 }
 
+// Module numbers of the unused, routing, Merkle root and message ID modules.
+pub const ISMS: &[&[u8]] = &[b"00000000", b"00000001", b"00000004", b"00000005"];
+
 pub fn ism_exists(core: &mut Kv, v: &[u8]) -> Res<bool> {
     let number = id(v)?;
     if &v[42..50] == b"0000002a" {
@@ -468,8 +530,10 @@ pub fn ism_exists(core: &mut Kv, v: &[u8]) -> Res<bool> {
             .zkism
             .as_ref()
             .is_some_and(|(t, cache)| cache.read(t, &key(&[0], number)).is_some()))
-    } else {
+    } else if ISMS.contains(&&v[42..50]) {
         Ok(core.has(&key(&[1, 0], number)))
+    } else {
+        Ok(false)
     }
 }
 
@@ -490,22 +554,58 @@ fn configure(
     }
     if url == CONFIG || url == ENROLL {
         let i = id(m.b(2))?;
+        let (record, address) = (key(&[1], i), string(m.b(2)));
         let original = if url == CONFIG {
-            core.get(&key(&[2, 1], i))?
+            core.lookup(&key(&[2, 1], i), why, || {
+                format!("igp does not exist: {address}")
+            })?
         } else {
-            warp.get(&key(&[1], i))?
+            warp.lookup(&record, why, || {
+                format!("token with id {address} not found")
+            })?
         };
         if Msg::parse(&original)?.b(2) != owner {
+            let owner = string(owner);
+            *why = Some(if url == CONFIG {
+                format!(
+                    "failed to set DestinationGasConfigs: {owner} is not the owner of igp with id {address}"
+                )
+            } else {
+                format!("{owner} does not own token with id {address}")
+            });
             return Err("wrong Hyperlane owner");
         }
         let cfg = Msg::parse(m.b(3))?;
-        let gas = crate::txdecode::canonical_int(cfg.b(3))?;
+        if m.many(3).is_empty() {
+            if url == CONFIG {
+                return Err("nil integer");
+            }
+            *why = Some("invalid remote router".into());
+            return Err("missing remote router");
+        }
+        if url == CONFIG && cfg.many(2).is_empty() {
+            *why = Some("failed to set DestinationGasConfigs: gas Oracle is required".into());
+            return Err("missing gas oracle");
+        }
+        if url == ENROLL && cfg.b(2).is_empty() {
+            *why = Some("invalid receiver contract".into());
+            return Err("invalid receiver contract");
+        }
+        // Marshaling writes an omitted integer as zero.
+        let written = |raw: &[u8]| {
+            if raw.is_empty() {
+                Ok(b"0".to_vec())
+            } else {
+                crate::txdecode::canonical_int(raw)
+            }
+        };
+        let gas = written(cfg.b(3))?;
         let mut stored = Vec::new();
         integer(&mut stored, 1, cfg.n(1));
         if url == CONFIG {
             let oracle = Msg::parse(cfg.b(2))?;
-            let rate = crate::txdecode::canonical_int(oracle.b(1))?;
-            let price = crate::txdecode::canonical_int(oracle.b(2))?;
+            let rate = written(oracle.b(1))?;
+            let price = written(oracle.b(2))?;
             let mut normalized = message(1, &rate);
             bytes(&mut normalized, 2, &price);
             bytes(&mut stored, 2, &normalized);
@@ -524,7 +624,6 @@ fn configure(
                 ],
             );
         } else {
-            id(cfg.b(2))?;
             bytes(&mut stored, 2, cfg.b(2));
             bytes(&mut stored, 3, &gas);
             warp.set(domain(key(&[2], i), cfg.n(1))?, stored);
@@ -541,6 +640,16 @@ fn configure(
             );
         }
         return Ok(vec![]);
+    }
+    if (url == IGP && bank::denom(m.b(2)).is_err())
+        || (url == TOKEN && bank::denom(m.b(3)).is_err())
+    {
+        *why = Some(if url == IGP {
+            format!("denom {} is invalid", string(m.b(2)))
+        } else {
+            format!("origin denom {} is invalid", string(m.b(3)))
+        });
+        return Err("invalid Hyperlane denomination");
     }
     if (url == TOKEN || url == SYNTH || url == NATIVE || url == MERKLE)
         && !core.has(&key(&[0, 1], id(m.b(2))?))
@@ -674,7 +783,16 @@ impl Block {
             gas: meter,
         };
         let url = any.b(1);
-        let m = Msg::parse(any.b(2))?;
+        let version = {
+            let t = &stores
+                .iter()
+                .find(|s| s.name == b"consensus")
+                .ok_or("missing consensus")?
+                .tree;
+            Msg::parse(Msg::parse(t.at(t.root, b"Consensus").unwrap_or_default())?.b(4))?.n(1)
+        };
+        let raw = crate::txdecode::hyperlane(url, any.b(2), version == 9)?;
+        let m = Msg::parse(&raw)?;
         if crate::zkism::supports(url) {
             let (tree, cache) = core.zkism.take().ok_or("missing zkism")?;
             let mut zk = Kv {
@@ -702,19 +820,11 @@ impl Block {
             out.response(url, &response?);
             return Ok(());
         }
-        let version = || -> Res<usize> {
-            let t = &stores
-                .iter()
-                .find(|s| s.name == b"consensus")
-                .ok_or("missing consensus")?
-                .tree;
-            Ok(Msg::parse(Msg::parse(t.at(t.root, b"Consensus").unwrap_or_default())?.b(4))?.n(1))
-        };
         let signer = crate::routing::signer(url);
         if signer != 0 {
             out.start(url, m.b(signer), b"core");
             let response =
-                crate::routing::execute(&mut core, url, &m, out, version()? == 9, why, code);
+                crate::routing::execute(&mut core, url, &m, out, version == 9, why, code);
 
             out.response(url, &response?);
             return Ok(());
@@ -764,14 +874,22 @@ impl Block {
         };
         let response = match url {
             REMOTE => {
-                let result = remote(&mut core, &mut warp, &mut funds, &m, out, None, why);
+                let result = remote(
+                    &mut core,
+                    &mut warp,
+                    &mut funds,
+                    &m,
+                    out,
+                    None,
+                    why,
+                    version == 9,
+                );
                 if result == Err("unknown no-op hook") {
                     *code = 3;
                 }
                 result
             }
             FORWARD | PAY => {
-                let version = version()?;
                 if url == PAY {
                     pay_direct(&mut core, &mut funds, &m, out, why, version == 9)
                 } else {
@@ -786,13 +904,13 @@ impl Block {
                 out,
                 why,
                 code,
-                version()? == 9,
+                version == 9,
             ),
             crate::checkpoint::ANNOUNCE => {
-                crate::checkpoint::announce(&mut core, &m, out, why, code)
+                crate::checkpoint::announce(&mut core, &m, out, version == 9, why, code)
             }
             u if crate::checkpoint::supports(u) => {
-                crate::checkpoint::create(&mut core, u, &m, out, version()? == 9, why, code)
+                crate::checkpoint::create(&mut core, u, &m, out, version == 9, why, code)
             }
             CLAIM => claim(&mut core, &mut funds, &m, out, why),
             MOVE_IGP => move_igp(&mut core, &m, out, why, code),
@@ -840,8 +958,13 @@ impl Funds<'_> {
         coins: &[(&[u8], T)],
         deposit: bool,
     ) -> Res<Vec<u8>> {
-        if bank::blocked(user) {
-            return Err("invalid Hyperlane transfer");
+        if self.bank.refuses(user) {
+            // A sender on another chain chooses the recipient of a transfer.
+            let why = format!(
+                "{} is not allowed to receive funds: unauthorized",
+                text(&address::encode(user))?
+            );
+            return Err(gas.reject(4, why));
         }
         let pool = &hash(module.to_vec())[..20];
         if deposit {
@@ -926,7 +1049,9 @@ fn move_igp(
     code: &mut usize,
 ) -> Res<Vec<u8>> {
     let k = key(&[2, 1], id(m.b(2))?);
-    let raw = core.get(&k)?;
+    let raw = core.lookup(&k, why, || {
+        format!("igp does not exist: {}", string(m.b(2)))
+    })?;
     let igp = Msg::parse(&raw)?;
     if igp.b(2) != m.b(1) {
         *why = Some(format!(
@@ -975,37 +1100,23 @@ fn pay_direct(
     legacy: bool,
 ) -> Res<Vec<u8>> {
     let fee = Msg::parse(m.b(6))?;
-    let cap = amount(fee.b(2))?;
+    if !legacy && int(fee.b(2))?.zero() {
+        *why = Some("amount must be greater than zero".into());
+        return Err("zero gas payment");
+    }
+    let cap = coin_set(core.gas, &fee)?;
     let hook = m.b(2);
     let dest = m.n(4);
-    let limit = amount(m.b(5))?;
-    id(m.b(3))?;
+    let k = key(&[2, 1], id(hook)?);
+    let missing = || format!("igp does not exist: {}", string(hook));
     let (gas, cost) = if legacy {
-        (limit, cap.clone())
+        (m.b(5).to_vec(), cap)
     } else {
-        if cap.zero() {
-            *why = Some("amount must be greater than zero".into());
-            return Err("zero gas payment");
-        }
-        let i = id(hook)?;
-        let raw = core.get(&key(&[2, 1], i))?;
-        let denom = Msg::parse(&raw)?.b(3);
-        let cfg = core.get(&domain(key(&[2, 3], i), dest)?).map_err(|e| {
-            *why = Some(format!("remote domain {dest} is not supported"));
-            e
-        })?;
-        let (gas, cost) = gas_cost(&cfg, &limit)?;
-        if !cost.zero() && (denom != fee.b(1) || cost.cmp(&cap).is_gt()) {
-            *why = Some(format!(
-                "required payment exceeds max hyperlane fee: {}{}",
-                cost.text(false),
-                text(denom)?
-            ));
-            return Err("gas payment exceeds max fee");
-        }
-        (gas, cost)
+        let (gas, cost, denom) = quote_gas(core, hook, dest, m.b(5), why)?;
+        over_fee(&fee, &cap, &denom, &cost, why)?;
+        (gas.text(false).into_bytes(), cost)
     };
-    let raw = core.get(&key(&[2, 1], id(hook)?))?;
+    let raw = core.lookup(&k, why, missing)?;
     let igp = Msg::parse(&raw)?;
     if cost.zero() {
         if legacy {
@@ -1021,7 +1132,12 @@ fn pay_direct(
         &igp,
         bank::denom(fee.b(1))?,
         cost,
-        gas,
+        // An omitted gas limit prints as Go's nil big integer.
+        &if gas.is_empty() {
+            b"<nil>".to_vec()
+        } else {
+            crate::txdecode::canonical_int(&gas)?
+        },
         dest,
         m.b(3),
         out,
@@ -1036,7 +1152,9 @@ fn claim(
     out: &mut Results,
     why: &mut Option<String>,
 ) -> Res<Vec<u8>> {
-    let raw = core.get(&key(&[2, 1], id(m.b(2))?))?;
+    let raw = core.lookup(&key(&[2, 1], id(m.b(2))?), why, || {
+        format!("failed to find igp with id: {}", string(m.b(2)))
+    })?;
     let igp = Msg::parse(&raw)?;
     if igp.b(2) != m.b(1) {
         *why = Some(format!(
@@ -1125,11 +1243,28 @@ fn record(core: &mut Kv, mb: &Msg, hash: &[u8], send: bool, why: &mut Option<Str
     Ok(())
 }
 
-fn insert(core: &mut Kv, mb: &Msg, selected: &[u8], hash: &[u8], out: &mut Results) -> Res<()> {
+fn insert(
+    core: &mut Kv,
+    mb: &Msg,
+    selected: &[u8],
+    hash: &[u8],
+    out: &mut Results,
+    why: &mut Option<String>,
+) -> Res<()> {
     let k = key(&[2, 4], id(selected)?);
-    let raw = core.get(&k)?;
+    let raw = core.lookup(&k, why, || {
+        format!(
+            "collections: not found: key '{}' of type github.com/cosmos/gogoproto/hyperlane.core.post_dispatch.v1.MerkleTreeHook",
+            id(selected).unwrap_or_default()
+        )
+    })?;
     let hook = Msg::parse(&raw)?;
-    if hook.b(2) != mb.b(1) || hook.b(1) != selected {
+    if hook.b(2) != mb.b(1) {
+        *why = Some(format!(
+            "required mailbox id: {}, sender mailbox id: {}: sender is not designated mailbox",
+            string(hook.b(2)),
+            string(mb.b(1))
+        ));
         return Err("incorrect Merkle hook");
     }
     let tree = Msg::parse(hook.b(4))?;
@@ -1176,31 +1311,53 @@ fn quote_gas(
     core: &mut Kv,
     hook: &[u8],
     dest: usize,
-    limit: &Value,
+    limit: &[u8],
+    why: &mut Option<String>,
 ) -> Res<(Value, Value, Vec<u8>)> {
     let i = id(hook)?;
-    let raw = core
-        .get(&key(&[2, 1], i))
-        .map_err(|_| "missing gas paymaster")?;
-    let igp = Msg::parse(&raw)?;
-    if igp.b(1) != hook {
-        return Err("wrong gas hook");
+    let raw = core.lookup(&key(&[2, 1], i), why, || {
+        format!("igp does not exist: {}", string(hook))
+    })?;
+    let denom = Msg::parse(&raw)?.b(3).to_vec();
+    let raw = core.lookup(&domain(key(&[2, 3], i), dest)?, why, || {
+        format!("remote domain {dest} is not supported")
+    })?;
+    let (gas, cost) = gas_cost(&raw, &int(limit)?)?;
+    if cost.cmp(&Value::default()).is_lt() {
+        *why = Some(format!("negative coin amount: {}", cost.text(false)));
+        return Err("negative gas payment");
     }
-    let denom = igp.b(3).to_vec();
-    let raw = core.get(&domain(key(&[2, 3], i), dest)?)?;
-    let (gas, cost) = gas_cost(&raw, limit)?;
     Ok((gas, cost, denom))
+}
+
+// Go compares coin sets, so a free payment fits any fee denomination.
+fn over_fee(
+    fee: &Msg,
+    cap: &Value,
+    denom: &[u8],
+    cost: &Value,
+    why: &mut Option<String>,
+) -> Res<()> {
+    if cost.zero() || (fee.b(1) == denom && !cost.cmp(cap).is_gt()) {
+        return Ok(());
+    }
+    *why = Some(format!(
+        "required payment exceeds max hyperlane fee: {}{}",
+        cost.text(false),
+        string(denom)
+    ));
+    Err("gas payment exceeds max fee")
 }
 
 pub fn gas_cost(raw: &[u8], limit: &Value) -> Res<(Value, Value)> {
     let cfg = Msg::parse(raw)?;
     let oracle = Msg::parse(cfg.b(2))?;
-    let gas = limit.int_sum(&amount(cfg.b(3))?)?;
+    let gas = limit.int_sum(&int(cfg.b(3))?)?;
     // The SDK checks the 256-bit bound before dividing by the exchange scale.
     let cost = gas
-        .int_product(&amount(oracle.b(2))?)?
-        .int_product(&amount(oracle.b(1))?)?
-        .int_quotient(&amount(b"10000000000")?)?;
+        .int_product(&int(oracle.b(2))?)?
+        .int_product(&int(oracle.b(1))?)?
+        .int_quotient(&int(b"10000000000")?)?;
     Ok((gas, cost))
 }
 
@@ -1211,7 +1368,7 @@ fn collect(
     igp: &Msg,
     denom: &[u8],
     cost: Value,
-    gas: Value,
+    gas: &[u8],
     dest: usize,
     message_id: &[u8],
     out: &mut Results,
@@ -1241,7 +1398,7 @@ fn collect(
         b"/hyperlane.core.post_dispatch.v1.MsgGasPayment",
         &[
             (b"destination", num(dest)),
-            (b"gas_amount", quote(gas.text(false).as_bytes())),
+            (b"gas_amount", quote(gas)),
             (b"igp_id", quote(igp.b(1))),
             (b"message_id", quote(message_id)),
             (b"payment", quote(&label)),
@@ -1258,6 +1415,7 @@ fn remote(
     out: &mut Results,
     known: Option<&[u8]>,
     why: &mut Option<String>,
+    legacy: bool,
 ) -> Res<Vec<u8>> {
     let i = id(m.b(2))?;
     let raw = match known {
@@ -1280,7 +1438,7 @@ fn remote(
     if m.b(5).is_empty() {
         return Err(warp.gas.borrow_mut().reject(111222, "amount is nil".into()));
     }
-    let amount_value = crate::sdk_math::Value::digits(m.b(5), false)?;
+    let amount_value = int(m.b(5))?;
     if amount_value.cmp(&Value::default()).is_lt() {
         return Err(warp.gas.borrow_mut().reject(
             111222,
@@ -1325,18 +1483,10 @@ fn remote(
     })?;
     let router = Msg::parse(&raw)?;
     let fee = Msg::parse(m.b(8))?;
-    if m.b(7).is_empty() || fee.b(2).is_empty() {
-        return Err(warp.gas.borrow_mut().reject(
-            111222,
-            "runtime error: invalid memory address or nil pointer dereference".into(),
-        ));
+    let mut limit = m.b(7);
+    if int(limit)?.zero() {
+        limit = router.b(3);
     }
-    let mut limit = Value::digits(m.b(7), false)?;
-    if limit.zero() {
-        limit = amount(router.b(3))?;
-    }
-    id(m.b(4))?;
-    id(router.b(2))?;
     event(
         out,
         b"/hyperlane.warp.v1.MsgSendRemoteTransfer",
@@ -1348,8 +1498,12 @@ fn remote(
             (b"token_id", quote(token.b(1))),
         ],
     );
-    let raw = core.get(&key(&[0, 1], id(token.b(4))?))?;
+    let cap = coin_set(core.gas, &fee)?;
+    let raw = core.lookup(&key(&[0, 1], id(token.b(4))?), why, || {
+        format!("failed to find mailbox with id: {}", string(token.b(4)))
+    })?;
     let mb = Msg::parse(&raw)?;
+    hooks_set(&mb, why)?;
     let mut payload = vec![3];
     payload.extend_from_slice(&(mb.n(3) as u32).to_be_bytes());
     payload.extend_from_slice(&(mb.n(8) as u32).to_be_bytes());
@@ -1382,39 +1536,26 @@ fn remote(
                 e
             })?,
             b"00000003" => {
-                let idx = id(hook)?;
-                insert(core, &mb, hook, &hash, out).map_err(|e| {
-                    if e == "missing Hyperlane record" {
-                        *why = Some(format!("collections: not found: key '{idx}'"));
-                    }
-                    e
-                })?;
+                insert(core, &mb, hook, &hash, out, why)?;
             }
             b"00000004" => {
-                let cap = amount(fee.b(2))?;
                 if spent == cap {
                     *why = Some("maxFee is required".into());
                     return Err("missing maximum fee");
                 }
-                let (gas, cost, denom) = quote_gas(core, hook, dest, &limit).map_err(|e| {
-                    if e == "missing gas paymaster" {
-                        *why = Some(format!(
-                            "igp does not exist: {}",
-                            String::from_utf8_lossy(hook)
-                        ));
-                    }
-                    e
-                })?;
+                let (gas, cost, denom) = quote_gas(core, hook, dest, &limit, why)?;
+                // The first hook lowers the fee that the second may charge.
+                let left = cap.clone().int_sum(&spent.clone().neg())?;
+                over_fee(&fee, &left, &denom, &cost, why)?;
                 spent = spent.int_sum(&cost)?;
-                if fee.b(1) != denom || cap.cmp(&spent).is_lt() {
-                    *why = Some(format!(
-                        "required payment exceeds max hyperlane fee: {}{}",
-                        cost.text(false),
-                        text(&denom)?
-                    ));
-                    return Err("gas payment exceeds max fee");
-                }
                 let raw = core.get(&key(&[2, 1], id(hook)?))?;
+                if cost.zero() {
+                    if legacy {
+                        *why = Some("amount must be greater than zero".into());
+                        return Err("zero gas payment");
+                    }
+                    continue;
+                }
                 let igp = Msg::parse(&raw)?;
                 collect(
                     core,
@@ -1423,7 +1564,7 @@ fn remote(
                     &igp,
                     igp.b(3),
                     cost,
-                    gas,
+                    gas.text(false).as_bytes(),
                     dest,
                     &hex(&hash),
                     out,
@@ -1615,29 +1756,28 @@ fn check_noop(core: &mut Kv, hook: &[u8]) -> Res<()> {
     Ok(())
 }
 
+// Dispatch runs the required hook, then the custom or default hook.
 fn dispatch_hooks<'a>(mb: &'a Msg, custom: &'a [u8]) -> Res<[&'a [u8]; 2]> {
-    id(mb.b(7))?;
-    id(mb.b(6))?;
-    let selected =
-        if custom.is_empty() || (custom.len() == 66 && custom[2..].iter().all(|x| *x == b'0')) {
-            mb.b(6)
-        } else {
-            id(custom)?;
-            custom
-        };
+    let selected = if custom.is_empty() { mb.b(6) } else { custom };
+    for hook in [mb.b(7), selected] {
+        id(hook)?;
+    }
     Ok([mb.b(7), selected])
 }
-
+fn hooks_set(mb: &Msg, why: &mut Option<String>) -> Res<()> {
+    for (field, name) in [(7, "required"), (6, "default")] {
+        if mb.b(field).is_empty() {
+            *why = Some(format!("{name} hook not set"));
+            return Err("missing mailbox hook");
+        }
+    }
+    Ok(())
+}
 fn hook_metadata(value: &[u8], why: &mut Option<String>) -> Res<Vec<u8>> {
     let raw = value.strip_prefix(b"0x").unwrap_or(value);
     crate::wire::hex(text(raw)?).map_err(|e| {
-        let reason = if raw.len() % 2 != 0 {
-            "Odd number of digits".to_string()
-        } else if let Some(i) = raw.iter().position(|v| !v.is_ascii_hexdigit()) {
-            format!("Invalid character '{}' at position {i}", raw[i] as char)
-        } else {
-            e.to_string()
-        };
+        let shown = String::from_utf8_lossy(raw);
+        let reason = crate::wire::hex_problem(&shown).unwrap_or_else(|| e.to_string());
         *why = Some(format!("invalid custom_hook_metadata hex: {reason}"));
         e
     })
@@ -1722,15 +1862,55 @@ fn forward_address(raw: &[u8]) -> Result<Vec<u8>, String> {
     if h.len() != 64 {
         return Err("invalid hex address length".into());
     }
-    if let Some(i) = h.iter().position(|b| !b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "Invalid character '{}' at position {i}",
-            h[i] as char
-        ));
+    if let Some(why) = crate::wire::hex_problem(&String::from_utf8_lossy(h)) {
+        return Err(why);
     }
     let mut canonical = b"0x".to_vec();
     canonical.extend_from_slice(&h.to_ascii_lowercase());
     Ok(canonical)
+}
+
+// The fee that a dispatch would charge, in at most one denomination.
+fn quote_dispatch(
+    core: &mut Kv,
+    mailbox: &[u8],
+    hook: &[u8],
+    dest: usize,
+    limit: &[u8],
+    why: &mut Option<String>,
+) -> Res<(Value, Vec<u8>)> {
+    let raw = core.lookup(&key(&[0, 1], id(mailbox)?), why, || {
+        format!("failed to find mailbox with id {}", string(mailbox))
+    })?;
+    let mb = Msg::parse(&raw)?;
+    hooks_set(&mb, why)?;
+    let mut cost = Value::default();
+    let mut denom = b"utia".to_vec();
+    let mut mixed = false;
+    for hook in dispatch_hooks(&mb, hook)? {
+        match &hook[42..50] {
+            b"00000004" => {
+                let (_, price, unit) = quote_gas(core, hook, dest, limit, why)?;
+                if !price.zero() {
+                    mixed |= !cost.zero() && unit != denom;
+                    denom = unit;
+                    if !mixed {
+                        cost = cost.int_sum(&price)?;
+                    }
+                }
+            }
+            b"00000000" | b"00000003" => (),
+            _ => {
+                *why = Some(format!("id {} not found", string(hook)));
+                return Err("unknown hook");
+            }
+        }
+    }
+    if mixed {
+        *why = Some("multi-denom IGP fees not supported".into());
+        return Err("multiple gas denominations");
+    }
+    Ok((cost, denom))
 }
 
 fn forward(
@@ -1748,10 +1928,16 @@ fn forward(
     let hook = if m.b(7).is_empty() {
         vec![]
     } else {
-        forward_address(m.b(7)).map_err(|reason| {
+        let hook = forward_address(m.b(7)).map_err(|reason| {
             *why = Some(format!("invalid custom_hook_id hex: {reason}"));
             "invalid forward hook"
-        })?
+        })?;
+        // The zero address selects the default hook here, unlike in Warp.
+        if hook[2..].iter().all(|c| *c == b'0') {
+            vec![]
+        } else {
+            hook
+        }
     };
     let metadata = hook_metadata(m.b(8), why)?;
     let expected = derive(m.n(3), &recipient, &token, &hook, &metadata)?;
@@ -1767,7 +1953,7 @@ fn forward(
     let token_raw = warp.get(&key(&[1], i)).map_err(|e| {
         if e == "missing Hyperlane record" {
             *why = Some(format!(
-                "token {} not found: collections: not found: key '{i}' of type uint64",
+                "token {} not found: collections: not found: key '{i}' of type github.com/cosmos/gogoproto/hyperlane.warp.v1.HypToken",
                 String::from_utf8_lossy(m.b(5))
             ));
         }
@@ -1778,7 +1964,9 @@ fn forward(
         *why = Some("failed to resolve token denom: unsupported token denom".into());
         return Err("unsupported forwarding token");
     }
-    let d = t.b(5);
+    // Go derives this denomination even for a token with its own name.
+    let derived = [b"hyperlane/".as_slice(), t.b(1)].concat();
+    let d = if t.n(3) == 2 { &derived } else { t.b(5) };
     let mut n = balance(funds, &mut warp.gas.borrow_mut(), &addr, d)?;
     if version == 0 || version >= 10 {
         let account = crate::auth::signer_record(funds.auth, funds.accounts, &addr).ok();
@@ -1806,31 +1994,21 @@ fn forward(
         return Err("missing route");
     }
     let route = warp.get(&k)?;
-    let limit = amount(Msg::parse(&route)?.b(3))?;
-    let raw = core.get(&key(&[0, 1], id(t.b(4))?))?;
-    let mb = Msg::parse(&raw)?;
-    let fee = Msg::parse(m.b(6))?;
-    let mut cost = Value::default();
-    let mut denom = b"utia".to_vec();
-    for hook in dispatch_hooks(&mb, &hook)? {
-        match &hook[42..50] {
-            b"00000004" => {
-                let (_, price, unit) = quote_gas(core, hook, dest, &limit)?;
-                if !price.zero() {
-                    if !cost.zero() && unit != denom {
-                        *why = Some(format!(
-                            "{failure} (failed to quote IGP fee: multi-denom IGP fees not supported)"
-                        ));
-                        return Err("multiple gas denominations");
-                    }
-                    denom = unit;
-                    cost = cost.int_sum(&price)?;
+    let quoted = quote_dispatch(core, t.b(4), &hook, dest, Msg::parse(&route)?.b(3), why);
+    let (cost, denom) = quoted.map_err(|e| {
+        if let Some(reason) = why {
+            *reason = format!(
+                "{failure} (failed to quote IGP fee: {}{reason})",
+                if e == "multiple gas denominations" {
+                    ""
+                } else {
+                    "failed to quote dispatch: "
                 }
-            }
-            b"00000000" | b"00000003" => (),
-            _ => return Err("unknown hook"),
+            );
         }
-    }
+        e
+    })?;
+    let fee = Msg::parse(m.b(6))?;
     let unit = text(&denom)?;
     let price = cost.text(false);
     if !cost.zero() && fee.b(1) != denom {
@@ -1894,7 +2072,14 @@ fn forward(
         out,
         Some(&token_raw),
         why,
-    )?;
+        version == 9,
+    )
+    .map_err(|e| {
+        if let Some(reason) = why {
+            *reason = format!("{failure} (warp transfer failed: {reason})");
+        }
+        e
+    })?;
     if !cost.zero() {
         let after = balance(funds, &mut warp.gas.borrow_mut(), &addr, &denom)?;
         if crate::limits::balance_difference(&before, if d == denom { &n } else { b"0" })?
@@ -1938,10 +2123,14 @@ fn verify_message(
     if &ism[42..50] == b"0000002a" {
         let (t, zk) = core.zkism.as_mut().ok_or("missing zkism")?;
         let k = key(&[0], i);
-        let record = zk.read(t, &k).ok_or("missing zkism record")?;
-        if Msg::parse(record)?.b(1) != ism {
-            return Err("invalid zkism id");
-        }
+        let Some(record) = zk.read(t, &k) else {
+            core.gas.borrow_mut().read(k.len(), 0)?;
+            *code = 2;
+            *why = Some(format!(
+                "collections: not found: key '{i}' of type uint64: ism not found"
+            ));
+            return Err("missing zkism record");
+        };
         core.gas.borrow_mut().read(k.len(), record.len())?;
         core.gas.borrow_mut().charge(HAS, "Has")?;
         let mut auth = key(&[1], i);
@@ -1952,11 +2141,14 @@ fn verify_message(
         zk.set(auth, None);
         core.gas.borrow_mut().charge(gas::DELETE, "Delete")?;
     } else {
-        let any = core.get(&key(&[1, 0], i))?;
-        let ism_record = Msg::parse(&any)?;
-        if Msg::parse(ism_record.b(2))?.b(1) != ism {
-            return Err("incorrect security module");
+        if !ISMS.contains(&&ism[42..50]) {
+            *why = Some(format!("id {} not found", string(ism)));
+            return Err("unknown security module");
         }
+        let any = core.lookup(&key(&[1, 0], i), why, || {
+            format!("collections: not found: key '{i}' of type uint64")
+        })?;
+        let ism_record = Msg::parse(&any)?;
         if core.gas.borrow().used > limit {
             return Err("out of gas");
         }

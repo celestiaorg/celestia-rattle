@@ -95,8 +95,37 @@ impl Meter<'_> {
         self.charge(3 * value, "ValuePerByte")?;
         self.charge(30, "IterNextFlat")
     }
+    // Charge what was used so far again, also after gas ran out.
+    pub fn double(&mut self, location: &str) -> Res<()> {
+        let used = self.used.checked_mul(2).ok_or("gas overflow")?;
+        self.used = 0;
+        self.charge(used, location)
+    }
+    // The store panics on a longer key. A transaction can name one, for example
+    // as the message type of a grant.
+    fn key(&mut self, len: usize) -> Res<()> {
+        if len < 1 << 17 {
+            return Ok(());
+        }
+        Err(self.panicked("key is too large"))
+    }
+    fn panicked(&mut self, reason: &str) -> &'static str {
+        *self.failure = Some(bank::TxFailure {
+            code: 111222,
+            gas_wanted: true,
+            space: b"undefined",
+            gas: self.used,
+            reason: reason.into(),
+        });
+        "panic"
+    }
+    pub fn has(&mut self, key: usize) -> Res<()> {
+        self.charge(HAS, "Has")?;
+        self.key(key)
+    }
     pub fn read(&mut self, key: usize, value: usize) -> Res<()> {
         self.charge(1000, "ReadFlat")?;
+        self.key(key)?;
         self.charge(3 * key, "ReadPerByte")?;
         self.charge(3 * value, "ReadPerByte")
     }
@@ -216,6 +245,11 @@ pub struct Context<'a> {
     pub recheck: bool,
     pub genesis: bool,
     pub unflushed: bool,
+    // CheckTx, simulation or PrepareProposal.
+    pub mempool: bool,
+    // CheckTx of v11 after the first block. A transaction that expires at the
+    // last height can no longer run.
+    pub expired_early: bool,
     pub node_price: u128,
 }
 impl<'a> Context<'a> {
@@ -240,6 +274,8 @@ impl<'a> Context<'a> {
             recheck,
             genesis: false,
             unflushed: false,
+            mempool: true,
+            expired_early: false,
             node_price: DEFAULT_PRICE,
         })
     }
@@ -321,7 +357,7 @@ pub fn ante(
     network_len: usize,
     blob_gas: usize,
     context: Context,
-    minimum: u128,
+    minimum: &Value,
     simulation: bool,
     v9: bool,
     now: usize,
@@ -460,6 +496,14 @@ pub fn ante(
             ));
         }
         if Msg::parse(&item.key)?.b(1) == crate::multisig::URL {
+            // The SDK reads back the account that it has just written. This
+            // panics if the key tree is too large to decode.
+            if let Err(why) = crate::txdecode::stored_key(&item.key) {
+                return Err(meter.reject(
+                    111222,
+                    format!("collections: encoding error: value decode: {why}"),
+                ));
+            }
             let mut members = vec![];
             if let Err(e) =
                 crate::multisig::selected(&item.key, Msg::parse(infos[i])?.b(2), 0, &mut members)
@@ -549,6 +593,11 @@ pub fn ante(
         }
         .ante(&senders, &fee, &body, &mut meter)?;
     }
+    if context.mempool && !v9 {
+        if let Some((code, reason)) = crate::admission::escrow(&body)? {
+            return Err(meter.reject(code, reason));
+        }
+    }
     let first = Msg::parse(body.b(1))?;
     if !v9 && body.many(1).len() == 1 && first.b(1) == crate::promise::PAY {
         meter.charge(
@@ -631,7 +680,7 @@ fn fee_check(
     v9: bool,
     context: Context,
     network_len: usize,
-    minimum: u128,
+    minimum: &Value,
 ) -> Res<()> {
     let coins = fee.many(1);
     if !v9 {
@@ -667,7 +716,13 @@ fn fee_check(
     let negative = amount.starts_with(b"-");
     let paid = amount.strip_prefix(b"-").unwrap_or(&amount);
     if context.blob_read != 0 && context.node_price != 0 {
-        meter.price(context.node_price, paid, negative, true, fee.n(2))?;
+        meter.price(
+            &Value::factor(context.node_price),
+            paid,
+            negative,
+            true,
+            fee.n(2),
+        )?;
     }
     // InitChain populates the finalize cache only. The SDK check stack
     // cannot read minfee params until FinalizeBlock flushes that cache.
@@ -681,23 +736,21 @@ fn fee_check(
     }
     meter.read(6, network_len)?;
     meter.price(minimum, paid, negative, false, fee.n(2))?;
-    if v9 && fee.n(2) != 0 {
-        for raw in fee.many(1) {
-            let c = Msg::parse(raw)?;
-            if Value::digits(&crate::txdecode::canonical_int(c.b(2))?, false)?
-                .priority(fee.n(2))
-                .is_err()
-            {
-                *meter.failure = Some(bank::TxFailure {
-                    code: 111222,
-                    space: b"undefined",
-                    gas: meter.used,
-                    gas_wanted: true,
-                    reason: "recovered: Int overflow: panic".into(),
-                });
-                return Err("fee overflow");
-            }
-        }
+    // The priority of the transaction cannot hold every product, and the metric
+    // of the gas price needs a small fee. Both panic in Go.
+    let gas = fee.n(2);
+    let mut overflow = false;
+    for raw in fee.many(1).iter().filter(|_| v9) {
+        let n = crate::txdecode::canonical_int(Msg::parse(raw)?.b(2))?;
+        overflow |= Value::digits(&n, false)?.priority(gas.max(1)).is_err();
+    }
+    let total = Value::digits(&amount, false)?;
+    overflow |= !v9 && total.priority(gas.max(1)).is_err();
+    if overflow {
+        return Err(meter.panicked("recovered: integer overflow: panic"));
+    }
+    if total.text(false).parse::<i64>().is_err() {
+        return Err(meter.panicked("recovered: Int64() out of bound: panic"));
     }
     Ok(())
 }
@@ -709,7 +762,7 @@ pub fn price_error(
     v9: bool,
     context: Context,
     network_len: usize,
-    minimum: u128,
+    minimum: &Value,
 ) -> Res<Option<bank::TxFailure>> {
     let mut failure = None;
     let result = fee_check(
@@ -730,24 +783,24 @@ pub fn price_error(
     Ok(failure)
 }
 
-pub fn required_fee(rate: u128, gas: usize) -> Res<u128> {
-    let scale = 1_000_000_000_000_000_000u128;
-    (rate / scale)
-        .checked_mul(gas as u128)
-        .and_then(|n| n.checked_add(((rate % scale) * gas as u128).div_ceil(scale)))
-        .ok_or("fee range")
+// The price times the gas limit, rounded up.
+pub fn required_fee(rate: &Value, gas: usize) -> Res<Value> {
+    Ok(rate.times(gas as u128)?.ceiling())
 }
 impl Meter<'_> {
     fn price(
         &mut self,
-        rate: u128,
+        rate: &Value,
         paid: &[u8],
         negative: bool,
         node: bool,
         gas: usize,
     ) -> Res<()> {
-        let required = required_fee(rate, gas)?;
-        if crate::limits::difference(paid, required.to_string().as_bytes())?.is_none() || negative {
+        let Ok(required) = required_fee(rate, gas) else {
+            return Err(self.reject(111222, "recovered: Int overflow: panic".into()));
+        };
+        let required = required.text(false);
+        if crate::limits::difference(paid, required.as_bytes())?.is_none() || negative {
             let paid = String::from_utf8_lossy(paid);
             let sign = if negative { "-" } else { "" };
             let what = if node {
@@ -755,7 +808,7 @@ impl Meter<'_> {
             } else {
                 "insufficient gas price for the network"
             };
-            let text = crate::events::decimal(rate);
+            let text = rate.text(true);
             let price = text.trim_end_matches('0').trim_end_matches('.');
             *self.failure = Some(bank::TxFailure {
                 code: 13,
@@ -936,7 +989,8 @@ pub fn charge_pool(
         funds,
         src,
         dst,
-        vec![&c],
+        // Go drops a coin of zero and sends nothing.
+        if n == 0 { vec![] } else { vec![&c] },
         sender.len(),
         0,
         None,

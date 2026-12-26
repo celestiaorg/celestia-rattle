@@ -40,8 +40,12 @@ def register(
 
 
 def run(net, allowed):
-    ed = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
-    secp = public(ec.generate_private_key(ec.SECP256K1()))
+    ed = (
+        ed25519.Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32)
+        .public_key()
+        .public_bytes_raw()
+    )
+    secp = public(ec.derive_private_key(7, ec.SECP256K1()))
 
     def scenario(a, b, keys, tx, legacy):
         first = secp if allowed else ed
@@ -88,7 +92,9 @@ def run(net, allowed):
             for k, v in fields(raw)
         )
 
-    compare(net, scenario, consensus=params)
+    # celestia-rs differs from Go in the text for the key type.
+    name = f"registration-{'secp' if allowed else 'ed'}"
+    compare(net, scenario, consensus=params, recorded=name)
 
 
 if __name__ == "__main__":

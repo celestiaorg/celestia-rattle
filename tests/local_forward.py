@@ -72,7 +72,9 @@ def run(net, delay=None):
             queries,
         )
 
-    compare(net, scenario, configure)
+    # celestia-rs shortens the text of a refused localhost proof.
+    name = {None: "plain", 4500000000: "number"}.get(delay, "text")
+    compare(net, scenario, configure, recorded=f"local-forward-{name}")
 
 
 if __name__ == "__main__":

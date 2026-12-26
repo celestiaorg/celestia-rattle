@@ -44,6 +44,11 @@ pub struct Vote {
     pub options: String,
 }
 
+// Go accepts a sign before the decimal weight, and stores the text as sent.
+fn weight(text: &[u8]) -> Res<u128> {
+    amount(&crate::sdk_math::Value::decimal(text)?.encode())
+}
+
 pub fn cast(
     cache: &mut Cache,
     tree: &Tree,
@@ -70,11 +75,10 @@ pub fn cast(
                 if w.is_empty() {
                     b"<nil>".to_vec()
                 } else {
-                    let value = std::str::from_utf8(w)
-                        .map_err(|_| "invalid legacy weight")?
-                        .parse::<i128>()
-                        .map_err(|_| "invalid legacy weight")?;
-                    crate::params::decimal_string(value).into_bytes()
+                    crate::params::fraction(w)?
+                        .unwrap_or_default()
+                        .text(true)
+                        .into_bytes()
                 }
             } else {
                 option.b(2).to_vec()
@@ -87,7 +91,7 @@ pub fn cast(
     let mut labels = Vec::new();
     for (index, text) in options {
         let text = text.as_slice();
-        let weight = params::decimal(text).and_then(|v| amount(&v)).unwrap_or(0);
+        let weight = weight(text).unwrap_or(0);
         if !(1..=4).contains(&index) || weight == 0 || weight > ONE {
             let label = match index {
                 0 => "VOTE_OPTION_UNSPECIFIED".to_string(),
@@ -106,7 +110,8 @@ pub fn cast(
                     reason.push_str(&format!("option:{label} "));
                 }
                 if !text.is_empty() {
-                    reason.push_str(&format!("weight:{} ", crate::amino::quote(text)));
+                    let text = crate::amino::json_quote(text);
+                    reason.push_str(&format!("weight:{text} "));
                 }
             }
             *detail = Some((7, format!("{reason}: invalid vote option")));
@@ -363,11 +368,13 @@ pub fn query(
             if method == "Deposit" {
                 k[0] = 0x10;
             }
-            bytes(
-                &mut out,
-                1,
-                tree.at(root, &k).ok_or("missing governance record")?,
-            );
+            let record = tree.at(root, &k).ok_or("missing governance record")?;
+            if method == "Proposal"
+                && undecodable(&Msg::parse(record)?, store(stores, b"fibre").is_err()).is_some()
+            {
+                return Err("undecodable proposal");
+            }
+            bytes(&mut out, 1, record);
         }
         _ => return Err("unsupported governance query"),
     }
@@ -556,6 +563,7 @@ pub fn deposit(
     now: &[u8],
     cost: &mut gas::Meter,
     failure: &mut Option<Failure>,
+    legacy: bool,
 ) -> Res<Option<bool>> {
     let input = &tx.input;
     let Some(raw) = cache.read(tree, &id_key(0, id)) else {
@@ -566,6 +574,10 @@ pub fn deposit(
     let raw = raw.to_vec();
     cost.read(9, raw.len())?;
     let p = Msg::parse(&raw)?;
+    if let Some(why) = undecodable(&p, legacy) {
+        *failure = Some((1, b"undefined", why.into_bytes()));
+        return Err("undecodable proposal");
+    }
     if !matches!(p.n(3), 1 | 2) {
         return Ok(None);
     }
@@ -708,7 +720,7 @@ fn route(content: &Msg) -> Option<&'static str> {
         b"/cosmos.upgrade.v1beta1.SoftwareUpgradeProposal"
         | b"/cosmos.upgrade.v1beta1.CancelSoftwareUpgradeProposal" => Some("upgrade"),
         b"/ibc.core.client.v1.ClientUpdateProposal" | b"/ibc.core.client.v1.UpgradeProposal" => {
-            Some("ibc")
+            Some("client")
         }
         _ => None,
     }
@@ -759,13 +771,120 @@ pub fn exec_legacy(m: &Msg) -> Res<Failure> {
     })
 }
 
-// ValidateAbstract runs before the v1 deposit and authority checks.
+fn abstract_error(body: &Msg) -> Option<Failure> {
+    let title = body.b(1);
+    let desc = body.b(2);
+    let reason = if String::from_utf8_lossy(title).trim().is_empty() {
+        "proposal title cannot be blank"
+    } else if title.len() > 140 {
+        "proposal title is longer than max length of 140"
+    } else if desc.is_empty() {
+        "proposal description cannot be blank"
+    } else if desc.len() > 10000 {
+        "proposal description is longer than max length of 10000"
+    } else {
+        return None;
+    };
+    let reason = format!("{reason}: invalid proposal content");
+    Some((5, b"gov", reason.into_bytes()))
+}
+fn plan_error(body: &Msg) -> Res<Option<Failure>> {
+    let reason = crate::signal::plan_error(&Msg::parse(&body.merged(3))?)?;
+    let failure = (
+        18,
+        &b"sdk"[..],
+        format!("{reason}: invalid request").into_bytes(),
+    );
+    Ok(Some(failure).filter(|_| !reason.is_empty()))
+}
+// ValidateBasic of the legacy content types.
+fn content_error(url: &[u8], body: &Msg) -> Res<Option<Failure>> {
+    if url == b"/cosmos.upgrade.v1beta1.SoftwareUpgradeProposal" {
+        return Ok(plan_error(body)?.or_else(|| abstract_error(body)));
+    }
+    if let Some(failure) = abstract_error(body) {
+        return Ok(Some(failure));
+    }
+    let failure = |code: usize, space: &'static [u8], reason: &str| {
+        Ok(Some((code, space, reason.as_bytes().to_vec())))
+    };
+    match url {
+        b"/cosmos.params.v1beta1.ParameterChangeProposal" => {
+            if body.many(3).is_empty() {
+                return failure(4, b"params", "submitted parameter changes are empty");
+            }
+            for change in body.many(3) {
+                let change = Msg::parse(change)?;
+                for (tag, name) in [(1, "subspace"), (2, "key"), (3, "value")] {
+                    if change.b(tag).is_empty() {
+                        return failure(tag + 4, b"params", &format!("parameter {name} is empty"));
+                    }
+                }
+            }
+        }
+        b"/ibc.core.client.v1.ClientUpdateProposal" => {
+            if body.b(3) == body.b(4) {
+                let reason = "subject and substitute client identifiers are equal: invalid client state substitute";
+                return failure(27, b"client", reason);
+            }
+            for id in [body.b(3), body.b(4)] {
+                if let Some((code, space, reason)) = crate::ibc::client_format_error(id) {
+                    return failure(code, space, &reason);
+                }
+            }
+        }
+        b"/ibc.core.client.v1.UpgradeProposal" => {
+            if let Some(reason) = plan_error(body)? {
+                return Ok(Some(reason));
+            }
+            if body.many(4).is_empty() {
+                let reason = "upgraded client state cannot be nil: invalid upgrade proposal";
+                return failure(28, b"client", reason);
+            }
+            let any = Msg::parse(body.b(4))?;
+            let client = Msg::parse(any.b(2))?;
+            match any.b(1) {
+                b"/ibc.lightclients.tendermint.v1.ClientState" => {
+                    // Trust level, trusting period, clock drift, frozen
+                    // height and the two update flags belong to the chain
+                    // that keeps the client.
+                    let mut custom = client.n(10) != 0 || client.n(11) != 0;
+                    for tag in [2, 3, 5, 6] {
+                        let value = client.merged(tag);
+                        let value = Msg::parse(&value)?;
+                        custom |= value.n(1) != 0 || value.n(2) != 0;
+                    }
+                    if custom {
+                        let reason =
+                            "upgraded client state is not zeroed out: invalid upgrade proposal";
+                        return failure(28, b"client", reason);
+                    }
+                }
+                b"/ibc.lightclients.localhost.v2.ClientState" => (),
+                _ => {
+                    let reason = "ZeroCustomFields is not implemented as the solo machine implementation does not support upgrades";
+                    return failure(111222, b"undefined", reason);
+                }
+            }
+        }
+        _ => (),
+    }
+    Ok(None)
+}
+
+// The legacy server validates the content before the v1 checks.
 pub fn wrap_legacy(m: &Msg, failure: &mut Option<Failure>) -> Res<Vec<u8>> {
     if m.many(1).is_empty() {
         *failure = Some(nil_content());
         return Err("missing legacy content");
     }
     let content = Msg::parse(m.b(1))?;
+    // Only the packet of an interchain account can hold an empty Any.
+    if content.b(1).is_empty() {
+        let reason = b"missing content: invalid proposal content".to_vec();
+        *failure = Some((5, b"gov", reason));
+        return Err("empty legacy content");
+    }
     if route(&content).is_none() {
         *failure = Some((
             6,
@@ -779,27 +898,11 @@ pub fn wrap_legacy(m: &Msg, failure: &mut Option<Failure>) -> Res<Vec<u8>> {
         return Err("unknown legacy content");
     }
     let body = Msg::parse(content.b(2))?;
-    let title = body.b(1);
-    let desc = body.b(2);
-    let reason = if String::from_utf8_lossy(title).trim().is_empty() {
-        Some("proposal title cannot be blank")
-    } else if title.len() > 140 {
-        Some("proposal title is longer than max length of 140")
-    } else if desc.is_empty() {
-        Some("proposal description cannot be blank")
-    } else if desc.len() > 10000 {
-        Some("proposal description is longer than max length of 10000")
-    } else {
-        None
-    };
-    if let Some(reason) = reason {
-        *failure = Some((
-            5,
-            b"gov",
-            format!("{reason}: invalid proposal content").into_bytes(),
-        ));
-        return Err("invalid proposal abstract");
+    if let Some(reason) = content_error(content.b(1), &body)? {
+        *failure = Some(reason);
+        return Err("invalid legacy content");
     }
+    let (title, desc) = (body.b(1), body.b(2));
     let mut exec = crate::proto::message(1, m.b(1));
     bytes(&mut exec, 2, &crate::events::pool(b"gov"));
     let mut any = crate::proto::message(1, EXEC_LEGACY);
@@ -837,11 +940,21 @@ pub fn submit<'a>(
     }
     let proposer = bank::account(m.b(3))?;
     if m.many(1).is_empty() && m.b(4).is_empty() {
+        let reason = "either metadata or Msgs length must be non-nil: no messages proposed";
+        *failure = Some((11, b"gov", reason.into()));
         return Err("empty proposal");
     }
     if let Some(reason) = invalid_metadata(m) {
         *failure = Some((5, b"gov", reason));
         return Err("invalid proposal metadata");
+    }
+    // Only the packet of an interchain account can hold an empty Any.
+    for raw in m.many(1) {
+        if Msg::parse(raw)?.b(1).is_empty() {
+            let reason = "any cached value is nil, sdk.MsgProposal messages must be correctly packed any values";
+            *failure = Some((1, b"undefined", reason.into()));
+            return Err("empty proposal message");
+        }
     }
     let raw = cache
         .read(tree, &[0x30])
@@ -890,31 +1003,33 @@ pub fn submit<'a>(
         let url = any.b(1);
         // ICA host parameters are validated by the governance router too.
         let invalid = match crate::ibc::parameter(url) {
-            Some((b"icahost", _)) => crate::ibc::parameter_error(url, &body)?,
+            Some((b"icahost", _)) => match crate::ibc::signer_error(body.b(1)) {
+                None => crate::ibc::parameter_error(url, &body)?,
+                error => error,
+            },
             _ => crate::ante::message_error(&any, cp)?,
         };
         if let Some((_, _, reason)) = invalid {
             *failure = Some((
                 12,
                 b"gov",
-                format!("{reason}: invalid proposal message").into_bytes(),
+                crate::txdecode::go_bytes(&format!("{reason}: invalid proposal message")),
             ));
             return Err("invalid proposal message");
         }
-        // Use the same protobuf signer annotations as ante and authz.
-        // Count repeated inputs before account deduplication.
-        let signer = if url == bank::MULTI && body.many(1).len() != 1 {
+        // Use the same protobuf signer annotations as ante and authz. Go
+        // reports a bad signer before it counts them, repeated or not.
+        let mut addresses = vec![];
+        let signer = crate::auth::dynamic_signers(&any, &mut addresses);
+        if url == bank::MULTI && signer.is_ok() && body.many(1).len() != 1 {
             *failure = Some((
                 13,
                 b"gov",
                 b"expected gov account as only signer for proposal message".to_vec(),
             ));
             return Err("invalid proposal signer count");
-        } else {
-            let mut addresses = vec![];
-            crate::auth::dynamic_signers(&any, &mut addresses)
-                .and_then(|_| addresses.pop().ok_or((1, "missing signer".to_string())))
-        };
+        }
+        let signer = signer.and_then(|_| addresses.pop().ok_or((1, "missing signer".to_string())));
         let signer = signer.map_err(|(code, reason)| {
             *failure = Some((
                 if code == 0 { 1 } else { code },
@@ -960,10 +1075,11 @@ pub fn submit<'a>(
         ),
     );
     let end = deadline(now, params.b(2))?;
+    let legacy = Msg::parse(Msg::parse(cp)?.b(4))?.n(1) == 9;
     let mut record = Vec::new();
     integer(&mut record, 1, id);
     for any in m.many(1) {
-        bytes(&mut record, 2, &repack(any)?);
+        bytes(&mut record, 2, &repack(any, legacy)?);
     }
     integer(&mut record, 3, 1);
     let mut tally = Vec::new();
@@ -989,99 +1105,27 @@ pub fn submit<'a>(
     Ok((id, urls, payment))
 }
 
-// gogoproto emits the non-nullable Plan.time even if the caller omitted it.
-fn repack(raw: &[u8]) -> Res<Vec<u8>> {
+// The SDK marshals every message again before it stores the proposal.
+pub fn repack(raw: &[u8], legacy: bool) -> Res<Vec<u8>> {
     let any = Msg::parse(raw)?;
-    if matches!(
-        any.b(1),
-        b"/cosmos.staking.v1beta1.MsgUpdateParams" | params::BLOB | crate::ibc::SAFE_QUERY
-    ) || crate::ibc::proposal_route(&any)
-    {
-        let mut out = crate::proto::message(1, any.b(1));
-        bytes(&mut out, 2, &crate::txdecode::repack(any.b(1), any.b(2))?);
-        return Ok(out);
-    }
-    if let Some((module, key)) = crate::ibc::parameter(any.b(1)) {
-        let m = Msg::parse(any.b(2))?;
-        let mut body = crate::proto::message(1, m.b(1));
-        bytes(&mut body, 2, &crate::ibc::parameter_bytes(module, key, &m)?);
-        let mut result = crate::proto::message(1, any.b(1));
-        bytes(&mut result, 2, &body);
-        return Ok(result);
-    }
-    if params::keeper(any.b(1)) {
-        let m = Msg::parse(any.b(2))?;
-        let p = Msg::parse(m.b(2))?;
-        let mut normalized = Vec::new();
-        match any.b(1) {
-            params::MINFEE => bytes(
-                &mut normalized,
-                1,
-                if p.b(1).is_empty() { b"0" } else { p.b(1) },
-            ),
-            params::AUTH => {
-                for tag in 1..=5 {
-                    integer(&mut normalized, tag, p.n(tag));
-                }
-            }
-            params::REWARDS => {
-                for tag in 1..=3 {
-                    bytes(
-                        &mut normalized,
-                        tag,
-                        if p.b(tag).is_empty() { b"0" } else { p.b(tag) },
-                    );
-                }
-                integer(&mut normalized, 4, (p.n(4) != 0) as usize);
-            }
-            _ => {
-                integer(&mut normalized, 1, p.n(1));
-                for tag in 2..=5 {
-                    if tag == 3 {
-                        let duration = Msg::parse(p.b(3))?;
-                        let mut d = Vec::new();
-                        integer(&mut d, 1, duration.n(1));
-                        integer(&mut d, 2, duration.n(2));
-                        bytes(&mut normalized, 3, &d);
-                    } else {
-                        bytes(
-                            &mut normalized,
-                            tag,
-                            if p.b(tag).is_empty() { b"0" } else { p.b(tag) },
-                        );
-                    }
-                }
-            }
-        }
-        let mut body = crate::proto::message(1, m.b(1));
-        bytes(&mut body, 2, &normalized);
-        let mut result = crate::proto::message(1, any.b(1));
-        bytes(&mut result, 2, &body);
-        return Ok(result);
-    }
-    if any.b(1) != params::SCHEDULE {
-        return Ok(raw.to_vec());
-    }
-    let m = Msg::parse(any.b(2))?;
-    let p = Msg::parse(m.b(2))?;
-    if !p.many(2).is_empty() {
-        return Ok(raw.to_vec());
-    }
-    let mut plan = crate::proto::message(1, p.b(1));
-    let mut zero = Vec::new();
-    integer(&mut zero, 1, (-62135596800i64) as usize);
-    bytes(&mut plan, 2, &zero);
-    integer(&mut plan, 3, p.n(3));
-    for i in 4..=5 {
-        if !p.b(i).is_empty() {
-            bytes(&mut plan, i, p.b(i));
-        }
-    }
-    let mut body = crate::proto::message(1, m.b(1));
-    bytes(&mut body, 2, &plan);
     let mut out = crate::proto::message(1, any.b(1));
-    bytes(&mut out, 2, &body);
+    let value = crate::txdecode::repack_for(any.b(1), any.b(2), legacy)?;
+    if !value.is_empty() {
+        bytes(&mut out, 2, &value);
+    }
     Ok(out)
+}
+
+pub fn undecodable_at(tree: &Tree, root: usize, id: usize, legacy: bool) -> Option<String> {
+    undecodable(&Msg::parse(tree.at(root, &id_key(0, id))?).ok()?, legacy)
+}
+
+// A new app version can lack a type of a stored proposal, or decode it in
+// another way. Go then returns this error for the whole proposal.
+pub fn undecodable(p: &Msg, legacy: bool) -> Option<String> {
+    let mut items = p.many(2).into_iter();
+    let why = items.find_map(|item| crate::txdecode::stored_message(item, legacy).err())?;
+    Some(format!("collections: encoding error: value decode: {why}"))
 }
 
 pub const CANCEL: &[u8] = b"/cosmos.gov.v1.MsgCancelProposal";
@@ -1235,12 +1279,16 @@ pub fn cancel(
     bank: &mut Cache,
     funds: &Tree,
     cost: &mut gas::Meter,
+    legacy: bool,
 ) -> Res<Option<Settlement>> {
     let id = m.n(1);
     let raw = cache.read(tree, &id_key(0, id));
     cost.read(9, raw.unwrap_or_default().len())?;
     let raw=raw.ok_or_else(||cost.reject(1,format!("collections: not found: key '{id}' of type github.com/cosmos/gogoproto/cosmos.gov.v1.Proposal")))?.to_vec();
     let p = Msg::parse(&raw)?;
+    if let Some(why) = undecodable(&p, legacy) {
+        return Err(cost.reject(1, why));
+    }
     let mut reject = |code, reason| {
         *cost.failure = Some(bank::TxFailure {
             code,
@@ -1305,7 +1353,7 @@ pub fn cancel(
         let community = to == crate::sha256::hash(b"distribution".to_vec())[..20];
         if community {
             cost.module_account(auth, accounts, b"distribution")?;
-        } else if bank::blocked(&to) {
+        } else if bank.refuses(&to) {
             return Err("blocked cancellation destination");
         }
         let tx = payout(from, &to, &result.charge);
@@ -1348,7 +1396,7 @@ fn weighted(counts: &mut [Value; 5], vote: &Msg, power: Value) -> Res<()> {
         if !(1..=4).contains(&i) {
             return Err("invalid ballot");
         }
-        let weight = amount(&params::decimal(option.b(2))?)?;
+        let weight = weight(option.b(2))?;
         counts[i] = counts[i].plus(&power.fixed(weight, true)?)?;
     }
     counts[0] = counts[0].plus(&power)?;
@@ -1371,7 +1419,7 @@ fn tally(
         }
         let shares = Value::stored(v.b(6))?;
         validators.push(Voter {
-            op: k[2..].to_vec(),
+            op: v.b(1).to_vec(),
             tokens: amount(v.b(5))?,
             shares: shares.clone(),
             remaining: shares,
@@ -1381,15 +1429,16 @@ fn tally(
     for raw in votes {
         let vote = Msg::parse(&raw)?;
         let voter = bank::account(vote.b(2))?;
-        if let Some(v) = validators.iter_mut().find(|v| v.op == voter) {
+        // Go compares the stored texts, so an address in uppercase has no match.
+        let own = crate::address::prefixed(&voter, b"celestiavaloper");
+        if let Some(v) = validators.iter_mut().find(|v| v.op == own) {
             v.vote = raw.clone();
         }
         let mut prefix = vec![0x31, voter.len() as u8];
         prefix.extend_from_slice(&voter);
         for k in stake.prefix_keys(tree, &prefix) {
             let d = Msg::parse(stake.read(tree, &k).ok_or("missing delegation")?)?;
-            let op = crate::staking::operator(d.b(2))?;
-            if let Some(v) = validators.iter_mut().find(|v| v.op == op) {
+            if let Some(v) = validators.iter_mut().find(|v| v.op == d.b(2)) {
                 let shares = Value::stored(d.b(3))?;
                 v.remaining = v.remaining.minus(&shares)?;
                 weighted(
@@ -1618,32 +1667,63 @@ fn validator_action(
 }
 
 // A later message in the proposal must see earlier consensus changes.
+// A store, a key and the new value, where an empty one deletes the key.
+type Update = (Vec<u8>, Vec<u8>, Vec<u8>);
+const STAKING: &[u8] = b"/cosmos.staking.v1beta1.MsgUpdateParams";
 fn consensus_at<'a>(
     stores: &'a [crate::state::Store],
-    pending: &'a [(Vec<u8>, Vec<u8>, Vec<u8>)],
-    updates: &'a [(Vec<u8>, Vec<u8>, Vec<u8>)],
+    pending: &'a [Update],
+    updates: &'a [Update],
 ) -> Res<&'a [u8]> {
-    let tree = store(stores, b"consensus")?;
-    pending
+    current(stores, pending, updates, b"consensus", b"Consensus")?.ok_or("missing consensus params")
+}
+// Read a value that has no block cache, after the changes of this block.
+fn current<'a>(
+    stores: &'a [crate::state::Store],
+    pending: &'a [Update],
+    updates: &'a [Update],
+    name: &[u8],
+    key: &[u8],
+) -> Res<Option<&'a [u8]>> {
+    let tree = store(stores, name)?;
+    Ok(pending
         .iter()
         .rev()
         .chain(updates.iter().rev())
-        .find(|(name, _, _)| name == b"consensus")
+        .find(|(n, k, _)| n == name && k == key)
         .map(|(_, _, v)| v.as_slice())
-        .or_else(|| tree.at(tree.root, b"Consensus"))
-        .ok_or("missing consensus params")
+        .or_else(|| tree.at(tree.root, key))
+        .filter(|v| !v.is_empty()))
+}
+// A new or cancelled plan drops the IBC state stored for the previous one.
+fn replace_plan(
+    stores: &[crate::state::Store],
+    pending: &mut Vec<Update>,
+    updates: &[Update],
+    plan: Vec<u8>,
+) -> Res<()> {
+    let old = current(stores, pending, updates, b"upgrade", &[0])?;
+    if let Some(at) = old.map(Msg::parse).transpose()?.map(|old| old.n(3) as i64) {
+        for name in ["upgradedClient", "upgradedConsState"] {
+            let key = format!("upgradedIBCState/{at}/{name}").into_bytes();
+            pending.push((b"upgrade".to_vec(), key, vec![]));
+        }
+    }
+    pending.push((b"upgrade".to_vec(), vec![0], plan));
+    Ok(())
 }
 
 // Keep MsgExec continuations on the heap. Child messages borrow their
 // original wire bytes and share the proposal's staged parameter writes.
-enum ProposalStep<'a> {
+enum ProposalStep {
     Action {
         index: usize,
-        raw: &'a [u8],
-        grant: Option<(usize, &'a [u8])>,
+        raw: Vec<u8>,
+        // The position in a MsgExec, and its grantee.
+        grant: Option<(usize, Vec<u8>)>,
     },
     Finish {
-        raw: &'a [u8],
+        raw: Vec<u8>,
         action: usize,
         start: usize,
     },
@@ -1666,7 +1746,7 @@ fn delegated_reason(steps: &[ProposalStep], reason: Vec<u8>, legacy: bool) -> Re
 
 // Stage each proposal's writes separately so a later message failure
 // discards its earlier changes while leaving the vote outcome committed.
-fn execute<'a>(
+fn execute(
     gov: &mut Cache,
     circuit: &mut Cache,
     signals: &mut Cache,
@@ -1677,7 +1757,7 @@ fn execute<'a>(
     chain: &[u8],
     app_hash: &[u8],
     out: &mut Vec<u8>,
-    p: &Msg<'a>,
+    p: &Msg,
     height: usize,
     stores: &[crate::state::Store],
     bank: &mut Cache,
@@ -1688,19 +1768,19 @@ fn execute<'a>(
     grants: &mut Cache,
     allowances: &mut Cache,
     time: &[u8],
-    steps: &mut Vec<ProposalStep<'a>>,
+    steps: &mut Vec<ProposalStep>,
     panicked: &mut bool,
-    updates: &mut Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    updates: &mut Vec<Update>,
 ) -> Res<Option<(usize, Vec<u8>)>> {
     use crate::events::{END, block};
     let now = Msg::parse(time)?.n(1);
     let mut emitted = vec![];
 
-    let mut pending: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut pending: Vec<Update> = Vec::new();
     for (index, raw) in p.many(2).into_iter().enumerate().rev() {
         steps.push(ProposalStep::Action {
             index,
-            raw,
+            raw: raw.to_vec(),
             grant: None,
         });
     }
@@ -1713,7 +1793,13 @@ fn execute<'a>(
             }
             ProposalStep::Action { index, raw, grant } => (index, raw, grant),
         };
-        let any = Msg::parse(item)?;
+        let item = if grant.is_some() {
+            crate::txdecode::delegated(&item)?
+        } else {
+            item
+        };
+        let any = Msg::parse(&item)?;
+        let direct = grant.is_none();
         if let Some((action, grantee)) = grant {
             let mut events = crate::events::Results::default();
             let mut meter = gas::Meter {
@@ -1721,20 +1807,21 @@ fn execute<'a>(
                 limit: usize::MAX,
                 failure: &mut None,
             };
-            if let Some((_, _, why)) = crate::authz::authorize(
+            if let Some((code, _, why)) = crate::authz::authorize(
                 grants,
                 store(stores, b"authz")?,
-                grantee,
+                &grantee,
                 &any,
                 time,
                 &mut meter,
                 &mut events,
             )? {
+                *panicked = code == 111222;
                 return Ok(Some((index, why)));
             }
             events.keeper_events(&mut emitted, 0)?;
             steps.push(ProposalStep::Finish {
-                raw: item,
+                raw: item.clone(),
                 action,
                 start: emitted.len(),
             });
@@ -1742,6 +1829,13 @@ fn execute<'a>(
         let url = any.b(1);
         let m = Msg::parse(any.b(2))?;
         if crate::ante::missing_handler(url) {
+            if direct {
+                // Only a genesis file can hold such a proposal. Go then
+                // calls a handler that is nil.
+                *panicked = true;
+                let why = b"runtime error: invalid memory address or nil pointer dereference";
+                return Ok(Some((index, why.to_vec())));
+            }
             let reason = format!(
                 "no message handler found for {}: unknown request",
                 String::from_utf8_lossy(url)
@@ -1752,7 +1846,7 @@ fn execute<'a>(
         if let Some((_, _, reason)) =
             crate::ante::message_error(&any, consensus_at(stores, &pending, updates)?)?
         {
-            return Ok(Some((index, reason.into_bytes())));
+            return Ok(Some((index, crate::txdecode::go_bytes(&reason))));
         }
         if let Ok(tree) = store(stores, b"circuit") {
             if crate::circuit::disabled(circuit, tree, url) {
@@ -1762,7 +1856,7 @@ fn execute<'a>(
             }
             if crate::circuit::supports(url) {
                 let mut events = crate::events::Results::default();
-                if let Some((_, _, reason)) = crate::circuit::execute(
+                if let Some((code, _, reason)) = crate::circuit::execute(
                     circuit,
                     tree,
                     &any,
@@ -1773,6 +1867,7 @@ fn execute<'a>(
                         failure: &mut None,
                     },
                 )? {
+                    *panicked = code == 111222;
                     return Ok(Some((index, reason.into_bytes())));
                 }
                 events.end_block(&mut emitted)?;
@@ -1805,14 +1900,15 @@ fn execute<'a>(
             for (i, raw) in actions.iter().enumerate() {
                 let action = Msg::parse(raw)?;
                 if let Some((_, _, reason)) = crate::ante::message_error(&action, params)? {
-                    return Ok(Some((index, format!("msg {i}: {reason}").into_bytes())));
+                    let reason = format!("msg {i}: {reason}");
+                    return Ok(Some((index, crate::txdecode::go_bytes(&reason))));
                 }
             }
             for (i, raw) in actions.into_iter().enumerate().rev() {
                 steps.push(ProposalStep::Action {
                     index,
-                    raw,
-                    grant: Some((i, m.b(1))),
+                    raw: raw.to_vec(),
+                    grant: Some((i, m.b(1).to_vec())),
                 });
             }
             continue;
@@ -1841,7 +1937,10 @@ fn execute<'a>(
                 let reason = meter
                     .failure
                     .take()
-                    .map(|f| f.reason)
+                    .map(|f| {
+                        *panicked = f.code == 111222;
+                        f.reason
+                    })
                     .unwrap_or_else(|| err.to_string());
                 return Ok(Some((index, reason.into_bytes())));
             }
@@ -1855,7 +1954,7 @@ fn execute<'a>(
                 limit: usize::MAX,
                 failure: &mut None,
             };
-            if let Some((_, _, reason)) = crate::authz::mutate(
+            if let Some((code, _, reason)) = crate::authz::mutate(
                 grants,
                 allowances,
                 auth,
@@ -1865,6 +1964,7 @@ fn execute<'a>(
                 &mut meter,
                 &mut events,
             )? {
+                *panicked = code == 111222;
                 return Ok(Some((index, reason)));
             }
             events.end_block(&mut emitted)?;
@@ -1882,7 +1982,7 @@ fn execute<'a>(
                 &mut meter, &mut why,
             );
             if let Some((_, reason)) = why {
-                return Ok(Some((index, reason.into_bytes())));
+                return Ok(Some((index, crate::txdecode::go_bytes(&reason))));
             }
             result?;
             continue;
@@ -1914,7 +2014,7 @@ fn execute<'a>(
                     })
                     .or_else(|| keeper.gas.failure.take().map(|f| f.reason))
                     .unwrap_or_else(|| err.to_string());
-                return Ok(Some((index, why.into_bytes())));
+                return Ok(Some((index, crate::txdecode::go_bytes(&why))));
             }
             if let Some((body, encoding)) = keeper.execution {
                 let outcome = crate::abci::Execution {
@@ -1975,6 +2075,7 @@ fn execute<'a>(
             let mut events = crate::events::Results::default();
             let mut why = None;
             let mut failure = None;
+            let mut code = 1;
             let result = hyper.execute(
                 stores,
                 auth,
@@ -1988,9 +2089,17 @@ fn execute<'a>(
                     failure: &mut failure,
                 }),
                 &mut why,
-                &mut 1,
+                &mut code,
             );
             if let Err(err) = result {
+                if let Some(reason) = crate::hyperlane::panic(err) {
+                    *panicked = true;
+                    return Ok(Some((index, reason.into())));
+                }
+                if let Some(f) = failure.as_ref().filter(|_| why.is_none()) {
+                    code = f.code;
+                }
+                *panicked = code == 111222;
                 let reason = why
                     .or_else(|| failure.map(|f| f.reason))
                     .unwrap_or_else(|| err.to_string());
@@ -2008,14 +2117,19 @@ fn execute<'a>(
             };
             let mut events = crate::events::Results::default();
             match url {
-                EXEC_LEGACY => return Ok(Some((index, exec_legacy(&m)?.2))),
+                EXEC_LEGACY => {
+                    let (code, _, reason) = exec_legacy(&m)?;
+                    *panicked = code == 111222;
+                    return Ok(Some((index, reason)));
+                }
                 SUBMIT | LEGACY | DEPOSIT | OLD_DEPOSIT => {
                     let mut error = None;
                     let translated;
                     let prepared = if matches!(url, SUBMIT | LEGACY) {
                         let body = if url == LEGACY {
                             let raw = wrap_legacy(&m, &mut error);
-                            if let Some((_, _, reason)) = error {
+                            if let Some((code, _, reason)) = error {
+                                *panicked = code == 111222;
                                 return Ok(Some((index, reason)));
                             }
                             translated = raw?;
@@ -2042,10 +2156,12 @@ fn execute<'a>(
                         }
                         payment(m.b(2), m.many(3), &mut error).map(|tx| (m.n(1), None, tx))
                     };
-                    if let Some((_, _, reason)) = error {
+                    if let Some((code, _, reason)) = error {
+                        *panicked = code == 111222;
                         return Ok(Some((index, reason)));
                     }
                     if let Some(f) = meter.failure.take() {
+                        *panicked = f.code == 111222;
                         return Ok(Some((index, f.reason.into_bytes())));
                     }
                     let (id, urls, tx) = prepared?;
@@ -2062,11 +2178,14 @@ fn execute<'a>(
                         time,
                         &mut meter,
                         &mut error,
+                        store(stores, b"fibre").is_err(),
                     );
-                    if let Some((_, _, reason)) = error {
+                    if let Some((code, _, reason)) = error {
+                        *panicked = code == 111222;
                         return Ok(Some((index, reason)));
                     }
                     if let Some(f) = meter.failure.take() {
+                        *panicked = f.code == 111222;
                         return Ok(Some((index, f.reason.into_bytes())));
                     }
                     let Some(active) = activated? else {
@@ -2090,8 +2209,10 @@ fn execute<'a>(
                         bank,
                         store(stores, b"bank")?,
                         &mut meter,
+                        store(stores, b"fibre").is_err(),
                     );
                     if let Some(f) = meter.failure.take() {
+                        *panicked = f.code == 111222;
                         return Ok(Some((index, f.reason.into_bytes())));
                     }
                     let Some(s) = settlement? else {
@@ -2166,6 +2287,7 @@ fn execute<'a>(
                 &mut events,
             );
             if let Some(f) = meter.failure.take() {
+                *panicked = f.code == 111222;
                 return Ok(Some((index, f.reason.into_bytes())));
             }
             if let Some(reason) = result? {
@@ -2186,12 +2308,16 @@ fn execute<'a>(
                 pending.push((b"minfee".to_vec(), b"params".to_vec(), value));
                 continue;
             }
-            let (store, k): (&[u8], u8) = match url {
-                params::AUTH => (b"acc", 0),
-                params::REWARDS => (b"distribution", 9),
-                _ => (b"slashing", 0),
-            };
-            pending.push((store.to_vec(), vec![k], value));
+            // Later messages of this block see the new value.
+            match url {
+                params::AUTH => auth.set(vec![0], Some(value)),
+                params::REWARDS => rewards.set(vec![9], Some(value)),
+                _ => validators
+                    .as_mut()
+                    .ok_or("missing slashing state")?
+                    .signing
+                    .set(vec![0], Some(value)),
+            }
             continue;
         }
         if url == crate::fibre::UPDATE {
@@ -2221,6 +2347,7 @@ fn execute<'a>(
                 now,
             );
             if let Some(f) = meter.failure.take() {
+                *panicked = f.code == 111222;
                 return Ok(Some((index, f.reason.into_bytes())));
             }
             result?;
@@ -2246,6 +2373,7 @@ fn execute<'a>(
                 &mut meter,
             );
             if let Some(f) = meter.failure.take() {
+                *panicked = f.code == 111222;
                 return Ok(Some((index, f.reason.into_bytes())));
             }
             let mut events = crate::events::Results::default();
@@ -2270,6 +2398,7 @@ fn execute<'a>(
                 Ok(tx) => tx,
                 Err(err) => {
                     if let Some(f) = meter.failure.take() {
+                        *panicked = f.code == 111222;
                         return Ok(Some((index, f.reason.into_bytes())));
                     }
                     return Err(err);
@@ -2306,6 +2435,7 @@ fn execute<'a>(
                 &mut events,
             ) {
                 if let Some(f) = meter.failure.take() {
+                    *panicked = f.code == 111222;
                     return Ok(Some((index, f.reason.into_bytes())));
                 }
                 return Err(err);
@@ -2339,9 +2469,11 @@ fn execute<'a>(
                 &mut events,
             );
             if let Some(f) = meter.failure.take() {
+                *panicked = f.code == 111222;
                 return Ok(Some((index, f.reason.into_bytes())));
             }
-            if let Some((_, _, reason)) = result? {
+            if let Some((code, _, reason)) = result? {
+                *panicked = code == 111222;
                 return Ok(Some((index, reason)));
             }
             events.end_block(&mut emitted)?;
@@ -2362,7 +2494,7 @@ fn execute<'a>(
                 Ok(addr) => addr,
                 Err((_, reason)) => return Ok(Some((index, reason.into_bytes()))),
             };
-            if bank::blocked(&dest) {
+            if bank.refuses(&dest) {
                 return Ok(Some((
                     index,
                     format!(
@@ -2395,6 +2527,7 @@ fn execute<'a>(
             };
             if let Err(err) = bank.move_metered(funds, &tx, Some(source), 0, &mut meter, None) {
                 if let Some(f) = meter.failure.take() {
+                    *panicked = f.code == 111222;
                     return Ok(Some((index, f.reason.into_bytes())));
                 }
                 return Err(err);
@@ -2466,7 +2599,7 @@ fn execute<'a>(
                     }
                     let mut wrapped = crate::proto::message(1, any.b(1));
                     bytes(&mut wrapped, 2, &client);
-                    pending.push((b"upgrade".to_vec(), vec![0], raw));
+                    replace_plan(stores, &mut pending, updates, raw)?;
                     pending.push((
                         b"upgrade".to_vec(),
                         format!("upgradedIBCState/{at}/upgradedClient").into_bytes(),
@@ -2488,22 +2621,22 @@ fn execute<'a>(
             continue;
         }
         if url == params::CANCEL {
-            pending.push((b"upgrade".to_vec(), vec![0], vec![]));
+            replace_plan(stores, &mut pending, updates, vec![])?;
             continue;
         }
         if url == params::SCHEDULE {
             match crate::signal::schedule(store(stores, b"upgrade")?, m.b(2), height)? {
-                Ok(raw) => pending.push((b"upgrade".to_vec(), vec![0], raw)),
+                Ok(raw) => replace_plan(stores, &mut pending, updates, raw)?,
                 Err(reason) => return Ok(Some((index, reason))),
             }
             continue;
         }
-        if url == b"/cosmos.staking.v1beta1.MsgUpdateParams" {
+        if url == STAKING {
             let p = Msg::parse(m.b(2))?;
             if let Some(reason) = crate::staking::parameter_error(&p)? {
                 return Ok(Some((index, reason.into_bytes())));
             }
-            pending.push((b"staking".to_vec(), vec![0x51], m.b(2).to_vec()));
+            stake.set(vec![0x51], Some(m.b(2).to_vec()));
             continue;
         }
         if url == crate::bank::UPDATE {
@@ -2542,7 +2675,7 @@ fn execute<'a>(
             }
             continue;
         }
-        let target: &[u8] = match url {
+        match url {
             params::BLOB => {
                 let params = Msg::parse(m.b(2))?;
                 if let Some(reason) = params::blob_error(params.n(1), params.n(2)) {
@@ -2555,22 +2688,15 @@ fn execute<'a>(
                 integer(&mut normalized, 1, params.n(1));
                 integer(&mut normalized, 2, params.n(2));
                 pending.push((b"blob".to_vec(), b"params".to_vec(), normalized));
-                continue;
             }
             b"/cosmos.gov.v1.MsgUpdateParams" => {
                 if let Err(why) = crate::gov_params::validate(m.b(2)) {
                     return Ok(Some((index, why.into_bytes())));
                 }
-                b"gov"
+                gov.set(vec![0x30], Some(m.b(2).to_vec()));
             }
             _ => return Err("unsupported passed proposal"),
-        };
-        let k = if target == b"gov" {
-            vec![0x30]
-        } else {
-            b"params".to_vec()
-        };
-        pending.push((target.to_vec(), k, m.b(2).to_vec()));
+        }
     }
     out.extend_from_slice(&emitted);
     updates.extend(pending);
@@ -2635,6 +2761,44 @@ pub fn finish(
             let cp = Msg::parse(&params)?;
             let accounts = store(stores, b"acc")?;
             let funds = store(stores, b"bank")?;
+            let legacy = store(stores, b"fibre").is_err();
+            if let Some(why) = undecodable(&p, legacy) {
+                let mut bare = Msg::parse(&raw)?;
+                bare.remove(2);
+                let why = format!("proposal failed because it cannot be processed by gov: {why}");
+                let record = final_record(&bare, 5, p.b(4), why.as_bytes(), None);
+                let settlement = settle(
+                    Some(detail),
+                    cache,
+                    tree,
+                    id,
+                    0,
+                    true,
+                    auth,
+                    accounts,
+                    bank,
+                    funds,
+                    &mut cost,
+                )?;
+                crate::events::settlement(out, settlement);
+                let event = if prefix == 2 { "inactive" } else { "active" };
+                crate::events::block(
+                    out,
+                    crate::events::END,
+                    format!("{event}_proposal").as_bytes(),
+                    &[
+                        (b"proposal_id", id.to_string().as_bytes()),
+                        (b"proposal_result", b"proposal_failed"),
+                    ],
+                );
+                if prefix == 2 {
+                    remove(cache, &p, &mut cost)?;
+                } else {
+                    cache.set(key, None);
+                    proposal(cache, id, false, record);
+                }
+                continue;
+            }
             if prefix == 2 {
                 remove(cache, &p, &mut cost)?;
                 let settlement = settle(
@@ -2690,7 +2854,6 @@ pub fn finish(
             }
             cache.set(key, None);
             let record = if t.passed {
-                let count = updates.len();
                 // Refunds and tally are final even if the proposal messages fail.
                 let marks = (bank.mark(), auth.mark(), rewards.mark());
                 let mut staking_snapshot = None;
@@ -2700,6 +2863,7 @@ pub fn finish(
                         || url == crate::authz::EXEC
                         || crate::staking::delegation_message(url)
                         || validator_message(url)
+                        || matches!(url, STAKING | params::SLASH)
                     {
                         staking_snapshot = Some((stake.mark(), validators.clone()));
                         break;
@@ -2714,6 +2878,10 @@ pub fn finish(
                 let grant_marks = (grants.mark(), allowances.mark());
                 let gov_mark = cache.mark();
                 let mut panicked = false;
+                let mut live = vec![];
+                for item in p.many(2) {
+                    bytes(&mut live, 2, &crate::txdecode::unpacked(item, legacy)?);
+                }
                 let mut steps = vec![];
                 let reason = execute(
                     cache,
@@ -2726,7 +2894,7 @@ pub fn finish(
                     chain,
                     app_hash,
                     out,
-                    &p,
+                    &Msg::parse(&live)?,
                     height,
                     stores,
                     bank,
@@ -2760,7 +2928,14 @@ pub fn finish(
                     rewards.revert(marks.2);
                     let outer = Msg::parse(p.many(2)[index])?;
                     let url = outer.b(1);
-                    let why = if panicked {
+                    // Go calls the missing handler, which is a nil function.
+                    let unrouted = crate::ante::missing_handler(url);
+                    let why = if unrouted {
+                        b"runtime error: invalid memory address or nil pointer dereference".to_vec()
+                    } else {
+                        why
+                    };
+                    let why = if panicked || unrouted {
                         let mut text = b"handling x/gov proposal msg [".to_vec();
                         text.extend_from_slice(&crate::compact::render(
                             url,
@@ -2783,11 +2958,6 @@ pub fn finish(
                     crate::events::proposal(out, id, b"proposal_passed", b"passed");
                     None
                 };
-                for (target, k, value) in &updates[count..] {
-                    if target == b"gov" {
-                        cache.set(k.clone(), Some(value.clone()));
-                    }
-                }
                 final_record(
                     &p,
                     if reason.is_some() { 5 } else { 3 },
@@ -2818,38 +2988,21 @@ pub fn finish(
             proposal(cache, id, !t.passed && p.n(14) != 0, record);
         }
     }
-    for (target, k, value) in updates {
-        if target == b"acc" {
-            auth.set(k, Some(value));
-        } else if target == b"distribution" {
-            rewards.set(k, Some(value));
-        } else if target == b"slashing" {
-            validators
-                .as_mut()
-                .map(|s| &mut s.signing)
-                .ok_or("missing slashing state")?
-                .set(k, Some(value));
-        } else if target == b"staking" {
-            stake.set(k, Some(value));
-        } else if target == b"ibc" {
-            ibc.core
-                .set(k, if value.is_empty() { None } else { Some(value) });
-        } else if target != b"gov" {
-            stores
-                .iter_mut()
-                .find(|s| s.name == target)
-                .ok_or("missing proposal target")?
-                .tree
-                .write(
-                    &k,
-                    if target == b"upgrade" && value.is_empty() {
-                        None
-                    } else {
-                        Some(&value)
-                    },
-                    store_version,
-                )?;
-        }
+    // Like the SDK cache, write only the last value of a key, in key order. A
+    // key that was set and deleted again must not touch the tree.
+    let latest: std::collections::BTreeMap<_, _> = updates
+        .into_iter()
+        .map(|(target, k, value)| ((target, k), value))
+        .collect();
+    for ((target, k), value) in latest {
+        // Only an upgrade plan and its IBC state can be deleted.
+        let value = Some(value.as_slice()).filter(|v| target != b"upgrade" || !v.is_empty());
+        let tree = &mut stores
+            .iter_mut()
+            .find(|s| s.name == target)
+            .ok_or("missing proposal target")?
+            .tree;
+        tree.write(&k, value, store_version)?;
     }
     Ok(())
 }

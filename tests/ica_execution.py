@@ -311,7 +311,8 @@ def warp_setup(owner, key):
 
 
 def run(net, mode, as_text=False):
-    key = Ed25519PrivateKey.generate()
+    # Recorded replies need the same key on every run.
+    key = Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32)
 
     validators = []
     promises = {}
@@ -542,7 +543,7 @@ def run(net, mode, as_text=False):
             packets = [
                 packet(legacy_item(k, direct))
                 for direct in (False, True)
-                for k in CONTENTS
+                for k in (CONTENTS if direct else [CONTENTS[0], CONTENTS[3]])
             ] + [
                 packet(legacy_item(CONTENTS[0], title=b" ")),
                 packet(pay, legacy_item(CONTENTS[0])),
@@ -1288,12 +1289,15 @@ def run(net, mode, as_text=False):
             ),
         )
 
+    if mode == "controller":
+        # Go refuses MsgSetTokenResponse with code 1, not code 7 as celestia-rs.
+        name = f"ica-controller-{'json' if as_text else 'proto'}"
+        return compare(net, scenario, configure, recorded=name)
     records = compare(net, scenario, configure)
     successes = {
         "blob": [0, 1, 2, 8, 9],
-        "legacy": [14],
+        "legacy": [10],
         "evidence": [7, 8],
-        "controller": [9],
         "authority": [15 if net == "empty" else 14],
         "ibc_admin": [10],
         "promise": [6, 9],

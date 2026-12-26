@@ -51,7 +51,8 @@ def run(net):
             codes.append(code)
         return cases + [[]], codes, lambda h: probes.get(h, [])
 
-    compare(net, scenario, configure)
+    # celestia-rs differs from Go in a fee above int64: Go panics.
+    compare(net, scenario, configure, recorded="wide-fees", logs=False)
 
 
 if __name__ == "__main__":

@@ -72,31 +72,40 @@ fn timeouts() -> Vec<u8> {
     out
 }
 
+// Codes of the SDK errors that keepers and ante handlers report by name.
+fn sdk_code(err: &str) -> Option<usize> {
+    Some(match err {
+        "tx parse error" => 2,
+        "signature verification failed" => 4,
+        "transaction timeout" => 30,
+        "insufficient funds" => 5,
+        "insufficient fee" => 13,
+        "invalid gas limit" => 41,
+        "out of gas" => 11,
+        "memo too large" => 12,
+        "too many signatures" => 14,
+        "account sequence mismatch" => 32,
+        "unknown signer" => 9,
+        _ => return None,
+    })
+}
+
 fn execution_result(response: Res<Vec<u8>>) -> Vec<u8> {
     match response {
         Ok(bytes) => bytes,
         Err(err) => {
             let mut out = Vec::new();
-            let code = match err {
-                "signature verification failed" => 4,
-                "transaction timeout" => 30,
-                "insufficient funds" => 5,
-                "insufficient fee" => 13,
-                "invalid gas limit" => 41,
-                "out of gas" => 11,
-                "memo too large" => 12,
-                "too many signatures" => 14,
-                "account sequence mismatch" => 32,
-                "unknown signer" => 9,
-                _ => 2,
-            };
-            integer(&mut out, 1, code);
+            integer(&mut out, 1, sdk_code(err).unwrap_or(2));
             bytes(&mut out, 3, err.as_bytes());
             bytes(&mut out, 8, b"sdk");
             out
         }
     }
 }
+
+// FinalizeBlock stops with this error when the port has no Go result code
+// for a failure. A guessed receipt would silently change LastResultsHash.
+const UNMAPPED: &str = "unmapped execution failure";
 #[derive(Clone)]
 pub struct IbcBlock {
     empty_capabilities: bool,
@@ -225,9 +234,52 @@ fn app_version(params: &[u8]) -> Res<usize> {
 #[derive(Clone, Copy)]
 enum TxMode {
     Deliver(usize),
+    Propose(usize),
     Check(usize),
     Recheck(usize),
     Simulate(usize),
+}
+
+// BaseApp compares a validator set in the request with the result of the
+// genesis modules, and sorts the set that it returns.
+fn request_validators(reply: Vec<u8>, req: &Msg, detail: &mut String) -> Res<Vec<u8>> {
+    let read = |raw: &[u8]| -> Res<((usize, Vec<u8>), usize)> {
+        let update = Msg::parse(raw)?;
+        let key = Msg::parse(update.b(1))?;
+        let key = match key.variant() {
+            Ok((kind, raw)) => (kind, raw.to_vec()),
+            Err(_) => (0, vec![]),
+        };
+        Ok((key, update.n(2)))
+    };
+    let mut want = req.many(4).into_iter().map(read).collect::<Res<Vec<_>>>()?;
+    if want.is_empty() {
+        return Ok(reply);
+    }
+    let m = Msg::parse(&reply)?;
+    let mut have = vec![];
+    for raw in m.many(2) {
+        have.push((read(raw)?, raw));
+    }
+    if want.len() != have.len() {
+        *detail = format!(
+            "len(RequestInitChain.Validators) != len(GenesisValidators) ({} != {})",
+            want.len(),
+            have.len()
+        );
+        return Err("genesis error");
+    }
+    want.sort();
+    have.sort();
+    if let Some(i) = want.iter().zip(&have).position(|(a, b)| *a != b.0) {
+        *detail = format!("genesisValidators[{i}] != req.Validators[{i}] ");
+        return Err("genesis error");
+    }
+    let mut out = vec![];
+    for (_, raw) in have {
+        bytes(&mut out, 2, raw);
+    }
+    Ok(out)
 }
 
 impl App {
@@ -311,6 +363,10 @@ impl App {
             });
         }
         empty
+    }
+
+    pub fn version(&self) -> Res<usize> {
+        app_version(self.consensus(false))
     }
 
     fn sdk_genesis(&self) -> bool {
@@ -727,7 +783,24 @@ impl App {
                 }
             };
             let mut failure = None;
-            let simulated = app.simulate_checked(tx, &mut failure);
+            let simulated = if tx.len() > 8388608 && app_version(app.consensus(false))? >= 11 {
+                let log = format!(
+                    "tx size {} bytes is larger than the application's configured MaxTxSize of 8388608 bytes: transaction size exceeds maximum allowed limit",
+                    tx.len()
+                );
+                if json {
+                    return Ok(Self::query_error(11142, b"app", &log));
+                }
+                failure = Some(crate::simulation::Failure {
+                    code: 11142,
+                    space: b"app".to_vec(),
+                    reason: log.into_bytes(),
+                    gas: 0,
+                });
+                Err("oversized simulated transaction")
+            } else {
+                app.simulate_checked(tx, &mut failure)
+            };
             if let Some(err) = failure {
                 return Ok(err.reply(json, h));
             }
@@ -1331,6 +1404,17 @@ impl App {
                                 ),
                             ));
                         }
+                        Err("undecodable proposal") => {
+                            let root = self.history[h - 1 - self.history_base][i];
+                            let legacy = !self.stores.iter().any(|s| s.name == b"fibre");
+                            let id = Msg::parse(request)?.n(1);
+                            let why = crate::gov::undecodable_at(&s.tree, root, id, legacy)
+                                .unwrap_or_default();
+                            return Ok(error(
+                                6,
+                                format!("rpc error: code = Internal desc = {why}: unknown request"),
+                            ));
+                        }
                         Err("proposal id cannot be zero") => {
                             return Ok(invalid("proposal id can not be 0".into()));
                         }
@@ -1917,17 +2001,20 @@ impl App {
                     out,
                 )?;
                 if let Some(stake) = prior {
-                    for (addr, burn, _, _) in &penalties {
+                    for penalty in &penalties {
                         let mut k = vec![0x22, 20];
-                        k.extend_from_slice(addr);
+                        k.extend_from_slice(&penalty.validator);
                         let op = stake.at(stake.root, &k).ok_or("unknown voter")?;
+                        let mut k = vec![0x21, op.len() as u8];
+                        k.extend_from_slice(op);
+                        let v = stake.at(stake.root, &k).ok_or("missing validator")?;
                         crate::distribution::slash(
                             &mut merged,
                             &self.stores[id].tree,
-                            stake,
                             op,
                             req.n(5),
-                            *burn,
+                            crate::mint::amount(Msg::parse(v)?.b(5))?,
+                            penalty.burned,
                         )?;
                     }
                 }
@@ -2007,10 +2094,18 @@ impl App {
         let recheck = matches!(mode, TxMode::Recheck(_));
         let simulation = matches!(mode, TxMode::Simulate(_));
         let tx_size = match mode {
-            TxMode::Deliver(n) | TxMode::Check(n) | TxMode::Recheck(n) | TxMode::Simulate(n) => n,
+            TxMode::Deliver(n)
+            | TxMode::Propose(n)
+            | TxMode::Check(n)
+            | TxMode::Recheck(n)
+            | TxMode::Simulate(n) => n,
         };
-        if let Some(error) = crate::ante::router(inner, self.consensus(false))? {
-            return Ok(Some(error));
+        // The proposal handlers run only the ante handler. BaseApp validates
+        // the messages in front of it, so a block can hold an invalid message.
+        if !matches!(mode, TxMode::Propose(_)) {
+            if let Some(error) = crate::ante::router(inner, self.consensus(false))? {
+                return Ok(Some(error));
+            }
         }
         let unflushed = checking && self.sdk_genesis() && self.pending.is_empty();
         let network = self
@@ -2019,6 +2114,12 @@ impl App {
             .find(|s| s.name == b"minfee")
             .and_then(|s| s.tree.at(s.tree.root, b"params"))
             .unwrap_or_default();
+        // Before the first block nothing has written the price.
+        let minimum = if network.is_empty() {
+            Default::default()
+        } else {
+            crate::params::minimum(&self.stores)?
+        };
         crate::ante::basic(
             inner,
             if checking || simulation {
@@ -2060,6 +2161,8 @@ impl App {
                         crate::gas::Context {
                             tx_size,
                             unflushed,
+                            expired_early: !self.sdk_genesis()
+                                && app_version(self.consensus(false))? >= 11,
                             node_price: self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE),
                             ..crate::gas::Context::checking(&self.stores, recheck)?
                         }
@@ -2069,7 +2172,7 @@ impl App {
                             ..Default::default()
                         }
                     },
-                    crate::params::minimum(&self.stores)?,
+                    &minimum,
                     !self.stores.iter().any(|s| s.name == b"valaddr"),
                 ))
             },
@@ -2081,7 +2184,9 @@ impl App {
     fn proposal(&mut self, req: &Msg, prepare: bool) -> Res<Vec<u8>> {
         let version = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
         let legacy = version != 0 && version <= 9;
-        let candidates = crate::proposal::candidates(req, prepare, legacy, &self.stores)?;
+        // From v11 the proposer drops a transaction that panics.
+        let policy = prepare && crate::verifier().is_some() && version >= 11;
+        let candidates = crate::proposal::candidates(req, prepare, legacy, policy, &self.stores)?;
         let limit = crate::params::square_limit(&self.stores)?;
         let mut budget = crate::proposal::Budget::default();
         let mut accepted = vec![];
@@ -2114,6 +2219,9 @@ impl App {
             // Fill runs the ante gas setup before message validation.
             // A nil fee panics, even for an otherwise empty transaction.
             if prepare && crate::verifier().is_some() && c.missing_fee {
+                if policy {
+                    continue;
+                }
                 rejected = true;
                 break;
             }
@@ -2137,13 +2245,21 @@ impl App {
             // PrepareProposal and ProcessProposal verify the certificate.
             // FinalizeBlock runs the handler's promise and settlement checks.
             let certificate = if self.has_auth() {
-                crate::promise::proposal(c.sdk, &self.stores, &self.chain)
+                crate::promise::proposal(&c.sdk, &self.stores, &self.chain)
             } else {
                 Ok(())
             };
             let valid = certificate
                 .and_then(|_| {
-                    self.prepare_tx(c.sdk, size, &mut early, &mut failure, time.n(1), time.n(2))
+                    self.prepare_tx(
+                        &c.sdk,
+                        size,
+                        Some(prepare),
+                        &mut early,
+                        &mut failure,
+                        time.n(1),
+                        time.n(2),
+                    )
                 })
                 .and_then(|p| {
                     if !self.has_auth() {
@@ -2152,12 +2268,12 @@ impl App {
                             .map(|_| ());
                     }
                     if legacy && !prepare && size.is_some() {
-                        let info = Msg::parse(Msg::parse(c.sdk)?.b(2))?;
+                        let info = Msg::parse(Msg::parse(&c.sdk)?.b(2))?;
                         last_remaining = Msg::parse(info.b(2))?.n(2).saturating_sub(p.2);
                     }
                     if c.execute {
                         let receipt = self.deliver(
-                            c.sdk,
+                            &c.sdk,
                             p,
                             &mut stake,
                             &mut rewards,
@@ -2189,7 +2305,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|r| Msg::parse(r).is_ok_and(|v| v.n(1) == 111222))
                     || failure.is_some_and(|f| f.code == 111222);
-                if !prepare || panicked {
+                if !prepare || panicked && !policy {
                     rejected = true;
                     break;
                 }
@@ -2208,10 +2324,13 @@ impl App {
         }
     }
 
+    // The argument proposal is true in PrepareProposal, false in ProcessProposal
+    // and None in FinalizeBlock.
     fn prepare_tx(
         &mut self,
         tx: &[u8],
         block_size: Option<usize>,
+        proposal: Option<bool>,
         early: &mut Option<Vec<u8>>,
         failure: &mut Option<crate::bank::TxFailure>,
         now: usize,
@@ -2232,7 +2351,12 @@ impl App {
         let mut used = 0;
         let mut revoked = false;
         if self.has_auth() {
-            *early = self.basic(inner, TxMode::Deliver(tx_size), now, nanos)?;
+            let mode = if proposal.is_some() {
+                TxMode::Propose(tx_size)
+            } else {
+                TxMode::Deliver(tx_size)
+            };
+            *early = self.basic(inner, mode, now, nanos)?;
             if early.is_some() {
                 return Err("ante validation failed");
             }
@@ -2261,6 +2385,7 @@ impl App {
                     .len(),
                 crate::gas::Context {
                     tx_size,
+                    mempool: proposal == Some(true),
                     rewards: crate::gas::Context::rewards(&self.stores),
                     ..Default::default()
                 },
@@ -2271,7 +2396,7 @@ impl App {
                 self.stores.iter().any(|s| s.name == b"fibre"),
                 self.stores.iter().any(|s| s.name == b"valaddr"),
                 self.stores.iter().any(|s| s.name == b"gov"),
-                crate::params::minimum(&self.stores)?,
+                &crate::params::minimum(&self.stores)?,
                 now,
                 &self.chain,
                 self.delivery_height.unwrap_or(self.height + 1),
@@ -2280,6 +2405,21 @@ impl App {
             revoked = Msg::parse(&response)?.n(18) != 0;
         }
         Ok((payment, now, used, revoked))
+    }
+
+    // The unsigned simulator accepts partial transactions and has no Go
+    // counterpart, so only signed execution requires a known code.
+    fn receipt(&mut self, response: Res<Vec<u8>>) -> Res<Vec<u8>> {
+        if let Err(err) = response
+            && crate::verifier().is_some()
+            && sdk_code(err).is_none()
+        {
+            if err != UNMAPPED {
+                self.exception_detail = format!("{UNMAPPED}: {err}");
+            }
+            return Err(UNMAPPED);
+        }
+        Ok(execution_result(response))
     }
 
     fn deliver(
@@ -2297,7 +2437,8 @@ impl App {
                 Some(p) => p.inner.as_slice(),
                 None => tx,
             };
-            Some(crate::events::Ante::new(raw, revoked)?)
+            let version = app_version(self.consensus(false))?;
+            Some(crate::events::Ante::new(raw, revoked, version >= 11)?)
         } else {
             None
         };
@@ -2397,7 +2538,7 @@ impl App {
                     bytes(&mut error, 8, space);
                     error
                 } else {
-                    execution_result(result)
+                    self.receipt(result)?
                 };
                 if failed {
                     integer(&mut response, 6, used);
@@ -2635,9 +2776,9 @@ impl Execution<'_> {
                 let Some((code, _, reason)) = error else {
                     return Err(e);
                 };
-                // A recovered SDK panic aborts the entire receive. Preserve its
+                // A recovered SDK panic, also for gas, aborts the entire receive. Preserve its
                 // log across nested packet boundaries without writing an ACK.
-                if code == 111222 {
+                if code == 111222 || *used > limit {
                     return Ok(Err((code, reason)));
                 }
                 // Go strings in SDK errors can contain raw grant keys.
@@ -2865,6 +3006,10 @@ impl Execution<'_> {
                 if !matches!(checked, Ok(None)) {
                     meter.finish(used, index, detail);
                     let (code, reason) = checked?.ok_or("registration rejected")?;
+                    if code == 111222 {
+                        *detail = Some((code, b"undefined", reason.into_bytes()));
+                        return Err("validator key panic");
+                    }
                     let (space, suffix) = if code == 18 {
                         (b"sdk".as_slice(), ": invalid request")
                     } else {
@@ -2992,6 +3137,13 @@ impl Execution<'_> {
                     *detail=Some((18,b"sdk",format!("failed to execute message; message index: {index}: messages cannot be empty: invalid request").into_bytes()));
                     return Err("missing delegated action");
                 }
+                // Only the packet of an interchain account can hold an empty Any.
+                for raw in m.many(2) {
+                    if Msg::read(raw, true)?.b(1).is_empty() {
+                        *detail=Some((18,b"sdk",format!("failed to execute message; message index: {index}: messages contains *types.Any which is not a sdk.MsgRequest: invalid request").into_bytes()));
+                        return Err("empty delegated action");
+                    }
+                }
                 for (i, raw) in m.many(2).into_iter().enumerate() {
                     let action = Msg::parse(raw)?;
                     if let Some((code, space, why)) =
@@ -3000,10 +3152,9 @@ impl Execution<'_> {
                         *detail = Some((
                             code,
                             space,
-                            format!(
+                            crate::txdecode::go_bytes(&format!(
                                 "failed to execute message; message index: {index}: msg {i}: {why}"
-                            )
-                            .into_bytes(),
+                            )),
                         ));
                         return Err("invalid delegated message");
                     }
@@ -3011,6 +3162,7 @@ impl Execution<'_> {
                 let mut response = Vec::new();
                 let mark = result.start_exec();
                 for (i, raw) in m.many(2).into_iter().enumerate() {
+                    let raw = &crate::txdecode::delegated(raw)?;
                     let action = Msg::parse(raw)?;
                     let mut failure = None;
                     let mut meter = crate::gas::Meter {
@@ -3139,6 +3291,7 @@ impl Execution<'_> {
                         self.bank,
                         &self.stores[0].tree,
                         &mut meter,
+                        !self.stores.iter().any(|s| s.name == b"fibre"),
                     );
                     meter.finish(used, index, detail);
                     let Some(s) = settlement? else {
@@ -3222,6 +3375,7 @@ impl Execution<'_> {
                         &modules.fibre.time,
                         &mut meter,
                         &mut error,
+                        !self.stores.iter().any(|s| s.name == b"fibre"),
                     );
                     meter.finish(used, index, detail);
                     if let Some((code, space, reason)) = error {
@@ -3295,9 +3449,14 @@ impl Execution<'_> {
                 if let Some((code, reason)) = why {
                     *detail = Some((
                         code,
-                        if code == 8 { b"ibc" } else { b"undefined" },
-                        format!("failed to execute message; message index: {index}: {reason}")
-                            .into_bytes(),
+                        match code {
+                            8 => b"ibc",
+                            9 | 35 => b"sdk",
+                            _ => b"undefined",
+                        },
+                        crate::txdecode::go_bytes(&format!(
+                            "failed to execute message; message index: {index}: {reason}"
+                        )),
                     ));
                 }
                 result.start(any.b(1), m.b(1), b"applications");
@@ -3326,16 +3485,12 @@ impl Execution<'_> {
                     return Err("out of gas");
                 }
                 if let Some((code, space, why)) = keeper.failure {
-                    *detail = Some((
-                        code,
-                        space,
-                        if code == 111222 {
-                            why
-                        } else {
-                            format!("failed to execute message; message index: {index}: {why}")
-                        }
-                        .into_bytes(),
-                    ));
+                    let why = if code == 111222 {
+                        why
+                    } else {
+                        format!("failed to execute message; message index: {index}: {why}")
+                    };
+                    *detail = Some((code, space, crate::txdecode::go_bytes(&why)));
                 }
 
                 applied?;
@@ -3343,9 +3498,16 @@ impl Execution<'_> {
                     let outcome = self.execute_host(
                         &body, encoding, now, height, stake, rewards, modules, used, limit,
                     )?;
-                    if let Err((111222, reason)) = outcome {
-                        *detail = Some((111222, b"undefined", reason));
-                        return Err("ICA handler panicked");
+                    match outcome {
+                        Err((111222, reason)) => {
+                            *detail = Some((111222, b"undefined", reason));
+                            return Err("ICA handler panicked");
+                        }
+                        Err((code, reason)) if *used > limit => {
+                            *detail = Some((code, b"sdk", reason));
+                            return Err("out of gas");
+                        }
+                        _ => {}
                     }
                     let mut ibc_failure = None;
                     let mut keeper = ibc_keeper(
@@ -3370,10 +3532,10 @@ impl Execution<'_> {
                         outcome.as_deref().map_err(Clone::clone),
                     );
                     keeper.gas.finish(used, index, detail);
-                    finished?;
                     if *used > limit {
                         return Err("out of gas");
                     }
+                    finished?;
                 }
             } else if has_auth && crate::hyperlane::supports(any.b(1)) {
                 let mut why = None;
@@ -3399,9 +3561,11 @@ impl Execution<'_> {
                 if *used > limit {
                     return Err("out of gas");
                 }
-                if applied == Err("SDK number out of range") {
-                    *detail = Some((111222, b"undefined", b"integer overflow".to_vec()));
-                    return Err("integer overflow");
+                if let Err(err) = applied
+                    && let Some(reason) = crate::hyperlane::panic(err)
+                {
+                    *detail = Some((111222, b"undefined", reason.into()));
+                    return Err("Hyperlane handler panicked");
                 }
                 if let Some(reason) = why {
                     if reason == "no balance at forwarding address" {
@@ -3800,7 +3964,7 @@ impl App {
                     Err(_) => {
                         let error = execution_result(Err("tx parse error"));
                         if phased {
-                            prepared.push((raw, Err("tx parse error"), Some(error)));
+                            prepared.push((raw.into(), Err("tx parse error"), Some(error)));
                         } else {
                             bytes(out, 2, &error);
                         }
@@ -3808,30 +3972,31 @@ impl App {
                     }
                 }
             } else {
-                raw
+                raw.into()
             };
             if remaining == 0 {
                 let mut e =
                     check_error(11, b"sdk", "no block gas left to run tx: out of gas", 0, 0);
-                crate::ante::signers(tx, &mut e)?;
+                crate::ante::signers(&tx, &mut e)?;
                 bytes(out, 2, &e);
                 continue;
             }
             let mut failure = None;
             let mut early = None;
             let result = self.prepare_tx(
-                tx,
+                &tx,
                 Some(raw.len()),
+                None,
                 &mut early,
                 &mut failure,
                 now,
                 Msg::parse(req.b(6))?.n(2),
             );
             let error = if let Some(mut error) = early {
-                crate::ante::signers(tx, &mut error)?;
+                crate::ante::signers(&tx, &mut error)?;
                 Some(error)
             } else if let Some(f) = failure {
-                let raw = Msg::parse(tx)?;
+                let raw = Msg::parse(&tx)?;
                 let a = Msg::parse(raw.b(2))?;
                 let fee = Msg::parse(a.b(2))?;
                 let mut error = Vec::new();
@@ -3846,12 +4011,19 @@ impl App {
                     }
                     .as_bytes(),
                 );
-                if f.gas_wanted {
-                    integer(&mut error, 5, fee.n(2));
+                // A recovered panic drops the transaction context. Only the
+                // consensus parameter read from before it stays on record.
+                if f.code == 111222 {
+                    let initial = crate::gas::read(9, self.consensus(false).len());
+                    integer(&mut error, 6, initial);
+                } else {
+                    if f.gas_wanted {
+                        integer(&mut error, 5, fee.n(2));
+                    }
+                    integer(&mut error, 6, f.gas);
                 }
-                integer(&mut error, 6, f.gas);
                 bytes(&mut error, 8, f.space);
-                crate::ante::signers(tx, &mut error)?;
+                crate::ante::signers(&tx, &mut error)?;
                 Some(error)
             } else {
                 None
@@ -3861,8 +4033,11 @@ impl App {
             } else {
                 let failed = error.is_some() || result.is_err();
                 let response =
-                    result.and_then(|p| self.deliver(tx, p, stake, rewards, modules, remaining));
-                let mut receipt = error.unwrap_or_else(|| execution_result(response));
+                    result.and_then(|p| self.deliver(&tx, p, stake, rewards, modules, remaining));
+                let mut receipt = match error {
+                    Some(error) => error,
+                    None => self.receipt(response)?,
+                };
                 if remaining != usize::MAX {
                     let r = Msg::parse(&receipt)?;
                     let wanted = r.n(5);
@@ -3881,7 +4056,7 @@ impl App {
                             wanted,
                             used,
                         );
-                        crate::ante::signers(tx, &mut receipt)?;
+                        crate::ante::signers(&tx, &mut receipt)?;
                     }
                     remaining = remaining.saturating_sub(spent);
                 }
@@ -3890,8 +4065,12 @@ impl App {
         }
         for (tx, entry, error) in prepared {
             let response =
-                entry.and_then(|p| self.deliver(tx, p, stake, rewards, modules, usize::MAX));
-            bytes(out, 2, &error.unwrap_or_else(|| execution_result(response)));
+                entry.and_then(|p| self.deliver(&tx, p, stake, rewards, modules, usize::MAX));
+            let receipt = match error {
+                Some(error) => error,
+                None => self.receipt(response)?,
+            };
+            bytes(out, 2, &receipt);
         }
         Ok(())
     }
@@ -3980,6 +4159,7 @@ impl App {
                 rewards = cache;
             }
             let mut penalties = Vec::new();
+            let mut liveness = Vec::new();
             if let Some(initial) = &set.slashing {
                 let i = self
                     .stores
@@ -3997,20 +4177,27 @@ impl App {
                 } else {
                     crate::cache::Cache::new()
                 };
-                penalties =
-                    crate::slashing::begin(&mut cache, &self.stores[i].tree, req, out, prior)?
-                        .into_iter()
-                        .map(|(a, b, f, power)| (a, b, f, h.saturating_sub(2), power, false))
-                        .collect();
+                let begin = crate::slashing::begin;
+                let tree = &self.stores[i].tree;
+                for p in begin(&mut cache, tree, req, &mut liveness, prior)? {
+                    let infraction = h.saturating_sub(2);
+                    penalties.push((
+                        (p.validator, p.burned, p.factor, infraction, p.power, false),
+                        p.earlier,
+                    ));
+                }
                 if !req.many(3).is_empty() {
-                    penalties.extend(crate::slashing::evidence(
+                    let found = crate::slashing::evidence(
                         &mut cache,
                         &self.stores[i].tree,
                         prior.ok_or("missing validators")?,
                         &mut evidence,
                         req,
                         &params,
-                    )?);
+                    )?;
+                    for item in found {
+                        penalties.push((item, std::mem::take(&mut liveness)));
+                    }
                 }
                 set.signing = cache;
             }
@@ -4024,7 +4211,9 @@ impl App {
             if first {
                 stake = set.initial();
             }
-            for (addr, penalty, factor, infraction, power, double_sign) in penalties {
+            for (penalty, earlier) in penalties {
+                let (addr, penalty, factor, infraction, power, double_sign) = penalty;
+                out.extend_from_slice(&earlier);
                 let slash = set.jail(
                     &mut stake,
                     tree,
@@ -4048,9 +4237,9 @@ impl App {
                     crate::distribution::slash(
                         &mut rewards,
                         &dist.tree,
-                        tree,
                         &slash.operator,
                         h,
+                        slash.tokens,
                         slash.burned,
                     )?;
                 }
@@ -4064,6 +4253,7 @@ impl App {
                     slash.newly_jailed,
                 );
             }
+            out.extend_from_slice(&liveness);
             set.history(&mut stake, tree, &self.chain, &self.committed, req, &[])?;
         }
         // A second InitChain can request v10 on a v9 multistore.
@@ -4484,6 +4674,9 @@ impl App {
         let network = crate::frozen::active(&self.chain, app_version(self.consensus(false))?);
         self.bank.frozen = network;
         self.check_bank.frozen = network;
+        let no_fibre = !self.stores.iter().any(|s| s.name == b"fibre");
+        self.bank.no_fibre = no_fibre;
+        self.check_bank.no_fibre = no_fibre;
         let consensus;
         let timestamp;
         let commit;
@@ -4594,6 +4787,7 @@ impl App {
                     )?;
                     None
                 };
+                out = request_validators(out, &req, &mut self.exception_detail)?;
                 if self.simulation {
                     let standalone = signed_bank.is_some();
                     let (mut bank, mut stores) = if let Some((mut bank, late_stores)) = signed_bank
@@ -4791,7 +4985,7 @@ impl App {
                     match crate::txdecode::check_payload(tx, legacy).and_then(|payload| {
                         // Blob CheckTx switches on the enum before decoding
                         // its inner transaction. Plain SDK checks validate shape first.
-                        if unknown && payload.len() != tx.len() {
+                        if unknown && payload.len() != tx.len() && version < 11 {
                             return Err(type_error());
                         }
                         Ok((payload, crate::txdecode::decoded(payload, legacy)?))
@@ -4816,8 +5010,9 @@ impl App {
                         }
                     }
                 } else {
-                    (tx, tx)
+                    (tx, tx.into())
                 };
+                let decoded: &[u8] = &decoded;
                 let attached = if signed {
                     payload.len() != tx.len()
                 } else {
@@ -4842,7 +5037,9 @@ impl App {
                     }
                     if signed { decoded } else { raw.b(1) }
                 } else {
-                    if let Some(error) = self.check_shape(decoded, legacy)? {
+                    if let Some(error) =
+                        self.check_shape(decoded, legacy, signed && version >= 11)?
+                    {
                         return Ok(message(9, &error));
                     }
                     decoded
@@ -5906,8 +6103,10 @@ impl App {
 
     pub fn gas_inputs(&self) -> Res<(usize, f64, bool)> {
         let n = crate::params::governance_square(&self.stores)?;
-        let p = crate::params::minimum(&self.stores)?.max(self.node_price.unwrap_or(0));
-        let price = crate::events::decimal(p)
+        let node = crate::sdk_math::Value::factor(self.node_price.unwrap_or(0));
+        let price = crate::params::minimum(&self.stores)?
+            .max(node)
+            .text(true)
             .parse::<f64>()
             .map_err(|_| "gas price")?;
         let v = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
@@ -5976,6 +6175,7 @@ impl App {
                 return Err("invalid simulated transaction");
             }
         };
+        let tx: &[u8] = &tx;
         let (now, nanos, height) = if self.restarted_check {
             (0, 0, 0)
         } else {
@@ -6050,7 +6250,8 @@ impl App {
             *failure = reject(code, space, &reason, gas);
         }
         let result = result?;
-        let raw = crate::events::Ante::new(tx, revoked)?.combine(&result)?;
+        let version = app_version(self.consensus(false))?;
+        let raw = crate::events::Ante::new(tx, revoked, version >= 11)?.combine(&result)?;
         let response = Msg::parse(&raw)?;
         let mut info = vec![];
         integer(&mut info, 1, usize::MAX);
@@ -6157,7 +6358,7 @@ impl App {
         self.restarted_check = true;
         self.check_height = 0;
     }
-    fn check_shape(&self, inner: &[u8], legacy: bool) -> Res<Option<Vec<u8>>> {
+    fn check_shape(&self, inner: &[u8], legacy: bool, policy: bool) -> Res<Option<Vec<u8>>> {
         let raw = Msg::read(inner, true)?;
         let body = Msg::read(raw.b(1), true)?;
         let messages = body.many(1);
@@ -6187,9 +6388,19 @@ impl App {
                 0,
             )));
         }
+        if policy {
+            if let Some(why) = crate::admission::message_gas(&raw, count)? {
+                return Ok(Some(check_error(11, b"sdk", &why, 0, 0)));
+            }
+        }
         if !legacy {
             if let Some(reason) = crate::promise::shape(&messages)? {
                 return Ok(Some(check_error(11146, b"app", &reason, 0, 0)));
+            }
+        }
+        if policy {
+            if let Some(why) = crate::admission::messages(&messages)? {
+                return Ok(Some(check_error(18, b"sdk", &why, 0, 0)));
             }
         }
         Ok(None)
@@ -6223,7 +6434,7 @@ impl App {
             &self.check_bank,
             &empty,
             0,
-            Some((context, 0, false)),
+            Some((context, &Default::default(), false)),
             0,
             0,
         )?
@@ -6305,8 +6516,9 @@ impl App {
             self.stores.iter().any(|s| s.name == b"fibre"),
             self.stores.iter().any(|s| s.name == b"valaddr"),
             self.stores.iter().any(|s| s.name == b"gov"),
-            crate::params::minimum(&self.stores)?
-                .max(self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE)),
+            &crate::params::minimum(&self.stores)?.max(crate::sdk_math::Value::factor(
+                self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE),
+            )),
             seconds,
             &self.chain,
             if genesis_check {
@@ -6347,7 +6559,10 @@ impl App {
                 let node = self.node_price.unwrap_or(crate::gas::DEFAULT_PRICE);
                 let price = crate::events::decimal(node);
                 let price = price.trim_end_matches('0').trim_end_matches('.');
-                let required = crate::gas::required_fee(node, fee.n(2))?;
+                let required = crate::mint::amount(
+                    &crate::gas::required_fee(&crate::sdk_math::Value::factor(node), fee.n(2))?
+                        .encode(),
+                )?;
                 if paid < required {
                     let mut gas = messages.len() * crate::gas::HAS + 10 * inner.len();
                     if !body.b(2).is_empty() {
@@ -6465,8 +6680,10 @@ impl App {
         if err == "binary genesis error" {
             return Ok(message(1, &message(1, &self.exception_bytes)));
         }
-        if matches!(err, "genesis error" | "settlement error" | "mint error")
-            && !self.exception_detail.is_empty()
+        if matches!(
+            err,
+            "genesis error" | "settlement error" | "mint error" | UNMAPPED
+        ) && !self.exception_detail.is_empty()
         {
             return Ok(message(1, &message(1, self.exception_detail.as_bytes())));
         }

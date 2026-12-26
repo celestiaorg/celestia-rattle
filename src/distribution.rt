@@ -476,21 +476,12 @@ pub fn query(
 pub fn slash(
     cache: &mut Cache,
     tree: &Tree,
-    stake: &Tree,
     op: &[u8],
     height: usize,
+    tokens: u128,
     burn: u128,
 ) -> Res<()> {
-    if burn == 0 {
-        return Ok(());
-    }
-    let v = Msg::parse(
-        stake
-            .at(stake.root, &key(0x21, op))
-            .ok_or("missing validator")?,
-    )?;
-    let tokens = amount(v.b(5))?;
-    if tokens == 0 {
+    if burn == 0 || tokens == 0 {
         return Ok(());
     }
     let burn = burn.min(tokens);
@@ -513,9 +504,6 @@ fn slash_record(cache: &mut Cache, op: &[u8], height: usize, period: usize, frac
 }
 
 fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> {
-    if tokens == 0 {
-        return Err("empty validator");
-    }
     let current_key = key(6, op);
     let current = Msg::parse(
         cache
@@ -546,8 +534,32 @@ fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> 
     cache.set(old, if refs == 1 { None } else { Some(previous) });
     let history = history_key(op, period);
     cache.set(history.clone(), Some(next));
-    for raw in rewards {
-        let coin = Msg::parse(&raw)?;
+    if tokens == 0 {
+        // No delegator can claim these rewards, so the community gets them.
+        // Go writes both records, also without rewards.
+        let outstanding = key(2, op);
+        let held = cache.read(tree, &outstanding).unwrap_or_default().to_vec();
+        let mut left = Vec::new();
+        for item in Msg::parse(&held)?.many(1) {
+            let c = Msg::parse(item)?;
+            let moved = rewards.iter().find_map(|raw| {
+                let coin = Msg::parse(raw).ok()?;
+                (coin.b(1) == c.b(1)).then(|| coin.b(2))
+            });
+            let rest = crate::limits::decimal_sub(c.b(2), moved.unwrap_or(b"0"))?;
+            append_digits(&mut left, c.b(1), &rest);
+        }
+        cache.set(outstanding, Some(left));
+        let pool = cache.read(tree, &[0]).ok_or("missing community pool")?;
+        let pool = pool.to_vec();
+        cache.set(vec![0], Some(pool));
+        for raw in &rewards {
+            let coin = Msg::parse(raw)?;
+            credit_decimal(cache, tree, vec![0], coin.b(1), coin.b(2))?;
+        }
+    }
+    for raw in rewards.iter().filter(|_| tokens != 0) {
+        let coin = Msg::parse(raw)?;
         credit_decimal(
             cache,
             tree,
@@ -602,6 +614,8 @@ fn calculate(
     starting: &[u8],
     period: usize,
     height: usize,
+    validator: &Msg,
+    delegation: &[u8],
 ) -> Res<Vec<u8>> {
     let info = Msg::parse(cache.read(tree, starting).ok_or("missing reward start")?)?;
     let previous = history_key(op, info.n(1));
@@ -652,6 +666,18 @@ fn calculate(
         segments.push((current, ratio));
         current = left;
     }
+    // The truncated products can exceed the present stake by the last places.
+    if info.n(3) != height {
+        let stake = Value::stored(Msg::parse(delegation)?.b(3))?
+            .times(amount(validator.b(5))?)?
+            .quotient(&Value::stored(validator.b(6))?, false)?;
+        if current.cmp(&stake).is_gt() {
+            if current.minus(&stake)?.cmp(&Value::stored(b"3")?).is_gt() {
+                return Err("calculated final stake greater than current stake");
+            }
+            current = stake;
+        }
+    }
     segments.push((current, end));
     let mut out = vec![];
     for raw in Msg::parse(&segments.last().ok_or("missing period")?.1)?.many(1) {
@@ -688,15 +714,15 @@ pub fn before(
             .ok_or("validator missing")?,
     )?;
     let period = close(cache, tree, &op, amount(v.b(5))?)?;
-    if stake.read(validators, &pair(0x31, &del, &op)).is_none() {
+    let Some(delegation) = stake.read(validators, &pair(0x31, &del, &op)) else {
         return Ok(false);
-    }
+    };
     let starting = pair(4, &op, &del);
     let previous = history_key(
         &op,
         Msg::parse(cache.read(tree, &starting).ok_or("missing reward start")?)?.n(1),
     );
-    let calculated = calculate(cache, tree, &op, &starting, period, height)?;
+    let calculated = calculate(cache, tree, &op, &starting, period, height, &v, delegation)?;
     let outstanding = key(2, &op);
     let owed = cache
         .read(tree, &outstanding)
@@ -872,7 +898,16 @@ pub fn withdraw(
     let del = sender(any.b(1), Msg::parse(any.b(2))?.b(1))?;
     let record = crate::auth::signer_record(auth, accounts, &del)?;
     if any.b(1) == SET {
-        return set_withdraw_address(cache, tree, any, &del, record, meter, result);
+        return set_withdraw_address(
+            cache,
+            tree,
+            any,
+            &del,
+            record,
+            meter,
+            result,
+            !bank.no_fibre,
+        );
     }
     let vesting = Msg::parse(record)?.b(1).starts_with(b"/cosmos.vesting.");
     let (to, paid) = claim(
@@ -886,7 +921,15 @@ pub fn withdraw(
         }
         crate::auth::receive(auth, accounts, &to)?;
     }
-    result.withdraw(any, &del, &to, &paid, sent)?;
+    let name = match any.b(1) {
+        CLAIM => crate::staking::operator_name(
+            stake,
+            validators,
+            &crate::staking::operator(Msg::parse(any.b(2))?.b(2))?,
+        )?,
+        _ => vec![],
+    };
+    result.withdraw(any, &del, &to, &paid, sent, &name)?;
     Ok(None)
 }
 
@@ -898,6 +941,7 @@ pub fn set_withdraw_address(
     record: &[u8],
     meter: &mut crate::gas::Meter,
     result: &mut crate::events::Results,
+    fibre: bool,
 ) -> Res<Option<crate::gov::Failure>> {
     meter.read(1 + del.len(), record.len())?;
     if Msg::parse(record)?.b(1).starts_with(b"/cosmos.vesting.") {
@@ -913,7 +957,7 @@ pub fn set_withdraw_address(
             format!("invalid withdraw address: {why}: invalid address"),
         )
     })?;
-    if bank::blocked(&to) {
+    if bank::refused(&to, fibre) {
         let addr = address::encode(&to);
         return Err(meter.reject(
             4,
@@ -936,7 +980,7 @@ pub fn set_withdraw_address(
     }
     let destination = key(3, del);
     meter.write(destination.len(), to.len())?;
-    result.withdraw(any, del, &to, &[], false)?;
+    result.withdraw(any, del, &to, &[], false, &[])?;
     cache.set(destination, Some(to));
     Ok(None)
 }
@@ -1069,6 +1113,7 @@ pub fn claim(
         height,
         meter,
         None,
+        no_tokens(stake, validators, &op)?,
         RewardAction::Claim { active, send },
         |meter| {
             if send {
@@ -1089,9 +1134,15 @@ pub fn claim(
     Ok((to, paid))
 }
 
+// Rewards of a validator without tokens go to the community pool.
+fn no_tokens(stake: &Cache, validators: &Tree, op: &[u8]) -> Res<bool> {
+    let raw = stake.read(validators, &key(0x21, op)).unwrap_or_default();
+    Ok(Msg::parse(raw)?.b(5) == b"0")
+}
+
 enum RewardAction {
     Claim { active: bool, send: bool },
-    Change { active: bool, empty_validator: bool },
+    Change { active: bool },
 }
 
 // The staking hooks defer any payout, change shares, then initialize
@@ -1107,16 +1158,14 @@ fn reward_steps(
     height: usize,
     meter: &mut crate::gas::Meter,
     validator_size: Option<usize>,
+    empty: bool,
     action: RewardAction,
     mut payout: impl FnMut(&mut crate::gas::Meter) -> Res<()>,
     mut change: impl FnMut(&mut crate::gas::Meter) -> Res<()>,
 ) -> Res<()> {
-    let (active, advance, send, empty) = match action {
-        RewardAction::Claim { active, send } => (active, active, send, false),
-        RewardAction::Change {
-            active,
-            empty_validator,
-        } => (active, true, false, empty_validator),
+    let (active, advance, send) = match action {
+        RewardAction::Claim { active, send } => (active, active, send),
+        RewardAction::Change { active } => (active, true, false),
     };
     let outstanding = key(2, op);
     let read = |m: &mut crate::gas::Meter, k: &[u8]| {
@@ -1127,6 +1176,20 @@ fn reward_steps(
     };
     let fresh = |m: &mut crate::gas::Meter, k: &[u8]| {
         m.read(k.len(), cache.read(tree, k).unwrap_or_default().len())
+    };
+    // Closing the period of a validator without tokens changes these values
+    // before the delegation is settled.
+    let mut closed = prior.clone();
+    if empty && advance {
+        close(&mut closed, tree, op, 0)?;
+    }
+    let settled = |m: &mut crate::gas::Meter, k: &[u8], store: bool| {
+        let size = closed.read(tree, k).unwrap_or_default().len();
+        if store {
+            m.write(k.len(), size)
+        } else {
+            m.read(k.len(), size)
+        }
     };
     let delegation = pair(0x31, del, op);
 
@@ -1142,8 +1205,8 @@ fn reward_steps(
         if empty {
             read(meter, &[0])?;
             read(meter, &outstanding)?;
-            write(meter, &[0])?;
-            write(meter, &outstanding)?;
+            settled(meter, &[0], true)?;
+            settled(meter, &outstanding, true)?;
         }
         let prev = history_key(op, period - 1);
         read(meter, &prev)?;
@@ -1195,7 +1258,7 @@ fn reward_steps(
             read(meter, &history_key(op, last))?;
             fresh(meter, &end)?;
         }
-        read(meter, &outstanding)?;
+        settled(meter, &outstanding, false)?;
         if send || prior.read(tree, &user) != cache.read(tree, &user) {
             read(meter, &user)?;
             if !send {
@@ -1206,7 +1269,7 @@ fn reward_steps(
     payout(meter)?;
     if active {
         write(meter, &outstanding)?;
-        read(meter, &[0])?;
+        settled(meter, &[0], false)?;
         write(meter, &[0])?;
         read(meter, &start)?;
         read(meter, &initial)?;
@@ -1349,11 +1412,9 @@ pub fn stake_steps(
         height,
         meter,
         size,
+        no_tokens(stake, validators, op)?,
         RewardAction::Change {
             active: d.is_some(),
-            empty_validator: Msg::parse(stake.read(validators, &validator).unwrap_or_default())?
-                .b(5)
-                == b"0",
         },
         |_| Ok(()),
         change,
@@ -1495,7 +1556,11 @@ fn rewards_query(
         let mut view = Cache::historical(root);
         let v = Msg::parse(stake.at(sroot, &key(0x21, op)).ok_or("missing validator")?)?;
         let end = close(&mut view, tree, op, amount(v.b(5))?)?;
-        calculate(&view, tree, op, &pair(4, op, del), end, height)
+        let start = pair(4, op, del);
+        let delegation = stake
+            .at(sroot, &pair(0x31, del, op))
+            .ok_or("missing delegation")?;
+        calculate(&view, tree, op, &start, end, height, &v, delegation)
     };
     let mut out = vec![];
     if info {
@@ -1648,7 +1713,7 @@ pub fn deposit(
     meter.charge(crate::gas::HAS, "Has")?;
     out.start(url, depositor, b"distribution");
     out.move_coins(
-        depositor,
+        &address::encode(&tx.input.addr),
         &crate::events::pool(b"distribution"),
         &tx.input.display,
         true,

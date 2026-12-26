@@ -12,7 +12,7 @@ def identifier(prefix, kind=0, index=0):
     return b"0x" + raw.hex().encode()
 
 
-def check(net, scenario):
+def check(net, scenario, **options):
     def run(a, b, keys, tx, legacy):
         def call(name, data, who=a):
             return msg(1, b"/hyperlane." + name + b".v1.Msg" + data[0]) + msg(
@@ -21,7 +21,7 @@ def check(net, scenario):
 
         return scenario(a, b, keys, tx, identifier, call, legacy)
 
-    compare(net, run)
+    compare(net, run, **options)
 
 
 def setup_warp(a, keys, identifier, call):

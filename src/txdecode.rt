@@ -1,6 +1,7 @@
 // SDK transaction wire checks. The outer ADR-027 pass takes precedence over
 // unknown fields. Body and AuthInfo have separate unknown-field policies.
 use crate::{proto::Msg, registry::TYPES, wire::Reader};
+use std::borrow::Cow;
 
 fn parse(raw: &[u8]) -> crate::Res<Msg<'_>> {
     Msg::read(raw, true)
@@ -179,7 +180,7 @@ fn walk(raw: &[u8], schema: usize, allow: bool, legacy: bool, custom: bool) -> R
 }
 
 const INTERFACES: [&str; 10] = [
-    "types.Msg",
+    "interface { ProtoMessage(); Reset(); String() string }",
     "types.PubKey",
     "authz.Authorization",
     "feegrant.FeeAllowanceI",
@@ -195,6 +196,11 @@ const INTERFACES: [&str; 10] = [
 // Their concrete messages are decoded with gogoproto's unknown-field rules.
 pub fn unpack_host(raw: &[u8], legacy: bool) -> Result<(), String> {
     unpack_mode(true, legacy, raw, 0, 10, &mut 100)
+}
+// A stored account is itself an Any, so its public key has one level and one
+// call less than a key inside a transaction.
+pub fn stored_key(raw: &[u8]) -> Result<(), String> {
+    unpack_mode(true, false, raw, 1, 9, &mut 99)
 }
 fn unpack_mode(
     host: bool,
@@ -229,12 +235,13 @@ fn unpack_mode(
     if TYPES[i].3 & (1 << iface) == 0 {
         return Err(wrong_type());
     }
-    if host {
-        host_wire(legacy, any.b(2), Some(i), 0, &mut vec![])?;
+    let value = if host {
+        Cow::Owned(host_wire(legacy, any.b(2), Some(i), 0)?)
     } else {
         walk(any.b(2), i, true, legacy, true)?;
-    }
-    let msg = parse(any.b(2))?;
+        Cow::Borrowed(any.b(2))
+    };
+    let msg = parse(&value)?;
     let children: &[(usize, usize)] = match TYPES[i].0 {
         "cosmos.authz.v1beta1.MsgExec" => &[(2, 0)],
         "cosmos.authz.v1beta1.MsgGrant" => {
@@ -297,25 +304,31 @@ fn host_error(e: &str) -> String {
         "unexpected EOF".into()
     }
 }
+// Read a message with the decoder that Go generates, which accepts more than the
+// protobuf library, and return its strict encoding.
+pub fn loose(raw: &[u8], name: &str) -> Result<Vec<u8>, String> {
+    host_wire(false, raw, Some(id(name)), 0)
+}
 fn host_wire(
     legacy: bool,
     data: &[u8],
     ty: Option<usize>,
     depth: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     if depth > 100 {
         return Err("max depth exceeded".into());
     }
     let mut r = Reader { rest: data };
+    let mut out = vec![];
+    let is_any = ty.is_some_and(|i| TYPES[i].0 == "google.protobuf.Any");
     let name = ty
         .map(|i| TYPES[i].0.rsplit('.').next().unwrap())
         .unwrap_or("CosmosTx");
     // gogoproto skips groups by nesting level, without matching field numbers.
     let mut groups = 0usize;
     while !r.rest.is_empty() {
-        let tag = r.number().map_err(host_error)?;
-        let n = tag >> 3;
+        let tag = r.loose_number().map_err(host_error)?;
+        let n = (tag >> 3) as i32 as usize;
         let wt = tag & 7;
         if groups == 0 && wt == 4 {
             return Err(format!("proto: {name}: wiretype end group for non-group"));
@@ -340,18 +353,37 @@ fn host_wire(
                 _ => 0,
             };
             if wt != want && !(wt == 2 && many) {
-                return Err(format!("proto: wrong wireType = {wt} for field {n}"));
+                let shown = match ty {
+                    None => "Messages".into(),
+                    Some(i) => {
+                        let at = TYPES[i].4.iter().position(|f| f.0 == n).unwrap_or(0);
+                        let name = crate::text_fields::FIELDS[i][at].0;
+                        let key = crate::proto_json::camel(name);
+                        format!("{}{}", key[..1].to_ascii_uppercase(), &key[1..])
+                    }
+                };
+                return Err(format!("proto: wrong wireType = {wt} for field {shown}"));
             }
         }
+        // Only an Any keeps its unknown fields.
+        let keep = field.is_some() || (is_any && groups == 0);
         match wt {
             0 => {
-                r.number().map_err(host_error)?;
+                let v = r.loose_number().map_err(host_error)?;
+                if keep {
+                    crate::wire::number(&mut out, n << 3);
+                    crate::wire::number(&mut out, v);
+                }
             }
-            1 => {
-                r.take(8).map_err(host_error)?;
+            1 | 5 => {
+                let v = r.take(if wt == 1 { 8 } else { 4 }).map_err(host_error)?;
+                if keep {
+                    crate::wire::number(&mut out, n << 3 | wt);
+                    out.extend_from_slice(v);
+                }
             }
             2 => {
-                let len = r.number().map_err(host_error)?;
+                let len = r.loose_number().map_err(host_error)?;
                 if len > isize::MAX as usize {
                     return Err("proto: negative length found during unmarshaling".into());
                 }
@@ -364,33 +396,36 @@ fn host_wire(
                         check_custom(custom, value)?;
                     }
                     if kind == 11 {
-                        host_wire(legacy, value, Some(child), depth + 1, out)?;
-                        if ty.is_none() {
-                            crate::proto::bytes(out, 1, value);
-                        }
+                        let nested = host_wire(legacy, value, Some(child), depth + 1)?;
+                        crate::proto::bytes(&mut out, n, &nested);
+                        continue;
                     }
+                }
+                if keep {
+                    crate::proto::bytes(&mut out, n, value);
                 }
             }
             3 => groups += 1,
             4 => groups -= 1,
-            5 => {
-                r.take(4).map_err(host_error)?;
-            }
             _ => return Err(format!("proto: illegal wireType {wt}")),
         }
     }
     if groups != 0 {
         return Err("unexpected EOF".into());
     }
-    Ok(())
+    Ok(out)
 }
 pub fn cosmos_tx(data: &[u8], legacy: bool) -> Result<Vec<u8>, String> {
-    let mut out = vec![];
-    host_wire(legacy, data, None, 0, &mut out)?;
+    let out = host_wire(legacy, data, None, 0)?;
+    let mut normalized = Vec::new();
     for item in parse(&out)?.many(1) {
-        unpack_host(item, legacy)?;
+        let mut form = Form::new(legacy);
+        form.host = true;
+        let value = normal(item, id("google.protobuf.Any"), 0, &mut form)?;
+        unpack_host(&value, legacy)?;
+        crate::proto::bytes(&mut normalized, 1, &value);
     }
-    Ok(out)
+    Ok(normalized)
 }
 
 // Dynamic signer extraction re-reads the message, including nested
@@ -400,36 +435,37 @@ pub fn signer_text(url: &[u8], raw: &[u8]) -> crate::Res<Option<String>> {
         if depth > 100 {
             return Err("signer message depth");
         }
-        let m = parse(raw)?;
-        for (i, &(tag, kind, child, many, _)) in TYPES[ty].4.iter().enumerate() {
-            if kind != 9 && kind != 11 {
+        let mut r = Reader { rest: raw };
+        while !r.rest.is_empty() {
+            let tag = r.number()?;
+            if tag & 7 != 2 {
+                match tag & 7 {
+                    3 => r.group(tag >> 3)?,
+                    _ => r.skip(tag)?,
+                }
                 continue;
             }
-            let values = m.many(tag);
-            if values.is_empty() {
+            let v = r.bytes()?;
+            let Some(i) = TYPES[ty].4.iter().position(|f| f.0 == tag >> 3) else {
                 continue;
-            }
-            let check = |v: &[u8]| -> crate::Res<Option<String>> {
-                if kind == 11 {
-                    return visit(child, v, depth + 1);
-                }
-                if std::str::from_utf8(v).is_err() {
-                    return Ok(Some(format!(
-                        "{}.{}",
-                        TYPES[ty].0,
-                        crate::text_fields::FIELDS[ty][i].0
-                    )));
-                }
-                Ok(None)
             };
-            if many {
-                for v in values {
-                    if let Some(bad) = check(v)? {
-                        return Ok(Some(bad));
-                    }
+            let (_, kind, child, _, _) = TYPES[ty].4[i];
+            // Go lacks the descriptor of this file, so it skips these types.
+            if kind == 11
+                && !matches!(
+                    TYPES[child].0,
+                    "ibc.core.channel.v1.Upgrade"
+                        | "ibc.core.channel.v1.UpgradeFields"
+                        | "ibc.core.channel.v1.ErrorReceipt"
+                )
+            {
+                if let Some(bad) = visit(child, v, depth + 1)? {
+                    return Ok(Some(bad));
                 }
-            } else if let Some(bad) = check(m.b(tag))? {
-                return Ok(Some(bad));
+            }
+            if kind == 9 && std::str::from_utf8(v).is_err() {
+                let name = crate::text_fields::FIELDS[ty][i].0;
+                return Ok(Some(format!("{}.{name}", TYPES[ty].0)));
             }
         }
         Ok(None)
@@ -443,7 +479,8 @@ pub fn signer_text(url: &[u8], raw: &[u8]) -> crate::Res<Option<String>> {
     visit(ty, raw, 0)
 }
 
-fn sdk(tx: &[u8], legacy: bool) -> Result<(), String> {
+// Returns the normalized transaction.
+fn sdk(tx: &[u8], legacy: bool) -> Result<Cow<'_, [u8]>, String> {
     envelope(tx)?;
     walk(tx, id("cosmos.tx.v1beta1.TxRaw"), false, legacy, false)?;
     let raw = parse(tx)?;
@@ -455,7 +492,9 @@ fn sdk(tx: &[u8], legacy: bool) -> Result<(), String> {
         false,
     )?;
     walk(raw.b(1), id("cosmos.tx.v1beta1.TxBody"), true, legacy, true)?;
-    let body = parse(raw.b(1))?;
+    let mut form = Form::new(legacy);
+    let content = normal(raw.b(1), id("cosmos.tx.v1beta1.TxBody"), 0, &mut form)?;
+    let body = parse(&content)?;
     for (field, kind) in [(1, 0), (1023, 9), (2047, 9)] {
         for value in body.many(field) {
             unpack_mode(false, legacy, value, kind, 10, &mut 100)?;
@@ -475,10 +514,11 @@ fn sdk(tx: &[u8], legacy: bool) -> Result<(), String> {
         legacy,
         true,
     )?;
-    for signer in parse(raw.b(2))?.many(1) {
+    let auth = normal(raw.b(2), id("cosmos.tx.v1beta1.AuthInfo"), 0, &mut form)?;
+    for signer in parse(&auth)?.many(1) {
         unpack_mode(false, legacy, parse(signer)?.b(1), 1, 10, &mut 100)?;
     }
-    Ok(())
+    Ok(normalized(tx, &raw, [&content, &auth], form.lost))
 }
 
 fn list(raw: &[u8]) -> String {
@@ -656,14 +696,14 @@ pub fn validate(tx: &[u8], legacy: bool) -> Result<(), String> {
 
 // Keep the original SDK bytes for signature verification after peeling
 // the optional BlobTx and IndexWrapper envelopes.
-pub fn decoded(tx: &[u8], legacy: bool) -> Result<&[u8], String> {
+pub fn decoded(tx: &[u8], legacy: bool) -> Result<Cow<'_, [u8]>, String> {
     if !legacy && tx.is_empty() {
         return Err("tx bytes are empty".into());
     }
     let raw = blob(tx, legacy)?;
     let index = index_wrapper(raw).ok();
     let inner = index.unwrap_or(raw);
-    sdk(inner, legacy).map_err(|e| {
+    let tx = sdk(inner, legacy).map_err(|e| {
         if e.ends_with(": panic") {
             e
         } else {
@@ -679,7 +719,281 @@ pub fn decoded(tx: &[u8], legacy: bool) -> Result<&[u8], String> {
             return Err("index wrapper txs must contain a MsgPayForBlobs".into());
         }
     }
-    Ok(inner)
+    Ok(tx)
+}
+
+// Private fields of a normalized TxRaw: the body and the auth info as signed,
+// and a mark for dropped fields. No accepted transaction can hold them.
+pub const SIGNED: [usize; 2] = [101, 102];
+pub const DROPPED: usize = 103;
+
+// Handlers work on decoded values in Go and store them in its own encoding.
+// Here they read, and in part store, the encoded message. So give them the
+// encoding of Go. The signature still covers the original bytes.
+fn normalized<'a>(tx: &'a [u8], raw: &Msg, parts: [&[u8]; 2], lost: bool) -> Cow<'a, [u8]> {
+    use crate::proto::{bytes, integer};
+    if parts == [raw.b(1), raw.b(2)] {
+        return Cow::Borrowed(tx);
+    }
+    let mut out = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        bytes(&mut out, i + 1, part);
+    }
+    for signature in raw.many(3) {
+        bytes(&mut out, 3, signature);
+    }
+    for (i, field) in SIGNED.into_iter().enumerate() {
+        bytes(&mut out, field, raw.b(i + 1));
+    }
+    integer(&mut out, DROPPED, lost as usize);
+    Cow::Owned(out)
+}
+
+// Members of a oneof replace each other, and the last one wins.
+fn choice(name: &str) -> &'static [usize] {
+    match name {
+        "cosmos.tx.v1beta1.ModeInfo"
+        | "cosmos.ics23.v1.BatchEntry"
+        | "cosmos.ics23.v1.CompressedBatchEntry"
+        | "tendermint.crypto.PublicKey" => &[1, 2],
+        "cosmos.staking.v1beta1.StakeAuthorization" => &[2, 3],
+        "cosmos.ics23.v1.CommitmentProof" => &[1, 2, 3, 4],
+        _ => &[],
+    }
+}
+
+// The varint of a decoded integer.
+fn whole(kind: usize, n: usize) -> usize {
+    match kind {
+        5 | 14 => n as i32 as i64 as usize,
+        8 => (n != 0) as usize,
+        13 => n as u32 as usize,
+        _ => n,
+    }
+}
+
+// A proposal and an allowance store the value of a nested Any as sent, and the
+// error of a MsgExec prints it. All use the decoded message. So the normal form
+// of such an Any holds the original value before the decoded one.
+pub fn sent<'a>(any: &Msg<'a>) -> &'a [u8] {
+    any.many(2).first().copied().unwrap_or_default()
+}
+
+// An Any is the only message that keeps its unknown fields in Go.
+fn extras(any: &[u8]) -> crate::Res<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut r = Reader { rest: any };
+    while !r.rest.is_empty() {
+        let start = r.rest;
+        let tag = r.number()?;
+        match tag & 7 {
+            3 => r.group(tag >> 3)?,
+            _ => r.skip(tag)?,
+        }
+        if tag >> 3 > 2 {
+            out.extend_from_slice(&start[..start.len() - r.rest.len()]);
+        }
+    }
+    Ok(out)
+}
+
+struct Form {
+    legacy: bool,
+    // The packet of an interchain account can hold unknown fields.
+    host: bool,
+    // Unknown fields were dropped.
+    lost: bool,
+    // Whether the next Any is stored (1), or is nested in a stored one (2).
+    keep: usize,
+}
+
+impl Form {
+    fn new(legacy: bool) -> Self {
+        Self {
+            legacy,
+            host: false,
+            lost: false,
+            keep: 0,
+        }
+    }
+}
+
+// The decoded form of a message in an Any.
+pub fn unpacked(any: &[u8], legacy: bool) -> crate::Res<Vec<u8>> {
+    normal(any, id("google.protobuf.Any"), 0, &mut Form::new(legacy))
+}
+
+// The decoded form of a key that is in the state. An interchain account can put
+// unknown fields there.
+pub fn held_key(any: &[u8]) -> crate::Res<Vec<u8>> {
+    let mut form = Form::new(false);
+    form.host = true;
+    normal(any, id("google.protobuf.Any"), 0, &mut form)
+}
+
+// The Any that Go encodes again: with its value as sent.
+pub fn original(any: &[u8]) -> crate::Res<Vec<u8>> {
+    canonical(any, id("google.protobuf.Any"), 0, Style::Go).map_err(|_| "invalid message encoding")
+}
+
+// Go encodes a delegated message to find its signers. That turns its omitted
+// integers into zeros, before the message runs.
+pub fn delegated(any: &[u8]) -> crate::Res<Vec<u8>> {
+    fn fill(raw: &[u8], ty: usize) -> crate::Res<Vec<u8>> {
+        use crate::proto::{bytes, integer};
+        let m = parse(raw)?;
+        let mut out = Vec::new();
+        for (i, &(field, kind, child, many, custom)) in TYPES[ty].4.iter().enumerate() {
+            let values = m.many(field);
+            let required = !many && !crate::text_fields::FIELDS[ty][i].1;
+            if custom == 1 && required && values.is_empty() {
+                bytes(&mut out, field, b"0");
+            }
+            for v in values {
+                if kind == 11 && TYPES[child].0 != "google.protobuf.Any" {
+                    bytes(&mut out, field, &fill(v, child)?);
+                } else {
+                    bytes(&mut out, field, v);
+                }
+            }
+            integer(&mut out, field, m.n(field));
+        }
+        Ok(out)
+    }
+    let any = parse(any)?;
+    let Ok(ty) = resolve(any.b(1), false) else {
+        return Err("unknown delegated message");
+    };
+    let mut out = crate::proto::message(1, any.b(1));
+    crate::proto::bytes(&mut out, 2, &fill(any.b(2), ty)?);
+    Ok(out)
+}
+
+// The encoding that Go gives a message after decoding it. Missing integers and
+// addresses stay missing, because Go tells them from zero before it encodes.
+fn normal(raw: &[u8], ty: usize, depth: usize, form: &mut Form) -> crate::Res<Vec<u8>> {
+    use crate::proto::{bytes, integer};
+    // Each level copies its content, so bound the work. Go refuses more than ten
+    // levels of Any. The mode of a deeper multisig keeps its encoding.
+    if depth > 200 {
+        return Ok(raw.to_vec());
+    }
+    let (name, fields) = (TYPES[ty].0, TYPES[ty].4);
+    let outer = form.keep;
+    if matches!(
+        name,
+        "cosmos.gov.v1.MsgSubmitProposal"
+            | "cosmos.feegrant.v1beta1.MsgGrantAllowance"
+            | "cosmos.authz.v1beta1.MsgExec"
+            | "ibc.core.client.v1.MsgCreateClient"
+            | "ibc.core.client.v1.MsgUpdateClient"
+    ) {
+        form.keep = form.keep.max(1);
+    }
+    let m = Msg::read(raw, true)?;
+    let one = choice(name);
+    let last = m.last_message(one).map(|v| v.0);
+    form.lost |= m.other_than(fields.iter().map(|f| f.0));
+    let mut out = Vec::new();
+    for (i, &(field, kind, child, many, custom)) in fields.iter().enumerate() {
+        let values = m.many(field);
+        let member = one.contains(&field);
+        if form.legacy && name == "celestia.forwarding.v1.MsgForward" && field >= 7 {
+            continue;
+        }
+        if member && last != Some(field) {
+            continue;
+        }
+        let required = !many && !member && !crate::text_fields::FIELDS[ty][i].1;
+        match kind {
+            11 if many => {
+                for v in values {
+                    bytes(&mut out, field, &normal(v, child, depth + 1, form)?);
+                }
+            }
+            // Go merges the parts of a message. It replaces a whole time, and a
+            // whole member of a oneof.
+            11 if values.is_empty() => {
+                if required && custom == 0 {
+                    bytes(&mut out, field, &normal(&[], child, depth + 1, form)?);
+                }
+            }
+            11 if member || matches!(custom, 4 | 8) => {
+                bytes(
+                    &mut out,
+                    field,
+                    &normal(m.b(field), child, depth + 1, form)?,
+                );
+            }
+            11 => bytes(
+                &mut out,
+                field,
+                &normal(&values.concat(), child, depth + 1, form)?,
+            ),
+            9 | 12 if many => {
+                for v in values {
+                    bytes(&mut out, field, v);
+                }
+            }
+            9 | 12 => {
+                let v = m.b(field);
+                // Go decodes the value of a registered Any in the same way.
+                if name == "google.protobuf.Any" && field == 2 {
+                    if let Ok(inner) = resolve(m.b(1), false) {
+                        // Every part must be valid, also one that a later part
+                        // replaces. The unpacking step reports the others.
+                        let mut next = v.to_vec();
+                        let host = form.host.then(|| host_wire(form.legacy, v, Some(inner), 0));
+                        let sent = v;
+                        let v = match &host {
+                            Some(Ok(value)) => value,
+                            _ => v,
+                        };
+                        let valid = match &host {
+                            Some(value) => value.is_ok(),
+                            None => walk(v, inner, true, form.legacy, true).is_ok(),
+                        };
+                        if valid {
+                            let keep = form.keep;
+                            if keep == 1 {
+                                form.keep = 2;
+                            }
+                            next = normal(v, inner, depth + 19, form)?;
+                            form.keep = keep;
+                        }
+                        if form.keep == 2 && next != sent {
+                            bytes(&mut out, 2, sent);
+                            bytes(&mut out, 2, &next);
+                        } else if !next.is_empty() {
+                            bytes(&mut out, 2, &next);
+                        }
+                        continue;
+                    }
+                }
+                if matches!(custom, 1 | 2) && !v.is_empty() {
+                    // Go numbers can have a base prefix, a sign or zeros.
+                    bytes(&mut out, field, &canonical_number(v, custom == 2)?);
+                } else if !v.is_empty() || member || (custom != 0 && !values.is_empty()) {
+                    bytes(&mut out, field, v);
+                }
+            }
+            _ if many => {
+                let mut packed = Vec::new();
+                for n in m.numbers(field)? {
+                    crate::wire::number(&mut packed, whole(kind as usize, n));
+                }
+                if !packed.is_empty() {
+                    bytes(&mut out, field, &packed);
+                }
+            }
+            _ => integer(&mut out, field, whole(kind as usize, m.n(field))),
+        }
+    }
+    if name == "google.protobuf.Any" {
+        out.extend_from_slice(&extras(raw)?);
+    }
+    form.keep = outer;
+    Ok(out)
 }
 
 // The reference decoder transports malformed Go string bytes in plane 16.
@@ -975,7 +1289,7 @@ fn modes(raw: &[u8]) -> Result<Vec<u8>, WireError> {
     let mut built: Vec<Vec<u8>> = vec![];
     while let Some((input, start)) = stack.pop() {
         if let Some(at) = start {
-            let mut multi = canonical(input, id("cosmos.tx.v1beta1.ModeInfo.Multi"), 0, true)?;
+            let mut multi = canonical(input, id("cosmos.tx.v1beta1.ModeInfo.Multi"), 0, Style::Go)?;
             for child in built.drain(at..) {
                 bytes(&mut multi, 2, &child);
             }
@@ -986,7 +1300,7 @@ fn modes(raw: &[u8]) -> Result<Vec<u8>, WireError> {
         match mode.variant() {
             Ok((1, value)) => built.push(message(
                 1,
-                &canonical(value, id("cosmos.tx.v1beta1.ModeInfo.Single"), 0, true)?,
+                &canonical(value, id("cosmos.tx.v1beta1.ModeInfo.Single"), 0, Style::Go)?,
             )),
             Ok((2, value)) => {
                 let multi = parse(value)?;
@@ -1005,8 +1319,18 @@ fn modes(raw: &[u8]) -> Result<Vec<u8>, WireError> {
 
 // The SDK tx service round-trips TxBody and AuthInfo through protobuf.
 // Preserve opaque Any.value bytes, even for types the encoder cannot route.
-fn canonical(raw: &[u8], ty: usize, depth: usize, decode: bool) -> Result<Vec<u8>, WireError> {
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    // From a text format, without the decoding of custom types.
+    Text,
+    Go,
+    // As Go, in app version 9.
+    Legacy,
+}
+
+fn canonical(raw: &[u8], ty: usize, depth: usize, style: Style) -> Result<Vec<u8>, WireError> {
     use crate::proto::{bytes, integer};
+    let decode = style != Style::Text;
     if decode && TYPES[ty].0 == "cosmos.tx.v1beta1.ModeInfo" {
         return modes(raw);
     }
@@ -1040,12 +1364,14 @@ fn canonical(raw: &[u8], ty: usize, depth: usize, decode: bool) -> Result<Vec<u8
         if oneof.is_some_and(|n| n != field) {
             continue;
         }
+        // gogoproto always writes a member that is not a Go pointer.
+        let required = decode && !many && !crate::text_fields::FIELDS[ty][i].1;
         match kind {
             11 => {
                 if stake && matches!(field, 2 | 3) {
                     if let Some((tag, v)) = m.last_message(&[2, 3]) {
                         if tag == field {
-                            bytes(&mut out, field, &canonical(v, child, depth + 1, decode)?);
+                            bytes(&mut out, field, &canonical(v, child, depth + 1, style)?);
                         }
                     }
                     continue;
@@ -1056,23 +1382,21 @@ fn canonical(raw: &[u8], ty: usize, depth: usize, decode: bool) -> Result<Vec<u8
                         bytes(
                             &mut out,
                             field,
-                            &canonical(v, child, depth + 1, decode)
+                            &canonical(v, child, depth + 1, style)
                                 .map_err(|e| e.field(ty, field))?,
                         );
                     }
-                } else if !values.is_empty()
-                    || (decode
-                        && TYPES[child].0 == "ibc.core.client.v1.Height"
-                        && !crate::text_fields::FIELDS[ty][i].1)
-                {
-                    // gogoproto includes zero-valued, non-pointer IBC heights
-                    // when a proposal message is repacked for storage.
-                    bytes(
-                        &mut out,
-                        field,
-                        &canonical(&values.concat(), child, depth + 1, decode)
-                            .map_err(|e| e.field(ty, field))?,
-                    );
+                } else if !values.is_empty() || required {
+                    let value = if values.is_empty() && custom == 4 {
+                        // The zero time.Time is in the year 1.
+                        let mut zero = Vec::new();
+                        integer(&mut zero, 1, -62135596800i64 as usize);
+                        zero
+                    } else {
+                        canonical(&values.concat(), child, depth + 1, style)
+                            .map_err(|e| e.field(ty, field))?
+                    };
+                    bytes(&mut out, field, &value);
                 }
             }
             9 | 12 => {
@@ -1080,31 +1404,138 @@ fn canonical(raw: &[u8], ty: usize, depth: usize, decode: bool) -> Result<Vec<u8
                     for v in m.many(field) {
                         bytes(&mut out, field, v);
                     }
-                } else if !m.b(field).is_empty() {
-                    if decode && custom == 1 {
-                        bytes(&mut out, field, &canonical_int(m.b(field))?);
-                    } else {
-                        bytes(&mut out, field, m.b(field));
+                } else if decode
+                    && matches!(custom, 1..=3)
+                    // The receiver of a route was free text until app version 10.
+                    && !(custom == 3
+                        && style == Style::Legacy
+                        && TYPES[ty].0 == "hyperlane.warp.v1.RemoteRouter")
+                {
+                    let v = m.b(field);
+                    let value = match custom {
+                        1 | 2 if v.is_empty() => b"0".to_vec(),
+                        1 | 2 => canonical_number(v, custom == 2)?,
+                        _ if v.is_empty() => format!("0x{:064x}", 0).into_bytes(),
+                        _ => {
+                            let digits = v.strip_prefix(b"0x").unwrap_or(v);
+                            [b"0x", digits].concat().to_ascii_lowercase()
+                        }
+                    };
+                    if required || !v.is_empty() {
+                        bytes(&mut out, field, &value);
+                    }
+                } else {
+                    let any = TYPES[ty].0 == "google.protobuf.Any" && field == 2;
+                    let v = if any { sent(&m) } else { m.b(field) };
+                    if !v.is_empty() {
+                        bytes(&mut out, field, v);
                     }
                 }
             }
-            3 | 4 => integer(&mut out, field, m.n(field)),
-            5 => integer(&mut out, field, m.n(field) as i32 as usize),
-            13 => integer(&mut out, field, m.n(field) as u32 as usize),
-            14 => integer(&mut out, field, m.n(field) as i32 as usize),
+            3 | 4 | 5 | 8 | 13 | 14 => {
+                let value = |n: usize| match kind {
+                    3 | 4 => n,
+                    5 | 14 => n as i32 as usize,
+                    8 => (n != 0) as usize,
+                    _ => n as u32 as usize,
+                };
+                if many {
+                    let mut packed = Vec::new();
+                    for n in m.numbers(field)? {
+                        crate::wire::number(&mut packed, value(n));
+                    }
+                    if !packed.is_empty() {
+                        bytes(&mut out, field, &packed);
+                    }
+                } else {
+                    integer(&mut out, field, value(m.n(field)));
+                }
+            }
             _ => return Err("unsupported tx field".into()),
         }
+    }
+    if TYPES[ty].0 == "google.protobuf.Any" {
+        out.extend_from_slice(&extras(raw)?);
     }
     Ok(out)
 }
 
 pub fn repack(url: &[u8], raw: &[u8]) -> crate::Res<Vec<u8>> {
+    repack_for(url, raw, false)
+}
+pub fn repack_for(url: &[u8], raw: &[u8], legacy: bool) -> crate::Res<Vec<u8>> {
     let ty = resolve(url, false).map_err(|_| "unknown message")?;
-    canonical(raw, ty, 0, true).map_err(|_| "invalid message encoding")
+    let style = if legacy { Style::Legacy } else { Style::Go };
+    canonical(raw, ty, 0, style).map_err(|_| "invalid message encoding")
+}
+
+// Why Go cannot decode a stored message.
+pub fn stored_message(any: &[u8], legacy: bool) -> Result<(), String> {
+    unpack_mode(false, legacy, any, 0, 10, &mut 100)
+}
+
+// Marshal the fixed-size addresses of a Hyperlane message, which decode to
+// zero when omitted. Integers keep their input: Go leaves those nil.
+pub fn hyperlane(url: &[u8], raw: &[u8], legacy: bool) -> crate::Res<Vec<u8>> {
+    let ty = resolve(url, false).map_err(|_| "unknown message")?;
+    addresses(raw, ty, legacy, 0).map_err(|_| "invalid message encoding")
+}
+fn addresses(raw: &[u8], ty: usize, legacy: bool, depth: usize) -> Result<Vec<u8>, WireError> {
+    use crate::proto::bytes;
+    let mut out = Vec::new();
+    let m = parse(raw)?;
+    if depth >= 100 {
+        return Err("recursion limit reached".into());
+    }
+    // The receiver of a route was free text until app version 10.
+    let free = legacy && TYPES[ty].0 == "hyperlane.warp.v1.RemoteRouter";
+    for (i, &(field, kind, child, many, custom)) in TYPES[ty].4.iter().enumerate() {
+        let required = !many && !crate::text_fields::FIELDS[ty][i].1;
+        match kind {
+            11 if many => {
+                for v in m.many(field) {
+                    bytes(&mut out, field, &addresses(v, child, legacy, depth + 1)?);
+                }
+            }
+            11 if required || !m.many(field).is_empty() => {
+                let v = m.many(field).concat();
+                bytes(&mut out, field, &addresses(&v, child, legacy, depth + 1)?);
+            }
+            11 => (),
+            9 | 12 if many => {
+                for v in m.many(field) {
+                    bytes(&mut out, field, v);
+                }
+            }
+            9 | 12 => {
+                let mut v = m.b(field).to_vec();
+                if custom == 3 && !free {
+                    if v.is_empty() && required {
+                        v = format!("0x{:064x}", 0).into_bytes();
+                    }
+                    v.make_ascii_lowercase();
+                }
+                if !v.is_empty() {
+                    bytes(&mut out, field, &v);
+                }
+            }
+            _ => crate::proto::integer(
+                &mut out,
+                field,
+                match kind {
+                    8 => (m.n(field) != 0) as usize,
+                    13 => m.n(field) as u32 as usize,
+                    _ => m.n(field),
+                },
+            ),
+        }
+    }
+    Ok(out)
 }
 
 pub fn legacy_simulation(raw: &[u8]) -> crate::Res<Vec<u8>> {
-    canonical(raw, id("cosmos.tx.v1beta1.Tx"), 0, false).map_err(|_| "invalid embedded transaction")
+    canonical(raw, id("cosmos.tx.v1beta1.Tx"), 0, Style::Text)
+        .map_err(|_| "invalid embedded transaction")
 }
 
 pub fn query(data: &[u8], decode: bool, legacy: bool) -> Result<Vec<u8>, (usize, String)> {
@@ -1119,17 +1550,25 @@ pub fn query(data: &[u8], decode: bool, legacy: bool) -> Result<Vec<u8>, (usize,
     let req = parse(data).map_err(wire)?;
     if decode {
         let tx = req.b(1);
-        if tx.is_empty() {
+        // Go: a missing field is nil, but an empty one is not.
+        if req.many(1).is_empty() {
             return Err(bad("invalid empty tx bytes"));
         }
-        sdk(tx, legacy).map_err(|why| {
+        if tx.is_empty() && !legacy {
+            return Err(wire("tx bytes are empty"));
+        }
+        let outer = blob(tx, legacy).map_err(|why| wire(&why))?;
+        let inner = index_wrapper(outer).unwrap_or(outer);
+        sdk(inner, legacy).map_err(|why| {
             if why.ends_with(": panic") {
                 (111222usize, format!("{why}: panic"))
             } else {
                 (6usize, format!("{why}: tx parse error: unknown request"))
             }
         })?;
-        let raw = parse(tx).map_err(wire)?;
+        // Only the wrapper can still be wrong.
+        decoded(tx, legacy).map_err(|why| (6, format!("{why}: unknown request")))?;
+        let raw = parse(inner).map_err(wire)?;
         let mut value = Vec::new();
         for (field, name) in [
             (1, "cosmos.tx.v1beta1.TxBody"),
@@ -1138,7 +1577,7 @@ pub fn query(data: &[u8], decode: bool, legacy: bool) -> Result<Vec<u8>, (usize,
             bytes(
                 &mut value,
                 field,
-                &canonical(raw.b(field), id(name), 0, true)
+                &canonical(raw.b(field), id(name), 0, Style::Go)
                     .map_err(|e| e.query("TxDecodeRequest"))?,
             );
         }
@@ -1151,9 +1590,9 @@ pub fn query(data: &[u8], decode: bool, legacy: bool) -> Result<Vec<u8>, (usize,
     if parts.is_empty() {
         return Err(bad("invalid empty tx"));
     }
-    let tx = canonical(&parts.concat(), id("cosmos.tx.v1beta1.Tx"), 0, false)
+    let tx = canonical(&parts.concat(), id("cosmos.tx.v1beta1.Tx"), 0, Style::Text)
         .map_err(|e| e.query("TxEncodeRequest"))?;
-    let raw = canonical(&tx, id("cosmos.tx.v1beta1.TxRaw"), 0, false)
+    let raw = canonical(&tx, id("cosmos.tx.v1beta1.TxRaw"), 0, Style::Text)
         .map_err(|e| e.query("TxEncodeRequest"))?;
     Ok(if raw.is_empty() {
         Vec::new()

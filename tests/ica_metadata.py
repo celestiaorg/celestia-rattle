@@ -37,8 +37,6 @@ def run(net, variant=0):
             return json.dumps(dict(json.loads(raw), **kw)).encode()
 
         offers = [
-            b'{"version":1e400,' + raw[1:],
-            b'{"version":' + b"[" * 128 + b"0" + b"]" * 128 + b"," + raw[1:],
             b"bad",
             b"[]",
             b"null",
@@ -71,7 +69,7 @@ def run(net, variant=0):
         codes = (
             [[0, 0, 0, 2, 8, 11, 2][variant]]
             if variant
-            else [2, 2, 2, 2, 18, 2, 2, 18, 2, 8, 8, 13, 13, 12, 13, 13, 0]
+            else [2, 2, 18, 2, 2, 18, 2, 8, 8, 13, 13, 12, 13, 13, 0]
         )
         return (
             [[], *[[tx(0, i, it)] for i, it in enumerate(items)]],

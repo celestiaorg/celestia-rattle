@@ -95,4 +95,5 @@ if __name__ == "__main__":
     for net in ("empty", "v9-empty"):
         compare(net, scenario)
 
-        compare(net, routed, configure)
+        # celestia-rs shortens the reason of the failed warp message.
+        compare(net, routed, configure, recorded="controller-routed", logs=False)

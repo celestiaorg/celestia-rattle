@@ -1,10 +1,11 @@
 """IBC upgrade proposals imported at genesis and executed in EndBlock."""
 
+from base64 import b64decode
 from hashlib import sha256
 from delegate_gas import delegate
 from gov_escrow import proposals
 from import_clients import configure as clients
-from protocol import fields, msg
+from protocol import msg
 from signed_check import bech32
 from signed_scenario import compare
 
@@ -105,6 +106,13 @@ def run(net, mode):
                 [software(tm)],
             ]
         proposals(g, a, gov.encode(), start, actions, "upgrades")
+        for client in g["ibc"]["client_genesis"]["clients_consensus"]:
+            for entry in client["consensus_states"]:
+                state = entry["consensus_state"]
+                if "next_validators_hash" in state:
+                    # The Go decoder of the genesis file reads this hash as hex.
+                    raw = b64decode(state["next_validators_hash"])
+                    state["next_validators_hash"] = raw.hex()
 
     def scenario(a, b, keys, tx, legacy):
         probes = [
@@ -121,15 +129,8 @@ def run(net, mode):
             lambda h: probes,
         )
 
-    records = compare(net, scenario, configure)
-    passed = [
-        b"proposal_passed" in e
-        for q, r, _ in records
-        if next(fields(q))[0] == 20
-        for tag, e in fields(next(fields(r))[1])
-        if tag == 1 and b"active_proposal" in e
-    ]
-    assert passed == [False] * 5 + [mode == "software"], passed
+    # celestia-rs shortens reasons and leaves out the zero time of a plan.
+    compare(net, scenario, configure, recorded=f"gov-upgrades-{mode}")
 
 
 if __name__ == "__main__":
