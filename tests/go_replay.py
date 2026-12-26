@@ -1,12 +1,13 @@
 """Execute recorded blocks of old app versions and compare each one with Go.
 
-Usage: go_replay.py [NAME[@SNAPSHOT][:HEIGHT[-HEIGHT]]...] [--each | --restart]
+Usage: go_replay.py [NAME[@SNAPSHOT][+NAME]...[:HEIGHT[-HEIGHT]]...] [--each | --restart]
 
 A recording in celestia-rs holds the state after one block as key and value
 pairs, and the later blocks with their results and store changes. The trees
 that this test builds do not have the shape of the trees in Go, so it compares
 the content of the stores and not the roots. A recording that starts with a
-genesis file has the same trees, so the test also compares its roots.
+genesis file has the same trees, so the test also compares its roots. A+B goes
+on with recording B after the last block of A.
 
 With --each, every block starts from the state of Go, so one difference does
 not change the blocks after it.
@@ -28,18 +29,29 @@ import zlib
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("CELESTIA_REPLAYS", os.getenv("CELESTIA_RS", "../celestia-rs")))
 FIXTURES = ROOT / "conformance/fixtures/synthetic"
-# The recordings that this program must match, some without the first block.
+# The recordings that this program must match. A chain of them from genesis also
+# has the roots and the app hash of Go in the blocks of the later versions.
 NAMES = """
-v1-v3 failures-v1-v3 gov-v1-v3 staking-v1-v3 amino-v1-v3 v3-rich
-ibc-v2 ibc-v2-tm solomachine-v1 v3-ibc consensus/v1-v3
-v1-v3@3 v1-v3@5 v1-v3@7 v1-v3@12 staking-v1-v3@9 staking-v1-v3@13 staking-v1-v3@27
+failures-v1-v3 gov-v1-v3 staking-v1-v3 amino-v1-v3
+consensus/v1-v3 ibc-v2 ibc-v2-tm solomachine-v1 v3-ibc+v3-ibc-v4 v3-rich+v3-rich-v4 v3-history-v4
+v1-v3+v4 v1-v3+v4-tm v1-v3+v4-probes v1-v3+v4-evidence
+v1-v3+v4-to-v5+v5 v1-v3+v4-to-v5+v5-tm v1-v3+v4-to-v5+v5-probes v1-v3+v4-to-v5+v5-evidence
+v1-v3+v4-to-v5+v5-to-v6+v6
+v1-v3+v4-to-v5+v5-to-v6+v6-tm
+v1-v3+v4-to-v5+v5-to-v6+v6-probes
+v1-v3+v4-to-v5+v5-to-v6+v6-evidence
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8-tm
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8-probes
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8-evidence
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8-to-v9+v9
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8-to-v9+v9-tm
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8-to-v9+v9-probes
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8-to-v9+v9-evidence
+v1-v3+v4-to-v5+v5-to-v6+v6-to-v8+v8-to-v9+v9-to-v10+v10-to-v11+v11
+v1-v3@3 v1-v3@5 v1-v3@7 v1-v3@12+v4 staking-v1-v3@9 staking-v1-v3@13 staking-v1-v3@27
 ibc-v2@39 ibc-v2@72 ibc-v2@100 ibc-v2@120
-v3-ibc-v4:16-19 v3-rich-v4:15-18 v3-history-v4:1007-1010
-v4:17-20 v4-tm:17-25 v4-to-v5:17-25 v4-probes:17-34 v4-evidence:17-25
-v5 v5-tm v5-to-v6 v5-probes v5-evidence
-v6 v6-tm v6-to-v8 v6-probes
-v8 v8-tm v8-to-v9 v8-probes v8-evidence
-v9 v9-tm v9-to-v10 v9-probes v9-evidence v10-to-v11 v11
+restart/v1-v3+v4-to-v5 restart/staking-v1-v3 restart/failures-v1-v3
 """.split()
 
 # A Go string with bytes that are not UTF-8 has one U+FFFD for each in JSON.
@@ -318,33 +330,51 @@ def items(folder):
 
 
 class Recording:
-    def __init__(self, name, snapshot=0):
-        folder = FIXTURES / name
+    """One recording, or a chain of them: A+B goes on with B after the last block of A."""
+
+    def __init__(self, names):
+        names, *more = names.split("+")
         # The height of a state that Go wrote for state sync.
-        self.snapshot = snapshot
-        self.chunks = FIXTURES / f"{name}-snapshots/{snapshot}/2"
-        roots = json.loads((folder / "store-roots.json").read_text())
+        names, _, height = names.partition("@")
+        self.snapshot = int(height or 0)
+        self.chunks = FIXTURES / f"{names}-snapshots/{self.snapshot}/2"
+        first, *more = [FIXTURES / name for name in [names, *more]]
+        roots = json.loads((first / "store-roots.json").read_text())
         self.second = roots.get("upgrade_height_v2", 0)
-        self.roots = {h["height"]: h for h in roots["heights"]}
-        self.blocks = {b["height"]: b["result"] for b in lines(folder / "blocks.jsonl.gz")}
-        self.results = {r["height"]: r for r in lines(folder / "tx-results.jsonl.gz")}
-        self.first = min(self.roots)
+        self.first = min(h["height"] for h in roots["heights"])
         self.genesis = None
         start = "kv-handoff.jsonl.gz"
         if self.first == 0:
-            self.genesis = json.loads((folder / "genesis.json").read_text())
+            self.genesis = json.loads((first / "genesis.json").read_text())
             start = "kv-height-0.jsonl.gz"
-        state = {s["store"]: pairs(s["kv"]) for s in lines(folder / start)}
+        state = {s["store"]: pairs(s["kv"]) for s in lines(first / start)}
+        self.roots, self.blocks, self.results = {}, {}, {}
         self.states = {self.first: state}
-        diffs = {}
-        for d in lines(folder / "kv-diffs.jsonl.gz"):
-            diffs.setdefault(d["height"], []).append(d)
         # The updates of a block count two heights later.
         base = validators(state["staking"])
         self.signers = {self.first + i: base for i in range(3)}
         if self.genesis:
             self.signers[0] = {}
-        for height in sorted(self.results):
+        for folder in [first, *more]:
+            self.load(folder)
+
+    def load(self, folder):
+        roots = json.loads((folder / "store-roots.json").read_text())["heights"]
+        start = min(h["height"] for h in roots)
+        for h in roots:
+            known = self.roots.setdefault(h["height"], h)
+            if known["app_hash"] != h["app_hash"]:
+                sys.exit(f"{folder.name} is not the same chain at height {h['height']}")
+        if start not in self.states:
+            sys.exit(f"{folder.name} starts at height {start}, not after the last block")
+        self.blocks.update((b["height"], b["result"]) for b in lines(folder / "blocks.jsonl.gz"))
+        diffs = {}
+        for d in lines(folder / "kv-diffs.jsonl.gz"):
+            diffs.setdefault(d["height"], []).append(d)
+        state = self.states[start]
+        for r in sorted(lines(folder / "tx-results.jsonl.gz"), key=lambda r: r["height"]):
+            height = r["height"]
+            self.results[height] = r
             state = {k: dict(v) for k, v in state.items()}
             for d in diffs.get(height, []):
                 store = state.setdefault(d["store"], {})
@@ -352,7 +382,7 @@ class Recording:
                 for key in d["delete"]:
                     del store[bytes.fromhex(key)]
             self.states[height] = state
-            self.signers[height + 2] = updated(self.signers[height + 1], self.results[height])
+            self.signers[height + 2] = updated(self.signers[height + 1], r)
 
     def names(self, height):
         # The memory store of the capabilities is in the list with no root.
@@ -473,13 +503,13 @@ def main():
     failed = 0
     for spec in args.names:
         name, _, span = spec.partition(":")
-        base, _, snapshot = name.partition("@")
-        recording = Recording(base, int(snapshot or 0))
+        restart = args.restart or name.startswith("restart/")
+        recording = Recording(name.removeprefix("restart/"))
         first, _, last = span.partition("-")
         first = int(first) if first else (recording.snapshot or recording.first) + 1
         last = int(last) if last else first if span else max(recording.results)
         with tempfile.TemporaryDirectory() as folder:
-            folder = folder if args.restart else None
+            folder = folder if restart else None
             for height, found in recording.run(first, last, args.each, folder):
                 print(f"{name} {height}: {'ok' if not found else f'{len(found)} differences'}")
                 failed += bool(found)
