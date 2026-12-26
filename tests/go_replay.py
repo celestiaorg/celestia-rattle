@@ -244,6 +244,12 @@ def consensus(raw):
     }
 
 
+def go_log(log):
+    """Go adds the transaction to a panic, which the recordings leave out."""
+    head, found, _ = log.partition("\ncaused by transaction:\n")
+    return head + ": panic" if found else log
+
+
 def compare_response(raw, want):
     m = fields(raw)
     every = want.get("events")
@@ -257,7 +263,7 @@ def compare_response(raw, want):
     for i, (raw, go) in enumerate(zip(results, want["txs"])):
         r = fields(raw)
         got = {"code": one(r, 1, 0), "codespace": text(r, 8), "gas_wanted": signed(one(r, 5, 0)),
-               "gas_used": signed(one(r, 6, 0)), "data": one(r, 2).hex(), "log": text(r, 3),
+               "gas_used": signed(one(r, 6, 0)), "data": one(r, 2).hex(), "log": go_log(text(r, 3)),
                "info": text(r, 4)}
         out += [f"tx {i} {k}:\n    got {v}\n    go  {go[k]}" for k, v in got.items() if v != go[k]]
         out += compare_events(f"tx {i}", r.get(7, []), go["events"])
