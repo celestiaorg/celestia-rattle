@@ -1,0 +1,274 @@
+// Start a node from a peer's snapshot. RPC servers provide the light blocks
+// that prove the snapshot's app hash, starting from a trusted header hash.
+use crate::{
+    Res,
+    abci::App,
+    checkpoint_rpc,
+    database::{Database, Recovered},
+    light_rpc::{self, Trust},
+    proto::{Msg, bytes, message},
+    snapshot_pool::Snapshot,
+    snapshot_reactor::Snapshots,
+    state_peer::Restore,
+    wire,
+};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const POLL: Duration = Duration::from_millis(200);
+// After the first announcement, so that more peers can make theirs.
+const GATHER: Duration = Duration::from_secs(3);
+// The proof needs two blocks above the snapshot, which may not exist yet.
+const PROOF_TRIES: usize = 6;
+const PROOF_PAUSE: Duration = Duration::from_secs(5);
+
+// The names are those of Go's [statesync] section.
+#[derive(Default, Clone)]
+pub struct Options {
+    chain: Option<String>,
+    servers: Vec<String>,
+    height: usize,
+    hash: Vec<u8>,
+    period_ns: usize,
+}
+impl Options {
+    pub fn parse(given: &[(String, String)]) -> Res<Trust> {
+        let mut options = Self::default();
+        for (name, value) in given {
+            options.set(name, value)?;
+        }
+        options.trust()
+    }
+    fn set(&mut self, name: &str, value: &str) -> Res<()> {
+        match name {
+            "--chain-id" => self.chain = Some(value.into()),
+            "--rpc-servers" => self.servers = value.split(',').map(str::to_owned).collect(),
+            "--trust-height" => {
+                self.height = value.parse().map_err(|_| "invalid trusted height")?
+            }
+            "--trust-hash" => self.hash = wire::hex(value)?,
+            "--trust-period" => self.period_ns = period(value)?,
+            _ => return Err("unknown state sync option"),
+        }
+        Ok(())
+    }
+    fn trust(self) -> Res<Trust> {
+        let trust = Trust {
+            chain: self.chain.unwrap_or_default(),
+            servers: self.servers,
+            height: self.height,
+            hash: self.hash,
+            // Go's default is one week.
+            period_ns: match self.period_ns {
+                0 => period("168h")?,
+                given => given,
+            },
+        };
+        trust.check()?;
+        Ok(trust)
+    }
+}
+// A duration in whole hours, minutes and seconds, such as 168h0m0s.
+fn period(value: &str) -> Res<usize> {
+    const WRONG: &str = "expected a trust period such as 168h0m0s";
+    let mut rest = value;
+    let mut seconds = 0usize;
+    while !rest.is_empty() {
+        let end = rest.find(|c: char| !c.is_ascii_digit()).ok_or(WRONG)?;
+        let count = rest[..end].parse::<usize>().map_err(|_| WRONG)?;
+        let unit = match rest.as_bytes()[end] {
+            b'h' => 3600,
+            b'm' => 60,
+            b's' => 1,
+            _ => return Err(WRONG),
+        };
+        let part = count.checked_mul(unit).ok_or(WRONG)?;
+        seconds = seconds.checked_add(part).ok_or(WRONG)?;
+        rest = &rest[end + 1..];
+    }
+    let total = seconds.checked_mul(1_000_000_000);
+    total.filter(|n| *n > 0).ok_or(WRONG)
+}
+
+// The result of a finished state sync. The checkpoint file is written last,
+// so without it everything else is left over from an interrupted attempt.
+pub struct Saved {
+    pub chain: String,
+    pub pin: String,
+    pub proof: Vec<u8>,
+    pub state: PathBuf,
+}
+impl Saved {
+    // The application at the height of the snapshot.
+    pub fn app(&self) -> Res<App> {
+        let (_, recovered) = open(&self.state, &self.chain)?;
+        App::recover(recovered.ok_or("missing state sync database")?)
+    }
+}
+fn open(path: &Path, chain: &str) -> Res<(Database, Option<Recovered>)> {
+    let path = path.to_str().ok_or("invalid home directory")?;
+    Database::open(path, chain.as_bytes(), 1)
+}
+fn checkpoint_file(home: &Path) -> PathBuf {
+    home.join("data/state-sync.checkpoint")
+}
+fn state_directory(home: &Path) -> PathBuf {
+    home.join("data/state-sync.state")
+}
+pub fn load(home: &Path) -> Res<Option<Saved>> {
+    let raw = match fs::read(checkpoint_file(home)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot read state sync checkpoint"),
+    };
+    let m = Msg::parse(&raw)?;
+    let text = |id| String::from_utf8(m.b(id).to_vec()).map_err(|_| "invalid checkpoint file");
+    Ok(Some(Saved {
+        chain: text(1)?,
+        pin: text(2)?,
+        proof: m.b(3).to_vec(),
+        state: state_directory(home),
+    }))
+}
+fn save(home: &Path, chain: &str, pin: &str, proof: &[u8]) -> Res<()> {
+    let mut raw = message(1, chain.as_bytes());
+    bytes(&mut raw, 2, pin.as_bytes());
+    bytes(&mut raw, 3, proof);
+    let path = checkpoint_file(home);
+    let part = path.with_extension("part");
+    File::create(&part)
+        .and_then(|mut file| {
+            file.write_all(&raw)?;
+            file.sync_all()
+        })
+        .and_then(|_| fs::rename(&part, &path))
+        .and_then(|_| File::open(home.join("data"))?.sync_all())
+        .map_err(|_| "cannot save state sync checkpoint")
+}
+
+// Prove the state at the snapshot's height. Returns the header hash there
+// and the request from which bootstrap::checkpoint rebuilds the state.
+fn prove(trust: &Trust, height: usize) -> Res<(String, Vec<u8>, Vec<u8>)> {
+    let (root, [first, second]) = trust.header(height, &mut light_rpc::fetch)?;
+    let pin = crate::block::hex(&root);
+    let (proof, state, _) = checkpoint_rpc::fetch(
+        &trust.chain,
+        &pin,
+        &format!("{first},{second}"),
+        &height.to_string(),
+        &trust.period_ns.to_string(),
+        &light_rpc::DRIFT_NS.to_string(),
+        None,
+    )?;
+    Ok((pin, proof, state))
+}
+fn proof(trust: &Trust, height: usize) -> Res<(String, Vec<u8>, Vec<u8>)> {
+    let mut tries = 1;
+    loop {
+        match prove(trust, height) {
+            Err(why) if tries < PROOF_TRIES => {
+                eprintln!("cannot verify height {height} yet: {why}");
+                std::thread::sleep(PROOF_PAUSE);
+                tries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn restore(trust: &Trust, snapshots: &Snapshots, best: &Snapshot, home: &Path) -> Res<()> {
+    let (pin, proof, state) = proof(trust, best.height)?;
+    let state = Msg::parse(&state)?;
+    let mut restore = Restore::offer(&trust.chain, &best.meta, state.b(13), false)?;
+    snapshots.fetch(best, &mut |index, chunk| {
+        if restore.chunk(index, chunk)? {
+            Ok(())
+        } else {
+            Err("snapshot restore failed")
+        }
+    })?;
+    let (app, _) = restore.finish(best.height, state.b(13), Some(state.b(10)))?;
+    let directory = state_directory(home);
+    match fs::remove_dir_all(&directory) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err("cannot replace an unfinished snapshot");
+        }
+        _ => {}
+    }
+    open(&directory, &trust.chain)?.0.save(&app)?;
+    save(home, &trust.chain, &pin, &proof)
+}
+
+// Try the peers' snapshots, the newest first, until one is restored.
+pub fn run(trust: &Trust, snapshots: &Snapshots, home: &Path) -> Res<()> {
+    fs::create_dir_all(home.join("data")).map_err(|_| "cannot create data directory")?;
+    eprintln!("looking for snapshots");
+    let mut gathered = false;
+    loop {
+        let Some(best) = snapshots.best() else {
+            std::thread::sleep(POLL);
+            continue;
+        };
+        if !gathered {
+            std::thread::sleep(GATHER);
+            gathered = true;
+            continue;
+        }
+        eprintln!(
+            "restoring the snapshot at height {} from {} chunks",
+            best.height, best.chunks
+        );
+        match restore(trust, snapshots, &best, home) {
+            Ok(()) => {
+                snapshots.finish();
+                eprintln!("restored the state at height {}", best.height);
+                return Ok(());
+            }
+            Err(why) => {
+                eprintln!("rejected the snapshot at height {}: {why}", best.height);
+                snapshots.reject(&best);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_are_checked() {
+        for (text, hours) in [("168h0m0s", 168), ("120m", 2), ("3600s", 1), ("1h60m", 2)] {
+            assert_eq!(period(text), Ok(hours * 3600 * 1_000_000_000));
+        }
+        for text in ["", "5", "h", "0s", "1d", "-1h", "9999999999999999h", "é"] {
+            assert!(period(text).is_err(), "{text}");
+        }
+        let given = ["chain", "a:1,b:2", "7", &"ab".repeat(32), "2h"];
+        let mut options = Options::default();
+        for (name, value) in crate::abci::STATE_SYNC_OPTIONS.iter().zip(given) {
+            options.set(name, value).unwrap();
+        }
+        assert_eq!(options.clone().trust().unwrap().height, 7);
+        options.set("--rpc-servers", "a:1").unwrap();
+        assert!(options.trust().is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_is_saved_whole() {
+        let home = std::env::temp_dir().join(format!("state-sync-{}", std::process::id()));
+        fs::create_dir_all(home.join("data")).unwrap();
+        assert!(load(&home).unwrap().is_none());
+        save(&home, "chain", "AB", &[1, 2, 3]).unwrap();
+        let saved = load(&home).unwrap().unwrap();
+        assert_eq!((saved.chain.as_str(), saved.pin.as_str()), ("chain", "AB"));
+        assert_eq!(saved.proof, [1, 2, 3]);
+        fs::write(checkpoint_file(&home), [255]).unwrap();
+        assert!(load(&home).is_err());
+        fs::remove_dir_all(home).unwrap();
+    }
+}

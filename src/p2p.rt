@@ -1,10 +1,18 @@
 // Command-line options of the peer network, and a command that runs it alone.
 use crate::{
-    Res, channels,
-    mconn::Channel,
+    Res,
+    chain::{Chain, Observed},
+    channels,
+    mconn::{Channel, lock},
     node_key,
+    peer_link::Shared,
     pex::{self, Pex},
+    proto::Msg,
+    snapshot_reactor::Snapshots,
+    state_peer::Source,
     switch::{self, Drain, Reactor, Switch},
+    sync_pool::Pair,
+    sync_reactor::Sync,
 };
 use std::{
     path::Path,
@@ -36,6 +44,17 @@ impl Options {
                 ..pex::Config::default()
             },
         })
+    }
+    pub fn parse(home: &Path, chain: &[u8], app_version: usize, args: &[String]) -> Res<Self> {
+        let chain = std::str::from_utf8(chain).map_err(|_| "invalid chain ID")?;
+        let mut options = Self::new(home, chain)?;
+        options.switch.app_version = app_version;
+        for argument in args {
+            if !options.set(argument)? {
+                return Err("unknown peer network option");
+            }
+        }
+        Ok(options)
     }
     // Take one `--name=value` argument. False means that it is not ours.
     pub fn set(&mut self, argument: &str) -> Res<bool> {
@@ -84,6 +103,70 @@ impl Options {
     }
 }
 
+// Block and state sync over the peer network, for the thread that owns the
+// application.
+pub struct Feed {
+    pub sync: Arc<Sync>,
+    pub snapshots: Arc<Snapshots>,
+    switch: Arc<Switch>,
+}
+impl Feed {
+    // Connect. With `discover`, look for snapshots.
+    pub fn open(options: Options, discover: bool) -> Res<Self> {
+        let sync = Sync::new();
+        let snapshots = Snapshots::new(discover);
+        let (switch, _) = options.start(vec![sync.clone(), snapshots.clone()])?;
+        eprintln!("peer {}", switch.address());
+        Ok(Self {
+            sync,
+            snapshots,
+            switch,
+        })
+    }
+    // Fetch blocks from `height` on. `history` holds the records of the
+    // blocks before it.
+    pub fn begin(&self, height: usize, history: &[Vec<u8>]) -> Res<()> {
+        let first = height - history.len();
+        for (i, record) in history.iter().enumerate() {
+            let r = Msg::parse(record)?;
+            self.sync.serve(first + i, r.b(1), r.b(6));
+        }
+        self.sync.begin(height);
+        Ok(())
+    }
+    // Wait for the next block with valid signatures, and return it also as
+    // an observer log entry. The senders of invalid blocks are disconnected.
+    pub fn next(&self, chain: &Chain, ctx: &mut Observed) -> (Pair, Vec<u8>) {
+        loop {
+            let Some(pair) = self.sync.pair(Duration::from_secs(1)) else {
+                continue;
+            };
+            match chain.vet(ctx, &pair.first, &pair.second) {
+                Ok(raw) => return (pair, raw),
+                Err(reason) => self.sync.reject(reason),
+            }
+        }
+    }
+    // How this node describes itself, as an encoded DefaultNodeInfo.
+    pub fn info(&self) -> Vec<u8> {
+        self.switch.info().to_vec()
+    }
+    // Let the peers and the RPC server see each other's state.
+    pub fn attach(&self, server: &Shared) {
+        let mut locked = lock(server);
+        locked.network().switch = Arc::downgrade(&self.switch);
+        if locked.snapshots.is_some() {
+            let source = Source::Observer(server.clone());
+            self.snapshots.serve(Arc::new(source));
+        }
+    }
+}
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.switch.stop();
+    }
+}
+
 // Join a network without a chain. Print our address, then one line of
 // net_info at each report.
 pub fn probe(args: &[String]) -> Res<()> {
@@ -103,10 +186,7 @@ pub fn probe(args: &[String]) -> Res<()> {
         }
     }
     let (switch, _pex) = options.start(vec![])?;
-    match switch.listen {
-        Some(address) => println!("{}@{address}", switch.id()),
-        None => println!("{}", switch.id()),
-    }
+    println!("{}", switch.address());
     let start = Instant::now();
     let left = || seconds.map(|s| s.saturating_sub(start.elapsed()));
     while left() != Some(Duration::ZERO) {
@@ -116,4 +196,25 @@ pub fn probe(args: &[String]) -> Res<()> {
     }
     switch.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_and_probe_take_the_same_options() {
+        let home = std::env::temp_dir().join(format!("p2p-options-{}", std::process::id()));
+        for name in crate::abci::P2P_OPTIONS {
+            let mut options = Options::new(&home, "chain").unwrap();
+            let id = "ab".repeat(20);
+            let known = ["true", "5", &id, "text"]
+                .iter()
+                .any(|value| options.set(&format!("{name}={value}")) == Ok(true));
+            assert!(known, "{name}");
+        }
+        let args = ["--other=1".to_string()];
+        assert!(Options::parse(&home, b"chain", 9, &args).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

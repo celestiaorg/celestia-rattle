@@ -1,0 +1,412 @@
+// The durable chain of a running node: blocks, their results and the state.
+//
+// A block becomes durable in this order: the block with its commit, its header
+// for later evidence, its result with the new chain state, and then the state
+// of the application. After a crash the application is at some height A. The
+// result of A gives the chain state there, and a stored block A+1 is executed
+// again. The application state is therefore the one record that decides.
+use crate::{
+    Res,
+    abci::App,
+    block_files::BlockFiles,
+    chain::{Chain, Checked, Observed},
+    database::Database,
+    mconn::lock,
+    proto::{Msg, bytes, message},
+    rpc::Server,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+// Heights in one file. Pruning deletes whole files.
+const SPAN: usize = 1000;
+
+#[derive(Clone)]
+pub struct Options {
+    // Application versions for queries, blocks for peers (0 keeps all of
+    // them), and blocks in memory for the RPC server.
+    pub versions: usize,
+    pub retain_blocks: usize,
+    pub window: usize,
+    pub window_bytes: usize,
+    pub state_log: Option<usize>,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            versions: 100,
+            retain_blocks: 3000,
+            window: 1000,
+            window_bytes: 512 << 20,
+            state_log: None,
+        }
+    }
+}
+
+// Where a new chain starts.
+pub enum Origin {
+    // A framed InitChain request.
+    Genesis(Vec<u8>),
+    // The application at a verified height, with its chain state and commit.
+    Snapshot {
+        chain: Vec<u8>,
+        state: Vec<u8>,
+        commit: Vec<u8>,
+        // The state database that the snapshot was restored into.
+        directory: PathBuf,
+    },
+}
+
+// A block that may be executed next. Its record gets the commit later.
+pub struct Ready {
+    pub hash: Vec<u8>,
+    id: Vec<u8>,
+    checked: Checked,
+    seen: std::collections::BTreeSet<Vec<u8>>,
+}
+
+pub struct Ledger {
+    pub chain: Chain,
+    pub ctx: Observed,
+    db: Database,
+    // Records of blocks: 1 block, 2 validators, 3 commit, 6 extended commit.
+    pub blocks: Arc<Mutex<BlockFiles>>,
+    // Records without transactions, kept while evidence is valid.
+    headers: BlockFiles,
+    // 1 chain state after the block, 2 result, 3 evidence so far. Only
+    // in the first record: 4 commit of a snapshot, 5 chain state at genesis.
+    results: BlockFiles,
+    genesis: Vec<u8>,
+    options: Options,
+}
+
+fn header_record(record: &Msg) -> Res<Vec<u8>> {
+    let mut out = message(1, &message(1, Msg::parse(record.b(1))?.b(1)));
+    bytes(&mut out, 2, record.b(2));
+    bytes(&mut out, 3, record.b(3));
+    Ok(out)
+}
+fn read(files: &BlockFiles, height: usize) -> Res<Vec<u8>> {
+    files.place(height).ok_or("missing stored height")?.read()
+}
+// Execution is deterministic, so a height can only be written again as it was.
+fn append(files: &mut BlockFiles, height: usize, record: &[u8]) -> Res<()> {
+    if height <= files.tip() && height >= files.base() {
+        if read(files, height)? != record {
+            return Err("a stored height has another result now");
+        }
+        return Ok(());
+    }
+    files.append(height, record)
+}
+// The heights whose headers decide whether evidence is valid.
+fn evidence_heights(list: &[u8], tip: usize) -> Res<Vec<usize>> {
+    let mut heights = vec![];
+    for raw in Msg::parse(list)?.many(1) {
+        let item = Msg::parse(raw)?;
+        if item.many(1).is_empty() {
+            let attack = Msg::parse(item.b(2))?;
+            heights.push(attack.n(2));
+            let block = Msg::parse(attack.b(1))?;
+            let header = Msg::parse(Msg::parse(block.b(1))?.b(1))?;
+            heights.push(header.n(3).min(tip));
+            heights.push(tip);
+        } else {
+            let vote = Msg::parse(Msg::parse(item.b(1))?.b(1))?;
+            heights.push(vote.n(2));
+        }
+    }
+    heights.sort();
+    heights.dedup();
+    Ok(heights)
+}
+
+impl Ledger {
+    // Whether the directory already holds an application state.
+    pub fn adopted(home: &Path) -> bool {
+        home.join("data/state").exists()
+    }
+
+    // Open the chain in a home directory, or start it. The server gets the
+    // application, and the last blocks for its clients.
+    pub fn open(
+        home: &Path,
+        chain_id: &[u8],
+        origin: Option<Origin>,
+        options: Options,
+        serve: impl FnOnce(App, &Chain) -> Res<Server>,
+    ) -> Res<(Self, Server)> {
+        let data = home.join("data");
+        fs::create_dir_all(&data).map_err(|_| "cannot create data directory")?;
+        let blocks = BlockFiles::open(&data.join("blocks"), SPAN)?;
+        let headers = BlockFiles::open(&data.join("headers"), SPAN)?;
+        let mut results = BlockFiles::open(&data.join("results"), SPAN)?;
+        let directory = data.join("state");
+        let mut genesis = None;
+        match origin {
+            Some(Origin::Snapshot {
+                chain,
+                state,
+                commit,
+                directory: source,
+            }) if !directory.exists() => {
+                if chain != chain_id {
+                    return Err("snapshot of another chain");
+                }
+                let mut base = message(1, &state);
+                bytes(&mut base, 4, &commit);
+                append(&mut results, Msg::parse(&state)?.n(3), &base)?;
+                fs::rename(source, &directory)
+                    .and_then(|_| fs::File::open(&data)?.sync_all())
+                    .map_err(|_| "cannot adopt the restored state")?;
+            }
+            Some(Origin::Genesis(request)) => genesis = Some(request),
+            _ => {}
+        }
+        let path = directory.to_str().ok_or("invalid home directory")?;
+        let (mut db, recovered) = Database::open(path, chain_id, options.versions)?;
+        if let Some(limit) = options.state_log {
+            db.limit = limit;
+        }
+        let (mut app, chain, ctx, first) = if let Some(saved) = recovered {
+            let mut app = App::recover(saved)?;
+            app.keep(options.versions);
+            let height = app.snapshot_state()?.0;
+            let raw = read(&results, height)?;
+            let record = Msg::parse(&raw)?;
+            let (app, chain, mut ctx) = crate::chain::resume(record.b(1), app)?;
+            for hash in record.many(3) {
+                ctx.seen.insert(hash.to_vec());
+            }
+            db.begin(&app)?;
+            let first = match results.place(1) {
+                Some(place) => Msg::parse(&place.read()?)?.b(5).to_vec(),
+                None => vec![],
+            };
+            (app, chain, ctx, first)
+        } else {
+            let request = genesis.ok_or("missing genesis")?;
+            let mut app = App::sync_node();
+            app.keep(options.versions);
+            let (chain, _) = Chain::genesis(&mut app, &request)?;
+            let ctx = Observed::new();
+            let first = chain.state(&ctx.prior_id)?;
+            (app, chain, ctx, first)
+        };
+        if chain.id() != chain_id {
+            return Err("genesis of another chain");
+        }
+        // The server describes the node, so it learns the committed state.
+        app.handle(&message(3, &[]), None)?;
+        let mut server = serve(app, &chain)?;
+        server.window = Some((options.window, options.window_bytes));
+        let mut ledger = Self {
+            chain,
+            ctx,
+            db,
+            blocks: Arc::new(Mutex::new(blocks)),
+            headers,
+            results,
+            genesis: first,
+            options,
+        };
+        ledger.recover(&mut server)?;
+        Ok((ledger, server))
+    }
+
+    // The height of the last block that was executed.
+    pub fn height(&self) -> usize {
+        self.chain.height() - 1
+    }
+    pub fn state(&self) -> Res<Vec<u8>> {
+        self.chain.state(&self.ctx.prior_id)
+    }
+    // Whether a block can be described to clients.
+    pub fn has_blocks(&self) -> bool {
+        lock(&self.blocks).tip() != 0
+    }
+
+    fn recover(&mut self, server: &mut Server) -> Res<()> {
+        let height = self.height();
+        let (base, tip) = {
+            let blocks = lock(&self.blocks);
+            (blocks.base(), blocks.tip())
+        };
+        if tip != 0 && (tip < height || tip > height + 1) {
+            return Err("blocks and state do not match");
+        }
+        if tip != 0 && height >= base && height != 0 {
+            let raw = read(&lock(&self.blocks), height)?;
+            self.ctx.history = vec![raw];
+            self.load(server, base.max(self.results.base()), height)?;
+        } else if height != 0 {
+            let raw = read(&self.results, height)?;
+            let record = Msg::parse(&raw)?;
+            server.restore_checkpoint(record.b(1), record.b(4))?;
+        }
+        server.restore_evidence(&self.evidence_path()?)?;
+        if tip == height + 1 {
+            eprintln!("executing the stored block {tip} again");
+            let raw = read(&lock(&self.blocks), tip)?;
+            let ready = self.check(&Msg::parse(&raw)?)?;
+            self.apply(server, ready, raw)?;
+        }
+        Ok(())
+    }
+    fn evidence_path(&self) -> Res<String> {
+        let data = self.db.directory().parent().ok_or("invalid home")?;
+        let path = data.join("pending");
+        Ok(path.to_str().ok_or("invalid home directory")?.into())
+    }
+    // Give the server the newest stored blocks up to a height.
+    fn load(&self, server: &mut Server, base: usize, height: usize) -> Res<()> {
+        let blocks = lock(&self.blocks);
+        let mut first = height;
+        let mut size = 0;
+        while first > base && height - first + 1 < self.options.window {
+            size += blocks.place(first).map_or(0, |p| p.length());
+            if size > self.options.window_bytes {
+                break;
+            }
+            first -= 1;
+        }
+        // The state before the first block has to be known too.
+        if first > 1 {
+            if self.results.place(first - 1).is_none() {
+                first += 1;
+            }
+            let raw = read(&self.results, first - 1)?;
+            let before = Msg::parse(&raw)?;
+            let commit = if before.b(4).is_empty() {
+                let raw = read(&blocks, first - 1)?;
+                Msg::parse(&raw)?.b(3).to_vec()
+            } else {
+                before.b(4).to_vec()
+            };
+            server.restore_checkpoint(before.b(1), &commit)?;
+        }
+        for h in first..=height {
+            let result = read(&self.results, h)?;
+            let result = Msg::parse(&result)?;
+            let block = read(&blocks, h)?;
+            server.observe(&self.genesis, &block, result.b(1), result.b(2))?;
+        }
+        Ok(())
+    }
+
+    // Check everything about a block for the next height except the commit for
+    // it and the opinion of the application. Nothing changes.
+    pub fn check(&self, record: &Msg) -> Res<Ready> {
+        let block = Msg::parse(record.b(1))?;
+        let list = block.b(3);
+        let mut past = vec![];
+        for height in evidence_heights(list, self.height())? {
+            // The check of the evidence reports a missing header.
+            if let Some(place) = self.headers.place(height) {
+                past.push(place.read()?);
+            }
+        }
+        let past = past
+            .iter()
+            .map(|r| Msg::parse(r))
+            .collect::<Res<Vec<_>>>()?;
+        let mut seen = self.ctx.seen.clone();
+        let id = self.chain.candidate(record, &self.ctx)?;
+        let checked = self
+            .chain
+            .examine(record, &self.ctx.parent, &past, &mut seen)?;
+        Ok(Ready {
+            hash: Msg::parse(&id)?.b(1).to_vec(),
+            id,
+            checked,
+            seen,
+        })
+    }
+    // Check two blocks from a peer that prove each other, and return the record
+    // of the first one. The application still has to accept it.
+    pub fn vet(&self, first: &[u8], second: &[u8]) -> Res<(Ready, Vec<u8>)> {
+        let decision = self.chain.sync_decision(first, second)?;
+        let record = self.chain.decided(&Msg::parse(&decision)?)?;
+        let r = Msg::parse(&record)?;
+        // The signatures come before the costly checks.
+        let id = self.chain.verify_commit(&r)?;
+        let ready = self.check(&r)?;
+        if ready.id != id {
+            return Err("commit for another block");
+        }
+        Ok((ready, record))
+    }
+    // Ask the application about a proposal.
+    pub fn process(&self, app: &mut App, ready: &Ready) -> Res<bool> {
+        let reply = app.handle(&ready.checked.proposal, None)?;
+        Ok(Msg::parse(Msg::parse(&reply)?.b(18))?.n(1) == 1)
+    }
+
+    // Make a decided block durable. It is executed after a crash.
+    pub fn store(&mut self, record: &[u8]) -> Res<()> {
+        let height = self.chain.height();
+        lock(&self.blocks).append(height, record)
+    }
+    // Execute a stored block and make the result durable.
+    pub fn apply(&mut self, server: &mut Server, ready: Ready, record: Vec<u8>) -> Res<()> {
+        let height = self.chain.height();
+        let request = &ready.checked.request;
+        let (response, _) = self.chain.finish(&mut server.app, &ready.checked)?;
+        self.ctx.decided(record, ready.id)?;
+        let last = self.ctx.history.pop().ok_or("missing decision")?;
+        self.ctx.history = vec![last];
+        self.ctx.seen = ready.seen;
+        let record = &self.ctx.history[0];
+        let state = self.chain.state(&self.ctx.prior_id)?;
+        let mut result = message(1, &state);
+        bytes(&mut result, 2, &response);
+        for hash in &self.ctx.seen {
+            bytes(&mut result, 3, hash);
+        }
+        if height == 1 {
+            bytes(&mut result, 5, &self.genesis);
+        }
+        append(
+            &mut self.headers,
+            height,
+            &header_record(&Msg::parse(record)?)?,
+        )?;
+        append(&mut self.results, height, &result)?;
+        self.db.commit(&server.app)?;
+        if let Some(pool) = &mut server.pool {
+            pool.committed(&mut server.app, request)?;
+        }
+        server.observe(&self.genesis, record, &state, &response)?;
+        server.waiters.committed(request, &response)?;
+        server
+            .bus
+            .publish(record, &self.chain.validators(), &response)?;
+        self.prune(height, &state)
+    }
+    fn prune(&mut self, height: usize, state: &[u8]) -> Res<()> {
+        if self.options.retain_blocks == 0 || !height.is_multiple_of(100) {
+            return Ok(());
+        }
+        let retain = height.saturating_sub(self.options.retain_blocks);
+        lock(&self.blocks).prune(retain)?;
+        self.results.prune(retain)?;
+        // Evidence expires when it exceeds both limits.
+        let state = Msg::parse(state)?;
+        let limits = Msg::parse(Msg::parse(state.b(10))?.b(2))?;
+        let age = Msg::parse(limits.b(2))?;
+        let oldest = Msg::parse(state.b(5))?.n(1).saturating_sub(age.n(1));
+        while let Some(next) = self.headers.second() {
+            let raw = read(&self.headers, next)?;
+            let block = Msg::parse(Msg::parse(&raw)?.b(1))?;
+            let time = Msg::parse(Msg::parse(block.b(1))?.b(4))?.n(1);
+            if height - next <= limits.n(1) || time >= oldest || next > retain {
+                break;
+            }
+            self.headers.prune(next)?;
+        }
+        Ok(())
+    }
+}

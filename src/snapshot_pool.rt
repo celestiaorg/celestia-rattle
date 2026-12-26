@@ -1,0 +1,488 @@
+// Which snapshots the peers offer, and which chunk to request from which
+// peer. This is pure bookkeeping: the caller passes the time in and sends
+// the requests.
+use crate::{
+    Res,
+    proto::{Msg, bytes, integer},
+    sha256::hash,
+};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+// The only format that Celestia nodes produce.
+pub const FORMAT: usize = 3;
+// Go accepts 100,000 chunks. A tenth of that is still 100 GB of state, and
+// it bounds what the announcements of hostile peers cost us.
+const MAX_CHUNKS: usize = 10_000;
+// More than any message on the state sync channels has.
+pub const FIELDS: usize = 16;
+const PER_PEER: usize = 10;
+const FETCHERS: usize = 4;
+// Chunks have 10 MB. Limit how many wait behind a slow one.
+const AHEAD: usize = 8;
+const PATIENCE: Duration = Duration::from_secs(10);
+const MOST_PATIENCE: Duration = Duration::from_secs(60);
+// Without a new chunk for this long, another snapshot is tried.
+const STALLED: Duration = Duration::from_secs(120);
+// The least number of bytes per second on average while we wait for chunks.
+const SLOWEST: u64 = 1_000_000;
+// A peer with this many rejected snapshots counts only without others.
+const STRIKES: u32 = 3;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Snapshot {
+    pub height: usize,
+    pub chunks: usize,
+    // The announcement in the form of an ABCI Snapshot. Two peers offer the
+    // same snapshot only if all of it is equal, including the chunk hashes.
+    pub meta: Vec<u8>,
+}
+impl Snapshot {
+    // None is a valid announcement that is of no use to us.
+    pub fn parse(raw: &[u8]) -> Res<Option<Self>> {
+        let m = Msg::capped(raw, FIELDS)?;
+        let (height, format, chunks) = (m.n(1), m.n(2), m.n(3));
+        if height == 0 || height > i64::MAX as usize || m.b(4).is_empty() || chunks == 0 {
+            return Err("invalid snapshot announcement");
+        }
+        if chunks > 100_000 {
+            return Err("snapshot has too many chunks");
+        }
+        if format != FORMAT || chunks > MAX_CHUNKS || m.b(4).len() != 32 {
+            return Ok(None);
+        }
+        let Ok(sums) = Msg::capped(m.b(5), chunks).map(|sums| sums.many(1)) else {
+            return Ok(None);
+        };
+        if sums.len() != chunks || sums.iter().any(|sum| sum.len() != 32) {
+            return Ok(None);
+        }
+        let mut listed = vec![];
+        sums.iter().for_each(|sum| bytes(&mut listed, 1, sum));
+        let mut meta = vec![];
+        integer(&mut meta, 1, height);
+        integer(&mut meta, 2, format);
+        integer(&mut meta, 3, chunks);
+        bytes(&mut meta, 4, m.b(4));
+        bytes(&mut meta, 5, &listed);
+        Ok(Some(Self {
+            height,
+            chunks,
+            meta,
+        }))
+    }
+    pub fn matches(&self, index: usize, chunk: &[u8]) -> bool {
+        let sums = Msg::parse(&self.meta).ok();
+        let sums = sums.and_then(|m| Msg::parse(m.b(5)).ok());
+        let sum = sums.and_then(|s| s.many(1).get(index).copied());
+        sum.is_some_and(|sum| hash(chunk.to_vec()) == sum)
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    asking: Option<(String, Instant)>,
+    failed: Option<String>,
+    tries: u32,
+    chunk: Option<Vec<u8>>,
+}
+// The snapshot that is being fetched.
+struct Fetch {
+    snapshot: Snapshot,
+    // The next chunk to hand out. The slots start there.
+    next: usize,
+    slots: BTreeMap<usize, Slot>,
+    bytes: u64,
+    // How long the next chunk was missing up to `checked`: in total, and
+    // since any chunk came. The time that we take to restore does not count.
+    waited: Duration,
+    stalled: Duration,
+    checked: Instant,
+}
+
+#[derive(Default)]
+pub struct Pool {
+    offers: BTreeMap<Snapshot, BTreeSet<String>>,
+    rejected: BTreeSet<Vec<u8>>,
+    // How many snapshots of each peer were rejected.
+    strikes: BTreeMap<String, u32>,
+    banned: BTreeSet<String>,
+    fetch: Option<Fetch>,
+}
+
+impl Pool {
+    pub fn offer(&mut self, id: &str, snapshot: Snapshot) {
+        let count = self.offers.values().filter(|p| p.contains(id)).count();
+        let known = self.rejected.contains(&hash(snapshot.meta.clone()));
+        let trusted = self.offers.is_empty() || self.strikes(id) < STRIKES;
+        if count < PER_PEER && !known && trusted && !self.banned.contains(id) {
+            self.offers.entry(snapshot).or_default().insert(id.into());
+        }
+    }
+    fn strikes(&self, id: &str) -> u32 {
+        self.strikes.get(id).copied().unwrap_or(0)
+    }
+    // The newest snapshot, and of two at one height the more common one. But
+    // the peers with the fewest rejected snapshots come first, or one peer
+    // could keep us busy with false ones.
+    pub fn best(&self) -> Option<Snapshot> {
+        let best = self.offers.iter().max_by_key(|(s, peers)| {
+            let strikes = peers.iter().map(|id| self.strikes(id)).min();
+            (Reverse(strikes), s.height, peers.len())
+        });
+        best.map(|(snapshot, _)| snapshot.clone())
+    }
+    pub fn reject(&mut self, snapshot: &Snapshot) {
+        for id in self.offers.remove(snapshot).unwrap_or_default() {
+            *self.strikes.entry(id).or_default() += 1;
+        }
+        self.rejected.insert(hash(snapshot.meta.clone()));
+        self.fetch = None;
+    }
+    pub fn remove(&mut self, id: &str) {
+        self.offers.retain(|_, peers| {
+            peers.remove(id);
+            !peers.is_empty()
+        });
+        for slot in self.fetch.iter_mut().flat_map(|f| f.slots.values_mut()) {
+            if slot.asking.as_ref().is_some_and(|(from, _)| from == id) {
+                slot.asking = None;
+            }
+        }
+    }
+    pub fn ban(&mut self, id: &str) {
+        self.remove(id);
+        self.banned.insert(id.into());
+    }
+
+    pub fn begin(&mut self, snapshot: &Snapshot, now: Instant) {
+        self.fetch = Some(Fetch {
+            snapshot: snapshot.clone(),
+            next: 0,
+            slots: BTreeMap::new(),
+            bytes: 0,
+            waited: Duration::ZERO,
+            stalled: Duration::ZERO,
+            checked: now,
+        });
+    }
+    pub fn end(&mut self) {
+        self.fetch = None;
+    }
+    // The snapshot whose chunk this is, if the chunk is still needed.
+    pub fn wants(&self, height: usize, format: usize, index: usize) -> Option<Snapshot> {
+        let fetch = self.fetch.as_ref()?;
+        let slot = fetch.slots.get(&index)?;
+        let wanted = (height, format) == (fetch.snapshot.height, FORMAT) && slot.chunk.is_none();
+        wanted.then(|| fetch.snapshot.clone())
+    }
+    // Store a chunk that matches its hash.
+    pub fn add(&mut self, snapshot: &Snapshot, index: usize, chunk: Vec<u8>) {
+        let fetch = self.fetch.as_mut().filter(|f| f.snapshot == *snapshot);
+        let Some(fetch) = fetch else {
+            return;
+        };
+        if let Some(slot) = fetch.slots.get_mut(&index) {
+            if slot.chunk.is_none() {
+                fetch.bytes += chunk.len() as u64;
+                slot.chunk = Some(chunk);
+            }
+            slot.asking = None;
+            fetch.stalled = Duration::ZERO;
+        }
+    }
+    // The peer answered that it does not have the chunk, so it no longer has
+    // the snapshot.
+    pub fn missing(&mut self, id: &str, height: usize) {
+        self.offers.retain(|snapshot, peers| {
+            if snapshot.height == height {
+                peers.remove(id);
+            }
+            !peers.is_empty()
+        });
+        let fetch = self.fetch.as_mut().filter(|f| f.snapshot.height == height);
+        for slot in fetch.into_iter().flat_map(|f| f.slots.values_mut()) {
+            if slot.asking.as_ref().is_some_and(|(from, _)| from == id) {
+                slot.asking = None;
+            }
+        }
+    }
+    // The next chunk in order.
+    pub fn take(&mut self) -> Option<Vec<u8>> {
+        let fetch = self.fetch.as_mut()?;
+        let chunk = fetch.slots.get_mut(&fetch.next)?.chunk.take()?;
+        fetch.slots.remove(&fetch.next);
+        fetch.next += 1;
+        Some(chunk)
+    }
+    pub fn has_next(&self) -> bool {
+        let fetch = self.fetch.as_ref();
+        let slot = fetch.and_then(|f| f.slots.get(&f.next));
+        slot.is_some_and(|s| s.chunk.is_some())
+    }
+    // Why the snapshot cannot be completed.
+    pub fn failure(&self) -> Option<&'static str> {
+        let Some(fetch) = &self.fetch else {
+            return Some("no snapshot is being fetched");
+        };
+        let waiting = fetch.slots.values().any(|s| s.chunk.is_none());
+        let left = fetch.next + fetch.slots.len() < fetch.snapshot.chunks;
+        if !self.offers.contains_key(&fetch.snapshot) && (waiting || left) {
+            return Some("no peer has the snapshot any more");
+        }
+        let late = fetch.stalled > STALLED;
+        let slow = fetch.waited > STALLED + Duration::from_secs(fetch.bytes / SLOWEST);
+        (waiting && (late || slow)).then_some("snapshot chunks take too long")
+    }
+
+    // The requests to send now, as a peer, a height and an index.
+    pub fn requests(&mut self, now: Instant) -> Vec<(String, usize, usize)> {
+        let mut out = vec![];
+        let Some(fetch) = &mut self.fetch else {
+            return out;
+        };
+        let end = fetch.snapshot.chunks.min(fetch.next + AHEAD);
+        for index in fetch.next..end {
+            fetch.slots.entry(index).or_default();
+        }
+        if fetch
+            .slots
+            .get(&fetch.next)
+            .is_some_and(|s| s.chunk.is_none())
+        {
+            let passed = now.saturating_duration_since(fetch.checked);
+            fetch.waited += passed;
+            fetch.stalled += passed;
+        }
+        fetch.checked = now;
+        let mut busy: BTreeMap<String, usize> = BTreeMap::new();
+        for slot in fetch.slots.values_mut() {
+            // A late chunk is still welcome. Meanwhile ask someone else.
+            let patience = (PATIENCE * (1 + slot.tries)).min(MOST_PATIENCE);
+            let late = slot
+                .asking
+                .take_if(|(_, at)| now.saturating_duration_since(*at) > patience);
+            if let Some((id, _)) = late {
+                slot.failed = Some(id);
+                slot.tries += 1;
+            }
+            if let Some((id, _)) = &slot.asking {
+                *busy.entry(id.clone()).or_default() += 1;
+            }
+        }
+        let Some(peers) = self.offers.get(&fetch.snapshot) else {
+            return out;
+        };
+        let height = fetch.snapshot.height;
+        for (index, slot) in &mut fetch.slots {
+            if busy.values().sum::<usize>() >= FETCHERS {
+                break;
+            }
+            if slot.chunk.is_some() || slot.asking.is_some() {
+                continue;
+            }
+            let load = |id: &String| busy.get(id).copied().unwrap_or(0);
+            let failed = slot.failed.as_ref();
+            let peer = peers.iter().min_by_key(|id| (failed == Some(id), load(id)));
+            if let Some(id) = peer {
+                slot.asking = Some((id.clone(), now));
+                *busy.entry(id.clone()).or_default() += 1;
+                out.push((id.clone(), height, *index));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn image(height: usize, chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut sums = vec![];
+        for chunk in chunks {
+            bytes(&mut sums, 1, &hash(chunk.clone()));
+        }
+        let mut raw = vec![];
+        integer(&mut raw, 1, height);
+        integer(&mut raw, 2, FORMAT);
+        integer(&mut raw, 3, chunks.len());
+        bytes(&mut raw, 4, &hash(chunks.concat()));
+        bytes(&mut raw, 5, &sums);
+        raw
+    }
+    pub fn chunks(n: usize, size: usize) -> Vec<Vec<u8>> {
+        (0..n).map(|i| vec![i as u8; size]).collect()
+    }
+    fn snapshot(height: usize, n: usize) -> Snapshot {
+        Snapshot::parse(&image(height, &chunks(n, 9)))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn announcements_are_checked() {
+        let raw = image(7, &chunks(2, 9));
+        let s = Snapshot::parse(&raw).unwrap().unwrap();
+        assert_eq!((s.height, s.chunks), (7, 2));
+        assert_eq!(s.meta, raw);
+        assert!(s.matches(1, &[1; 9]) && !s.matches(0, &[1; 9]) && !s.matches(2, &[2; 9]));
+        assert!(Snapshot::parse(&[]).is_err());
+        let mut format = raw.clone();
+        integer(&mut format, 2, 2);
+        assert!(Snapshot::parse(&format).unwrap().is_none());
+        for (count, valid) in [(3, true), (10_001, true), (100_001, false), (0, false)] {
+            let mut raw = image(7, &chunks(2, 9));
+            raw.extend([24]);
+            crate::wire::number(&mut raw, count);
+            // Later values of a field win.
+            assert_eq!(Snapshot::parse(&raw).is_ok_and(|s| s.is_none()), valid);
+        }
+        for cut in 0..raw.len() {
+            assert!(!matches!(Snapshot::parse(&raw[..cut]), Ok(Some(_))));
+        }
+        // Decoding many tiny fields would take 16 times their size.
+        let tiny = [0x50, 0].repeat(2_000_000);
+        let mut listed = raw.clone();
+        bytes(&mut listed, 5, &tiny);
+        assert!(Snapshot::parse(&listed).unwrap().is_none());
+        let padded = [raw, tiny].concat();
+        assert_eq!(Snapshot::parse(&padded).err(), Some("too many fields"));
+    }
+
+    #[test]
+    fn the_newest_and_most_common_snapshot_is_best() {
+        let mut pool = Pool::default();
+        assert!(pool.best().is_none());
+        pool.offer("a", snapshot(10, 1));
+        pool.offer("a", snapshot(20, 1));
+        pool.offer("a", snapshot(20, 2));
+        pool.offer("b", snapshot(20, 2));
+        assert!(pool.best() == Some(snapshot(20, 2)));
+        pool.reject(&snapshot(20, 2));
+        pool.offer("c", snapshot(20, 2));
+        assert!(pool.best() == Some(snapshot(20, 1)));
+        pool.ban("a");
+        pool.offer("a", snapshot(30, 1));
+        assert!(pool.best().is_none());
+        (1..20).for_each(|h| pool.offer("d", snapshot(h, 1)));
+        assert_eq!(pool.offers.len(), PER_PEER);
+    }
+
+    #[test]
+    fn chunks_come_in_order_from_all_peers() {
+        let now = Instant::now();
+        let s = snapshot(10, 20);
+        let mut pool = Pool::default();
+        pool.offer("a", s.clone());
+        pool.offer("b", s.clone());
+        pool.begin(&s, now);
+        let first = pool.requests(now);
+        let indexes = first.iter().map(|r| r.2).collect::<Vec<_>>();
+        assert_eq!(indexes, [0, 1, 2, 3]);
+        assert_eq!(first.iter().filter(|r| r.0 == "a").count(), 2);
+        assert!(pool.requests(now).is_empty());
+        for i in [1, 2, 3] {
+            pool.add(&s, i, vec![i as u8]);
+        }
+        assert!(pool.take().is_none());
+        assert_eq!(pool.requests(now).len(), 3);
+        // The window ends eight chunks above the missing one.
+        for i in 4..8 {
+            pool.add(&s, i, vec![i as u8]);
+        }
+        assert!(pool.requests(now).is_empty() && !pool.has_next());
+        pool.add(&s, 0, vec![0]);
+        for i in 0..8 {
+            assert_eq!(pool.take(), Some(vec![i]));
+        }
+        assert!(pool.take().is_none() && pool.wants(10, 3, 7).is_none());
+        assert_eq!(pool.requests(now).len(), 4);
+        assert!(pool.wants(10, 3, 8).is_some() && pool.wants(10, 2, 8).is_none());
+    }
+
+    #[test]
+    fn slow_and_empty_peers_are_replaced() {
+        let now = Instant::now();
+        let s = snapshot(10, 1);
+        let mut pool = Pool::default();
+        pool.offer("a", s.clone());
+        pool.offer("b", s.clone());
+        pool.begin(&s, now);
+        assert_eq!(pool.requests(now)[0].0, "a");
+        let late = now + Duration::from_secs(11);
+        assert_eq!(pool.requests(late)[0].0, "b");
+        // The next try gets more time.
+        assert!(pool.requests(late + Duration::from_secs(11)).is_empty());
+        pool.missing("b", 10);
+        assert_eq!(pool.requests(late)[0].0, "a");
+        assert!(pool.failure().is_none());
+        pool.requests(now + Duration::from_secs(121));
+        assert!(pool.failure().is_some());
+        pool.missing("a", 10);
+        assert!(pool.failure().is_some() && pool.requests(late).is_empty());
+    }
+
+    #[test]
+    fn a_peer_with_rejected_snapshots_comes_last() {
+        let mut pool = Pool::default();
+        pool.offer("good", snapshot(100, 1));
+        pool.offer("evil", snapshot(500, 1));
+        pool.offer("evil", snapshot(501, 1));
+        // One clean peer is enough to vouch for a snapshot.
+        pool.offer("evil", snapshot(100, 1));
+        pool.reject(&snapshot(501, 1));
+        assert!(pool.best() == Some(snapshot(100, 1)));
+        pool.reject(&snapshot(100, 1));
+        pool.offer("other", snapshot(90, 1));
+        assert!(pool.best() == Some(snapshot(90, 1)));
+        // Without other offers there is nothing to lose.
+        pool.remove("other");
+        assert!(pool.best() == Some(snapshot(500, 1)));
+        pool.reject(&snapshot(500, 1));
+        assert!(pool.best().is_none());
+        pool.offer("evil", snapshot(502, 1));
+        assert!(pool.best() == Some(snapshot(502, 1)));
+        pool.offer("evil", snapshot(503, 1));
+        assert_eq!(pool.offers.len(), 1);
+        pool.offer("new", snapshot(80, 1));
+        assert!(pool.best() == Some(snapshot(80, 1)));
+    }
+
+    #[test]
+    fn a_trickle_of_chunks_is_not_enough() {
+        // The peers send a chunk each `wait` seconds, and restoring one
+        // takes `work` seconds.
+        let run = |size: usize, wait: u64, work: u64| {
+            let mut now = Instant::now();
+            let data = chunks(100, size);
+            let s = Snapshot::parse(&image(7, &data)).unwrap().unwrap();
+            let mut pool = Pool::default();
+            pool.offer("a", s.clone());
+            pool.begin(&s, now);
+            for (i, chunk) in data.into_iter().enumerate() {
+                for _ in 0..wait {
+                    pool.requests(now);
+                    if pool.failure().is_some() {
+                        return i;
+                    }
+                    now += Duration::from_secs(1);
+                }
+                pool.requests(now);
+                pool.add(&s, i, chunk);
+                for _ in 0..work {
+                    pool.requests(now);
+                    now += Duration::from_secs(1);
+                }
+                assert!(pool.take().is_some());
+            }
+            100
+        };
+        assert!(run(1, 119, 0) < 3);
+        assert_eq!(run(1_000_000, 1, 300), 100);
+        assert!(run(1_000_000, 9, 0) < 20);
+    }
+}

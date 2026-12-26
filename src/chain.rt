@@ -8,7 +8,7 @@ use crate::{
     sha256::hash,
     wire::{Reader, frame},
 };
-struct Chain {
+pub struct Chain {
     height: usize,
     chain: Vec<u8>,
     app: Vec<u8>,
@@ -714,7 +714,7 @@ impl Chain {
 }
 
 impl Chain {
-    fn state(&self, id: &[u8]) -> Res<Vec<u8>> {
+    pub fn state(&self, id: &[u8]) -> Res<Vec<u8>> {
         let mut protocol = vec![];
         integer(&mut protocol, 1, 11);
         integer(
@@ -855,6 +855,16 @@ impl Chain {
         if Msg::parse(Msg::parse(&accepted)?.b(18))?.n(1) != 1 {
             return Err("proposal rejected");
         }
+        let (response, committed) = self.finalize(app, raw, req, now)?;
+        Ok((accepted, response, committed))
+    }
+    fn finalize(
+        &mut self,
+        app: &mut App,
+        raw: &[u8],
+        req: &Msg,
+        now: i128,
+    ) -> Res<(Vec<u8>, Vec<u8>)> {
         let response = app.handle(raw, None)?;
         if Msg::parse(&response)?.variant()?.0 != 21 {
             return Err("block execution failed");
@@ -862,7 +872,7 @@ impl Chain {
         let resp = Msg::parse(Msg::parse(&response)?.b(21))?;
         self.apply(req, &resp, now)?;
         let committed = app.handle(&message(11, &[]), None)?;
-        Ok((accepted, response, committed))
+        Ok((response, committed))
     }
 }
 
@@ -886,6 +896,7 @@ pub fn verify_extended(
     for raw in ec.many(4) {
         let s = Msg::parse(raw)?;
         s.check_tags(&[8, 18, 26, 34, 42, 50], &[])?;
+        Msg::parse(s.b(3))?.check_tags(&[8, 16], &[])?;
         let mut sig = vec![];
         integer(&mut sig, 1, s.n(1));
         crate::wire::field(&mut sig, 18, s.b(2));
@@ -929,8 +940,8 @@ pub fn fetch(peer: &str, target: &str) -> Res<Vec<u8>> {
     chain.synchronize(&mut app, || source.next())
 }
 
-pub(crate) fn sync_response(packet: &[u8]) -> Res<Msg<'_>> {
-    crate::blocksync::precheck(packet)?;
+pub(crate) fn sync_response(packet: &[u8], most_txs: usize) -> Res<Msg<'_>> {
+    crate::blocksync::precheck(packet, most_txs)?;
     let msg = Msg::parse(packet)?;
     msg.check_tags(&[26], &[])?;
     let r = Msg::parse(msg.b(3))?;
@@ -942,15 +953,21 @@ pub(crate) fn sync_response(packet: &[u8]) -> Res<Msg<'_>> {
 }
 
 impl Chain {
-    fn sync_decision(&self, previous: &[u8], next: &[u8]) -> Res<Vec<u8>> {
-        let first = sync_response(previous)?;
-        let second = sync_response(next)?;
+    pub fn sync_decision(&self, previous: &[u8], next: &[u8]) -> Res<Vec<u8>> {
+        let version = Msg::parse(Msg::parse(&self.params)?.b(4))?.n(1);
+        // Later versions allow fewer, so this also fits the second block.
+        let most = crate::blocksync::most_txs(version);
+        let first = sync_response(previous, most)?;
+        let second = sync_response(next, most)?;
         let child = Msg::parse(second.b(1))?;
         let header = Msg::parse(child.b(1))?;
         if header.n(3) != self.height + 1 {
             return Err("nonconsecutive sync blocks");
         }
-        if Msg::parse(child.b(4))?.b(3) != header.b(5) {
+        // The commit has no hash that covers unknown fields, and it goes into
+        // our log.
+        let commit = crate::consensus::canonical_commit(child.b(4))?;
+        if Msg::parse(&commit)?.b(3) != header.b(5) {
             return Err("wrong sync child link");
         }
         let mut decision = message(1, first.b(1));
@@ -964,7 +981,7 @@ impl Chain {
             // Verify it independently of the locally stored extended commit.
             let current = self.current.encode();
             let mut proof = message(1, &current);
-            bytes(&mut proof, 2, child.b(4));
+            bytes(&mut proof, 2, &commit);
             integer(&mut proof, 3, self.height);
             bytes(&mut proof, 4, header.b(5));
             crate::consensus::verify(&Msg::parse(&proof)?, &self.chain, &self.current.root())?;
@@ -975,9 +992,13 @@ impl Chain {
             bytes(&mut decision, 2, &commit);
             bytes(&mut decision, 3, first.b(2));
         } else {
-            bytes(&mut decision, 2, child.b(4));
+            bytes(&mut decision, 2, &commit);
         }
-        Ok(message(7, &decision))
+        let decision = message(7, &decision);
+        if decision.len() > crate::abci::FRAME {
+            return Err("oversized sync decision");
+        }
+        Ok(decision)
     }
 
     // Like the reactor, keep the last block as lookahead. Its LastCommit
@@ -1068,22 +1089,31 @@ impl Chain {
     }
 }
 
-struct Observed {
+pub struct Observed {
     inbox: crate::peer_state::Inbox,
-    prior_id: Vec<u8>,
-    parent: Vec<u8>,
-    history: Vec<Vec<u8>>,
-    seen: std::collections::BTreeSet<Vec<u8>>,
+    pub prior_id: Vec<u8>,
+    pub parent: Vec<u8>,
+    pub history: Vec<Vec<u8>>,
+    pub seen: std::collections::BTreeSet<Vec<u8>>,
+    // A record whose signatures were already checked, and its block ID.
+    verified: Option<(Vec<u8>, Vec<u8>)>,
 }
 impl Observed {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             inbox: crate::peer_state::Inbox::default(),
             prior_id: message(2, &[]),
             parent: vec![],
             history: vec![],
             seen: std::collections::BTreeSet::new(),
+            verified: None,
         }
+    }
+    pub fn decided(&mut self, record: Vec<u8>, id: Vec<u8>) -> Res<()> {
+        self.parent = Msg::parse(&record)?.b(2).to_vec();
+        self.prior_id = id;
+        self.history.push(record);
+        Ok(())
     }
 }
 struct Applied {
@@ -1122,24 +1152,75 @@ impl Chain {
         }
         Ok(())
     }
+    // The record of a complete signed decision at this height.
+    pub fn decided(&self, trace: &Msg) -> Res<Vec<u8>> {
+        trace.check_tags(&[58], &[])?;
+        let decision = Msg::parse(trace.b(7))?;
+        decision.check_tags(&[10, 18, 26], &[])?;
+        let mut record = message(1, decision.b(1));
+        bytes(&mut record, 2, &self.current.encode());
+        bytes(&mut record, 3, decision.b(2));
+        if !decision.many(3).is_empty() {
+            let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
+            if enable == 0 || self.height < enable {
+                return Err("unexpected extended commit");
+            }
+            bytes(&mut record, 6, decision.b(3));
+        }
+        Ok(record)
+    }
+    // Check every signature of a block from an untrusted peer. Nothing has
+    // changed when this fails, so another peer's block can be tried.
+    pub fn vet(&self, ctx: &mut Observed, previous: &[u8], next: &[u8]) -> Res<Vec<u8>> {
+        let decision = self.sync_decision(previous, next)?;
+        let record = self.decided(&Msg::parse(&decision)?)?;
+        let r = Msg::parse(&record)?;
+        let id = self.authenticate(&r, ctx, true)?;
+        // Keep the evidence out of `seen` until the block is applied.
+        self.settle(&r, &ctx.history, &mut ctx.seen.clone())?;
+        ctx.verified = Some((record, id));
+        Ok(decision)
+    }
+    // Check the block against our own state and the evidence in it against
+    // the history, which starts after the snapshot of a state sync.
+    fn settle(
+        &self,
+        r: &Msg,
+        history: &[Vec<u8>],
+        seen: &mut std::collections::BTreeSet<Vec<u8>>,
+    ) -> Res<()> {
+        let block = Msg::parse(r.b(1))?;
+        let past = if block.b(3).is_empty() {
+            vec![]
+        } else {
+            history
+                .iter()
+                .map(|row| Msg::parse(row))
+                .collect::<Res<Vec<_>>>()?
+        };
+        let now = crate::promise::timestamp(&Msg::parse(Msg::parse(block.b(1))?.b(4))?)?;
+        self.validate_block(r, &past, seen, now)
+    }
+    fn authenticate(&self, r: &Msg, ctx: &Observed, observed: bool) -> Res<Vec<u8>> {
+        let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
+        let id = crate::block::verify(r, &self.chain, &self.current.root(), self.height)?;
+        if observed
+            && enable != 0
+            && self.height >= enable
+            && verify_extended(r.b(6), r.b(2), &self.chain, self.height, enable)? != r.b(3)
+        {
+            return Err("inconsistent extended decision");
+        }
+        let block = Msg::parse(r.b(1))?;
+        self.check_link(&block, &Msg::parse(block.b(1))?, ctx)?;
+        Ok(id)
+    }
     fn advance(&mut self, app: &mut App, ctx: &mut Observed, trace: &Msg) -> Res<Applied> {
         // A complete signed decision can follow a height reconstructed
         // from packets (and vice versa). The local committee and extension
         // policy are authoritative for both input forms.
         if !trace.many(7).is_empty() {
-            trace.check_tags(&[58], &[])?;
-            let decision = Msg::parse(trace.b(7))?;
-            decision.check_tags(&[10, 18, 26], &[])?;
-            let mut record = message(1, decision.b(1));
-            bytes(&mut record, 2, &self.current.encode());
-            bytes(&mut record, 3, decision.b(2));
-            if !decision.many(3).is_empty() {
-                let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-                if enable == 0 || self.height < enable {
-                    return Err("unexpected extended commit");
-                }
-                bytes(&mut record, 6, decision.b(3));
-            }
+            let record = self.decided(trace)?;
             return self.accept(app, ctx, record, true);
         }
         trace.check_tags(&[24, 80], &[66])?;
@@ -1173,28 +1254,12 @@ impl Chain {
         observed: bool,
     ) -> Res<Applied> {
         let r = Msg::parse(&record)?;
-        let root = self.current.root();
-        let current = r.b(2).to_vec();
-        let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-        let id = crate::block::verify(&r, &self.chain, &root, self.height)?;
-        if observed
-            && enable != 0
-            && self.height >= enable
-            && verify_extended(r.b(6), &current, &self.chain, self.height, enable)? != r.b(3)
-        {
-            return Err("inconsistent extended decision");
-        }
-        let block = Msg::parse(r.b(1))?;
-        let h = Msg::parse(block.b(1))?;
-        self.check_link(&block, &h, ctx)?;
-        let mut requests = vec![];
-        pair(&r, &ctx.parent, &mut requests)?;
-        let mut pair = Reader { rest: &requests };
-        let proposal = pair.bytes()?;
-        let raw = pair.bytes()?;
-        let req = Msg::parse(Msg::parse(raw)?.b(20))?;
-        let now = self.check(&req, &Msg::parse(Msg::parse(proposal)?.b(17))?)?;
-        let past = if block.b(3).is_empty() {
+        let verified = ctx.verified.take().filter(|(known, _)| *known == record);
+        let id = match verified {
+            Some((_, id)) => id,
+            None => self.authenticate(&r, ctx, observed)?,
+        };
+        let past = if Msg::parse(r.b(1))?.b(3).is_empty() {
             vec![]
         } else {
             ctx.history
@@ -1202,25 +1267,114 @@ impl Chain {
                 .map(|row| Msg::parse(row))
                 .collect::<Res<Vec<_>>>()?
         };
-        self.validate_block(&r, &past, &mut ctx.seen, now)?;
-        let (accepted, result, committed) = self.execute(app, proposal, raw, &req, now)?;
-
-        ctx.history.push(record);
-        ctx.prior_id = id;
-        ctx.parent = current;
+        let checked = self.examine(&r, &ctx.parent, &past, &mut ctx.seen)?;
+        let req = Msg::parse(Msg::parse(&checked.request)?.b(20))?;
+        let (accepted, result, committed) = self.execute(
+            app,
+            &checked.proposal,
+            &checked.request,
+            &req,
+            checked.now,
+        )?;
+        ctx.decided(record, id)?;
         Ok(Applied {
-            request: raw.to_vec(),
+            request: checked.request,
             accepted,
             result,
             committed,
         })
     }
+    // Check a block against the state, except for the signatures over it.
+    pub fn examine(
+        &self,
+        r: &Msg,
+        parent: &[u8],
+        past: &[Msg],
+        seen: &mut std::collections::BTreeSet<Vec<u8>>,
+    ) -> Res<Checked> {
+        let mut requests = vec![];
+        pair(r, parent, &mut requests)?;
+        let mut pair = Reader { rest: &requests };
+        let proposal = pair.bytes()?;
+        let request = pair.bytes()?;
+        let req = Msg::parse(Msg::parse(request)?.b(20))?;
+        let now = self.check(&req, &Msg::parse(Msg::parse(proposal)?.b(17))?)?;
+        self.validate_block(r, past, seen, now)?;
+        Ok(Checked {
+            proposal: proposal.to_vec(),
+            request: request.to_vec(),
+            now,
+        })
+    }
+}
+
+// The steps of a node that stores blocks before it executes them.
+impl Chain {
+    pub fn genesis(app: &mut App, request: &[u8]) -> Res<(Self, Vec<u8>)> {
+        let envelope = Msg::parse(request)?;
+        envelope.check_tags(&[42], &[])?;
+        let init = Msg::parse(envelope.b(5))?;
+        if init.n(6) > 1 {
+            return Err("expected initial height one");
+        }
+        let response = app.handle(request, None)?;
+        let reply = Msg::parse(&response)?;
+        if reply.variant()?.0 != 6 {
+            return Err("initialization failed");
+        }
+        let chain = Self::init(&init, &Msg::parse(reply.b(6))?)?;
+        Ok((chain, response))
+    }
+    pub fn id(&self) -> &[u8] {
+        &self.chain
+    }
+    // The height of the next block, its validators, and its app version.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+    pub fn validators(&self) -> Vec<u8> {
+        self.current.encode()
+    }
+    pub fn version(&self) -> Res<usize> {
+        Ok(Msg::parse(Msg::parse(&self.params)?.b(4))?.n(1))
+    }
+    // Check the commit of a record for its block, and return the block ID.
+    pub fn verify_commit(&self, r: &Msg) -> Res<Vec<u8>> {
+        let id = crate::block::identity(r.b(1), &self.chain, &self.current.root(), self.height)?;
+        let mut proof = message(1, r.b(2));
+        bytes(&mut proof, 2, r.b(3));
+        integer(&mut proof, 3, self.height);
+        bytes(&mut proof, 4, &id);
+        crate::consensus::verify(&Msg::parse(&proof)?, &self.chain, &self.current.root())?;
+        Ok(id)
+    }
+    // The ID of a block that is complete and follows the last one.
+    pub fn candidate(&self, r: &Msg, ctx: &Observed) -> Res<Vec<u8>> {
+        let id = crate::block::candidate(r.b(1), &self.chain, &self.current.root(), self.height)?;
+        let block = Msg::parse(r.b(1))?;
+        self.check_link(&block, &Msg::parse(block.b(1))?, ctx)?;
+        Ok(id)
+    }
+    pub fn finish(&mut self, app: &mut App, checked: &Checked) -> Res<(Vec<u8>, Vec<u8>)> {
+        let req = Msg::parse(Msg::parse(&checked.request)?.b(20))?;
+        self.finalize(app, &checked.request, &req, checked.now)
+    }
+}
+
+// The application requests for a block that fits the state.
+pub struct Checked {
+    pub proposal: Vec<u8>,
+    pub request: Vec<u8>,
+    now: i128,
 }
 
 // The append log is itself a replayable observe-chain input. Sync a full
 // validated height before releasing its replies. Query frames are transient.
 fn append(file: &mut std::fs::File, raw: &[u8]) -> Res<()> {
     use std::io::Write;
+    if raw.len() > crate::abci::FRAME {
+        return Err("observer log entry is too large");
+    }
     let mut data = vec![];
     frame(&mut data, raw);
     file.write_all(&data).map_err(|_| "observer log write")?;
@@ -1236,12 +1390,32 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         .as_ref()
         .map(|path| std::fs::read(path).map_err(|_| "cannot read genesis file"))
         .transpose()?;
-    let (first, response, app, mut chain, mut ctx, checkpoint) = if let Some(spec) =
-        node.checkpoint.as_deref()
-    {
-        if document.is_some() {
-            return Err("checkpoint conflicts with genesis");
-        }
+    let p2p_home = node.p2p_home.as_deref().map(std::path::Path::new);
+    let mut feed = None;
+    let mut synced = p2p_home.map(crate::state_sync::load).transpose()?.flatten();
+    if let (Some(home), None, false) = (p2p_home, &synced, node.state_sync.is_empty()) {
+        let trust = crate::state_sync::Options::parse(&node.state_sync)?;
+        let options = crate::p2p::Options::parse(home, trust.chain.as_bytes(), 0, &node.p2p)?;
+        let open = crate::p2p::Feed::open(options, true)?;
+        crate::state_sync::run(&trust, &open.snapshots, home)?;
+        feed = Some(open);
+        synced = crate::state_sync::load(home)?;
+    }
+    if document.is_some() && (node.checkpoint.is_some() || synced.is_some()) {
+        return Err("checkpoint conflicts with genesis");
+    }
+    let resumed = |state: Vec<u8>, commit, app| -> Res<_> {
+        let (mut app, chain, ctx) = resume(&state, app)?;
+        let info = app.handle(&message(3, &[]), None)?;
+        // Bind the log to the verified state. A fresh clock reading may be
+        // supplied on each restart without invalidating the log.
+        let first = message(15, &state);
+        Ok((first, info, app, chain, ctx, Some((state, commit))))
+    };
+    let (first, response, app, mut chain, mut ctx, checkpoint) = if let Some(saved) = synced {
+        let (state, commit) = crate::bootstrap::checkpoint(&saved.chain, &saved.pin, &saved.proof)?;
+        resumed(state, commit, saved.app()?)?
+    } else if let Some(spec) = node.checkpoint.as_deref() {
         let mut parts = spec.splitn(3, '/');
         let name = parts.next().ok_or("missing chain")?;
         let pin = parts.next().ok_or("missing trusted header")?;
@@ -1270,12 +1444,8 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
                 crate::state_peer::restore(name, peer, s.n(3), s.b(13), journal, Some(s.b(10)))?;
             }
         }
-        let (mut app, chain, ctx) = resume(&state, journal)?;
-        let info = app.handle(&message(3, &[]), None)?;
-        // Bind the log to the verified state. A fresh clock reading may be
-        // supplied on each restart without invalidating the log.
-        let first = message(15, &state);
-        (first, info, app, chain, ctx, Some((state, commit)))
+        let app = replayed(&state, journal)?;
+        resumed(state, commit, app)?
     } else {
         let first = if let Some(doc) = document.as_ref() {
             let framed = crate::genesis_doc::request(doc, &[])?;
@@ -1335,8 +1505,8 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         }
     }
     drop(document);
-    let mut replay = |chain: &mut Chain, height: &[u8]| -> Res<()> {
-        let step = chain.advance(&mut local.app, &mut ctx, &Msg::parse(height)?)?;
+    let mut replay = |chain: &mut Chain, ctx: &mut Observed, height: &[u8]| -> Res<()> {
+        let step = chain.advance(&mut local.app, ctx, &Msg::parse(height)?)?;
         local
             .pool
             .as_mut()
@@ -1367,7 +1537,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
                 });
             }
             while let Some(height) = receive(&mut file)? {
-                replay(&mut chain, &height)?;
+                replay(&mut chain, &mut ctx, &height)?;
             }
         } else {
             append(&mut file, &first)?;
@@ -1389,7 +1559,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
             let mut previous = source.next()?.ok_or("missing sync block")?;
             while let Some(next) = source.next()? {
                 let raw = chain.sync_decision(&previous, &next)?;
-                replay(&mut chain, &raw)?;
+                replay(&mut chain, &mut ctx, &raw)?;
                 if let Some(file) = &mut log {
                     append(file, &raw)?;
                 }
@@ -1400,6 +1570,25 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
     if node.stop_height.is_some_and(|h| chain.height > h) {
         return Ok(());
     }
+    if let Some(home) = p2p_home {
+        if feed.is_none() {
+            let app = Msg::parse(Msg::parse(&chain.params)?.b(4))?.n(1);
+            let options = crate::p2p::Options::parse(home, &chain.chain, app, &node.p2p)?;
+            feed = Some(crate::p2p::Feed::open(options, false)?);
+        }
+    }
+    if let Some(feed) = &feed {
+        feed.begin(chain.height, &ctx.history)?;
+        // The RPC server cannot describe a checkpoint without a block.
+        while checkpoint.is_some() && ctx.history.is_empty() {
+            let (pair, raw) = feed.next(&chain, &mut ctx);
+            replay(&mut chain, &mut ctx, &raw)?;
+            if let Some(file) = &mut log {
+                append(file, &raw)?;
+            }
+            feed.sync.applied(&pair);
+        }
+    }
     let mut follower = node
         .follow
         .as_ref()
@@ -1409,7 +1598,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         if chain.height == Msg::parse(state)?.n(3) + 1 {
             let (previous, next) = peer.pair()?;
             let raw = chain.sync_decision(&previous, next)?;
-            replay(&mut chain, &raw)?;
+            replay(&mut chain, &mut ctx, &raw)?;
             if let Some(file) = &mut log {
                 append(file, &raw)?;
             }
@@ -1436,7 +1625,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
             .round()
             .restore(&genesis, chain.height, &Msg::parse(&saved)?)?;
     }
-    if node.snapshot_port.is_some() {
+    if node.snapshot_port.is_some() || feed.is_some() && node.snapshot_interval() {
         local.snapshots = Some(node.observer_snapshots(&local.app)?);
     }
     node.configure(&mut local.app);
@@ -1492,10 +1681,19 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
     } else {
         None
     };
+    if let Some(feed) = &feed {
+        feed.attach(&server);
+    }
+    // The pair whose first block is being applied.
+    let mut incoming = None;
     let mut out = vec![];
     frame(&mut out, &response);
     loop {
-        let raw = if let Some(rounds) = &mut network {
+        let raw = if let Some(feed) = &feed {
+            let (pair, raw) = feed.next(&chain, &mut ctx);
+            incoming = Some(pair);
+            raw
+        } else if let Some(rounds) = &mut network {
             let enable = Msg::parse(Msg::parse(&chain.params)?.b(5))?.n(1);
             let outcome = match rounds.catch_up(
                 chain.height,
@@ -1655,9 +1853,12 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
                     .bus
                     .publish(record, &chain.current.encode(), &step.result)?;
             }
+            if let (Some(feed), Some(pair)) = (&feed, incoming.take()) {
+                feed.sync.applied(&pair);
+            }
             step.emit(&mut out);
             if node.stop_height.is_some_and(|h| chain.height > h) {
-                if !networked && follower.is_none() && node.block_ms.is_none() {
+                if !networked && follower.is_none() && feed.is_none() && node.block_ms.is_none() {
                     output.write_all(&out).map_err(|_| "observer write")?;
                 }
                 return Ok(());
@@ -2463,12 +2664,17 @@ impl Chain {
 
 // Resume from an independently verified state-sync checkpoint. Keep
 // the input journal immutable, and publish all outputs only on success.
-fn resume(state: &[u8], path: &str) -> Res<(App, Chain, Observed)> {
+// The application in the snapshot journal of a verified state.
+fn replayed(state: &[u8], path: &str) -> Res<App> {
     let s = Msg::parse(state)?;
-    let h = s.n(3);
     let name = std::str::from_utf8(s.b(2)).map_err(|_| "invalid chain")?;
     let mut app = App::sync_node();
     crate::journal::Journal::read_only(path, &mut app, Some(name))?;
+    Ok(app)
+}
+pub fn resume(state: &[u8], app: App) -> Res<(App, Chain, Observed)> {
+    let s = Msg::parse(state)?;
+    let h = s.n(3);
     let params = crate::params::apply(&Msg::parse(app.consensus(true))?, &Msg::parse(&[])?);
     if app.snapshot_state()?.0 != h
         || app.committed != s.b(13)
@@ -2476,6 +2682,16 @@ fn resume(state: &[u8], path: &str) -> Res<(App, Chain, Observed)> {
         || app.chain_id() != s.b(2)
     {
         return Err("journal does not match verified snapshot state");
+    }
+    let saved = Msg::parse(s.b(15))?;
+    let mut timeouts = vec![];
+    for tag in 1..=8 {
+        // The inverse of the order in `state`.
+        let field = [1, 7, 2, 3, 4, 5, 6, 8].iter().position(|t| *t == tag);
+        let value = saved.b(field.ok_or("missing timeout")? + 1);
+        if !value.is_empty() {
+            bytes(&mut timeouts, tag, value);
+        }
     }
     let chain = Chain {
         height: h + 1,
@@ -2485,7 +2701,7 @@ fn resume(state: &[u8], path: &str) -> Res<(App, Chain, Observed)> {
         results: s.b(12).to_vec(),
         changed_validators: s.n(9),
         changed_params: s.n(11),
-        timeouts: vec![],
+        timeouts,
         time: crate::promise::timestamp(&Msg::parse(s.b(5))?)?,
         previous: Msg::parse(s.b(4))?.b(1).to_vec(),
         voters: Some(Committee::restore(s.b(8))?),
@@ -2504,7 +2720,7 @@ pub enum Continuation<'a> {
 }
 
 pub fn catch_up(state: &[u8], seen: &[u8], path: &str, input: Continuation<'_>) -> Res<Vec<u8>> {
-    let (mut app, mut chain, mut ctx) = resume(state, path)?;
+    let (mut app, mut chain, mut ctx) = resume(state, replayed(state, path)?)?;
     let h = chain.height - 1;
     let name = std::str::from_utf8(&chain.chain).map_err(|_| "invalid chain")?;
     let mut states = crate::state_store::Store::default();
@@ -2566,4 +2782,211 @@ pub fn catch_up(state: &[u8], seen: &[u8], path: &str, input: Continuation<'_>) 
         frame(&mut out, &value);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    const NAME: &[u8] = b"chain";
+
+    fn pair() -> [u8; 64] {
+        let mut pair = [7; 64];
+        assert!(crate::privval::consensus_public(&[7; 32], &mut pair[32..]));
+        pair
+    }
+    fn address() -> Vec<u8> {
+        hash(pair()[32..].to_vec())[..20].to_vec()
+    }
+    fn chain() -> Chain {
+        let mut validator = message(1, &message(1, &pair()[32..]));
+        integer(&mut validator, 2, 10);
+        let current = Committee::genesis(vec![&validator]).unwrap();
+        let mut params = message(1, &[]);
+        params = [params, message(4, &[8, 11])].concat();
+        let mut limits = vec![];
+        integer(&mut limits, 1, 1 << 20);
+        bytes(&mut params, 1, &limits);
+        bytes(&mut params, 2, &[24, 0x80, 0x80, 0x40]);
+        Chain {
+            height: 1,
+            chain: NAME.to_vec(),
+            app: vec![],
+            params,
+            changed_validators: 1,
+            changed_params: 1,
+            timeouts: vec![],
+            results: hash(vec![]),
+            time: 5_000_000_000,
+            previous: vec![],
+            voters: None,
+            next: current.clone(),
+            current,
+        }
+    }
+    // The first block of the chain, with this evidence list.
+    fn first(evidence: &[u8]) -> Vec<u8> {
+        let root = chain().current.root();
+        let last = message(3, &message(2, &[]));
+        let ods = crate::builder::build(&[], 128, 64, "construct").unwrap();
+        let mut data = vec![];
+        let width = crate::square::dimensions(ods.len() / 512, 64).unwrap().0;
+        integer(&mut data, 5, width);
+        bytes(&mut data, 6, &crate::square::header(&ods, true).unwrap());
+        let mut h = message(1, &[8, 11, 16, 11]);
+        bytes(&mut h, 2, NAME);
+        integer(&mut h, 3, 1);
+        bytes(&mut h, 4, &[8, 5]);
+        bytes(&mut h, 5, &message(2, &[]));
+        let commit = crate::consensus::commit(&Msg::parse(&last).unwrap());
+        bytes(&mut h, 6, &commit.unwrap());
+        bytes(&mut h, 7, Msg::parse(&data).unwrap().b(6));
+        for tag in [8, 9, 10] {
+            bytes(&mut h, tag, &root);
+        }
+        bytes(&mut h, 12, &hash(vec![]));
+        let listed = crate::block::evidence(evidence);
+        bytes(&mut h, 13, &listed.unwrap_or(hash(vec![])));
+        bytes(&mut h, 14, &address());
+        let mut block = message(1, &h);
+        bytes(&mut block, 2, &data);
+        bytes(&mut block, 3, evidence);
+        bytes(&mut block, 4, &last);
+        block
+    }
+    fn block_id(block: &[u8]) -> Vec<u8> {
+        let header = Msg::parse(block).unwrap().b(1);
+        let chunks = block.chunks(65536).map(|c| c.to_vec()).collect::<Vec<_>>();
+        let mut parts = vec![];
+        integer(&mut parts, 1, chunks.len());
+        bytes(&mut parts, 2, &crate::square::merkle(&chunks));
+        let hash = crate::light::header_hash(&Msg::parse(header).unwrap());
+        let mut id = message(1, &hash);
+        bytes(&mut id, 2, &parts);
+        id
+    }
+    // A commit for the block, as a list of its fields.
+    fn commit(id: &[u8]) -> Vec<Vec<u8>> {
+        let mut vote = vec![8, 2, 16, 1];
+        bytes(&mut vote, 4, id);
+        bytes(&mut vote, 5, &[8, 6]);
+        let doc = crate::validator::canonical(&vote, NAME, false).unwrap();
+        let mut signature = [0; 64];
+        assert!(crate::privval::consensus_sign(
+            &pair(),
+            &doc,
+            &mut signature
+        ));
+        let mut sig = vec![8, 2];
+        bytes(&mut sig, 2, &address());
+        bytes(&mut sig, 3, &[8, 6]);
+        bytes(&mut sig, 4, &signature);
+        vec![vec![8, 1], message(3, id), message(4, &sig)]
+    }
+    fn packet(block: &[u8]) -> Vec<u8> {
+        message(3, &message(1, block))
+    }
+    // The second block, of which only the link to the first one counts.
+    fn second(id: &[u8], commit: &[Vec<u8>]) -> Vec<u8> {
+        let mut header = vec![];
+        integer(&mut header, 3, 2);
+        bytes(&mut header, 5, id);
+        let mut block = message(1, &header);
+        bytes(&mut block, 4, &commit.concat());
+        packet(&block)
+    }
+    fn vet(block: &[u8], commit: &[Vec<u8>]) -> Res<Vec<u8>> {
+        let next = second(&block_id(block), commit);
+        chain().vet(&mut Observed::new(), &packet(block), &next)
+    }
+
+    #[test]
+    fn a_padded_commit_is_stored_without_the_padding() {
+        let block = first(&[]);
+        let good = commit(&block_id(&block));
+        let decision = vet(&block, &good).unwrap();
+        let mut padded = good.clone();
+        padded.push(message(15, &[0; 99]));
+        // Also inside the block ID, the signature and its time.
+        let id = Msg::parse(&good[1]).unwrap().b(3).to_vec();
+        padded[1] = message(3, &[id, vec![24, 1]].concat());
+        let sig = Msg::parse(&good[2]).unwrap().b(4).to_vec();
+        let sig = Msg::parse(&sig).unwrap();
+        let mut more = vec![8, 2, 72, 1];
+        bytes(&mut more, 2, sig.b(2));
+        bytes(&mut more, 3, &[8, 6, 24, 1]);
+        bytes(&mut more, 4, sig.b(4));
+        padded[2] = message(4, &more);
+        assert_eq!(vet(&block, &padded), Ok(decision));
+        let mut wrong = good;
+        wrong[2][8] ^= 1;
+        assert!(vet(&block, &wrong).is_err());
+    }
+
+    #[test]
+    fn the_commit_is_checked_before_the_transactions() {
+        let mut block = Msg::parse(&first(&[])).unwrap().many(1).concat();
+        block = message(1, &block);
+        let mut data = vec![];
+        (0..1000).for_each(|_| bytes(&mut data, 1, &[1]));
+        let last = message(3, &message(2, &[]));
+        let build = |data: &[u8]| {
+            let mut block = block.clone();
+            bytes(&mut block, 2, data);
+            bytes(&mut block, 3, &[]);
+            bytes(&mut block, 4, &last);
+            block
+        };
+        let full = build(&data);
+        let mut forged = commit(&block_id(&full));
+        assert_eq!(vet(&full, &forged), Err("inconsistent block"));
+        let last = forged[2].len() - 1;
+        forged[2][last] ^= 1;
+        assert_eq!(vet(&full, &forged), Err("invalid precommit"));
+        // One transaction more than a block of app version 11 can have.
+        bytes(&mut data, 1, &[1]);
+        let more = build(&data);
+        let good = commit(&block_id(&more));
+        assert_eq!(vet(&more, &good), Err("too many transactions in a block"));
+    }
+
+    // As in Go, evidence from before a state sync counts against the peers.
+    // It must not end the process.
+    #[test]
+    fn evidence_without_history_is_rejected_before_it_is_applied() {
+        let vote = |seed: u8| {
+            let mut parts = vec![8, 1];
+            bytes(&mut parts, 2, &[seed; 32]);
+            let mut id = message(1, &[seed; 32]);
+            bytes(&mut id, 2, &parts);
+            let mut vote = vec![8, 2, 16, 1];
+            bytes(&mut vote, 4, &id);
+            bytes(&mut vote, 5, &[8, 5]);
+            bytes(&mut vote, 6, &address());
+            bytes(&mut vote, 8, &[1; 64]);
+            vote
+        };
+        let mut item = message(1, &vote(1));
+        bytes(&mut item, 2, &vote(2));
+        item.extend([24, 10, 32, 10]);
+        bytes(&mut item, 5, &[8, 5]);
+        let block = first(&message(1, &message(1, &item)));
+        let good = commit(&block_id(&block));
+        assert_eq!(vet(&block, &good), Err("invalid block evidence"));
+        let block = first(&[]);
+        assert!(vet(&block, &commit(&block_id(&block))).is_ok());
+    }
+
+    #[test]
+    fn the_log_refuses_what_it_cannot_read() {
+        let path = std::env::temp_dir().join(format!("append-{}", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        let limit = 128 << 20;
+        assert!(append(&mut file, &vec![0; limit + 1]).is_err());
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        append(&mut file, &[1, 2]).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(crate::abci::receive(&mut file), Ok(Some(vec![1, 2])));
+        std::fs::remove_file(path).unwrap();
+    }
 }

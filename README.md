@@ -1308,7 +1308,7 @@ target/celestia-signed snapshot-bootstrap CHAIN_ID HEADER_HASH_HEX PEER DEST_JOU
 To build the request from a trusted Celestia HTTP RPC server, run
 
 ```sh
-target/celestia-signed snapshot-request CHAIN_ID HEADER_HASH_HEX IP:PORT H TRUST_NS DRIFT_NS > checkpoint.bin
+target/celestia-signed snapshot-request CHAIN_ID HEADER_HASH_HEX HOST:PORT H TRUST_NS DRIFT_NS > checkpoint.bin
 ```
 
 This reads `signed_block` at H through H+2 and `consensus_params` at
@@ -1405,7 +1405,7 @@ target/celestia-signed observe-http 26657 observer.log \
   --snapshot-from="$SNAPSHOT_PEER" --follow="$BLOCK_PEER"
 ```
 
-Use an IP and port for RPC_ADDR and nanoseconds for the trust period
+Use HOST:PORT for RPC_ADDR and nanoseconds for the trust period
 and maximum clock drift. With `--snapshot-from`, the observer downloads
 the snapshot only if the journal path is absent. It verifies the restored
 app hash and consensus parameters against the checkpoint. Existing journals
@@ -2227,6 +2227,56 @@ the formats of a Go node.
 Host names are looked up on each dial. Run
 `CELESTIA_APPD=/path/to/celestia-appd python3 tests/p2p_probe.py 300` to
 check both dial directions and peer exchange against a Go node.
+
+`observe-http PORT LOG --genesis=FILE --p2p-home=HOME` takes the same
+options. It fetches blocks from all its peers, checks their commits before
+execution and keeps up with new blocks. It serves up to 256 MiB of recent
+blocks to other nodes. It does not vote or gossip transactions yet. Run
+`CELESTIA_APPD=/path/to/celestia-appd python3 tests/p2p_sync.py` to compare
+the result with a Go validator.
+
+To start from a peer's snapshot instead of genesis, replace `--genesis` with
+a recent header that you trust and at least two independent RPC servers.
+
+```sh
+target/celestia-signed observe-http 26657 observer.log --p2p-home="$HOME_DIR" \
+  --persistent-peers="$PEERS" --chain-id="$CHAIN" --rpc-servers="$HOST1:26657,$HOST2:26657" \
+  --trust-height="$HEIGHT" --trust-hash="$HASH" --trust-period=168h
+```
+
+The servers must speak plain HTTP. For an HTTPS server, run a local TLS
+tunnel. The node verifies the snapshot against light blocks from the servers
+and saves the result in `HOME/data`, so a restart does not sync again. Add
+`--snapshot-interval=N` to serve snapshots to other nodes. Run
+`CELESTIA_APPD=/path/to/celestia-appd python3 tests/p2p_state_sync.py` to
+restore snapshots from Go and serve them to Go.
+
+### Follow a network
+
+`start` is the node command for a real network. It keeps the chain in
+`HOME/data` and continues there after a crash at any point.
+
+```sh
+target/celestia-signed start --home="$HOME_DIR" --rpc-port=26657 \
+  --persistent-peers="$PEERS" --seeds="$SEEDS" --chain-id=celestia \
+  --rpc-servers="$HOST1:26657,$HOST2:26657" --trust-height="$HEIGHT" --trust-hash="$HASH"
+```
+
+Without the state sync options it reads `HOME/config/genesis.json`, or the
+file in `--genesis`. All options for peers above work here too.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--min-retain-blocks` | 3000 | Blocks on disk for other nodes. 0 keeps all. |
+| `--rpc-blocks`, `--rpc-bytes` | 1000, 512 MiB | Blocks in memory for the RPC server |
+| `--keep-versions` | 100 | Application versions for queries |
+| `--snapshot-interval`, `--snapshot-keep-recent` | off, 2 | Snapshots for other nodes |
+| `--state-log-bytes` | 1 GiB | Size of the state log that starts a checkpoint |
+| `--rest-port`, `--grpc-port` | off | The other servers. All of them listen on loopback. |
+
+The node does not vote or gossip transactions yet. Run
+`CELESTIA_APPD=/path/to/celestia-appd python3 tests/start_node.py` to stop a
+node at 25 random moments and compare it with a Go validator.
 
 ### Loopback peer exchange
 
