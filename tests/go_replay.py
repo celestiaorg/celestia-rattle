@@ -161,6 +161,9 @@ def updated(powers, result):
 
 def commit(block, signers):
     last = block["last_commit"]
+    if not last["signatures"]:
+        # The recorder of the IBC blocks sent no commit to the application.
+        return b""
     assert len(last["signatures"]) == len(signers), "last commit size"
     out = num(1, int(last["round"]))
     for sig, (address, power) in zip(last["signatures"], ordered(signers)):
