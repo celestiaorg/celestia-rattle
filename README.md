@@ -3,7 +3,8 @@
 An experimental port of data availability, ABCI++ and state storage from
 [celestia-rs](https://github.com/celestiaorg/celestia-rs/tree/2da1bf7cc88a1afbe84f2c0ef04cfda11a3fc2d8)
 to Anthropic's [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
-The executable uses Rattle's Rust dialect. The build skips proofs. Use trusted
+The executable uses Rattle's Rust dialect. The build skips the
+[proofs](#proofs), which prove.sh checks. Use trusted
 inputs only. The compiler is a research preview and the code is unaudited.
 
 `target/celestia-signed start` is a consensus node for app versions 9 to 11.
@@ -38,8 +39,8 @@ No compiler or binary is vendored.
 ### Fast build and full test run
 
 `build-rustc.sh` builds both executables with rustc in about a minute. It
-removes the dialect attribute from copies of the sources and changes nothing
-else. CI uses this build. It does not replace a build with Rattle.
+removes the dialect attribute and the contracts from copies of the sources and
+changes nothing else. CI uses this build. It does not replace a build with Rattle.
 
 ```sh
 export CELESTIA_RS=../celestia-rs        # commit 2da1bf7c, for the oracles
@@ -51,6 +52,44 @@ python3 tests/run_all.py
 ```
 
 `.github/workflows/ci.yml` names the tested commits.
+
+## Proofs
+
+`prove.sh` asks Rattle for a verdict on the sources. It needs a Rattle
+checkout, as the build does, and Bazel. CI does not run it.
+
+```sh
+RATTLE_HOME=../rattle/rattle ./prove.sh                  # the contracts, a minute
+RATTLE_HOME=../rattle/rattle ./prove.sh core tools node  # all, 30 GB of memory
+```
+
+All code of both executables is proved memory safe: no access out of bounds,
+use after free or data race, for any input. Code can still stop at a failed
+check, such as an index that is too large.
+
+Three modules have contracts too. Their functions never panic, always return,
+and do what `specs/` says:
+
+| Module | What is proved |
+| --- | --- |
+| `varint.rt` | Writing and reading a protobuf number follow the format, and reading what was written gives the number back. |
+| `reader.rt` | The scan of a protobuf message stops for all bytes, reads only the message, and gives no more fields than bytes. |
+| `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. |
+
+The proofs do not cover:
+
+- The foreign functions. The proof of the node assumes that the 26 functions
+  that `prove.sh` lists are safe to call and return. They are the Rust library
+  for signatures, hashes, HTTP/2 and compression.
+- The compiler, the linker, libc and the kernel. Because the node has foreign
+  code, no theorem covers its executable, only its sources.
+- The rest of the behaviour. Consensus, state transitions and formats have
+  tests against Go, not proofs. The signing theorem is about the rule in
+  `rules.rt`. That the signer asks it before each signature, and stores the
+  answer, is tested.
+
+rustc cannot read a contract, so `rust-source.sh` removes each clause, which
+must be on a line of its own.
 
 ## Signed ABCI experiment
 

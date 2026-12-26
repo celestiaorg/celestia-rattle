@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Check the proofs. Usage: RATTLE_HOME=... ./prove.sh [core] [tools] [node]
+#   core   the contracts of varint.rt, reader.rt and rules.rt, in about a minute
+#   tools  the memory safety of all code in the smaller executable
+#   node   the same for the consensus node; the foreign functions are axioms
+# The last two need about 30 GB of memory and 10 minutes on 16 cores.
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${RATTLE_HOME:?set it to the rattle folder of the Rattle checkout}"
+[ $# -gt 0 ] || set -- core
+# The node's proof assumes that each of these is safe to call and returns. A
+# new foreign function needs a decision here.
+foreign=(
+    privval::consensus_public privval::consensus_sign secret::peer_ephemeral
+    secret::peer_session secret::peer_frame grpc_listen grpc_receive
+    grpc_respond restore_large_parts encode_large sha256_blocks inflate_open
+    inflate_close inflate_step verify_p256 verify_secp256k1 valid_p256
+    verify_sp1 ics23_hash eth_signer websocket_accept keccak256
+    cosmos_address validator_signature fibre_signature verify_cosmos_direct
+)
+work=$PWD/target/prove
+mkdir -p "$work"
+cp "$RATTLE_HOME/.bazelversion" "$work"
+cat >"$work/MODULE.bazel" <<EOF
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "$(realpath "$RATTLE_HOME")")
+bazel_dep(name = "rules_cc", version = "0.2.18")
+EOF
+echo 'build --incompatible_strict_action_env' >"$work/.bazelrc"
+for name in "$@"; do
+    rm -rf "${work:?}/$name"
+    mkdir -p "$work/$name/src"
+    cp -r specs proofs "$work/$name"
+    std='const_eval = True, deps = ["@rattle//library/std"]'
+    case $name in
+    core)
+        cp src/{varint,reader,rules}.rt "$work/core/src"
+        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod reader;\npub mod rules;\npub mod varint;\n' \
+            >"$work/core/src/lib.rt"
+        cat >"$work/core/BUILD.bazel" <<EOF
+load("@rattle//bazel:rules.bzl", "rattle_library")
+rattle_library(name = "app", $std)
+EOF
+        ;;
+    tools)
+        cp -r src/. "$work/tools/src"
+        rm "$work/tools/src/signed.rt"
+        cat >"$work/tools/BUILD.bazel" <<EOF
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+rattle_binary(name = "app", $std)
+EOF
+        ;;
+    node)
+        cp -r src/. "$work/node/src"
+        mv "$work/node/src/signed.rt" "$work/node/src/main.rt"
+        cargo build --locked --release --manifest-path verifier/Cargo.toml --target-dir target/verify
+        # The library has its own copy of Rust's standard library. One object
+        # that shows only our functions does not clash with Rattle's copy.
+        names=("${foreign[@]##*::}")
+        ld -r "${names[@]/#/--undefined=}" -o "$work/node/verifier.o" \
+            target/verify/release/libcelestia_verifier.a
+        objcopy "${names[@]/#/--keep-global-symbol=}" "$work/node/verifier.o"
+        ar rcs "$work/node/libverifier.a" "$work/node/verifier.o"
+        rm "$work/node/verifier.o"
+        axioms=$(printf '"app::%s", ' "${foreign[@]}")
+        cat >"$work/node/BUILD.bazel" <<EOF
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+cc_import(name = "verifier", static_library = "libverifier.a")
+rattle_binary(name = "app", axioms = [$axioms], cc_deps = [":verifier"], $std)
+EOF
+        ;;
+    *)
+        echo "unknown target $name" >&2
+        exit 2
+        ;;
+    esac
+done
+cd "$work"
+bazel build --keep_going "${@/%/:app}"

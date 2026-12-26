@@ -14,10 +14,18 @@ Path("src/interfaces.rt").write_text(
 data = base64.b64encode(
     gzip.decompress((source / "reflection_v1_files.bin.gz").read_bytes())
 ).decode()
+# A proof can't use a string above 64 KiB, or a table with strings of this size.
+SIZE = 60000
+parts = [data[i : i + SIZE] for i in range(0, len(data), SIZE)]
 with Path("src/interfaces.rt").open("a") as file:
-    file.write('pub const DESCRIPTORS: &str = "' + data + '";\n')
-    file.write("pub const V2: &[(&str,&str)] = &[\n")
+    for i, part in enumerate(parts):
+        file.write(f'const DESCRIPTORS_{i}: &str = "{part}";\n')
+    file.write("pub fn descriptors() -> String {\n    let mut all = String::new();\n")
+    for i in range(len(parts)):
+        file.write(f"    all.push_str(DESCRIPTORS_{i});\n")
+    file.write("    all\n}\n")
+    file.write("pub fn v2(method: &str) -> Option<&'static str> {\n    match method {\n")
     for path in sorted((source / "reflection_v2alpha1").glob("*.bin")):
         encoded = base64.b64encode(path.read_bytes()).decode()
-        file.write(f'    ("{path.stem}", "{encoded}"),\n')
-    file.write("];\n")
+        file.write(f'        "{path.stem}" => Some("{encoded}"),\n')
+    file.write("        _ => None,\n    }\n}\n")
