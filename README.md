@@ -7,7 +7,8 @@ The executable uses Rattle's Rust dialect. The build skips the
 [proofs](#proofs), which prove.sh checks. Use trusted
 inputs only. The compiler is a research preview and the code is unaudited.
 
-`target/celestia-signed start` is a consensus node for app versions 9 to 11.
+`target/celestia-signed start` is a consensus node for app versions 9 to 11. It
+follows the chain through app versions 5 to 8 too.
 It gets its state from peers, follows Mainnet, and can validate next to Go
 nodes. See [Run a node or a validator](#run-a-node-or-a-validator). Where
 celestia-rs and Go differ, the Go releases v9.0.8, v10.6.0 and v11.0.3 are the
@@ -2329,6 +2330,7 @@ file in `--genesis`. All options for peers above work here too.
 | `--min-retain-blocks` | 3000 | Blocks on disk for other nodes. 0 keeps all. |
 | `--rpc-blocks`, `--rpc-bytes` | 1000, 512 MiB | Blocks in memory for searches, subscriptions and proofs. The RPC server reads older blocks from disk by height. |
 | `--keep-versions` | 100 | Application versions for queries |
+| `--verify-data` | false | Compare the transactions with the data root during block sync, and ask the application about each block. As in Go, two thirds of the validators vouch for the block already. |
 | `--validator=DIR` | off | Vote and propose with the key in this directory |
 | `--double-sign-check-height` | 0 | Do not start if the key signed one of this many last blocks |
 | `--minimum-gas-price` | network minimum | For transactions from peers and clients |
@@ -4004,3 +4006,29 @@ available from that history. The v9 to v10 transition skips the version
 where the newly mounted stores have no committed roots. Run
 `python tests/snapshot_schedule.py` to check the list, chunk contents,
 retention heights and journal recovery against celestia-rs.
+
+## Older app versions
+
+`src/release.rt` holds the rules that depend on the app version, and
+`src/upgrades.rt` the upgrades to versions 5, 6, 8 and 9. The node executes
+blocks of app versions 5 to 11. For versions before 9 it only follows the
+chain: it does not propose blocks or check proposals like the old releases.
+
+Run `python3 tests/go_replay.py` to execute recorded Go blocks of versions 4
+to 11, with each upgrade, and compare the results, events, validator updates,
+parameters and the content of every store. Set `CELESTIA_REPLAYS` to a
+checkout of celestia-rs. The trees do not have the shape of the trees in Go, so
+this test does not compare roots.
+
+`segment` executes a range of blocks from Mainnet without a network. It takes
+a Go snapshot or a genesis file, and reads the chain state and block sync
+responses from standard input, each with a length prefix:
+
+```sh
+target/celestia-signed segment --snapshot="$DIR" --debug="$OUT" < blocks
+```
+
+It verifies the commit of every block and compares each app hash and result
+hash with the next header. At the first difference it stops. With `--debug` it
+then writes the results of the last block, the root of each store and the
+pairs that the block wrote.

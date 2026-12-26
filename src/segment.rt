@@ -1,0 +1,162 @@
+// Execute a range of blocks from a file or a pipe, as block sync does, without
+// a network or a database. The input has length-prefixed messages: the chain
+// state after the last block (tendermint.state.State, empty before the first
+// block), and then a block sync response for each of the next heights.
+use crate::{
+    Res,
+    abci::{self, App},
+    chain::{self, Chain, Observed},
+    proto::{Msg, message},
+    snapshot,
+};
+use std::time::Instant;
+
+const USAGE: &str = "segment (--genesis=FILE | --snapshot=DIR) [--stop-height=N] [--debug=DIR]";
+
+struct Session {
+    app: App,
+    chain: Chain,
+    ctx: Observed,
+    // The results of the last block.
+    response: Vec<u8>,
+}
+
+impl Session {
+    fn open(genesis: Option<&str>, directory: Option<&str>, state: &[u8]) -> Res<Self> {
+        let (app, chain, ctx) = match (genesis, directory) {
+            (Some(path), None) if state.is_empty() => {
+                let document = std::fs::read(path).map_err(|_| "cannot read the genesis file")?;
+                let framed = crate::genesis_doc::request(&document, &[])?;
+                let first = crate::wire::Reader { rest: &framed }.bytes()?;
+                let mut app = App::sync_node();
+                let (chain, _) = Chain::genesis(&mut app, first)?;
+                (app, chain, Observed::new())
+            }
+            (None, Some(path)) if !state.is_empty() => {
+                let s = Msg::parse(state)?;
+                let app = snapshot::directory(path, s.n(3), s.b(2), s.b(13))?;
+                chain::resume(state, app)?
+            }
+            _ => return Err("the start does not fit the first message"),
+        };
+        let mut session = Self {
+            app,
+            chain,
+            ctx,
+            response: vec![],
+        };
+        session.app.keep(1);
+        Ok(session)
+    }
+
+    // Verify the first block with the commit in the second one, and execute it.
+    fn apply(&mut self, first: &[u8], second: &[u8]) -> Res<usize> {
+        let (first, second) = (
+            self.chain.clean_response(first)?,
+            self.chain.clean_response(second)?,
+        );
+        let decision = self.chain.sync_decision(&first, &second)?;
+        let record = self.chain.decided(&Msg::parse(&decision)?)?;
+        let r = Msg::parse(&record)?;
+        self.chain.verify_commit(&r)?;
+        self.chain.candidate(&r, &self.ctx, false)?;
+        let checked = self.chain.follow(&r, &self.ctx.parent)?;
+        let count = Msg::parse(Msg::parse(r.b(1))?.b(2))?.many(1).len();
+        (self.response, _) = self.chain.finish(&mut self.app, &checked)?;
+        let id = Msg::parse(r.b(3))?.b(3).to_vec();
+        self.ctx.decided(record, id)?;
+        // Only the last block is needed.
+        let last = self.ctx.history.pop();
+        self.ctx.history = last.into_iter().collect();
+        Ok(count)
+    }
+
+    // Write what helps to find a difference from Go: the results of the last
+    // block, and the root and the new pairs of each store.
+    fn explain(&self, height: usize, debug: Option<&str>) {
+        for line in self.app.detail().lines() {
+            eprintln!("{line}");
+        }
+        let Some(folder) = debug else {
+            return;
+        };
+        let folder = std::path::Path::new(folder);
+        let mut lines = String::new();
+        for store in self.app.stores() {
+            let tree = &store.tree;
+            let name = String::from_utf8_lossy(&store.name);
+            lines.push_str(&format!(
+                "root {name} {}\n",
+                crate::block::hex(tree.node(tree.root).digest())
+            ));
+            for (key, value) in tree.changes(height - 1) {
+                let (key, value) = (crate::block::hex(key), crate::block::hex(value));
+                lines.push_str(&format!("set {name} {key} {value}\n"));
+            }
+        }
+        for (name, data) in [
+            ("response", &self.response[..]),
+            ("state", lines.as_bytes()),
+        ] {
+            if std::fs::write(folder.join(name), data).is_err() {
+                eprintln!("cannot write to the debug directory");
+            }
+        }
+    }
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let (mut genesis, mut directory, mut debug) = (None, None, None);
+    let mut stop = usize::MAX;
+    for argument in args {
+        match argument.split_once('=') {
+            Some(("--genesis", v)) => genesis = Some(v),
+            Some(("--snapshot", v)) => directory = Some(v),
+            Some(("--debug", v)) => debug = Some(v),
+            Some(("--stop-height", v)) => stop = v.parse().map_err(|_| USAGE)?,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let mut input = std::io::stdin().lock();
+    let state = abci::receive(&mut input)?.ok_or("missing chain state")?;
+    let mut session = Session::open(genesis, directory, &state)?;
+    eprintln!("start at height {}", session.chain.height());
+    let mut previous = abci::receive(&mut input)?.ok_or("missing first block")?;
+    let (mut blocks, mut txs, mut last) = (0, 0, Instant::now());
+    let (mut total, mut version) = (0, 0);
+    while session.chain.height() <= stop {
+        let Some(next) = abci::receive(&mut input)? else {
+            break;
+        };
+        let height = session.chain.height();
+        if session.chain.version()? != version {
+            version = session.chain.version()?;
+            eprintln!("height {height}: app version {version}");
+        }
+        txs += session.apply(&previous, &next).map_err(|why| {
+            session.explain(height, debug);
+            format!("height {height}: {why}")
+        })?;
+        previous = next;
+        blocks += 1;
+        total += 1;
+        if last.elapsed().as_secs() >= 10 {
+            let rate = blocks as f64 / last.elapsed().as_secs_f64();
+            eprintln!("height {height}: {rate:.1} blocks/s, {txs} transactions");
+            (blocks, txs, last) = (0, 0, Instant::now());
+        }
+    }
+    // The block after this one confirms the last results.
+    let packet = Msg::parse(Msg::parse(&previous)?.b(3))?;
+    let next = Msg::parse(packet.b(1))?.b(1).to_vec();
+    session.chain.confirm(&Msg::parse(&next)?).map_err(|why| {
+        session.explain(session.chain.height(), debug);
+        why
+    })?;
+    println!(
+        "{total} blocks up to height {} matched, app hash {}",
+        session.chain.height() - 1,
+        crate::block::hex(&session.app.committed)
+    );
+    Ok(())
+}
