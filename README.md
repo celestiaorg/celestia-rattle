@@ -81,6 +81,9 @@ test.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
+A workflow tags the tip of `main` as a new release each day, when CI passed
+and there are new commits. A release has the sources only.
+
 ## License
 
 [MIT](LICENSE-MIT)
