@@ -79,6 +79,8 @@ CI builds with rustc. It does not run the Rattle compiler or the proofs.
 [docs/reference.md](docs/reference.md) describes every command, format and
 test.
 
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 ## License
 
 [MIT](LICENSE-MIT)
