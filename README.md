@@ -2329,7 +2329,7 @@ file in `--genesis`. All options for peers above work here too.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--min-retain-blocks` | 3000 | Blocks on disk for other nodes. 0 keeps all. |
-| `--rpc-blocks`, `--rpc-bytes` | 1000, 512 MiB | Blocks in memory for searches, subscriptions and proofs. The RPC server reads older blocks from disk by height. |
+| `--rpc-blocks`, `--rpc-bytes` | 1000, 512 MiB | Blocks in memory, with their results, for searches, subscriptions and proofs. The RPC server reads older blocks from disk by height. |
 | `--keep-versions` | 100 | Application versions for queries |
 | `--verify-data` | false | Compare the transactions with the data root during block sync, and ask the application about each block. As in Go, two thirds of the validators vouch for the block already. |
 | `--validator=DIR` | off | Vote and propose with the key in this directory |
