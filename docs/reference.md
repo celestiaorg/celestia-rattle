@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Sixteen modules have contracts too. Their functions do what `specs/` says. Those
+Eighteen modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -106,7 +106,9 @@ of all but `iavl.rt` also never panic and always return:
 | `varint.rt` | Writing and reading a protobuf number follow the format, and reading what was written gives the number back. |
 | `reader.rt` | The scan of a protobuf message stops for all bytes, reads only the message, and gives no more fields than bytes. |
 | `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. The share count of a blob is the least one that holds its bytes. A light client's trust level is from one third to one, with the 64-bit product of Go. A step down a Merkle tree keeps the leaf inside the part it enters, and that part has fewer leaves. |
-| `lock.rt` | Each change of a validator's lock follows the rules in `specs/Agreement.antt`. No two blocks get a majority of precommits at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power. |
+| `ballots.rt` | The votes of one round, block by block. A validator counts at most once for a block, and only for a block that it voted for. A block has the majority as soon as its voters have more than two thirds of the power, and the majority never changes. |
+| `lock.rt` | The lock of a validator moves only with a majority that `ballots.rt` counted, and each change follows the rules in `specs/Agreement.antt`. No two nodes commit different blocks at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power (`no_fork` in `proofs/Lock.antt`). |
+| `guard.rt` | The guard of the validator key. It gives a permit for each vote and proposal, and a key that signs only with permits never signs two documents for one height, round and step. The signer cannot sign a vote or a proposal without a permit, because only this module can make one. |
 | `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
 | `signers.rt` | The signers of a commit, for the light client and for each commit that the node checks. An accepted commit has members with more than the needed power, each counted once and each with a signature that was found valid. When at most a third of the power is bad, a commit at a trust level of one third or more has a signer that is not bad, and two commits with two thirds of one set share one. |
 | `rotation.rt` | The proposer of each round. Every validator gains its power, the one with the highest priority wins, with ties to the lower address, and the winner pays the total power. So a round changes no sum of priorities, unless a priority reaches the end of an `i64`. The scaling and the centering of the priorities before it are the ones of Go. |
@@ -130,11 +132,11 @@ The proofs do not cover:
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
 - The rest of the behaviour. Consensus, state transitions and formats have
-  tests against Go, not proofs. The signing theorem is about the rule in
-  `rules.rt`. That the signer asks it before each signature, and stores the
-  answer, is tested. In the same way, agreement is about the rules in
-  `lock.rt` and a model of the votes. That `Core` calls them at the right
-  time, with votes that it has checked, is tested.
+  tests against Go, not proofs. For agreement, tests show the rest: `Core`
+  counts only votes with a valid signature, asks `lock.rt` in the order of the
+  steps, signs what it answers, and finds the newest lock again in its log
+  after a restart. For signing, they show that the signer stores each new
+  signature before it leaves.
 
 rustc cannot read a contract, so `rust-source.sh` removes each clause, which
 must be on a line of its own. It also puts `os.rustc` in place of `os.rt`: locks,
