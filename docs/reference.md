@@ -76,7 +76,7 @@ All code of both executables is proved memory safe: no access out of bounds,
 use after free or data race, for any input. Code can still stop at a failed
 check, such as an index that is too large.
 
-Three modules have contracts too. Their functions never panic, always return,
+Five modules have contracts too. Their functions never panic, always return,
 and do what `specs/` says:
 
 | Module | What is proved |
@@ -84,6 +84,8 @@ and do what `specs/` says:
 | `varint.rt` | Writing and reading a protobuf number follow the format, and reading what was written gives the number back. |
 | `reader.rt` | The scan of a protobuf message stops for all bytes, reads only the message, and gives no more fields than bytes. |
 | `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. The share count of a blob is the least one that holds its bytes. A light client's trust level is from one third to one, with the 64-bit product of Go. A step down a Merkle tree keeps the leaf inside the part it enters, and that part has fewer leaves. |
+| `lock.rt` | Each change of a validator's lock follows the rules in `specs/Agreement.antt`. No two blocks get a majority of precommits at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power. |
+| `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
 
 The proofs do not cover:
 
@@ -95,7 +97,9 @@ The proofs do not cover:
 - The rest of the behaviour. Consensus, state transitions and formats have
   tests against Go, not proofs. The signing theorem is about the rule in
   `rules.rt`. That the signer asks it before each signature, and stores the
-  answer, is tested.
+  answer, is tested. In the same way, agreement is about the rules in
+  `lock.rt` and a model of the votes. That `Core` calls them at the right
+  time, with votes that it has checked, is tested.
 
 rustc cannot read a contract, so `rust-source.sh` removes each clause, which
 must be on a line of its own.

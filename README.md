@@ -14,12 +14,15 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Three modules do what their specification says and never panic. |
+| Proofs of behaviour | None | None | Five modules do what their specification says and never panic. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
-The three proved modules are the protobuf number format, the scan of a
-protobuf message, and the rules for a quorum and for signing. The signing
-rule never allows two different votes for one height, round and step.
+The five proved modules are the protobuf number format, the scan of a
+protobuf message, the rules for a quorum and for signing, the lock of a
+validator, and the count of its votes. The signing rule never allows two
+different votes for one height, round and step. When at most
+one third of the power breaks the lock rules, no two blocks get a majority
+at one height.
 
 The proofs do not cover the compiler, the 26 foreign functions (a Rust
 library for signatures, hashes, HTTP/2 and compression), or the rest of the
