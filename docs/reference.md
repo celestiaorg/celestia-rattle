@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Thirty-eight modules have contracts too. Their functions do what `specs/` says. Those
+Thirty-nine modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -130,6 +130,7 @@ of all but `iavl.rt` also never panic and always return:
 | `canonical.rt` | The bytes that a validator signs for a vote, a proposal and a vote extension. Two votes or proposals with the same bytes agree on the kind, height, round, block, time and chain. An extension never has the bytes of a vote. With `guard.rt`: a key that signs only with permits never signs two different votes of one kind, or two proposals, for one height and round. The node checks the signature of each vote, proposal and commit over these bytes too. |
 | `commitment.rt` | The share commitment of a blob: the Merkle root over the namespaced roots of the subtrees that `layout.rt` gives. Each root is over the shares of the blob in order, as `shares.rt` makes them. |
 | `layout.rt` | The layout of ADR-013. The square is the smallest one with room for the shares, and the subtrees of a blob have the width that the threshold gives. Each blob starts at the next multiple of its width. The space that the builder sets aside for blobs is enough, in any order of them. The subtrees of a blob cover its shares in order, each the widest that fits. |
+| `grid.rt` | The data square: the shares of the transactions, each blob at its place, and the padding of Go between them and at the end. Every blob is valid, no two overlap, and the square has the size that was asked for. The shares at the place of a blob are exactly the shares of this blob (`placed` in `proofs/Grid.antt`). That the builder picks the transactions of Go, sorts the blobs by namespace and writes their places into the payments is tested only. |
 | `shares.rt` | The shares of a blob and of a stream of transactions are those of the format: namespace, version, length, signer, place of the first transaction, data and padding. Data that is not valid gives an error. Reading shares gives their data, and it fails for exactly the shares that no data has. Theorem: two different blobs never have the same shares. |
 | `limbs.rt` | Natural numbers of any size. Comparison, sum, difference, product, both divisions, and the decimal text in both directions give the exact number. |
 | `fixed.rt` | The signed numbers and the decimals of the SDK, on `limbs.rt`. Sum, product and quotient are exact, with the sign and the rounding toward zero of Go. A decimal becomes whole toward zero, up, or to the nearest number, with ties to the even one. A number fits when it is less than 2^256. |
