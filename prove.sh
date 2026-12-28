@@ -34,8 +34,8 @@ for name in "$@"; do
     std='const_eval = True, deps = ["@rattle//library/std"]'
     case $name in
     core)
-        cp src/{varint,reader,rules,lock,tally,merkle,sha256}.rt "$work/core/src"
-        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod lock;\npub mod merkle;\npub mod reader;\npub mod rules;\npub mod sha256;\npub mod tally;\npub mod varint;\n' \
+        cp src/{varint,reader,rules,lock,tally,merkle,sha256,limbs,fixed}.rt "$work/core/src"
+        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod fixed;\npub mod limbs;\npub mod lock;\npub mod merkle;\npub mod reader;\npub mod rules;\npub mod sha256;\npub mod tally;\npub mod varint;\n' \
             >"$work/core/src/lib.rt"
         # The hash of the node can use the instructions of the CPU. The contract
         # of that foreign function is all that `sha256.rt` knows of it.
