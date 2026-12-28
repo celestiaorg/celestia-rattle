@@ -14,15 +14,16 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Nine modules do what their specification says and never panic. |
+| Proofs of behaviour | None | None | Eleven modules do what their specification says and never panic. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
-The nine proved modules are the protobuf number format, the scan of a
+The eleven proved modules are the protobuf number format, the scan of a
 protobuf message, the rules for a quorum and for signing, the lock of a
-validator, the count of its votes, SHA-256, the Merkle trees over it, and
-the two modules for the arithmetic of coins. The signing rule never allows
-two different votes for one height, round and step. When at most one third
-of the power breaks the lock rules, no two blocks get a majority at one
+validator, the count of its votes, the turns of the proposers, SHA-256,
+the Merkle trees over it, the namespaced trees of the data square, and the
+two modules for the arithmetic of coins. The signing rule never allows two
+different votes for one height, round and step. When at most one third of
+the power breaks the lock rules, no two blocks get a majority at one
 height. A Merkle proof shows that an item is in the tree, or it contains
 two messages with the same hash.
 
