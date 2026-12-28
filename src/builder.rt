@@ -1,7 +1,9 @@
 use crate::layout::Cell;
+use crate::os::{Mutex, lock};
 use crate::shares::{NS, SIZE};
+use crate::table::{at, head, part, tail};
 use crate::{Res, shares, square, wire};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 enum Body<'a> {
     Blob(shares::Blob<'a>),
@@ -31,11 +33,14 @@ pub fn count(bytes: usize) -> usize {
 
 // Fill up to the share `target`, which is not behind the end.
 fn pad(out: &mut Vec<u8>, target: usize, ns: &[u8], info: u8) -> Res<()> {
-    if target * SIZE < out.len() {
+    let target = target
+        .checked_mul(SIZE)
+        .ok_or("square placement overflow")?;
+    if target < out.len() {
         return Err("square placement overflow");
     }
-    while out.len() < target * SIZE {
-        let end = out.len() + SIZE;
+    while out.len() < target {
+        let end = out.len().saturating_add(SIZE);
         out.extend_from_slice(ns);
         out.push(info | 1);
         out.resize(end, 0);
@@ -110,10 +115,16 @@ impl<'a> Plan<'a> {
         }
         Ok(plan)
     }
+    // The compact shares, with this many more bytes of blob payments.
+    fn compact(&self, more: usize) -> usize {
+        let payments = count(self.reserved.saturating_add(more));
+        let compact = count(self.ordinary.len()).saturating_add(payments);
+        compact.saturating_add(count(self.pff.len()))
+    }
     // The shares that the square needs at most. This only grows, so the plan
     // of an exact square also fits every limit that is not below it.
     fn cells(&self) -> usize {
-        count(self.ordinary.len()) + count(self.reserved) + count(self.pff.len()) + self.payload
+        self.compact(0).saturating_add(self.payload)
     }
     fn add(&mut self, tx: &'a [u8], limit: usize, threshold: usize, exact: bool) -> Res<()> {
         if tx.is_empty() {
@@ -136,10 +147,10 @@ impl<'a> Plan<'a> {
             let blob = wire::blob(raw)?;
             let count = blob.count();
             let (_, width) = square::dimensions(count, threshold)?;
-            payload += count + width - 1;
+            payload = payload.saturating_add(count.saturating_add(width).saturating_sub(1));
             entries.push(Entry {
                 ns: blob.ns,
-                info: blob.version * 2 + 1,
+                info: blob.version.wrapping_shl(1) | 1,
                 body: Body::Blob(blob),
                 owner: Some(self.payments.len()),
                 start: 0,
@@ -148,12 +159,10 @@ impl<'a> Plan<'a> {
                 width,
             });
         }
-        let compact =
-            count(self.ordinary.len()) + count(self.reserved + worst.len()) + count(self.pff.len());
-        if compact + payload > limit {
+        if self.compact(worst.len()).saturating_add(payload) > limit {
             return if exact { Err("square full") } else { Ok(()) };
         }
-        self.reserved += worst.len();
+        self.reserved = self.reserved.saturating_add(worst.len());
         self.payload = payload;
         self.entries.append(&mut entries);
         self.payments.push(Payment {
@@ -169,7 +178,7 @@ impl<'a> Plan<'a> {
         if let Some(shares) = fibre(tx)? {
             let old = self.pff.len();
             wire::frame(&mut self.pff, tx);
-            if self.cells() + 1 > limit {
+            if self.cells() >= limit {
                 if exact {
                     return Err("square full");
                 }
@@ -177,10 +186,10 @@ impl<'a> Plan<'a> {
                 return Ok(());
             }
             let mut ns = [0; NS];
-            ns.copy_from_slice(&shares[..NS]);
+            crate::table::copy(&mut ns, head(&shares, NS));
             self.entries.push(Entry {
                 ns,
-                info: shares[NS],
+                info: at(&shares, NS),
                 body: Body::Fibre(shares),
                 owner: None,
                 start: 0,
@@ -188,7 +197,7 @@ impl<'a> Plan<'a> {
                 count: 1,
                 width: 1,
             });
-            self.payload += 1;
+            self.payload = self.payload.saturating_add(1);
             return Ok(());
         }
         if exact && (!self.payments.is_empty() || !self.pff.is_empty()) {
@@ -221,19 +230,23 @@ impl<'a> Plan<'a> {
                 width: e.width,
             })
             .collect();
-        let starts = crate::layout::starts(&cells, self.cells() - self.payload)
-            .ok_or("square placement overflow")?;
+        let starts =
+            crate::layout::starts(&cells, self.compact(0)).ok_or("square placement overflow")?;
         for (e, start) in self.entries.iter_mut().zip(starts) {
             e.start = start;
             if let Some(owner) = e.owner {
-                self.payments[owner].indexes[e.slot] = start;
+                let payment = self.payments.get_mut(owner).ok_or("missing blob payment")?;
+                *payment
+                    .indexes
+                    .get_mut(e.slot)
+                    .ok_or("missing blob index")? = start;
             }
         }
         let mut pfb = Vec::new();
         for p in &self.payments {
             wire::frame(&mut pfb, &wire::indexed(p.tx, &p.indexes));
         }
-        let mut out = Vec::with_capacity(side * side * SIZE);
+        let mut out = Vec::with_capacity(side.saturating_mul(side).saturating_mul(SIZE));
         out.extend_from_slice(&shares::compact(1, &self.ordinary)?);
         out.extend_from_slice(&shares::compact(4, &pfb)?);
         out.extend_from_slice(&shares::compact(5, &self.pff)?);
@@ -255,7 +268,7 @@ impl<'a> Plan<'a> {
         }
         let mut tail = [255u8; NS];
         tail[28] = 254;
-        pad(&mut out, side * side, &tail, 1)?;
+        pad(&mut out, side.saturating_mul(side), &tail, 1)?;
         Ok(out)
     }
 }
@@ -294,7 +307,7 @@ fn key(data: &[u8]) -> Res<Vec<u8>> {
     let pieces: Vec<&[u8]> = data.chunks(PIECE).collect();
     let hashes = crate::parallel::map(pieces.len(), crate::parallel::cores(), |i| {
         let mut hasher = crate::sha256::Hasher::new();
-        hasher.update(pieces[i]);
+        hasher.update(at(&pieces, i));
         hasher.finish()
     })?;
     let mut all = data.len().to_be_bytes().to_vec();
@@ -305,14 +318,11 @@ fn key(data: &[u8]) -> Res<Vec<u8>> {
 // The data root for framed transactions. They have to fit in the limit.
 pub fn root(data: &[u8], limit: usize) -> Res<Root> {
     let key = key(data)?;
-    let roots = ROOTS.get_or_init(Mutex::default);
-    let known = match roots.lock() {
-        Ok(roots) => roots.iter().find(|r| r.key == key).cloned(),
-        Err(_) => None,
-    };
+    let roots = ROOTS.get_or_init(|| Mutex::new(Vec::new()));
+    let known = lock(roots).iter().find(|r| r.key == key).cloned();
     if let Some(root) = known {
         // The square does not depend on the limit, unless it is too large.
-        return if root.cells > limit * limit {
+        return if root.cells > limit.saturating_mul(limit) {
             Err("square full")
         } else {
             Ok(root)
@@ -327,12 +337,11 @@ pub fn root(data: &[u8], limit: usize) -> Res<Root> {
         cells,
         key,
     };
-    if let Ok(mut roots) = roots.lock() {
-        if roots.len() >= KEPT {
-            roots.remove(0);
-        }
-        roots.push(root.clone());
-    }
+    let mut roots = lock(roots);
+    let old = roots.len().saturating_sub(KEPT.saturating_sub(1));
+    let mut kept = tail(&roots, old).to_vec();
+    kept.push(root.clone());
+    *roots = kept;
     Ok(root)
 }
 
@@ -342,41 +351,43 @@ fn read_compact(raw: &[u8], pos: &mut usize, id: u8) -> Res<Vec<u8>> {
     let mut ns = [0u8; NS];
     ns[28] = id;
     let start = *pos;
-    while *pos < raw.len() && raw[*pos..*pos + NS] == ns[..] {
-        *pos += SIZE;
+    while *pos < raw.len() && part(raw, *pos, NS) == ns {
+        *pos = pos.saturating_add(SIZE);
     }
-    shares::decode(&raw[start..*pos], true)
+    shares::decode(part(raw, start, pos.saturating_sub(start)), true)
 }
 
 fn recover_blob(raw: &[u8], index: usize) -> Res<Vec<u8>> {
     if index >= raw.len() / SIZE {
         return Err("index outside square");
     }
-    let start = index * SIZE;
-    let first = &raw[start..start + SIZE];
-    if first[29] & 1 == 0 {
+    let start = index.saturating_mul(SIZE);
+    let first = part(raw, start, SIZE);
+    let info = at(first, NS);
+    if info & 1 == 0 {
         return Err("index points to continuation");
     }
-    let mut end = start + SIZE;
-    while end < raw.len() && raw[end + 29] & 1 == 0 {
-        end += SIZE;
+    let mut end = start.saturating_add(SIZE);
+    while end < raw.len() && at(raw, end.saturating_add(NS)) & 1 == 0 {
+        end = end.saturating_add(SIZE);
     }
-    let data = shares::decode(&raw[start..end], false)?;
+    let data = shares::decode(part(raw, start, end.saturating_sub(start)), false)?;
     let mut blob = Vec::new();
-    wire::field(&mut blob, 10, &first[1..NS]);
+    wire::field(&mut blob, 10, part(first, 1, NS - 1));
     wire::field(&mut blob, 18, &data);
-    let version = first[29] >> 1;
+    let version = info >> 1;
     if version != 0 {
         blob.push(24);
         wire::number(&mut blob, version as usize);
     }
-    if first[0] != 0 {
+    let kind = at(first, 0);
+    if kind != 0 {
         blob.push(32);
-        wire::number(&mut blob, first[0] as usize);
+        wire::number(&mut blob, kind as usize);
     }
     if version != 0 {
-        let offset = 34 + shares::reserved(&first[..NS]);
-        wire::field(&mut blob, 42, &first[offset..offset + 20]);
+        let offset = shares::reserved(head(first, NS)).saturating_add(34);
+        wire::field(&mut blob, 42, part(first, offset, 20));
     }
     Ok(blob)
 }
@@ -386,7 +397,8 @@ pub fn deconstruct(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
         return Err("square too large");
     }
     let (side, _) = square::dimensions(raw.len() / SIZE, threshold)?;
-    if raw.len() != side * side * SIZE {
+    let cells = side.checked_mul(side).ok_or("square too large")?;
+    if raw.len() / SIZE != cells || raw.len() % SIZE != 0 {
         return Err("invalid square dimensions");
     }
     let mut pos = 0;
@@ -394,21 +406,21 @@ pub fn deconstruct(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
     let payments = read_compact(raw, &mut pos, 4)?;
     let pff = read_compact(raw, &mut pos, 5)?;
     let mut r = wire::Reader { rest: &payments };
-    let mut used = vec![false; side * side];
+    let mut used = vec![false; cells];
     while !r.rest.is_empty() {
         let w = wire::wrapper(r.bytes()?)?;
-        if w.marker != b"INDX" || w.items.len() != 1 {
+        let (b"INDX", &[packed]) = (w.marker, w.items.as_slice()) else {
             return Err("expected packed index wrapper");
-        }
-        let mut indexes = wire::Reader { rest: w.items[0] };
+        };
+        let mut indexes = wire::Reader { rest: packed };
         let mut tx = Vec::new();
         wire::field(&mut tx, 10, w.tx);
         while !indexes.rest.is_empty() {
             let index = indexes.number()?;
-            if index < pos / SIZE || index >= used.len() || used[index] {
+            if index < pos / SIZE || used.get(index) != Some(&false) {
                 return Err("invalid or repeated blob index");
             }
-            used[index] = true;
+            crate::table::put(&mut used, index, true);
             wire::field(&mut tx, 18, &recover_blob(raw, index)?);
         }
         wire::field(&mut tx, 26, b"BLOB");
@@ -431,15 +443,14 @@ pub fn tx_range(raw: &[u8], index: usize) -> Res<(usize, usize)> {
         let lane = read_compact(raw, &mut pos, id)?;
         let mut r = wire::Reader { rest: &lane };
         while !r.rest.is_empty() {
-            let offset = lane.len() - r.rest.len();
+            let offset = lane.len().saturating_sub(r.rest.len());
             r.bytes()?;
             if i == index {
-                return Ok((
-                    base + count(offset + 1) - 1,
-                    base + count(lane.len() - r.rest.len()),
-                ));
+                let first = count(offset.saturating_add(1)).saturating_sub(1);
+                let end = count(lane.len().saturating_sub(r.rest.len()));
+                return Ok((base.saturating_add(first), base.saturating_add(end)));
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
     }
     Err("missing compact transaction")
@@ -451,14 +462,47 @@ mod tests {
     use crate::proto::{bytes, message};
 
     fn payment(id: u8, size: usize) -> Vec<u8> {
-        let mut ns = vec![0; 27];
-        ns.push(id);
+        let mut ns = vec![0; 26];
+        ns.extend([1, id]);
         let mut blob = message(1, &ns);
         bytes(&mut blob, 2, &vec![id; size]);
         let mut tx = message(1, &[id; 300]);
         bytes(&mut tx, 2, &blob);
         bytes(&mut tx, 3, b"BLOB");
         tx
+    }
+
+    fn promise(id: u8) -> Vec<u8> {
+        let mut ns = vec![0; 27];
+        ns.extend([1, id]);
+        let mut promise = vec![];
+        bytes(&mut promise, 3, &ns);
+        crate::proto::integer(&mut promise, 5, 1);
+        bytes(&mut promise, 6, &[7; 32]);
+        let mut pay = message(1, &crate::address::encode(&[3; 20]));
+        bytes(&mut pay, 2, &promise);
+        let mut any = message(1, b"/celestia.fibre.v1.MsgPayForFibre");
+        bytes(&mut any, 2, &pay);
+        message(1, &message(1, &any))
+    }
+    // The shares of Fibre and of blobs are in the order of their namespaces,
+    // and the padding has the namespace of the entry before it.
+    #[test]
+    fn fibre_shares_are_in_namespace_order() {
+        for (blob, fibre) in [(5, vec![9]), (9, vec![5]), (7, vec![9, 5, 8]), (9, vec![200, 1])] {
+            let mut data = vec![];
+            wire::frame(&mut data, &payment(blob, 40_000));
+            for id in &fibre {
+                wire::frame(&mut data, &promise(*id));
+            }
+            let ods = build(&data, 64, 64, "construct").unwrap();
+            let ids: Vec<&[u8]> = ods.chunks(SIZE).map(|share| &share[..NS]).collect();
+            assert!(ids.is_sorted(), "{blob} {fibre:?}");
+            for id in fibre {
+                assert!(ids.iter().any(|ns| ns[27..] == [1, id]));
+            }
+            assert!(square::header(&ods, true).is_ok());
+        }
     }
 
     // A known root must give the same answer as a new square for each limit.

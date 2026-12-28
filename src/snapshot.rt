@@ -1,5 +1,6 @@
 // Cosmos SDK snapshot format 3. Each chunk covers a consecutive part of
 // one zlib stream, with independently checked SHA-256 digests.
+use crate::os::{Condvar, Mutex, lock};
 use crate::{
     Res,
     abci::App,
@@ -11,10 +12,7 @@ use crate::{
     state::{Store, Tree},
     wire::Reader,
 };
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Condvar, Mutex},
-};
+use std::{collections::VecDeque, sync::Arc};
 
 pub use crate::snapshot_export::CHUNK;
 const MAX: usize = 128 << 20;
@@ -53,26 +51,23 @@ fn write(
 pub trait Host: Send + 'static {
     fn snapshots(&mut self) -> Option<(&mut App, &mut Sync)>;
 }
-fn work<T: Host>(host: &Mutex<T>, wake: &Condvar) -> Res<()> {
-    let guard = host.lock().map_err(|_| "snapshot lock")?;
+fn make<T: Host>(host: &Mutex<T>, wake: &Condvar) -> Res<()> {
     // The export leaves the queue later, so that it counts until then.
-    let mut guard = wake
-        .wait_while(guard, |host| {
-            host.snapshots().is_some_and(|(_, s)| s.waiting.is_empty())
-        })
-        .map_err(|_| "snapshot lock")?;
+    let mut guard = crate::os::wait_while(wake, host, |host| {
+        host.snapshots().is_some_and(|(_, s)| s.waiting.is_empty())
+    });
     let (_, sync) = guard.snapshots().ok_or("snapshots disabled")?;
     let shelf = sync.shelf().ok_or("snapshots disabled")?;
     let height = sync.waiting.front().ok_or("missing export")?.height;
     drop(guard);
-    let started = std::time::Instant::now();
+    let started = crate::os::now();
     let result = write(&shelf, height, |items| {
-        let mut guard = host.lock().map_err(|_| "snapshot lock")?;
+        let mut guard = lock(host);
         let (app, sync) = guard.snapshots().ok_or("snapshots disabled")?;
         let export = sync.waiting.front_mut().ok_or("missing export")?;
         export.read(app.stores(), STEP, items)
     });
-    let mut guard = host.lock().map_err(|_| "snapshot lock")?;
+    let mut guard = lock(host);
     let (app, sync) = guard.snapshots().ok_or("snapshots disabled")?;
     if let Some(export) = sync.waiting.pop_front() {
         app.unpin(export.roots());
@@ -82,22 +77,20 @@ fn work<T: Host>(host: &Mutex<T>, wake: &Condvar) -> Res<()> {
     sync.report(height, result);
     drop(guard);
     if made {
-        let seconds = started.elapsed().as_secs();
-        eprintln!("made a snapshot at height {height} in {seconds} s");
+        let seconds = crate::os::since(started).as_secs();
+        crate::show::log!("made a snapshot at height {height} in {seconds} s");
     }
     shelf.prune(keep);
     Ok(())
 }
-// Make the snapshots of a host on a thread of their own.
-pub fn spawn<T: Host>(host: &Arc<Mutex<T>>) {
-    let wake = host
-        .lock()
-        .ok()
-        .and_then(|mut host| host.snapshots().and_then(|(_, s)| s.background.clone()));
-    if let Some(wake) = wake {
-        let host = host.clone();
-        std::thread::spawn(move || while work(&host, &wake).is_ok() {});
-    }
+// The signal for a thread that makes the snapshots with `work`, if it is wanted.
+pub fn wake<T: Host>(host: &Mutex<T>) -> Option<Arc<Condvar>> {
+    lock(host)
+        .snapshots()
+        .and_then(|(_, s)| s.background.clone())
+}
+pub fn work<T: Host>(host: &Mutex<T>, wake: &Condvar) {
+    while make(host, wake).is_ok() {}
 }
 
 // Write a snapshot of the last block to a node directory.
@@ -175,7 +168,7 @@ impl Import {
     }
 
     fn push(&mut self, mut data: &[u8]) -> Res<()> {
-        self.received += data.len();
+        self.received = self.received.saturating_add(data.len());
         let mut out = vec![0; 1 << 20];
         // The SDK closes its writer twice and repeats the 4-byte checksum.
         // The chunk hashes already cover any byte after the stream.
@@ -187,13 +180,14 @@ impl Import {
                 return Err("invalid zlib stream");
             }
             self.ended = status == 2;
-            data = &data[used..];
+            data = crate::table::tail(data, used);
             // Real state compresses about four times.
-            self.produced += made;
-            if self.produced / 64 > self.received + (1 << 20) {
+            self.produced = self.produced.saturating_add(made);
+            if self.produced / 64 > self.received.saturating_add(1 << 20) {
                 return Err("snapshot expands too much");
             }
-            self.buffer.extend_from_slice(&out[..made]);
+            self.buffer
+                .extend_from_slice(crate::table::head(&out, made));
             self.items()?;
             // A full output slice can leave more bytes inside the decoder.
             if used + made == 0 {
@@ -273,7 +267,7 @@ impl Import {
                 || !m.b(2).is_empty()
                 || v < a.version.max(b.version)
                 || a.height().abs_diff(b.height()) > 1
-                || m.n(4) != a.height().max(b.height()) + 1
+                || m.n(4) != a.height().max(b.height()).saturating_add(1)
             {
                 return Err("invalid IAVL branch");
             }
@@ -325,7 +319,7 @@ pub struct Sync {
     interval: Option<usize>,
     keep: usize,
     listed_tip: usize,
-    metadata: std::collections::BTreeMap<usize, Vec<u8>>,
+    metadata: crate::maps::BTreeMap<usize, Vec<u8>>,
     image: Option<Image>,
     shelf: Option<Arc<Shelf>>,
     // Snapshots that a thread makes while blocks continue. Their versions
@@ -335,9 +329,9 @@ pub struct Sync {
     restore: Option<Restore>,
 }
 impl Sync {
-    // Make snapshots on a thread. The owner calls `spawn` later.
+    // Make snapshots on a thread. The owner calls `work` on it later.
     pub fn in_background(mut self) -> Self {
-        self.background = Some(Arc::default());
+        self.background = Some(Arc::new(Condvar::new()));
         self
     }
     pub fn new(chain: &str, interval: Option<usize>, keep: usize) -> Self {
@@ -374,14 +368,14 @@ impl Sync {
         let mut h = last;
         while h >= begin && h > 0 {
             self.publish(app, h);
-            h -= step;
+            h = h.saturating_sub(step);
         }
         self.prune();
     }
     pub fn committed(&mut self, app: &mut App) {
         let tip = app.snapshot_range().1;
         if self.due(tip) && self.waiting.len() >= WAITING {
-            eprintln!("no snapshot at height {tip}: earlier ones are not complete");
+            crate::show::log!("no snapshot at height {tip}: earlier ones are not complete");
             return;
         }
         self.publish(app, tip);
@@ -411,7 +405,7 @@ impl Sync {
     }
     fn report(&self, height: usize, result: Result<(), String>) {
         if let Err(e) = result {
-            eprintln!("cannot publish snapshot at height {height}: {e}");
+            crate::show::log!("cannot publish snapshot at height {height}: {e}");
         }
     }
     fn prune(&self) {
@@ -440,17 +434,17 @@ impl Sync {
             1
         };
         let mut height = tip - tip % step;
-        let mut added = 0;
+        let mut added = 0usize;
         while height >= first && height > self.listed_tip {
             if let Ok(image) = self.image(app, height) {
                 let meta = image.meta.clone();
                 self.metadata.insert(height, meta);
-                added += 1;
+                added = added.saturating_add(1);
                 if keep > 0 && added == keep {
                     break;
                 }
             }
-            height -= step;
+            height = height.saturating_sub(step);
         }
         if keep > 0 {
             while self.metadata.len() > keep {
@@ -533,7 +527,8 @@ impl Sync {
                 let sums = Msg::parse(s.b(5))?.many(1);
                 // The expected digest fixes stream order. The supplied index
                 // and peer identify what to refetch on a failed attempt.
-                if chunk.len() > CHUNK || hash(chunk.to_vec()) != sums[r.next] {
+                if chunk.len() > CHUNK || sums.get(r.next) != Some(&hash(chunk.to_vec()).as_slice())
+                {
                     let mut out = result(3);
                     let mut retry = vec![];
                     crate::wire::number(&mut retry, m.n(1) as u32 as usize);
@@ -550,10 +545,10 @@ impl Sync {
                 }
                 r.digest.update(chunk);
                 if let Err(e) = r.import.push(chunk) {
-                    eprintln!("snapshot rejected: {e}");
+                    crate::show::log!("snapshot rejected: {e}");
                     return Ok(result(5));
                 }
-                r.next += 1;
+                r.next = r.next.saturating_add(1);
                 if r.next < sums.len() {
                     self.restore = Some(r);
                     return Ok(result(1));
@@ -571,7 +566,7 @@ impl Sync {
                         Ok(result(1))
                     }
                     Err(e) => {
-                        eprintln!("snapshot rejected: {e}");
+                        crate::show::log!("snapshot rejected: {e}");
                         Ok(result(5))
                     }
                 }
@@ -591,20 +586,22 @@ pub fn recover(raw: &[u8], expected: &[u8], chain: &[u8]) -> Res<App> {
 // Rebuild the state in a Go snapshot directory and check its commitment.
 pub fn directory(path: &str, height: usize, chain: &[u8], expected: &[u8]) -> Res<App> {
     let mut import = Import::new(height);
-    let mut count = 0;
+    let mut count = 0usize;
     while let Ok(chunk) = std::fs::read(std::path::Path::new(path).join(count.to_string())) {
         import.push(&chunk)?;
-        count += 1;
+        count = count.saturating_add(1);
     }
     App::restore(import.finish()?, height, expected, chain, 0)
 }
 pub fn check_directory(path: &str, height: &str, chain: &str, expected: &str) -> Res<String> {
     let height = height.parse().map_err(|_| "invalid snapshot height")?;
     let app = directory(path, height, chain.as_bytes(), &crate::wire::hex(expected)?)?;
-    let count = (0..)
-        .take_while(|n: &usize| std::path::Path::new(path).join(n.to_string()).exists())
-        .count();
-    let nodes: usize = app.snapshot_state()?.1.iter().map(|s| s.tree.live()).sum();
+    let mut count = 0usize;
+    while std::path::Path::new(path).join(count.to_string()).exists() {
+        count = count.saturating_add(1);
+    }
+    let stores = app.snapshot_state()?.1.iter();
+    let nodes = stores.fold(0usize, |n, s| n.saturating_add(s.tree.live()));
     Ok(format!(
         "{count} chunks and {nodes} nodes matched at height {height}"
     ))
@@ -704,10 +701,12 @@ mod tests {
         node.sync.interval = None;
         let shelf = node.sync.shelf().unwrap();
         let host = Arc::new(Mutex::new(node));
-        spawn(&host);
+        let signal = wake(&host).unwrap();
+        let maker = host.clone();
+        crate::os::spawn(move || work(&maker, &signal));
         let mut blocks = 0;
         while !shelf.has(10) {
-            let mut node = host.lock().unwrap();
+            let mut node = lock(&host);
             node.block(20, 3000);
             blocks += 1;
             assert!(blocks < 100_000, "no snapshot");

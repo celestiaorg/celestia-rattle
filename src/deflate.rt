@@ -7,6 +7,8 @@
 // on how the caller splits its writes, because the window moves at the start
 // of a write. Copyright 2009 The Go Authors, BSD license.
 
+use crate::table::{at, copy, part, put};
+
 const WINDOW: usize = 1 << 15;
 const MASK: usize = WINDOW - 1;
 const HASH_BITS: u32 = 17;
@@ -46,17 +48,18 @@ fn offset_base(code: usize) -> u32 {
     if code < 4 {
         return code as u32;
     }
-    (2 + (code as u32 & 1)) << offset_extra(code)
+    (2 + (code as u32 & 1)).wrapping_shl(offset_extra(code))
 }
 fn offset_code(offset: u32) -> usize {
     if offset < 4 {
         return offset as usize;
     }
-    let top = 31 - offset.leading_zeros();
-    (2 * top + (offset >> (top - 1) & 1)) as usize
+    let top = offset.ilog2();
+    let next = offset.wrapping_shr(top.wrapping_sub(1)) & 1;
+    (top as usize).wrapping_mul(2) | next as usize
 }
 fn length_code(length: u32) -> usize {
-    LENGTH_BASE.partition_point(|base| *base <= length) - 1
+    LENGTH_BASE.partition_point(|base| *base <= length).saturating_sub(1)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -66,7 +69,7 @@ struct Code {
 }
 fn code(bits: u32, size: u32) -> Code {
     Code {
-        bits: ((bits as u16) << (16 - size)).reverse_bits(),
+        bits: (bits as u16).wrapping_shl(16u32.wrapping_sub(size)).reverse_bits(),
         size: size as u16,
     }
 }
@@ -80,59 +83,86 @@ struct Level {
     leaf: u32,
     pair: u32,
     needed: usize,
+    // How many literals this level and each one below it use.
+    leaves: [usize; 17],
 }
 fn counts(list: &[(u32, usize)], limit: usize) -> [usize; 17] {
     let n = list.len();
-    let limit = limit.min(n - 1);
+    let limit = limit.min(n.saturating_sub(1)).min(15);
+    let first = at(list, 0).0;
+    let second = at(list, 1).0;
     let frequency = |i: usize| list.get(i).map_or(u32::MAX, |l| l.0);
     let mut levels = [Level::default(); 17];
-    let mut leaves = [[0usize; 16]; 16];
     for level in 1..=limit {
-        levels[level] = Level {
-            last: list[1].0,
+        let mut new = Level {
+            last: second,
             leaf: frequency(2),
-            pair: list[0].0 + list[1].0,
-            needed: 0,
+            pair: if level == 1 {
+                u32::MAX
+            } else {
+                first.wrapping_add(second)
+            },
+            needed: if level == limit {
+                n.wrapping_mul(2).wrapping_sub(4)
+            } else {
+                0
+            },
+            leaves: [0; 17],
         };
-        leaves[level][level] = 2;
+        put(&mut new.leaves, level, 2);
+        put(&mut levels, level, new);
     }
-    levels[1].pair = u32::MAX;
-    levels[limit].needed = 2 * n - 4;
     let mut level = limit;
     loop {
-        let now = levels[level];
+        let mut now = at(&levels, level);
+        let above = level.wrapping_add(1);
+        let below = level.wrapping_sub(1);
         if now.pair == u32::MAX && now.leaf == u32::MAX {
-            levels[level].needed = 0;
-            levels[level + 1].pair = u32::MAX;
-            level += 1;
+            now.needed = 0;
+            put(&mut levels, level, now);
+            let Some(next) = levels.get_mut(above) else {
+                break;
+            };
+            next.pair = u32::MAX;
+            level = above;
             continue;
         }
+        let before = now.last;
         if now.leaf < now.pair {
-            leaves[level][level] += 1;
-            levels[level].last = now.leaf;
-            levels[level].leaf = frequency(leaves[level][level]);
+            now.last = now.leaf;
+            let used = at(&now.leaves, level).wrapping_add(1);
+            put(&mut now.leaves, level, used);
+            now.leaf = frequency(used);
         } else {
-            levels[level].last = now.pair;
-            let below = leaves[level - 1];
-            leaves[level][..level].copy_from_slice(&below[..level]);
-            levels[level - 1].needed = 2;
+            now.last = now.pair;
+            let own = at(&now.leaves, level);
+            if let Some(lower) = levels.get_mut(below) {
+                now.leaves = lower.leaves;
+                lower.needed = 2;
+            }
+            put(&mut now.leaves, level, own);
         }
-        levels[level].needed -= 1;
-        if levels[level].needed == 0 {
+        now.needed = now.needed.wrapping_sub(1);
+        put(&mut levels, level, now);
+        if now.needed == 0 {
             if level == limit {
                 break;
             }
-            levels[level + 1].pair = now.last + levels[level].last;
-            level += 1;
+            if let Some(next) = levels.get_mut(above) {
+                next.pair = before.wrapping_add(now.last);
+            }
+            level = above;
         } else {
-            while levels[level - 1].needed > 0 {
-                level -= 1;
+            while at(&levels, level.wrapping_sub(1)).needed > 0 {
+                level = level.wrapping_sub(1);
             }
         }
     }
     let mut out = [0; 17];
+    let leaves = at(&levels, limit).leaves;
     for level in 1..=limit {
-        out[limit + 1 - level] = leaves[limit][level] - leaves[limit][level - 1];
+        let own = at(&leaves, level).wrapping_sub(at(&leaves, level.wrapping_sub(1)));
+        put(&mut out, limit.wrapping_add(1).wrapping_sub(level), own);
     }
     out
 }
@@ -146,41 +176,45 @@ fn codes(frequencies: &[u32], limit: usize) -> Vec<Code> {
         .collect();
     if list.len() <= 2 {
         for (i, (_, literal)) in list.iter().enumerate() {
-            out[*literal] = code(i as u32, 1);
+            put(&mut out, *literal, code(i as u32, 1));
         }
         return out;
     }
     list.sort_unstable();
-    let mut next = 0;
-    let mut end = list.len();
-    for (size, count) in counts(&list, limit).into_iter().enumerate() {
+    let mut next = 0u32;
+    let sizes = counts(&list, limit);
+    let mut rest = list.as_mut_slice();
+    for (size, count) in sizes.into_iter().enumerate() {
         next <<= 1;
         if size == 0 || count == 0 {
             continue;
         }
-        let part = &mut list[end - count..end];
-        part.sort_unstable_by_key(|l| l.1);
-        for (_, literal) in part.iter() {
-            out[*literal] = code(next, size as u32);
-            next += 1;
+        let middle = rest.len().saturating_sub(count);
+        let Some((low, own)) = rest.split_at_mut_checked(middle) else {
+            break;
+        };
+        own.sort_unstable_by_key(|l| l.1);
+        for (_, literal) in own.iter() {
+            put(&mut out, *literal, code(next, size as u32));
+            next = next.wrapping_add(1);
         }
-        end -= count;
+        rest = low;
     }
     out
 }
 fn cost(codes: &[Code], frequencies: &[u32]) -> usize {
-    codes
-        .iter()
-        .zip(frequencies)
-        .map(|(c, f)| c.size as usize * *f as usize)
-        .sum()
+    let mut sum = 0usize;
+    for (c, f) in codes.iter().zip(frequencies) {
+        sum = sum.wrapping_add((c.size as usize).wrapping_mul(*f as usize));
+    }
+    sum
 }
 fn fixed() -> (Vec<Code>, Vec<Code>) {
     let literal = |i: u32| match i {
         0..=143 => code(i + 48, 8),
-        144..=255 => code(i + 400 - 144, 9),
+        144..=255 => code(i + 256, 9),
         256..=279 => code(i - 256, 7),
-        _ => code(i + 192 - 280, 8),
+        _ => code(i.wrapping_sub(88), 8),
     };
     (
         (0..LITERALS as u32).map(literal).collect(),
@@ -188,36 +222,40 @@ fn fixed() -> (Vec<Code>, Vec<Code>) {
     )
 }
 
+// Count one more use of a code.
+fn add(frequencies: &mut [u32], code: usize) {
+    let new = at(frequencies, code).wrapping_add(1);
+    put(frequencies, code, new);
+}
+
 // Run-length coding of the code sizes, RFC 1951 section 3.2.7.
 fn codegen(sizes: &[u8]) -> (Vec<u8>, [u32; CODEGENS]) {
-    let mut out = Vec::with_capacity(sizes.len() + 1);
+    let mut out = Vec::with_capacity(sizes.len().saturating_add(1));
     let mut frequencies = [0; CODEGENS];
     let mut run = |code: u8, extra: Option<usize>| {
         out.push(code);
         out.extend(extra.map(|n| n as u8));
-        frequencies[code as usize] += 1;
+        add(&mut frequencies, code as usize);
     };
-    let mut at = 0;
-    while at < sizes.len() {
-        let size = sizes[at];
-        let mut count = sizes[at..].iter().take_while(|s| **s == size).count();
-        at += count;
+    for same in sizes.chunk_by(|a, b| a == b) {
+        let size = at(same, 0);
+        let mut count = same.len();
         if size != 0 {
             run(size, None);
-            count -= 1;
+            count = count.saturating_sub(1);
             while count >= 3 {
                 let n = count.min(6);
-                run(16, Some(n - 3));
-                count -= n;
+                run(16, Some(n.saturating_sub(3)));
+                count = count.saturating_sub(n);
             }
         } else {
             while count >= 11 {
                 let n = count.min(138);
-                run(18, Some(n - 11));
-                count -= n;
+                run(18, Some(n.saturating_sub(11)));
+                count = count.saturating_sub(n);
             }
             if count >= 3 {
-                run(17, Some(count - 3));
+                run(17, Some(count.saturating_sub(3)));
                 count = 0;
             }
         }
@@ -237,13 +275,13 @@ struct Bits {
 }
 impl Bits {
     fn put(&mut self, value: u32, count: u32) {
-        self.bits |= (value as u64) << self.count;
-        self.count += count;
+        self.bits |= (value as u64).wrapping_shl(self.count);
+        self.count = self.count.wrapping_add(count);
         if self.count >= 32 {
             self.out
                 .extend_from_slice(&(self.bits as u32).to_le_bytes());
             self.bits >>= 32;
-            self.count -= 32;
+            self.count = self.count.wrapping_sub(32);
         }
     }
     fn code(&mut self, code: Code) {
@@ -272,13 +310,14 @@ impl Bits {
         let mut offsets = [0; OFFSETS];
         for token in tokens.iter() {
             if *token < MATCH {
-                literals[*token as usize] += 1;
+                add(&mut literals, *token as usize);
             } else {
-                literals[LENGTHS + length_code((token - MATCH) >> SHIFT)] += 1;
-                offsets[offset_code(token & ((1 << SHIFT) - 1))] += 1;
+                let (length, offset) = halves(*token);
+                add(&mut literals, length_code(length).wrapping_add(LENGTHS));
+                add(&mut offsets, offset_code(offset));
             }
         }
-        let used = |list: &[u32]| list.iter().rposition(|f| *f != 0).map_or(0, |i| i + 1);
+        let used = |list: &[u32]| list.iter().rposition(|f| *f != 0).map_or(0, |i| i.wrapping_add(1));
         let (literal_count, mut offset_count) = (used(&literals), used(&offsets));
         if offset_count == 0 {
             offsets[0] = 1;
@@ -286,47 +325,56 @@ impl Bits {
         }
         let (literal_codes, offset_codes) = (codes(&literals, 15), codes(&offsets, 15));
         let stored = input.filter(|i| i.len() <= STORED);
-        let mut extra = 0;
+        let mut extra = 0usize;
         if stored.is_some() {
             for (i, bits) in LENGTH_EXTRA.iter().enumerate() {
-                extra += literals[LENGTHS + i] as usize * *bits as usize;
+                let count = at(&literals, i.wrapping_add(LENGTHS)) as usize;
+                extra = extra.wrapping_add(count.wrapping_mul(*bits as usize));
             }
             for (i, count) in offsets.iter().enumerate() {
-                extra += *count as usize * offset_extra(i) as usize;
+                let bits = (*count as usize).wrapping_mul(offset_extra(i) as usize);
+                extra = extra.wrapping_add(bits);
             }
         }
-        let sizes =
-            |codes: &[Code], n: usize| codes[..n].iter().map(|c| c.size as u8).collect::<Vec<_>>();
+        let sizes = |codes: &[Code], n: usize| {
+            let used = part(codes, 0, n).iter();
+            used.map(|c| c.size as u8).collect::<Vec<_>>()
+        };
         let mut all = sizes(&literal_codes, literal_count);
         all.extend(sizes(&offset_codes, offset_count));
         let (runs, frequencies) = codegen(&all);
         let run_codes = codes(&frequencies, 7);
-        let mut shown = CODEGENS;
-        while shown > 4 && frequencies[ORDER[shown - 1]] == 0 {
-            shown -= 1;
-        }
-        let dynamic = 17
-            + 3 * shown
-            + cost(&run_codes, &frequencies)
-            + frequencies[16] as usize * 2
-            + frequencies[17] as usize * 3
-            + frequencies[18] as usize * 7
-            + cost(&literal_codes, &literals)
-            + cost(&offset_codes, &offsets)
-            + extra;
+        let last = ORDER.iter().rposition(|i| at(&frequencies, *i) != 0);
+        let shown = last.map_or(0, |i| i.wrapping_add(1)).max(4);
+        let run_bits = [0, 2, 3, 7]
+            .iter()
+            .zip(part(&frequencies, 15, 4))
+            .fold(0usize, |sum, (bits, n)| {
+                sum.wrapping_add((*n as usize).wrapping_mul(*bits))
+            });
+        let dynamic = 17usize
+            .wrapping_add(shown.wrapping_mul(3))
+            .wrapping_add(cost(&run_codes, &frequencies))
+            .wrapping_add(run_bits)
+            .wrapping_add(cost(&literal_codes, &literals))
+            .wrapping_add(cost(&offset_codes, &offsets))
+            .wrapping_add(extra);
         let (fixed_literals, fixed_offsets) = fixed();
-        let plain = 3 + cost(&fixed_literals, &literals) + cost(&fixed_offsets, &offsets) + extra;
-        if let Some(input) = stored.filter(|i| (i.len() + 5) * 8 < dynamic.min(plain)) {
+        let plain = 3usize
+            .wrapping_add(cost(&fixed_literals, &literals))
+            .wrapping_add(cost(&fixed_offsets, &offsets))
+            .wrapping_add(extra);
+        if let Some(input) = stored.filter(|i| i.len().saturating_add(5).saturating_mul(8) < dynamic.min(plain)) {
             self.stored(input.len(), false);
             self.align();
             self.out.extend_from_slice(input);
         } else if dynamic < plain {
             self.put(4, 3);
-            self.put(literal_count as u32 - 257, 5);
-            self.put(offset_count as u32 - 1, 5);
-            self.put(shown as u32 - 4, 4);
-            for i in &ORDER[..shown] {
-                self.put(run_codes[*i].size as u32, 3);
+            self.put((literal_count as u32).wrapping_sub(257), 5);
+            self.put((offset_count as u32).wrapping_sub(1), 5);
+            self.put((shown as u32).wrapping_sub(4), 4);
+            for i in part(&ORDER, 0, shown) {
+                self.put(at(&run_codes, *i).size as u32, 3);
             }
             self.runs(&runs, &run_codes);
             self.tokens(tokens, &literal_codes, &offset_codes);
@@ -339,7 +387,7 @@ impl Bits {
     fn runs(&mut self, runs: &[u8], codes: &[Code]) {
         let mut rest = runs.iter();
         while let Some(run) = rest.next().filter(|r| **r != BAD) {
-            self.code(codes[*run as usize]);
+            self.code(at(codes, *run as usize));
             let bits = match run {
                 16 => 2,
                 17 => 3,
@@ -352,40 +400,42 @@ impl Bits {
     fn tokens(&mut self, tokens: &[u32], literals: &[Code], offsets: &[Code]) {
         for token in tokens {
             if *token < MATCH {
-                self.code(literals[*token as usize]);
+                self.code(at(literals, *token as usize));
                 continue;
             }
-            let length = (token - MATCH) >> SHIFT;
+            let (length, offset) = halves(*token);
             let i = length_code(length);
-            self.code(literals[LENGTHS + i]);
-            self.put(length - LENGTH_BASE[i], LENGTH_EXTRA[i] as u32);
-            let offset = token & ((1 << SHIFT) - 1);
+            self.code(at(literals, i.wrapping_add(LENGTHS)));
+            let base = at(&LENGTH_BASE, i);
+            self.put(length.wrapping_sub(base), at(&LENGTH_EXTRA, i) as u32);
             let i = offset_code(offset);
-            self.code(offsets[i]);
-            self.put(offset - offset_base(i), offset_extra(i));
+            self.code(at(offsets, i));
+            self.put(offset.wrapping_sub(offset_base(i)), offset_extra(i));
         }
     }
 }
 
-fn hash(bytes: &[u8]) -> usize {
-    let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+// The length and the offset of a match, less 3 and less 1.
+fn halves(token: u32) -> (u32, u32) {
+    let value = token.wrapping_sub(MATCH);
+    (value >> SHIFT, value & ((1 << SHIFT) - 1))
+}
+fn hash(bytes: [u8; MIN]) -> usize {
+    let word = u32::from_be_bytes(bytes);
     (word.wrapping_mul(0x1e35_a7bd) >> (32 - HASH_BITS)) as usize
 }
 fn matching(a: &[u8], b: &[u8]) -> usize {
-    let mut n = 0;
-    for (a, b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
-        let word = |s: &[u8]| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-        let different = word(a) ^ word(b);
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut n = 0usize;
+    for (a, b) in a.iter().zip(b) {
+        let different = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
         if different != 0 {
-            return n + different.trailing_zeros() as usize / 8;
+            return n.wrapping_add(different.trailing_zeros() as usize / 8);
         }
-        n += 8;
+        n = n.wrapping_add(8);
     }
-    n + a[n..]
-        .iter()
-        .zip(&b[n..])
-        .take_while(|(a, b)| a == b)
-        .count()
+    let same = a_rest.iter().zip(b_rest).take_while(|(a, b)| a == b);
+    n.wrapping_add(same.count())
 }
 
 // Hash chains hold positions plus `base`, so that a moved window does not
@@ -432,8 +482,8 @@ impl Encoder {
     pub fn write(&mut self, data: &[u8]) {
         for part in data.chunks(5552) {
             for byte in part {
-                self.sums.0 += *byte as u32;
-                self.sums.1 += self.sums.0;
+                self.sums.0 = self.sums.0.wrapping_add(*byte as u32);
+                self.sums.1 = self.sums.1.wrapping_add(self.sums.0);
             }
             self.sums = (self.sums.0 % 65521, self.sums.1 % 65521);
         }
@@ -441,7 +491,7 @@ impl Encoder {
         while !rest.is_empty() {
             self.deflate(false);
             let n = self.fill(rest);
-            rest = &rest[n..];
+            rest = rest.get(n..).unwrap_or(&[]);
         }
     }
     // Compressed bytes that are ready.
@@ -452,77 +502,87 @@ impl Encoder {
         self.deflate(true);
         self.bits.stored(0, true);
         self.bits.align();
-        let sum = self.sums.1 << 16 | self.sums.0;
+        let sum = (self.sums.1 << 16) | self.sums.0;
         self.bits.out.extend(sum.to_be_bytes());
         self.bits.out
     }
 
     fn fill(&mut self, data: &[u8]) -> usize {
         if self.index >= 2 * WINDOW - (MIN + LONGEST) {
-            self.window.copy_within(WINDOW.., 0);
-            self.index -= WINDOW;
-            self.end -= WINDOW;
+            let (low, high) = self.window.split_at_mut_checked(WINDOW).unwrap_or((&mut [], &mut []));
+            for (to, from) in low.iter_mut().zip(high) {
+                *to = *from;
+            }
+            self.index = self.index.wrapping_sub(WINDOW);
+            self.end = self.end.wrapping_sub(WINDOW);
             self.start = self.start.and_then(|s| s.checked_sub(WINDOW));
-            self.base += WINDOW;
+            self.base = self.base.wrapping_add(WINDOW);
             if self.base > 1 << 24 {
-                let delta = self.base - 1;
+                let delta = self.base.wrapping_sub(1);
                 self.base = 1;
-                self.head -= delta as isize;
+                self.head = self.head.wrapping_sub(delta as isize);
                 for v in self.heads.iter_mut().chain(&mut self.previous) {
                     *v = v.saturating_sub(delta as u32);
                 }
             }
         }
-        let n = data.len().min(self.window.len() - self.end);
-        self.window[self.end..self.end + n].copy_from_slice(&data[..n]);
-        self.end += n;
+        let room = self.window.get_mut(self.end..).unwrap_or(&mut []);
+        let n = data.len().min(room.len());
+        copy(room, part(data, 0, n));
+        self.end = self.end.wrapping_add(n);
         n
     }
-    fn insert(&mut self, at: usize) -> u32 {
-        let head = &mut self.heads[hash(&self.window[at..at + MIN])];
-        let before = std::mem::replace(head, (at + self.base) as u32);
-        self.previous[at & MASK] = before;
+    fn insert(&mut self, place: usize) -> u32 {
+        let bytes = part(&self.window, place, MIN).first_chunk::<MIN>();
+        let index = hash(bytes.copied().unwrap_or_default());
+        let before = at(&self.heads, index);
+        put(&mut self.heads, index, place.wrapping_add(self.base) as u32);
+        put(&mut self.previous, place & MASK, before);
         before
     }
     fn find(&self, ahead: usize) -> Option<(usize, usize)> {
-        let at = self.index;
+        let place = self.index;
         let limit = ahead.min(LONGEST);
-        let window = &self.window[..at + limit];
+        let own = part(&self.window, place, limit);
         let nice = limit.min(NICE);
-        let oldest = at.saturating_sub(WINDOW);
+        let oldest = place.saturating_sub(WINDOW);
         let mut best = None;
         let mut length = MIN - 1;
-        let mut i = self.head as usize - self.base;
+        let mut i = (self.head as usize).wrapping_sub(self.base);
         for _ in 0..CHAIN {
-            if window[at + length] == window[i + length] {
-                let n = matching(&window[i..i + limit], &window[at..]);
-                if n > length && (n > MIN || at - i <= 4096) {
+            if at(own, length) == at(&self.window, i.wrapping_add(length)) {
+                let n = matching(part(&self.window, i, limit), own);
+                let distance = place.wrapping_sub(i);
+                if n > length && (n > MIN || distance <= 4096) {
                     length = n;
-                    best = Some((n, at - i));
+                    best = Some((n, distance));
                     if n >= nice {
                         break;
                     }
                 }
             }
-            if i + WINDOW == at {
+            if i.wrapping_add(WINDOW) == place {
                 // The entry of this position belongs to the current one.
                 break;
             }
-            match (self.previous[i & MASK] as usize).checked_sub(self.base) {
+            match (at(&self.previous, i & MASK) as usize).checked_sub(self.base) {
                 Some(next) if next >= oldest => i = next,
                 _ => break,
             }
         }
         best
     }
+    // The byte before the current one, as a token.
+    fn last(&self) -> u32 {
+        at(&self.window, self.index.wrapping_sub(1)) as u32
+    }
     fn block(&mut self, index: usize) {
         if index == 0 {
             return;
         }
         let start = self.start.replace(index);
-        let input = start
-            .filter(|s| *s <= index)
-            .map(|s| &self.window[s..index]);
+        let window = &self.window;
+        let input = start.and_then(|s| window.get(s..index));
         self.bits.block(&mut self.tokens, input);
     }
     fn token(&mut self, token: u32, index: usize) {
@@ -535,14 +595,14 @@ impl Encoder {
         // Positions from here on have fewer than four bytes to hash.
         let hashed = self.end.saturating_sub(MIN - 1);
         loop {
-            let ahead = self.end - self.index;
+            let ahead = self.end.wrapping_sub(self.index);
             if ahead < MIN + LONGEST {
                 if !last {
                     return;
                 }
                 if ahead == 0 {
                     if self.pending {
-                        self.tokens.push(self.window[self.index - 1] as u32);
+                        self.tokens.push(self.last());
                         self.pending = false;
                     }
                     if !self.tokens.is_empty() {
@@ -558,7 +618,7 @@ impl Encoder {
             self.length = MIN - 1;
             self.offset = 0;
             let oldest = self.index.saturating_sub(WINDOW) as isize;
-            if self.head - self.base as isize >= oldest
+            if self.head.wrapping_sub(self.base as isize) >= oldest
                 && ahead > length
                 && length < LAZY
                 && let Some(found) = self.find(ahead)
@@ -567,20 +627,22 @@ impl Encoder {
             }
             if length >= MIN && self.length <= length {
                 // The match of the previous position is the better one.
-                let next = self.index + length - 1;
-                for at in self.index + 1..next.min(hashed) {
-                    self.insert(at);
+                let next = self.index.wrapping_add(length).wrapping_sub(1);
+                for place in self.index.wrapping_add(1)..next.min(hashed) {
+                    self.insert(place);
                 }
                 self.index = next;
                 self.pending = false;
                 self.length = MIN - 1;
-                let token = MATCH + ((length as u32 - 3) << SHIFT) + (offset as u32 - 1);
+                let length = (length as u32).wrapping_sub(3) << SHIFT;
+                let offset = (offset as u32).wrapping_sub(1);
+                let token = MATCH.wrapping_add(length).wrapping_add(offset);
                 self.token(token, self.index);
             } else {
                 if self.pending {
-                    self.token(self.window[self.index - 1] as u32, self.index);
+                    self.token(self.last(), self.index);
                 }
-                self.index += 1;
+                self.index = self.index.wrapping_add(1);
                 self.pending = true;
             }
         }

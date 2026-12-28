@@ -1,5 +1,6 @@
 // Cosmos staking unbonding queue. Only the ordered completion times need
 // an in-memory index. Pair lists, balances and IDs live in the IAVL store.
+use crate::table::{at, part, put};
 use crate::{
     Res, address,
     cache::Cache,
@@ -23,12 +24,29 @@ fn date_key(t: Time) -> Res<Vec<u8>> {
     Ok(key)
 }
 
+// The number that decimal digits stand for.
+pub fn digits(text: &[u8]) -> usize {
+    text.iter().fold(0usize, |n, c| {
+        n.wrapping_mul(10).wrapping_add(c.wrapping_sub(48) as usize)
+    })
+}
+// Days since 1970 of a date. January and February count to the year before.
+pub fn days(year: i64, month: i64, day: i64) -> i64 {
+    let past = month.wrapping_add(9) % 12;
+    let leaps = (year / 4).wrapping_sub(year / 100).wrapping_add(year / 400);
+    let months = past.wrapping_mul(153).wrapping_add(2) / 5;
+    let days = year
+        .wrapping_mul(365)
+        .wrapping_add(leaps)
+        .wrapping_add(months);
+    days.wrapping_add(day).wrapping_sub(719469)
+}
 pub fn sortable_time(seconds: i128, ns: usize) -> Res<Vec<u8>> {
     // Civil date from days since 1970, grouped in March-based 400-year eras.
     if !(-62135596800..=253402300799).contains(&seconds) || ns >= 1000000000 {
         return Err("timestamp out of range");
     }
-    let seconds = (seconds + 719468 * 86400) as usize;
+    let seconds = seconds.saturating_add(719468 * 86400) as usize;
     let days = seconds / 86400;
     let era = days / 146097;
     let d = days % 146097;
@@ -101,7 +119,7 @@ impl Queue {
         if d.n(2) >= 1_000_000_000 || self.now.1 >= 1_000_000_000 {
             return Err("invalid unbonding nanoseconds");
         }
-        let nanos = self.now.1 + d.n(2);
+        let nanos = self.now.1.wrapping_add(d.n(2));
         let seconds = self
             .now
             .0
@@ -160,11 +178,12 @@ impl Queue {
         cache.set(pair_key(0x33, &op, &del), Some(Vec::new()));
         let mut slice = cache.read(tree, &q).unwrap_or(&[]).to_vec();
         bytes(&mut slice, 1, &addresses);
-        let mut stamp = q[1..20].to_vec();
+        let mut stamp = crate::table::part(&q, 1, 19).to_vec();
         stamp.push(90);
         cache.set(q, Some(slice));
-        if let Err(i) = self.times.binary_search(&t) {
-            self.times.insert(i, t);
+        if !self.times.contains(&t) {
+            self.times.push(t);
+            self.times.sort_unstable();
         }
         Ok((time, stamp))
     }
@@ -177,12 +196,12 @@ impl Queue {
     ) -> Res<Vec<(Vec<u8>, u128)>> {
         use crate::events::{END, block};
         let mut payouts = Vec::new();
-        let mut count = 0;
+        let mut count = 0usize;
         for &t in &self.times {
             if t > self.now {
                 break;
             }
-            count += 1;
+            count = count.saturating_add(1);
             let key = date_key(t)?;
             let raw = cache
                 .read(tree, &key)
@@ -258,7 +277,7 @@ impl Queue {
                 );
             }
         }
-        self.times.drain(..count);
+        self.times = crate::table::tail(&self.times, count).to_vec();
         crate::redelegate::mature(cache, tree, self.now, out)?;
         Ok(payouts)
     }
@@ -267,8 +286,8 @@ impl Queue {
 fn validator_queue(t: Time, height: usize) -> Res<Vec<u8>> {
     let date = date_key(t)?;
     let mut k = vec![0x43];
-    k.extend_from_slice(&((date.len() - 1) as u64).to_be_bytes());
-    k.extend_from_slice(&date[1..]);
+    k.extend_from_slice(&(date.len().saturating_sub(1) as u64).to_be_bytes());
+    k.extend_from_slice(crate::table::tail(&date, 1));
     k.extend_from_slice(&height.to_be_bytes());
     Ok(k)
 }
@@ -294,7 +313,10 @@ fn status(v: &Msg, state: usize, height: usize, time: &[u8], ids: &[u8]) -> Vec<
 // set. The entry stays equal, but its version is part of the app hash.
 fn touch_rank(cache: &mut Cache, v: &Msg, k: &[u8]) -> Res<()> {
     if v.n(3) == 0 {
-        cache.set(crate::staking::rank_key(v, &k[2..])?, Some(k[2..].to_vec()));
+        cache.set(
+            crate::staking::rank_key(v, crate::table::tail(&k, 2))?,
+            Some(crate::table::tail(&k, 2).to_vec()),
+        );
     }
     Ok(())
 }
@@ -368,8 +390,9 @@ impl Queue {
             burned = burned.checked_add(sum).ok_or("burn overflow")?;
             crate::events::block_burn(out, crate::events::BEGIN, b"not_bonded_tokens_pool", sum);
             if changed {
-                let len = key[1] as usize;
-                cache.set(pair_key(0x33, operator, &key[2..2 + len]), Some(Vec::new()));
+                let len = at(&key, 1) as usize;
+                let delegator = part(&key, 2, len);
+                cache.set(pair_key(0x33, operator, delegator), Some(Vec::new()));
                 cache.set(key, Some(next));
             }
         }
@@ -442,9 +465,9 @@ impl Queue {
                     return Err("cannot remove validator with tokens");
                 }
                 let mut cons = crate::staking::consensus_key(&v)?;
-                let rank = crate::staking::rank_key(&v, &k[2..])?;
+                let rank = crate::staking::rank_key(&v, crate::table::tail(&k, 2))?;
                 cache.set(cons.clone(), None);
-                cons[0] = 3;
+                put(&mut cons, 0, 3);
                 signing.set(cons, None);
                 cache.set(rank, None);
                 cache.set(k.clone(), None);
@@ -616,7 +639,7 @@ impl Queue {
             let mut lo = -62135596800i64;
             let mut hi = 253402300799i64;
             while lo < hi {
-                let mid = lo + (hi - lo) / 2;
+                let mid = lo.div_euclid(2).saturating_add(hi.div_euclid(2));
                 if sortable_time(mid as i128, ns)?.as_slice() < &key[1..] {
                     lo = mid + 1
                 } else {
@@ -704,7 +727,7 @@ impl Queue {
                     let at = (t.n(1) as i64, t.n(2));
                     let mut key = date_key(at)?;
                     if red {
-                        key[0] = 0x42;
+                        put(&mut key, 0, 0x42);
                     } else {
                         self.times.push(at);
                     }

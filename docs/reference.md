@@ -73,8 +73,25 @@ RATTLE_HOME=../rattle/rattle ./prove.sh core tools node  # all, 30 GB of memory
 ```
 
 All code of both executables is proved memory safe: no access out of bounds,
-use after free or data race, for any input. Code can still stop at a failed
-check, such as an index that is too large.
+use after free or data race, for any input.
+
+`celestia`, the smaller executable, also never panics. It has the application:
+all state transitions, the formats, the data square, the state tree and the
+snapshots. `#![never_panics]` in `main.rt` makes that the rule for each
+function, with no exceptions. So no transaction, block or stored record can
+stop it with a bad index, an overflow or a failed `unwrap`. The rule does not
+cover running out of stack or memory. The node, `celestia-signed`, uses the
+same modules, but its own network and consensus code can still panic.
+
+A few checks stop the process on purpose, through `halt` in `halt.rt`. Examples
+are a node of the state tree that is missing or released twice, a tree that is
+too large, a copy to a place that is too small, and a clock that the kernel
+refuses to read. To go on after one of these could give a wrong state. No proof
+says that they never happen.
+
+`table::at` and the functions beside it give a default value for a place that
+does not exist. They are for tables whose size is known. A wrong use would give
+a wrong value and not a panic, and only the tests against Go can find it.
 
 Sixteen modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
@@ -115,7 +132,9 @@ The proofs do not cover:
   time, with votes that it has checked, is tested.
 
 rustc cannot read a contract, so `rust-source.sh` removes each clause, which
-must be on a line of its own.
+must be on a line of its own. It also puts `os.rustc` in place of `os.rt`: locks,
+threads and the clock have contracts in the plain dialect of Rattle, but not in
+its Rust dialect.
 
 ## Signed ABCI experiment
 
