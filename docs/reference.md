@@ -76,7 +76,7 @@ All code of both executables is proved memory safe: no access out of bounds,
 use after free or data race, for any input. Code can still stop at a failed
 check, such as an index that is too large.
 
-Seven modules have contracts too. Their functions never panic, always return,
+Nine modules have contracts too. Their functions never panic, always return,
 and do what `specs/` says:
 
 | Module | What is proved |
@@ -88,6 +88,8 @@ and do what `specs/` says:
 | `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
 | `sha256.rt` | The hash is the one of FIPS 180-4, for a message of any length that memory can hold and in any number of parts. |
 | `merkle.rt` | The root of a list is the root of RFC 6962 over it. A path gives the root that its aunts define, or nothing when their number is wrong. A path that ends in the root of a list has the item at its index, or it holds two different messages with one SHA-256 hash. |
+| `limbs.rt` | Natural numbers of any size. Comparison, sum, difference, product, both divisions, and the decimal text in both directions give the exact number. |
+| `fixed.rt` | The signed numbers and the decimals of the SDK, on `limbs.rt`. Sum, product and quotient are exact, with the sign and the rounding toward zero of Go. A decimal becomes whole toward zero, up, or to the nearest number, with ties to the even one. A number fits when it is less than 2^256. |
 
 The proofs do not cover:
 
