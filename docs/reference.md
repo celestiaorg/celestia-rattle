@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Twenty-one modules have contracts too. Their functions do what `specs/` says. Those
+Twenty-three modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -120,6 +120,8 @@ of all but `iavl.rt` also never panic and always return:
 | `shares.rt` | The shares of a blob and of a stream of transactions are those of the format: namespace, version, length, signer, place of the first transaction, data and padding. Data that is not valid gives an error. Reading shares gives their data, and it fails for exactly the shares that no data has. Theorem: two different blobs never have the same shares. |
 | `limbs.rt` | Natural numbers of any size. Comparison, sum, difference, product, both divisions, and the decimal text in both directions give the exact number. |
 | `fixed.rt` | The signed numbers and the decimals of the SDK, on `limbs.rt`. Sum, product and quotient are exact, with the sign and the rounding toward zero of Go. A decimal becomes whole toward zero, up, or to the nearest number, with ties to the even one. A number fits when it is less than 2^256. |
+| `decimal.rt` | The operations of the SDK on whole numbers and decimals: each result is the exact one, rounded in the way of Go, and in the range that the store holds. An error means that the result is out of range, or a division by zero. |
+| `multistore.rt` | The app hash is the Merkle root over the name and the root of each store. Two states with one app hash have the same stores with the same roots, or they show two different messages with one SHA-256 hash. That the stores are in the order of their names is tested, not proved. |
 | `trust.rt` | The light client follows a header only to one on the same chain that is higher and later, whose commit is for that header and whose validators have the root in it. For the next height, the trusted header must name those validators. Going back, the trusted header must name the hash of the block below. |
 | `money.rt` | Sums and differences of amounts, which the store has as decimal digits. A payment keeps the sum of the two balances, takes the exact amount, and leaves the locked coins. A sum is never above the highest amount. The share of a slash or of a redelegation is the exact quotient, rounded down, and never overflows. |
 | `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. The contracts hold when a function returns. No proof says that each unused node is freed, or that the file has the right nodes. |

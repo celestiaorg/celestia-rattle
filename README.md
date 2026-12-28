@@ -14,21 +14,22 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Twenty-one modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | Twenty-three modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
-The twenty-one proved modules are the protobuf number format, the scan
+The twenty-three proved modules are the protobuf number format, the scan
 of a protobuf message, the rules for a quorum and for signing, the guard
 of the validator key, the lock of a validator, the two modules that
 count its votes, the signers of a commit, the header checks of the light
 client, the turns of the proposers, SHA-256, the Merkle trees over it,
 the namespaced trees of the data square, the places of blobs in it, the
-shares and the commitment of a blob, the three modules for the
-arithmetic of coins, the inflation schedule, and the state tree (IAVL).
-The signing rule never allows two different votes for one height, round
-and step. When at most one third of the power breaks the lock rules, no
-two blocks get a majority at one height. A Merkle proof shows that an
-item is in the tree, or it contains two messages with the same hash.
+shares and the commitment of a blob, the four modules for the arithmetic
+of coins, the inflation schedule, the state tree (IAVL), and the app
+hash. The signing rule never allows two different votes for one height,
+round and step. When at most one third of the power breaks the lock
+rules, no two blocks get a majority at one height. A Merkle proof shows
+that an item is in the tree, or it contains two messages with the same
+hash.
 
 The proofs do not cover the compiler, the 26 foreign functions (a Rust
 library for signatures, hashes, HTTP/2 and compression), or the rest of the
