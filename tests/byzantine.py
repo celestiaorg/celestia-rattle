@@ -167,23 +167,29 @@ def describe(net, heights):
         assert theirs == ours, (path, theirs, ours)
 
 
-def propose(net, attacks, valid):
+def propose(net, attacks, valid, tries=3):
     first = len(net.enemy.rows("propose"))
     net.enemy.order("propose", attacks)
     net.progress()
-    wrong, heights = [], []
+    wrong, heights, unseen = [], [], []
     for attack, height, block, honest in net.enemy.rows("propose")[first:]:
         height = int(height)
         votes = net.prevotes(height, honest if block == "none" else block)
         good = block if valid else "nil"
         same = net.goes[0].rpc(f"block?height={height}")["block_id"]["hash"] == block
         print(attack, height, ["yes" if v == block else v[:8] for v in votes], same, flush=True)
-        # The attacker does not always see every vote before the next height.
-        known = "-" not in votes[2:] and votes[:2] != ["-", "-"]
-        if not known or {*votes} - {"-", good} or same != valid:
+        if {*votes} - {"-", good} or same != valid:
             wrong.append((attack, height, votes))
-        heights.append(height)
+        # Three validators end a height without the fourth, so the attacker does
+        # not always see every vote. It then tries again.
+        elif votes[2] == "-" or votes[:2] == ["-", "-"]:
+            unseen.append(attack)
+        else:
+            heights.append(height)
     assert not wrong, wrong
+    if unseen:
+        assert tries > 1, f"votes never seen: {unseen}"
+        heights += propose(net, unseen, valid, tries - 1)
     return heights
 
 
