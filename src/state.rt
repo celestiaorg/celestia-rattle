@@ -32,7 +32,7 @@ pub struct Tree {
     written: Vec<u32>,
     // The root before an upgrade block, and the keys that the block wrote
     // with their versions.
-    batch: Option<(usize, std::collections::BTreeMap<Vec<u8>, usize>)>,
+    batch: Option<(usize, crate::maps::BTreeMap<Vec<u8>, usize>)>,
     pub root: usize,
 }
 
@@ -52,6 +52,7 @@ impl Tree {
     }
 
     pub fn node(&self, i: usize) -> &Node {
+        self.nodes.check(i);
         &self.nodes.slots[i]
     }
 
@@ -61,7 +62,7 @@ impl Tree {
 
     // Nodes in memory, including those that only older versions use.
     pub fn live(&self) -> usize {
-        self.nodes.slots.len() - 1 - self.nodes.free.len()
+        self.nodes.slots.len().saturating_sub(1).saturating_sub(self.nodes.free.len())
     }
 
     // Keep a committed root readable until it is released. Unreachable nodes
@@ -81,7 +82,7 @@ impl Tree {
 
     // Append the durable form of one slot. Free slots have none.
     pub fn save(&self, i: usize, out: &mut Vec<u8>) {
-        let node = &self.nodes.slots[i];
+        let node = self.node(i);
         if node.size == 0 {
             return;
         }
@@ -114,10 +115,11 @@ impl Tree {
         let mut input = Reader { rest: data };
         while !input.rest.is_empty() {
             let slot = word(&mut input)? as usize;
-            let height = input.take(1)?[0];
-            let version = u64::from_le_bytes(input.take(8)?.try_into().unwrap()) as usize;
+            let height = crate::table::at(input.take(1)?, 0);
+            let version = input.take(8)?.try_into().map_err(|_| "invalid saved node")?;
+            let version = u64::from_le_bytes(version) as usize;
             let mut node = Node {
-                digest: input.take(32)?.try_into().unwrap(),
+                digest: input.take(32)?.try_into().map_err(|_| "invalid saved node")?,
                 version,
                 height,
                 fresh: true,
@@ -232,7 +234,7 @@ impl Tree {
     pub fn adopt_batch(&mut self, version: usize) {
         if self.batch.is_none() {
             let keys = self.prefix(self.root, b"").map(|(k, _)| (k.to_vec(), version));
-            self.batch = Some((0, keys.collect()));
+            self.batch = Some((0, crate::maps::gather!(keys)));
         }
     }
     pub fn has_batch(&self) -> bool {
@@ -280,6 +282,31 @@ pub struct Store {
     pub tree: Tree,
 }
 
+// The tree of the store at a place.
+pub fn tree(stores: &[Store], place: usize) -> Res<&Tree> {
+    let store = stores.get(place).ok_or("missing store")?;
+    Ok(&store.tree)
+}
+pub fn tree_mut(stores: &mut [Store], place: usize) -> Res<&mut Tree> {
+    let store = stores.get_mut(place).ok_or("missing store")?;
+    Ok(&mut store.tree)
+}
+
+// Swap the store with this name to a place. False when there is no such store.
+pub fn bring(stores: &mut [Store], name: &[u8], place: usize) -> bool {
+    let Some(from) = stores.iter().position(|s| s.name == name) else {
+        return false;
+    };
+    let (low, high) = (from.min(place), from.max(place));
+    let Some((left, right)) = stores.split_at_mut_checked(high) else {
+        return false;
+    };
+    if let (Some(a), Some(b)) = (left.get_mut(low), right.first_mut()) {
+        std::mem::swap(a, b);
+    }
+    true
+}
+
 // cosmos-sdk v0.46 commits to the memory store of x/capability, always with an
 // empty hash. Later releases do not. They have the store x/consensus.
 const MEMORY: &[u8] = b"mem_capability";
@@ -299,15 +326,14 @@ pub fn app_hash(stores: &mut [Store]) -> Vec<u8> {
         return hash(Vec::new());
     }
     let mut leaves = Vec::new();
-    let mut order: Vec<usize> = (0..stores.len()).collect();
-    order.sort_by(|a, b| stores[*a].name.cmp(&stores[*b].name));
     let mut memory = has_memory_store(stores);
-    for i in order {
-        if memory && stores[i].name.as_slice() > MEMORY {
+    let mut order: Vec<&mut Store> = stores.iter_mut().collect();
+    order.sort_by(|a, b| a.name.cmp(&b.name));
+    for s in order {
+        if memory && s.name.as_slice() > MEMORY {
             leaves.push(memory_leaf());
             memory = false;
         }
-        let s = &mut stores[i];
         let mut bytes = Vec::new();
         wire::frame(&mut bytes, &s.name);
         wire::frame(&mut bytes, &hash(s.tree.root_hash()));
@@ -348,11 +374,11 @@ fn replay_queries(data: &[u8], queries: Option<Reader>) -> Res<Vec<u8>> {
             return Err("duplicate store");
         }
     }
-    let mut last = 0;
+    let mut last = 0usize;
     let mut out = Vec::new();
     while !input.rest.is_empty() {
         let version = input.number()?;
-        if version == 0 || version > 0x7fffffffffffffff || (last != 0 && version != last + 1) {
+        if version == 0 || version > 0x7fffffffffffffff || (last != 0 && version != last.saturating_add(1)) {
             return Err("nonconsecutive version");
         }
         for _ in 0..input.number()? {
@@ -389,29 +415,32 @@ fn replay_queries(data: &[u8], queries: Option<Reader>) -> Res<Vec<u8>> {
             if h < first || h > last || history.is_empty() {
                 return Err("unknown state version");
             }
-            let index = h - first;
-            let roots = &history[index];
+            let index = h.saturating_sub(first);
+            let roots: &Vec<usize> = history.get(index).ok_or("unknown state version")?;
             let id = stores
                 .iter()
                 .position(|s| s.name == q.b(2))
                 .ok_or("unknown store")?;
-            let tree = &stores[id].tree;
-            let offset = 32 * (index * (stores.len() + 1) + stores.len());
-            let mut reply = message(1, &out[offset..offset + 32]);
-            bytes(&mut reply, 2, tree.node(roots[id]).digest());
+            let tree = tree(&stores, id)?;
+            let root = *roots.get(id).ok_or("unknown store")?;
+            let width = stores.len().saturating_add(1);
+            let place = index.saturating_mul(width).saturating_add(stores.len());
+            let digest = crate::table::part(&out, place.saturating_mul(32), 32);
+            let mut reply = message(1, digest);
+            bytes(&mut reply, 2, tree.node(root).digest());
             if !q.many(6).is_empty() {
                 if !q.many(3).is_empty() || !q.many(4).is_empty() || q.n(5) != 0 {
                     return Err("proof requires a single key");
                 }
                 let key = q.b(6);
-                if let Some(v) = tree.at(roots[id], key) {
+                if let Some(v) = tree.at(root, key) {
                     bytes(&mut reply, 3, &v)
                 }
                 bytes(&mut reply, 4, &crate::proof::ops(&stores, roots, id, key)?);
             } else {
                 let range = Range {
                     tree,
-                    stack: vec![roots[id]],
+                    stack: vec![root],
                     lower: q.b(3).to_vec(),
                     upper: if q.many(4).is_empty() {
                         None
@@ -443,10 +472,11 @@ pub struct Range<'a> {
     reverse: bool,
 }
 
-fn prefix_end(bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn prefix_end(bytes: &[u8]) -> Option<Vec<u8>> {
     let last = bytes.iter().rposition(|b| *b != 255)?;
-    let mut end = bytes[..=last].to_vec();
-    end[last] += 1;
+    let mut end = crate::table::head(bytes, last.saturating_add(1)).to_vec();
+    let byte = end.last_mut()?;
+    *byte = byte.saturating_add(1);
     Some(end)
 }
 
@@ -492,7 +522,7 @@ impl<'a> Iterator for Range<'a> {
             self.upper.as_deref(),
             self.reverse,
         )?;
-        Some((self.tree.low(id), self.tree.nodes.slots[id].value()))
+        Some((self.tree.low(id), self.tree.node(id).value()))
     }
 }
 
@@ -539,11 +569,11 @@ pub fn keyed_page<'a>(
         return Err("cannot use both offset and key");
     }
     let rows = Range::new(tree, root, prefix, cursor, reverse, collection);
-    let mut count = 0;
+    let mut count = 0usize;
     let mut selected = Vec::new();
     let mut response = Vec::new();
     for (full, value) in rows {
-        let k = &full[prefix.len()..];
+        let k = crate::table::tail(&full, prefix.len());
         if !cursor.is_empty() && selected.len() == limit {
             crate::proto::bytes(&mut response, 1, k);
             break;
@@ -551,7 +581,7 @@ pub fn keyed_page<'a>(
         if !filter(k, value)? {
             continue;
         }
-        count += 1;
+        count = count.saturating_add(1);
         if count <= offset {
             continue;
         }
@@ -604,7 +634,7 @@ mod tests {
                 tree.retain();
                 tree.begin_batch();
             }
-            let mut writes = std::collections::BTreeMap::new();
+            let mut writes = crate::maps::BTreeMap::new();
             for i in 250..600 {
                 writes.insert(key(i), (i % 5 != 0).then_some(b"new"));
             }

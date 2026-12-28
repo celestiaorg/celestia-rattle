@@ -8,6 +8,7 @@ use crate::{
     cache::Cache,
     proto::{Msg, bytes, integer, message},
     state::{Store, Tree},
+    table::head,
 };
 
 // Why a Go function did not return a value.
@@ -22,6 +23,7 @@ pub enum Stop {
     // This program cannot go on. The block fails, not the transaction.
     Broken(&'static str),
 }
+const MISSING: Stop = Stop::Broken("missing store");
 pub type Go<T> = Result<T, Stop>;
 
 impl From<&'static str> for Stop {
@@ -288,7 +290,7 @@ pub fn sortable(nanos: i128) -> Go<Vec<u8>> {
 // time.RFC3339, which has no fraction.
 pub fn rfc3339(nanos: i128) -> Go<Vec<u8>> {
     let mut text = sortable(nanos)?;
-    text.truncate(19);
+    text = head(&text, 19).to_vec();
     text.push(b'Z');
     Ok(text)
 }
@@ -297,7 +299,7 @@ pub fn rfc3339(nanos: i128) -> Go<Vec<u8>> {
 pub fn go_time(nanos: i128) -> Go<String> {
     let mut text = crate::txdecode::go_string(&sortable(nanos)?).replace('T', " ");
     if nanos.rem_euclid(SECOND) == 0 {
-        text.truncate(19);
+        text = text.get(..19).unwrap_or(&text).to_string();
     }
     let short = if text.len() > 19 {
         text.trim_end_matches('0')
@@ -381,55 +383,63 @@ impl<'a> Ctx<'a> {
             .slots
             .iter()
             .position(|s| s.0 == store)
-            .ok_or(Stop::Broken("missing store"))
+            .ok_or(MISSING)
     }
-    fn tree(&self, slot: usize) -> &'a Tree {
-        match self.overlay.slots[slot].1 {
-            Kind::Iavl => &self.stores[slot].tree,
+    // The kind of a store, its written values and its tree.
+    fn part(&self, slot: usize) -> Go<(&Kind, &Cache, &'a Tree)> {
+        let (_, kind, cache) = self.overlay.slots.get(slot).ok_or(MISSING)?;
+        let tree = match kind {
+            Kind::Iavl => &self.stores.get(slot).ok_or(MISSING)?.tree,
             Kind::Memory => self.memory,
             Kind::Transient => self.empty,
-        }
+        };
+        Ok((kind, cache, tree))
+    }
+    fn prices(&self, slot: usize) -> Go<Prices> {
+        Ok(self.part(slot)?.0.prices())
+    }
+    fn write(&mut self, slot: usize, key: &[u8], value: Option<&[u8]>) -> Go<()> {
+        let (_, _, cache) = self.overlay.slots.get_mut(slot).ok_or(MISSING)?;
+        cache.set(key.to_vec(), value.map(|v| v.to_vec()));
+        Ok(())
     }
     pub fn get(&mut self, store: &[u8], key: &[u8]) -> Go<Option<Vec<u8>>> {
         let i = self.slot(store)?;
-        let prices = self.overlay.slots[i].1.prices();
+        let prices = self.prices(i)?;
         self.gas.charge(prices.read, "ReadFlat")?;
         valid(key)?;
-        let value = self.overlay.slots[i].2.read(self.tree(i), key);
-        self.gas
-            .charge(prices.read_byte * key.len(), "ReadPerByte")?;
-        let size = value.map_or(0, |v| v.len());
-        self.gas.charge(prices.read_byte * size, "ReadPerByte")?;
-        Ok(value.map(|v| v.to_vec()))
+        let (_, cache, tree) = self.part(i)?;
+        let value = cache.read(tree, key).map(|v| v.to_vec());
+        let cost = |size: usize| prices.read_byte.saturating_mul(size);
+        self.gas.charge(cost(key.len()), "ReadPerByte")?;
+        let size = value.as_ref().map_or(0, |v| v.len());
+        self.gas.charge(cost(size), "ReadPerByte")?;
+        Ok(value)
     }
     pub fn has(&mut self, store: &[u8], key: &[u8]) -> Go<bool> {
         let i = self.slot(store)?;
-        self.gas
-            .charge(self.overlay.slots[i].1.prices().has, "Has")?;
+        let prices = self.prices(i)?;
+        self.gas.charge(prices.has, "Has")?;
         valid(key)?;
-        Ok(self.overlay.slots[i].2.read(self.tree(i), key).is_some())
+        let (_, cache, tree) = self.part(i)?;
+        Ok(cache.read(tree, key).is_some())
     }
     pub fn set(&mut self, store: &[u8], key: &[u8], value: &[u8]) -> Go<()> {
         let i = self.slot(store)?;
-        let prices = self.overlay.slots[i].1.prices();
+        let prices = self.prices(i)?;
         valid(key)?;
         self.gas.charge(prices.write, "WriteFlat")?;
-        self.gas
-            .charge(prices.write_byte * key.len(), "WritePerByte")?;
-        self.gas
-            .charge(prices.write_byte * value.len(), "WritePerByte")?;
-        self.overlay.slots[i]
-            .2
-            .set(key.to_vec(), Some(value.to_vec()));
-        Ok(())
+        let cost = |size: usize| prices.write_byte.saturating_mul(size);
+        self.gas.charge(cost(key.len()), "WritePerByte")?;
+        self.gas.charge(cost(value.len()), "WritePerByte")?;
+        self.write(i, key, Some(value))
     }
     pub fn delete(&mut self, store: &[u8], key: &[u8]) -> Go<()> {
         let i = self.slot(store)?;
-        self.gas
-            .charge(self.overlay.slots[i].1.prices().delete, "Delete")?;
+        let prices = self.prices(i)?;
+        self.gas.charge(prices.delete, "Delete")?;
         valid(key)?;
-        self.overlay.slots[i].2.set(key.to_vec(), None);
-        Ok(())
+        self.write(i, key, None)
     }
 
     // Iterate over the keys from lower up to, but without, upper.
@@ -441,10 +451,11 @@ impl<'a> Ctx<'a> {
         reverse: bool,
     ) -> Go<Iter> {
         let slot = self.slot(store)?;
+        let (_, cache, tree) = self.part(slot)?;
         let mut iter = Iter {
             slot,
-            mark: self.overlay.slots[slot].2.mark(),
-            stack: vec![self.tree(slot).root],
+            mark: cache.mark(),
+            stack: vec![tree.root],
             leaf: None,
             lower: lower.to_vec(),
             upper: upper.map(|u| u.to_vec()),
@@ -452,7 +463,7 @@ impl<'a> Ctx<'a> {
             current: None,
             started: false,
         };
-        iter.advance(self);
+        iter.advance(self)?;
         iter.charge(self)?;
         Ok(iter)
     }
@@ -480,10 +491,7 @@ fn valid(key: &[u8]) -> Go<()> {
     Ok(())
 }
 pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let last = prefix.iter().rposition(|b| *b != 255)?;
-    let mut end = prefix[..=last].to_vec();
-    end[last] += 1;
-    Some(end)
+    crate::state::prefix_end(prefix)
 }
 
 // An iterator sees the writes from before it was made, and no later ones.
@@ -502,10 +510,11 @@ pub struct Iter {
 impl Iter {
     // Go charges the pair it stands on when it is made and at each step.
     fn charge(&self, ctx: &mut Ctx) -> Go<()> {
-        let prices = ctx.overlay.slots[self.slot].1.prices();
+        let prices = ctx.prices(self.slot)?;
         if let Some((k, v)) = &self.current {
-            ctx.gas.charge(prices.read_byte * k.len(), "ValuePerByte")?;
-            ctx.gas.charge(prices.read_byte * v.len(), "ValuePerByte")?;
+            let cost = |size: usize| prices.read_byte.saturating_mul(size);
+            ctx.gas.charge(cost(k.len()), "ValuePerByte")?;
+            ctx.gas.charge(cost(v.len()), "ValuePerByte")?;
         }
         ctx.gas.charge(prices.next, "IterNextFlat")
     }
@@ -515,7 +524,7 @@ impl Iter {
                 return Ok(None);
             }
             self.charge(ctx)?;
-            self.advance(ctx);
+            self.advance(ctx)?;
         }
         self.started = true;
         Ok(self.current.clone())
@@ -525,9 +534,8 @@ impl Iter {
         self.current.is_some()
     }
 
-    fn advance(&mut self, ctx: &Ctx) {
-        let tree = ctx.tree(self.slot);
-        let cache = &ctx.overlay.slots[self.slot].2;
+    fn advance(&mut self, ctx: &Ctx) -> Go<()> {
+        let (_, cache, tree) = ctx.part(self.slot)?;
         loop {
             if self.leaf.is_none() {
                 let upper = self.upper.as_deref();
@@ -538,7 +546,7 @@ impl Iter {
             let key = match (stored, written) {
                 (None, None) => {
                     self.current = None;
-                    return;
+                    return Ok(());
                 }
                 (Some(k), None) => k.to_vec(),
                 (None, Some(k)) => k.clone(),
@@ -563,7 +571,7 @@ impl Iter {
             }
             if let Some(value) = value {
                 self.current = Some((key, value));
-                return;
+                return Ok(());
             }
         }
     }

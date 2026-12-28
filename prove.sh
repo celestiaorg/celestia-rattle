@@ -34,8 +34,8 @@ for name in "$@"; do
     std='const_eval = True, deps = ["@rattle//library/std"]'
     case $name in
     core)
-        cp src/{fixed,iavl,inflation,layout,limbs,lock,merkle,nmt,reader,rotation,rules,sha256,shares,signers,tally,varint}.rt "$work/core/src"
-        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod fixed;\npub mod iavl;\npub mod inflation;\npub mod layout;\npub mod limbs;\npub mod lock;\npub mod merkle;\npub mod nmt;\npub mod reader;\npub mod rotation;\npub mod rules;\npub mod sha256;\npub mod shares;\npub mod signers;\npub mod tally;\npub mod varint;\n' \
+        cp src/{fixed,halt,iavl,inflation,layout,limbs,lock,merkle,nmt,reader,rotation,rules,sha256,shares,signers,tally,varint}.rt "$work/core/src"
+        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod fixed;\npub mod halt;\npub mod iavl;\npub mod inflation;\npub mod layout;\npub mod limbs;\npub mod lock;\npub mod merkle;\npub mod nmt;\npub mod reader;\npub mod rotation;\npub mod rules;\npub mod sha256;\npub mod shares;\npub mod signers;\npub mod tally;\npub mod varint;\n' \
             >"$work/core/src/lib.rt"
         # The hash of the node can use the instructions of the CPU. The contract
         # of that foreign function is all that `sha256.rt` knows of it.
@@ -87,6 +87,11 @@ EOF
         exit 2
         ;;
     esac
+done
+# A test stops at a failed check, so the rule that code never panics is not for
+# tests. They run with rustc, see tests/unit.sh.
+for file in "${@/#/$work/}"; do
+    find "$file/src" -name '*.rt' -exec sed -i '/^#\[cfg(test)\]$/,/^\(}\|[^ ].*;\)$/d' {} +
 done
 cd "$work"
 bazel build --keep_going "${@/%/:app}"
