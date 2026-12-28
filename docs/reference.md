@@ -76,7 +76,7 @@ All code of both executables is proved memory safe: no access out of bounds,
 use after free or data race, for any input. Code can still stop at a failed
 check, such as an index that is too large.
 
-Five modules have contracts too. Their functions never panic, always return,
+Seven modules have contracts too. Their functions never panic, always return,
 and do what `specs/` says:
 
 | Module | What is proved |
@@ -86,12 +86,16 @@ and do what `specs/` says:
 | `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. The share count of a blob is the least one that holds its bytes. A light client's trust level is from one third to one, with the 64-bit product of Go. A step down a Merkle tree keeps the leaf inside the part it enters, and that part has fewer leaves. |
 | `lock.rt` | Each change of a validator's lock follows the rules in `specs/Agreement.antt`. No two blocks get a majority of precommits at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power. |
 | `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
+| `sha256.rt` | The hash is the one of FIPS 180-4, for a message of any length that memory can hold and in any number of parts. |
+| `merkle.rt` | The root of a list is the root of RFC 6962 over it. A path gives the root that its aunts define, or nothing when their number is wrong. A path that ends in the root of a list has the item at its index, or it holds two different messages with one SHA-256 hash. |
 
 The proofs do not cover:
 
 - The foreign functions. The proof of the node assumes that the 26 functions
   that `prove.sh` lists are safe to call and return. They are the Rust library
-  for signatures, hashes, HTTP/2 and compression.
+  for signatures, hashes, HTTP/2 and compression. The node hashes with the
+  SHA-256 instructions of the CPU when it has them. That `sha256_blocks` then
+  gives the state that `sha256.rt` would give is an assumption too.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
 - The rest of the behaviour. Consensus, state transitions and formats have

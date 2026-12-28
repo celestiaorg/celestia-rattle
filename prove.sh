@@ -34,9 +34,21 @@ for name in "$@"; do
     std='const_eval = True, deps = ["@rattle//library/std"]'
     case $name in
     core)
-        cp src/{varint,reader,rules,lock,tally}.rt "$work/core/src"
-        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod lock;\npub mod reader;\npub mod rules;\npub mod tally;\npub mod varint;\n' \
+        cp src/{varint,reader,rules,lock,tally,merkle,sha256}.rt "$work/core/src"
+        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod lock;\npub mod merkle;\npub mod reader;\npub mod rules;\npub mod sha256;\npub mod tally;\npub mod varint;\n' \
             >"$work/core/src/lib.rt"
+        # The hash of the node can use the instructions of the CPU. The contract
+        # of that foreign function is all that `sha256.rt` knows of it.
+        cat >>"$work/core/src/lib.rt" <<'EOF'
+ghost { use Rattle.app.specs.Sha256 as sha };
+#[total]
+fn sha256_blocks(state: &mut [u8], blocks: &[u8]) -> bool
+    ensures { sha.Absorbs state.old blocks.now state.new result }
+{
+    let _ = (state, blocks);
+    false
+}
+EOF
         cat >"$work/core/BUILD.bazel" <<EOF
 load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(name = "app", $std)
