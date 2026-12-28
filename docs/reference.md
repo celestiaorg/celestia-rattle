@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Twenty-eight modules have contracts too. Their functions do what `specs/` says. Those
+Thirty-one modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -107,6 +107,9 @@ of all but `iavl.rt` also never panic and always return:
 | `members.rt` | The change of the validator set. After a change, each address has its new power and its old priority, or stays the same, or is gone. A new member starts at -1.125 times the total power. No address gets a second place, and the total power stays below the limit. The order by power is tested only. |
 | `pace.rt` | The height, the round and the step of the consensus. They only go forward, and a commit ends its height. The fields are private, so no other code can change them. |
 | `choice.rt` | What a validator votes for. The consensus can sign only a `Choice`, and only this module makes one. Each choice keeps the rules of the lock. |
+| `median.rt` | The time of a block is the weighted median of the times in the last commit, with the rule of app versions 9 to 11. It is between the times of two good validators as long as the others have less than half of the power (`between` in `proofs/Median.antt`). |
+| `poll.rt` | An upgrade starts at five sixths of the power, and no two versions can both have it (`one_upgrade` in `proofs/Poll.antt`). The outcome of a governance vote follows from its quorum, veto and majority. The count of the votes of each delegator is tested only. |
+| `fee.rt` | The least fee is the exact price of the gas, rounded up. A charge gives the exact sum, and no charge follows one that went above the limit. The cost of a range of deletions is the one of the deletions one by one. |
 | `window.rt` | The window of missed blocks that decides about jail. A new block changes only its own bit, and the counter stays the number of missed blocks in the window. The penalty, the least number of blocks to sign and the end of the jail time are exact. |
 | `reader.rt` | The scan of a protobuf message stops for all bytes, reads only the message, and gives no more fields than bytes. |
 | `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. The share count of a blob is the least one that holds its bytes. A light client's trust level is from one third to one, with the 64-bit product of Go. A step down a Merkle tree keeps the leaf inside the part it enters, and that part has fewer leaves. |
