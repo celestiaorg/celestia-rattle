@@ -4,6 +4,7 @@
 use crate::{
     Res,
     net_info::Connection as Stats,
+    os::{Instant, Mutex, MutexGuard, Signal, lock},
     proto::{Msg, integer, message},
     secret::{FrameReader, FrameWriter, delimited},
     wire,
@@ -12,10 +13,10 @@ use std::{
     collections::VecDeque,
     net::{Shutdown, TcpStream},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 // Shared bytes let a broadcast queue one message for every peer.
@@ -62,13 +63,6 @@ const SAMPLE: Duration = Duration::from_millis(100);
 // limit in bytes. A message is admitted while the queue is below it.
 const QUEUE_BYTES: usize = 32 << 20;
 
-// No thread leaves partial state behind, so a poisoned lock is still usable.
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 struct Flow {
     start: Instant,
     bytes: u64,
@@ -77,7 +71,7 @@ struct Flow {
 impl Flow {
     fn new(rate: u64) -> Self {
         Self {
-            start: Instant::now(),
+            start: crate::os::now(),
             bytes: 0,
             limit: if rate == 0 {
                 u64::MAX
@@ -206,8 +200,8 @@ impl State {
 pub struct Connection {
     config: Config,
     state: Mutex<State>,
-    work: Condvar,
-    room: Condvar,
+    work: Signal,
+    room: Signal,
     socket: TcpStream,
     running: AtomicBool,
     stats: Arc<Stats>,
@@ -244,8 +238,8 @@ impl Connection {
                 closed: None,
                 idle: false,
             }),
-            work: Condvar::new(),
-            room: Condvar::new(),
+            work: Signal::new(),
+            room: Signal::new(),
             socket: socket.try_clone().map_err(|_| "peer socket setup")?,
             running: AtomicBool::new(true),
             stats,
@@ -268,14 +262,16 @@ impl Connection {
     // Refuse new messages, send the queued ones and then close.
     pub fn flush_close(&self) {
         let mut state = lock(&self.state);
-        state.flush_by.get_or_insert(Instant::now() + FLUSH_TIMEOUT);
+        state
+            .flush_by
+            .get_or_insert(crate::os::now() + FLUSH_TIMEOUT);
         drop(state);
         self.work.notify_all();
         self.room.notify_all();
     }
 
     fn queue(&self, id: u8, message: &Message, wait: Duration) -> bool {
-        let deadline = Instant::now() + wait;
+        let deadline = crate::os::now() + wait;
         let mut state = lock(&self.state);
         let Some(i) = state.channels.iter().position(|c| c.spec.id == id) else {
             return false;
@@ -287,14 +283,11 @@ impl Connection {
             if state.channels[i].has_room() {
                 break;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(crate::os::now());
             if left.is_zero() {
                 return false;
             }
-            state = match self.room.wait_timeout(state, left) {
-                Ok((guard, _)) => guard,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
+            state = self.room.wait(&self.state, state, left);
         }
         let channel = &mut state.channels[i];
         channel.bytes += message.len();
@@ -302,7 +295,7 @@ impl Connection {
         let wake = std::mem::take(&mut state.idle);
         drop(state);
         if wake {
-            self.work.notify_one();
+            self.work.notify_all();
         }
         true
     }
@@ -319,8 +312,8 @@ impl Connection {
     // Runs on the writer thread until the connection closes.
     pub fn write_loop(&self, mut writer: FrameWriter) {
         let mut flow = Flow::new(self.config.send_rate);
-        let mut ping = Instant::now() + self.config.ping;
-        let mut decay = Instant::now() + STATS;
+        let mut ping = crate::os::now() + self.config.ping;
+        let mut decay = crate::os::now() + STATS;
         let mut out = vec![];
         let mut sent: Vec<(u8, usize)> = vec![];
         loop {
@@ -331,7 +324,7 @@ impl Connection {
                 if state.closed.is_some() {
                     return;
                 }
-                let now = Instant::now();
+                let now = crate::os::now();
                 if state.pong_by.is_some_and(|by| now >= by) {
                     drop(state);
                     return self.close("pong timeout");
@@ -375,13 +368,8 @@ impl Connection {
                     until = until.min(now + throttle);
                 }
                 state.idle = !pending;
-                state = match self
-                    .work
-                    .wait_timeout(state, until.saturating_duration_since(now))
-                {
-                    Ok((guard, _)) => guard,
-                    Err(poisoned) => poisoned.into_inner().0,
-                };
+                let left = until.saturating_duration_since(now);
+                state = self.work.wait(&self.state, state, left);
                 state.idle = false;
             }
             drop(state);
@@ -416,9 +404,9 @@ impl Connection {
         let mut flow = Flow::new(self.config.recv_rate);
         let largest = max_packet(self.config.payload);
         let mut step = || -> Res<()> {
-            let throttle = flow.wait(Instant::now());
+            let throttle = flow.wait(crate::os::now());
             if !throttle.is_zero() {
-                std::thread::sleep(throttle);
+                crate::os::sleep(throttle);
             }
             let raw = delimited(largest, |dst| reader.exact(dst))?;
             let size = raw.len() + varint_size(raw.len());
@@ -427,7 +415,7 @@ impl Connection {
             match parse(&raw)? {
                 Packet::Ping => {
                     lock(&self.state).pong_due = true;
-                    self.work.notify_one();
+                    self.work.notify_all();
                 }
                 Packet::Pong => lock(&self.state).pong_by = None,
                 Packet::Data(channel, eof, data) => {

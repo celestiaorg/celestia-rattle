@@ -6,15 +6,16 @@ use crate::{
     Res,
     block_files::BlockFiles,
     blocksync, channels,
-    mconn::{Channel, lock},
+    maps::BTreeMap,
+    mconn::Channel,
+    os::{Mutex, Signal, lock, wait_at_most},
     proto::{Msg, integer, message},
-    switch::{Peer, Reactor, Switch, spawn},
+    switch::{Peer, Reactor, Switch},
     sync_pool::{Pair, Pool},
 };
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Condvar, Mutex, Weak},
-    time::{Duration, Instant},
+    sync::{Arc, Weak},
+    time::Duration,
 };
 
 const TICK: Duration = Duration::from_millis(20);
@@ -56,7 +57,7 @@ pub struct Sync {
     // All stored blocks, for older requests.
     archive: Mutex<Option<Arc<crate::os::Mutex<BlockFiles>>>>,
     // Signalled when a pair may be complete, and on stop.
-    arrived: Condvar,
+    arrived: Signal,
     switch: Mutex<Weak<Switch>>,
     own: Mutex<Weak<Sync>>,
     stopped: Mutex<bool>,
@@ -86,7 +87,7 @@ impl Sync {
             pool: Mutex::new(Pool::idle()),
             recent: Mutex::new(Recent::default()),
             archive: Mutex::new(None),
-            arrived: Condvar::new(),
+            arrived: Signal::new(),
             switch: Mutex::new(Weak::new()),
             own: Mutex::new(Weak::new()),
             stopped: Mutex::new(false),
@@ -122,14 +123,10 @@ impl Sync {
 
     // Wait for the next two blocks. None means that none came in time.
     pub fn pair(&self, wait: Duration) -> Option<Pair> {
-        let pool = lock(&self.pool);
-        let waited = self
-            .arrived
-            .wait_timeout_while(pool, wait, |pool| pool.pair().is_none());
-        match waited {
-            Ok((pool, _)) => pool.pair(),
-            Err(poisoned) => poisoned.into_inner().0.pair(),
-        }
+        wait_at_most(&self.arrived, &self.pool, wait, |pool| {
+            pool.pair().is_none()
+        })
+        .pair()
     }
     // The first block of the pair is committed. Serve it to others.
     pub fn applied(&self, pair: &Pair) {
@@ -138,7 +135,7 @@ impl Sync {
     }
     // The pair is invalid. Disconnect its senders and ask other peers.
     pub fn reject(&self, reason: &'static str) {
-        let senders = lock(&self.pool).reject(Instant::now());
+        let senders = lock(&self.pool).reject(crate::os::now());
         for id in senders {
             crate::show::log!("peer {id} sent an invalid block: {reason}");
             self.disconnect(&id, reason);
@@ -163,7 +160,7 @@ impl Sync {
         Arc::new(message(5, &body))
     }
     fn run(self: Arc<Self>) {
-        let mut status = Instant::now();
+        let mut status = crate::os::now();
         loop {
             {
                 let stopped = lock(&self.stopped);
@@ -174,7 +171,7 @@ impl Sync {
             let Some(switch) = lock(&self.switch).upgrade() else {
                 return;
             };
-            let now = Instant::now();
+            let now = crate::os::now();
             if now >= status {
                 switch.broadcast(channels::BLOCKSYNC.id, message(4, &[]));
                 let tip = self.is_caught_up();
@@ -195,7 +192,7 @@ impl Sync {
                 }
             }
             drop(switch);
-            std::thread::sleep(TICK);
+            crate::os::sleep(TICK);
         }
     }
     fn stored(&self, height: usize) -> Option<Arc<Vec<u8>>> {
@@ -226,7 +223,7 @@ impl Reactor for Sync {
     fn start(&self, switch: &Arc<Switch>) -> Res<()> {
         *lock(&self.switch) = Arc::downgrade(switch);
         let sync = lock(&self.own).upgrade().ok_or("block sync is gone")?;
-        spawn("block sync", move || sync.run())
+        crate::os::start!("block sync", move || sync.run())
     }
     fn stop(&self) {
         *lock(&self.stopped) = true;
@@ -237,7 +234,7 @@ impl Reactor for Sync {
         peer.try_send(channels::BLOCKSYNC.id, &Arc::new(message(4, &[])));
     }
     fn remove_peer(&self, peer: &Arc<Peer>, _: &str) {
-        lock(&self.pool).remove(&peer.id, Instant::now());
+        lock(&self.pool).remove(&peer.id, crate::os::now());
     }
     fn recv_limit(&self, _: u8, peer: &Arc<Peer>) -> usize {
         if lock(&self.pool).awaits(&peer.id) {
@@ -248,7 +245,7 @@ impl Reactor for Sync {
     }
     fn receive(&self, _: u8, peer: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
         blocksync::validate(&raw)?;
-        let now = Instant::now();
+        let now = crate::os::now();
         let m = Msg::parse(&raw)?;
         let (tag, body) = m
             .last_message(&[1, 2, 3, 4, 5])
@@ -300,14 +297,14 @@ mod tests {
         for h in heights {
             sync.serve(h, &block(h, size), &[]);
         }
-        Switch::start(config(), vec![sync]).unwrap()
+        Switch::start(config(), vec![sync.into()]).unwrap()
     }
 
     #[test]
     fn blocks_come_from_several_peers_and_are_served_again() {
         let sources = [source(1..=60, 3000), source(20..=61, 200_000)];
         let sync = Sync::new();
-        let node = Switch::start(config(), vec![sync.clone()]).unwrap();
+        let node = Switch::start(config(), vec![sync.clone().into()]).unwrap();
         for s in &sources {
             node.dial(&address(s)).unwrap();
         }
@@ -335,7 +332,7 @@ mod tests {
     fn senders_of_invalid_blocks_are_disconnected() {
         let bad = source(1..=9, 10);
         let sync = begin(1);
-        let node = Switch::start(config(), vec![sync.clone()]).unwrap();
+        let node = Switch::start(config(), vec![sync.clone().into()]).unwrap();
         node.dial(&address(&bad)).unwrap();
         assert!(sync.pair(Duration::from_secs(10)).is_some());
         sync.reject("bad block");
@@ -352,13 +349,13 @@ mod tests {
     #[test]
     fn malformed_and_unrequested_messages_end_the_connection() {
         let sync = begin(1);
-        let node = Switch::start(config(), vec![sync]).unwrap();
+        let node = Switch::start(config(), vec![sync.into()]).unwrap();
         let unrequested = message(3, &message(1, &block(3, 10)));
         let mut negative = vec![];
         integer(&mut negative, 1, usize::MAX);
         for raw in [unrequested, message(1, &negative), vec![1, 2, 3], vec![]] {
             let rude = Recorder::on(channels::BLOCKSYNC);
-            let client = Switch::start(config(), vec![rude]).unwrap();
+            let client = Switch::start(config(), vec![rude.into()]).unwrap();
             client.dial(&address(&node)).unwrap();
             client.broadcast(channels::BLOCKSYNC.id, raw);
             wait("disconnect", || client.peers().is_empty());

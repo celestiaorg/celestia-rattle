@@ -4,15 +4,18 @@
 // ask for, because that can wait for the application.
 use crate::{
     Res, channels,
-    mconn::{Channel, lock},
+    hosts::AnySource,
+    maps::BTreeSet,
+    mconn::Channel,
+    os::{Instant, Mutex, Signal, lock},
     proto::{Msg, bytes, integer, message},
     snapshot_pool::{FIELDS, Pool, Snapshot},
-    switch::{Peer, Reactor, Switch, spawn},
+    switch::{Peer, Reactor, Switch},
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, Weak},
-    time::{Duration, Instant},
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    time::Duration,
 };
 
 const TICK: Duration = Duration::from_millis(50);
@@ -42,13 +45,13 @@ struct State {
     // The peers that may still answer us with large messages.
     asked: BTreeSet<String>,
     asks: VecDeque<(Arc<Peer>, Ask)>,
-    source: Option<Arc<dyn Source>>,
+    source: Option<AnySource>,
     stopped: bool,
 }
 pub struct Snapshots {
     state: Mutex<State>,
     // Signalled on new announcements, chunks and requests, and on stop.
-    changed: Condvar,
+    changed: Signal,
     switch: Mutex<Weak<Switch>>,
     own: Mutex<Weak<Snapshots>>,
 }
@@ -65,19 +68,19 @@ impl Snapshots {
     // With `discover`, ask the peers for their snapshots from the start.
     pub fn new(discover: bool) -> Arc<Self> {
         let state = State {
-            discover: discover.then(Instant::now),
+            discover: discover.then(crate::os::now),
             ..State::default()
         };
         let snapshots = Arc::new(Self {
             state: Mutex::new(state),
-            changed: Condvar::new(),
+            changed: Signal::new(),
             switch: Mutex::new(Weak::new()),
             own: Mutex::new(Weak::new()),
         });
         *lock(&snapshots.own) = Arc::downgrade(&snapshots);
         snapshots
     }
-    pub fn serve(&self, source: Arc<dyn Source>) {
+    pub fn serve(&self, source: AnySource) {
         lock(&self.state).source = Some(source);
     }
     pub fn best(&self) -> Option<Snapshot> {
@@ -99,9 +102,9 @@ impl Snapshots {
     pub fn fetch(
         &self,
         snapshot: &Snapshot,
-        restore: &mut dyn FnMut(usize, &[u8]) -> Res<()>,
+        mut restore: impl FnMut(usize, &[u8]) -> Res<()>,
     ) -> Res<()> {
-        lock(&self.state).pool.begin(snapshot, Instant::now());
+        lock(&self.state).pool.begin(snapshot, crate::os::now());
         let result = (0..snapshot.chunks).try_for_each(|i| restore(i, &self.next()?));
         lock(&self.state).pool.end();
         result
@@ -118,10 +121,7 @@ impl Snapshots {
             if let Some(why) = state.pool.failure() {
                 return Err(why);
             }
-            state = match self.changed.wait_timeout(state, TICK) {
-                Ok((state, _)) => state,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
+            state = self.changed.wait(&self.state, state, TICK);
         }
     }
 
@@ -130,7 +130,7 @@ impl Snapshots {
             let Some(switch) = lock(&self.switch).upgrade() else {
                 return;
             };
-            let now = Instant::now();
+            let now = crate::os::now();
             let mut state = lock(&self.state);
             if state.stopped {
                 return;
@@ -153,17 +153,14 @@ impl Snapshots {
                 }
             }
             drop(switch);
-            std::thread::sleep(TICK);
+            crate::os::sleep(TICK);
         }
     }
     fn answer(self: Arc<Self>) {
         loop {
             let mut state = lock(&self.state);
             while state.asks.is_empty() && !state.stopped {
-                state = match self.changed.wait(state) {
-                    Ok(state) => state,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
+                state = self.changed.wait(&self.state, state, TICK);
             }
             if state.stopped {
                 return;
@@ -172,14 +169,14 @@ impl Snapshots {
             drop(state);
             if let Some(((peer, ask), source)) = ask {
                 if peer.is_running() {
-                    if let Err(why) = Self::reply(&peer, ask, &*source) {
+                    if let Err(why) = Self::reply(&peer, ask, &source) {
                         crate::show::log!("cannot serve a snapshot: {why}");
                     }
                 }
             }
         }
     }
-    fn reply(peer: &Peer, ask: Ask, source: &dyn Source) -> Res<()> {
+    fn reply(peer: &Peer, ask: Ask, source: &AnySource) -> Res<()> {
         match ask {
             Ask::List => {
                 for meta in source.list()?.into_iter().take(10) {
@@ -245,8 +242,8 @@ impl Reactor for Snapshots {
         *lock(&self.switch) = Arc::downgrade(switch);
         let own = lock(&self.own).upgrade().ok_or("state sync is gone")?;
         let server = own.clone();
-        spawn("state sync", move || own.run())?;
-        spawn("snapshot server", move || server.answer())
+        crate::os::start!("state sync", move || own.run())?;
+        crate::os::start!("snapshot server", move || server.answer())
     }
     fn stop(&self) {
         lock(&self.state).stopped = true;
@@ -336,16 +333,16 @@ mod tests {
     }
     fn source(height: usize, first: Option<Vec<u8>>) -> Arc<Switch> {
         let snapshots = Snapshots::new(false);
-        snapshots.serve(Arc::new(Fixed {
+        snapshots.serve(AnySource::Test(Arc::new(Fixed {
             height,
             chunks: chunks(12, 1_000_000),
             first,
-        }));
-        Switch::start(config(), vec![snapshots]).unwrap()
+        })));
+        Switch::start(config(), vec![snapshots.into()]).unwrap()
     }
     fn collect(client: &Snapshots, snapshot: &Snapshot) -> Res<Vec<Vec<u8>>> {
         let mut out = vec![];
-        client.fetch(snapshot, &mut |i, chunk| {
+        client.fetch(snapshot, |i, chunk| {
             assert_eq!(i, out.len());
             out.push(chunk.to_vec());
             Ok(())
@@ -360,7 +357,7 @@ mod tests {
         let liar = source(9, Some(vec![7; 1000]));
         let good = [source(9, None), source(9, None)];
         let client = Snapshots::new(true);
-        let node = Switch::start(config(), vec![client.clone()]).unwrap();
+        let node = Switch::start(config(), vec![client.clone().into()]).unwrap();
         node.dial(&address(&empty)).unwrap();
         wait("offer", || client.best().is_some());
         let snapshot = client.best().unwrap();
@@ -391,7 +388,7 @@ mod tests {
 
     #[test]
     fn malformed_messages_end_the_connection() {
-        let node = Switch::start(config(), vec![Snapshots::new(false)]).unwrap();
+        let node = Switch::start(config(), vec![Snapshots::new(false).into()]).unwrap();
         let zero = position(0, 3, 0);
         for (channel, raw) in [
             (channels::CHUNK, message(3, &zero)),
@@ -401,7 +398,7 @@ mod tests {
             (channels::SNAPSHOT, message(3, &position(1, 3, 0))),
             (channels::SNAPSHOT, vec![255; 9]),
         ] {
-            let client = Switch::start(config(), vec![Recorder::on(channel)]).unwrap();
+            let client = Switch::start(config(), vec![Recorder::on(channel).into()]).unwrap();
             client.dial(&address(&node)).unwrap();
             client.broadcast(channel.id, raw);
             wait("disconnect", || client.peers().is_empty());

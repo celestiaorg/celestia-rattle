@@ -13,20 +13,22 @@ use crate::{
     },
     bits::Bits,
     channels::{PARTS, WANTS},
-    mconn::{Channel, lock},
+    hosts::{AnyBlocks, AnyLink},
+    mconn::Channel,
+    mempool::View,
+    os::{Instant, Mutex, MutexGuard, Signal, lock},
+    privval::RawSigner,
     prop_state::{Entry, Key, Layout, Link, Served, State},
     prop_wire::{Compact, Hash, Packet, Recovery, Wants, encode_part, ranges},
     propagation,
     proto::Msg,
+    queue::{Receiver, Sender, channel},
     square::digest,
-    switch::{Peer, Reactor, Switch, spawn},
+    switch::{Peer, Reactor, Switch},
 };
 use std::{
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard, Weak,
-        mpsc::{Receiver, sync_channel},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Weak},
+    time::Duration,
 };
 
 const RETRY: Duration = Duration::from_millis(2500);
@@ -47,11 +49,38 @@ pub struct Delivery {
     pub peer: String,
     pub message: bft_types::Message,
 }
-pub type Deliver = Box<dyn Fn(Delivery) -> bool + Send + Sync>;
+// Where these go. This must not wait. The result is false when the queue is
+// full, and a refused message comes again later.
+pub enum Deliver {
+    Queue(Sender<Delivery>),
+    // Accept and drop everything.
+    Nowhere,
+}
+impl Deliver {
+    fn give(&self, delivery: Delivery) -> bool {
+        match self {
+            Self::Queue(sender) => sender.send(delivery),
+            Self::Nowhere => true,
+        }
+    }
+}
 // A bounded queue to the consensus thread.
 pub fn queue(size: usize) -> (Deliver, Receiver<Delivery>) {
-    let (sender, receiver) = sync_channel(size);
-    (Box::new(move |d| sender.try_send(d).is_ok()), receiver)
+    let (sender, receiver) = channel(size);
+    (Deliver::Queue(sender), receiver)
+}
+// Finds a transaction of the mempool without waiting for the application.
+pub enum Transactions {
+    Pool(View),
+    //test: Test(Box<dyn Fn(&Hash) -> Option<Arc<Vec<u8>>> + Send + Sync>),
+}
+impl Transactions {
+    fn get(&self, key: &Hash) -> Option<Arc<Vec<u8>>> {
+        match self {
+            Self::Pool(view) => view.get(key),
+            //test: Self::Test(find) => find(key),
+        }
+    }
 }
 
 pub struct Config {
@@ -60,14 +89,10 @@ pub struct Config {
     pub committed: i64,
     // The block.max_bytes of the next height.
     pub max_bytes: i64,
-    pub blocks: Arc<dyn Blocks>,
-    // Find a transaction of the mempool. This must not wait for the
-    // application.
-    pub transaction: Box<dyn Fn(&Hash) -> Option<Arc<Vec<u8>>> + Send + Sync>,
-    // Sign the document of our own compact block.
-    pub sign: Option<Box<dyn Fn(&[u8]) -> Res<Vec<u8>> + Send + Sync>>,
-    // Give a message to consensus, and return false when its queue is full.
-    // This must not wait. A refused message comes again later.
+    pub blocks: AnyBlocks,
+    pub transactions: Transactions,
+    // Signs the document of our own compact block.
+    pub signer: Option<RawSigner>,
     pub deliver: Deliver,
 }
 
@@ -116,7 +141,7 @@ pub struct Propagation {
     config: Config,
     inner: Mutex<Inner>,
     // Signalled when the worker has something to do.
-    work: Condvar,
+    work: Signal,
     budget: Mutex<Budget>,
     own: Mutex<Weak<Propagation>>,
 }
@@ -160,7 +185,7 @@ fn verify(
 
 impl Propagation {
     pub fn new(config: Config) -> Arc<Self> {
-        let now = Instant::now();
+        let now = crate::os::now();
         let this = Arc::new(Self {
             inner: Mutex::new(Inner {
                 state: State::new(config.committed),
@@ -173,7 +198,7 @@ impl Propagation {
                 retry: now + RETRY,
             }),
             config,
-            work: Condvar::new(),
+            work: Signal::new(),
             budget: Mutex::new(Budget {
                 tokens: MAX_PARTS as f64,
                 last: now,
@@ -204,7 +229,7 @@ impl Propagation {
         if let Some((peer, proposal)) = &entry.pending {
             let message = bft_types::Message::Proposal(proposal.clone());
             let peer = peer.clone();
-            if !(self.config.deliver)(Delivery { peer, message }) {
+            if !self.config.deliver.give(Delivery { peer, message }) {
                 inner.blocked = true;
                 self.work.notify_all();
                 return;
@@ -218,7 +243,7 @@ impl Propagation {
             };
             let message = bft_types::Message::Part(key.0, key.1, part.clone());
             let peer = String::new();
-            if !(self.config.deliver)(Delivery { peer, message }) {
+            if !self.config.deliver.give(Delivery { peer, message }) {
                 inner.blocked = true;
                 self.work.notify_all();
                 return;
@@ -269,7 +294,7 @@ impl Propagation {
             }
         }
         if late {
-            inner.retry = Instant::now();
+            inner.retry = crate::os::now();
         }
         self.flush(&mut inner, key);
         self.work.notify_all();
@@ -307,7 +332,7 @@ impl Propagation {
         }
         true
     }
-    fn wants(&self, peer: &dyn Link, wants: &Wants) {
+    fn wants(&self, peer: &AnyLink, wants: &Wants) {
         let height = {
             let inner = lock(&self.inner);
             if !inner.started {
@@ -331,7 +356,7 @@ impl Propagation {
         }
         let parts = wants.parts.ones().take_while(|i| *i < header.total);
         for index in parts.take(wants.missing) {
-            if !lock(&self.budget).take(Instant::now()) {
+            if !lock(&self.budget).take(crate::os::now()) {
                 return;
             }
             let Some(part) = self.config.blocks.part(wants.height, index) else {
@@ -344,7 +369,7 @@ impl Propagation {
             }
         }
     }
-    fn message(&self, channel: u8, peer: &dyn Link, raw: &[u8]) -> Res<()> {
+    fn message(&self, channel: u8, peer: &AnyLink, raw: &[u8]) -> Res<()> {
         match (channel, Packet::decode(raw)?) {
             (0x50, Packet::Compact(c)) => return self.compact(peer.id(), *c, raw.len()),
             (0x50, Packet::Haves(haves)) => {
@@ -366,7 +391,7 @@ impl Propagation {
     fn next(&self) -> Work {
         let mut inner = lock(&self.inner);
         loop {
-            let now = Instant::now();
+            let now = crate::os::now();
             if inner.stopped {
                 return Work::Stop;
             }
@@ -392,10 +417,7 @@ impl Propagation {
             } else if inner.blocked {
                 wait = wait.min(FULL);
             }
-            inner = match self.work.wait_timeout(inner, wait) {
-                Ok((guard, _)) => guard,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
+            inner = self.work.wait(&self.inner, inner, wait);
             if std::mem::take(&mut inner.blocked) {
                 return Work::Flush;
             }
@@ -415,7 +437,7 @@ impl Propagation {
                         self.flush(&mut inner, key);
                     }
                 }
-                Work::Retry => lock(&self.inner).state.retry(Instant::now()),
+                Work::Retry => lock(&self.inner).state.retry(crate::os::now()),
             }
         }
     }
@@ -458,7 +480,7 @@ impl Propagation {
             let n = compact.proposal.id.parts.total;
             added = Bits::new(2 * n);
             let find = |tx: &crate::prop_wire::TxRange| {
-                let raw = (self.config.transaction)(&tx.key)?;
+                let raw = self.config.transactions.get(&tx.key)?;
                 // The block has each transaction with its field header.
                 (tx.end <= n * PART_BYTES)
                     .then(|| (tx.start, tx.end, crate::proto::message(1, &raw)))
@@ -546,7 +568,7 @@ impl Propagation {
                 key.0
             );
             entry(&mut inner, Entry::drop_parity);
-            inner.retry = Instant::now();
+            inner.retry = crate::os::now();
             parts.retain(|(i, _)| *i < n);
         }
         for (index, part) in parts {
@@ -568,7 +590,7 @@ impl Propagation {
     // Our own proposal.
     fn propose(&self, proposal: &Proposal, parts: &PartSet) -> Res<()> {
         let _step = crate::timing::step("parity");
-        let sign = self.config.sign.as_ref().ok_or("no signer")?;
+        let signer = self.config.signer.as_ref().ok_or("no signer")?;
         let n = parts.header.total;
         if n == 0 || !parts.complete() || proposal.id.parts != parts.header {
             return Err("incomplete proposal");
@@ -601,7 +623,7 @@ impl Propagation {
             last: parts.size() - (n - 1) * PART_BYTES,
             hashes,
         };
-        compact.signature = sign(&compact.document(&self.config.chain))?;
+        compact.signature = signer.sign(&compact.document(&self.config.chain))?;
         let layout = Layout::new(compact)?;
         let shares = parity.chunks(PART_BYTES).map(|p| Arc::new(p.to_vec()));
         let shares: Vec<_> = shares.collect();
@@ -630,20 +652,20 @@ impl Reactor for Propagation {
         let own = lock(&self.own)
             .upgrade()
             .ok_or("block propagation is gone")?;
-        spawn("propagation", move || own.run())
+        crate::os::start!("propagation", move || own.run())
     }
     fn stop(&self) {
         lock(&self.inner).stopped = true;
         self.work.notify_all();
     }
     fn add_peer(&self, peer: &Arc<Peer>) {
-        lock(&self.inner).state.add_peer(peer.clone());
+        lock(&self.inner).state.add_peer(peer.clone().into());
     }
     fn remove_peer(&self, peer: &Arc<Peer>, _: &str) {
         lock(&self.inner).state.remove_peer(&peer.id);
     }
     fn receive(&self, channel: u8, peer: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
-        self.message(channel, &**peer, &raw)
+        self.message(channel, &peer.clone().into(), &raw)
     }
 }
 
@@ -658,7 +680,7 @@ impl Propagator for Consensus {
         inner.apply = true;
         if !inner.started {
             inner.started = true;
-            inner.retry = Instant::now();
+            inner.retry = crate::os::now();
         }
         self.0.work.notify_all();
     }
@@ -669,7 +691,7 @@ impl Propagator for Consensus {
         let mut inner = lock(&self.0.inner);
         inner.started = true;
         if inner.state.fetch((height, round), parts) {
-            inner.retry = Instant::now();
+            inner.retry = crate::os::now();
             self.0.work.notify_all();
         }
     }
@@ -696,6 +718,7 @@ impl Propagator for Consensus {
 pub mod tests {
     use super::*;
     use crate::maps::BTreeMap;
+    use crate::queue::Received;
     use crate::{
         bft_types::{BlockId, Message as Core},
         mconn::Message,
@@ -782,9 +805,9 @@ pub mod tests {
             chain: b"chain".to_vec(),
             committed: 4,
             max_bytes: -1,
-            blocks: store.clone(),
-            transaction: Box::new(move |key| lock(&txs).get(key).cloned()),
-            sign: Some(Box::new(move |doc| Ok(sign(&pair, doc)))),
+            blocks: AnyBlocks::Test(store.clone()),
+            transactions: Transactions::Test(Box::new(move |key| lock(&txs).get(key).cloned())),
+            signer: Some(RawSigner(pair.to_vec())),
             deliver,
         });
         let core = Consensus(net.clone());
@@ -803,17 +826,20 @@ pub mod tests {
                 log: Mutex::default(),
                 full: Mutex::new(false),
             });
-            lock(&self.net.inner).state.add_peer(fake.clone());
+            lock(&self.net.inner)
+                .state
+                .add_peer(AnyLink::Test(fake.clone()));
             fake
         }
-        fn get(&self, from: &Fake, message: &[u8]) -> Res<()> {
+        fn get(&self, from: &Arc<Fake>, message: &[u8]) -> Res<()> {
             let packet = Packet::decode(message)?;
             let channel = if matches!(packet, Packet::Wants(_)) {
                 0x51
             } else {
                 0x50
             };
-            self.net.message(channel, from, message)
+            self.net
+                .message(channel, &AnyLink::Test(from.clone()), message)
         }
         // Do the due work without a worker thread.
         fn work(&self) {
@@ -840,8 +866,10 @@ pub mod tests {
             let mut set = PartSet::empty(&proposed.id.parts);
             let mut proposals = 0;
             while !set.complete() || proposals == 0 {
-                let next = self.received.recv_timeout(Duration::from_secs(20));
-                match next.expect("block").message {
+                let Received::Item(next) = self.received.wait(Duration::from_secs(20)) else {
+                    panic!("no block");
+                };
+                match next.message {
                     Core::Proposal(p) => {
                         assert!(*p == *proposed);
                         proposals += 1;
@@ -857,7 +885,7 @@ pub mod tests {
             set.data().unwrap()
         }
         fn quiet(&self) -> bool {
-            self.received.try_recv().is_err()
+            self.received.take().is_none()
         }
         fn complete(&self, key: Key) -> bool {
             let inner = lock(&self.net.inner);
@@ -955,7 +983,7 @@ pub mod tests {
         let set = PartSet::split(&block.raw).unwrap();
         let proposed = proposal(&pair, &set, &block, 0);
         let mut nodes: Vec<Node> = (0..4).map(|_| node(&pair, 1000)).collect();
-        let start = |n: &Node| Switch::start(config(), vec![n.net.clone()]).unwrap();
+        let start = |n: &Node| Switch::start(config(), vec![n.net.clone().into()]).unwrap();
         let switches: Vec<_> = nodes.iter().map(start).collect();
         for i in 0..3 {
             switches[i].dial(&address(&switches[i + 1])).unwrap();
@@ -1290,7 +1318,7 @@ pub mod tests {
         behind.core.round(5, 2, &key(&pair));
         let switches: Vec<_> = [&ahead, &behind]
             .iter()
-            .map(|n| Switch::start(config(), vec![n.net.clone()]).unwrap())
+            .map(|n| Switch::start(config(), vec![n.net.clone().into()]).unwrap())
             .collect();
         switches[1].dial(&address(&switches[0])).unwrap();
         wait("peer", || switches[0].peers().len() == 1);
@@ -1356,7 +1384,7 @@ pub mod tests {
         let pair = pair();
         let offer = Offer::new(&pair, &[9 * PART_BYTES], 0, 1);
         let mut node = node(&pair, 2);
-        let switch = Switch::start(config(), vec![node.net.clone()]).unwrap();
+        let switch = Switch::start(config(), vec![node.net.clone().into()]).unwrap();
         node.core.round(5, 0, &key(&pair));
         let peer = node.fake("a");
         node.get(&peer, &offer.layout.message).unwrap();
@@ -1388,13 +1416,13 @@ pub mod tests {
     #[test]
     fn malformed_messages_end_the_connection() {
         let node = node(&pair(), 10);
-        let switch = Switch::start(config(), vec![node.net.clone()]).unwrap();
+        let switch = Switch::start(config(), vec![node.net.clone().into()]).unwrap();
         for (channel, raw) in [
             (PARTS, vec![1, 2, 3]),
             (WANTS, vec![]),
             (PARTS, message(4, b"")),
         ] {
-            let client = Switch::start(config(), vec![Recorder::on(channel)]).unwrap();
+            let client = Switch::start(config(), vec![Recorder::on(channel).into()]).unwrap();
             client.dial(&address(&switch)).unwrap();
             client.broadcast(channel.id, raw);
             wait("disconnect", || client.peers().is_empty());

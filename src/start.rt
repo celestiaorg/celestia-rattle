@@ -3,7 +3,7 @@
 use crate::{
     Res,
     abci::App,
-    bft_evidence::{self, Evidence},
+    bft_evidence::{self, Evidence, Height},
     bft_reactor::{self, Consensus},
     bft_state::{self, Core, Event, Parts, SystemClock},
     bft_wal::FileWal,
@@ -11,24 +11,25 @@ use crate::{
     chain::Chain,
     executor::{self, Store},
     ledger::{self, Ledger, Origin},
-    os::lock,
+    notes::{Note, Notes},
+    os::{Mutex, lock},
     p2p::{self, Feed},
     peer_link::Shared,
     privval,
-    prop_reactor::{self, Propagation},
+    prop_reactor::{self, Propagation, Transactions},
     proto::{Msg, bytes, integer, message},
+    queue::{Receiver, channel},
     rpc::Server,
     state_sync,
-    switch::{Reactor, spawn},
+    switch::{Reactor},
 };
 use std::{
     path::Path,
     sync::{
-        Arc, mpsc::{Receiver, sync_channel},
+        Arc,
     },
     time::Duration,
 };
-use crate::os::Mutex;
 
 const WAIT: Duration = Duration::from_secs(1);
 // How long the mempool may keep the application at a time, and how long it
@@ -41,7 +42,7 @@ const TICK: Duration = Duration::from_millis(50);
 const WAL: (u64, u64) = (10 << 20, 1 << 30);
 
 #[derive(Default)]
-struct Options {
+pub struct Options {
     home: String,
     genesis: Option<String>,
     rpc_port: Option<String>,
@@ -61,6 +62,7 @@ struct Options {
     // The chunks of a snapshot of the trusted height.
     snapshot_dir: Option<String>,
     p2p: Vec<String>,
+    //test: pub arm: Option<Arm>,
 }
 
 fn number(value: &str) -> Res<usize> {
@@ -68,7 +70,7 @@ fn number(value: &str) -> Res<usize> {
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Res<Self> {
+    pub fn parse(args: &[String]) -> Res<Self> {
         let mut o = Self::default();
         for argument in args {
             let (name, value) = argument.split_once('=').ok_or("expected --option=value")?;
@@ -116,15 +118,6 @@ impl Options {
     }
 }
 
-// Work for the thread of the mempool.
-enum Note {
-    // A client added a transaction: its key, signer and sequence number.
-    Added([u8; 32], Vec<u8>, u64),
-    // A block was executed: its height and transactions.
-    Committed(i64, Vec<[u8; 32]>),
-}
-type Notes = Arc<Mutex<Vec<Note>>>;
-
 struct Node {
     ledger: Arc<Mutex<Ledger>>,
     server: Shared,
@@ -134,7 +127,6 @@ struct Node {
     evidence: Arc<bft_evidence::Pool>,
     store: Arc<Store>,
     notes: Notes,
-    wake: Arc<dyn Fn() + Send + Sync>,
     signer: Option<privval::Signer>,
 }
 
@@ -209,7 +201,7 @@ impl Node {
         let evidence = bft_evidence::Pool::open(
             &home.join("data/evidence"),
             executor::point(&state)?,
-            store.clone(),
+            store.clone().into(),
         )?;
         // A crash can come after a block and before the pool knows of it.
         if let Some(record) = ledger.ctx.history.last() {
@@ -221,47 +213,34 @@ impl Node {
                 legacy_blocks: options.legacy_blocks,
                 ..Default::default()
             },
-            store.clone(),
+            store.clone().into(),
         );
         let pool = server.pool.as_mut().ok_or("missing mempool")?;
         if let Some(pending) = &mut pool.evidence {
             pending.shared = Some(evidence.clone());
         }
-        let notes = Notes::default();
-        let (wake, awake) = sync_channel(1);
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            // A full channel already wakes the thread.
-            let _ = wake.try_send(());
-        });
-        let (added, waker) = (notes.clone(), wake.clone());
-        pool.on_added(Box::new(move |key, signer, sequence| {
-            if let Ok(key) = key.try_into() {
-                lock(&added).push(Note::Added(key, signer.to_vec(), sequence as u64));
-                waker();
-            }
-        }));
+        let (wake, awake) = channel(1);
+        let notes = Notes::new(wake.clone());
+        pool.on_added(notes.clone());
         let options_p2p = peers(&chain, ledger.chain.version()?)?;
-        let waker = wake.clone();
         let (cat, driver) = Cat::new(cat_reactor::Config {
             view: pool.view(),
             salt: crate::node_key::id(&options_p2p.switch.pair[32..]).into_bytes(),
             max_bytes: 400 << 20,
             max_tx: 8 << 20,
-            wake: Box::new(move || waker()),
+            wake: Some(wake),
         });
         let propagation = propagation(&ledger, pool.view(), &store, &consensus, signer.as_ref())?;
-        let known = Arc::downgrade(&consensus);
-        let height = move |id: &str| known.upgrade()?.peer_height(id);
-        let reactors: Vec<Arc<dyn Reactor>> = vec![
-            consensus.clone(),
-            propagation.clone(),
-            cat.clone(),
-            Evidence::new(evidence.clone(), Arc::new(height)),
+        let height = Height::Consensus(Arc::downgrade(&consensus));
+        let reactors = vec![
+            consensus.clone().into(),
+            propagation.clone().into(),
+            cat.clone().into(),
+            Evidence::new(evidence.clone(), height).into(),
         ];
         let feed = Arc::new(Feed::join(options_p2p, false, reactors)?);
         // The address book prefers the peers that help consensus.
-        let pex = feed.pex.clone();
-        consensus.on_good_peer(Box::new(move |id| pex.mark_good(id)));
+        consensus.on_good_peer(feed.pex.clone());
         server.attach_consensus(consensus.clone());
         let server = Arc::new(Mutex::new(server));
         Server::make_snapshots(&server);
@@ -276,7 +255,6 @@ impl Node {
             evidence,
             store,
             notes,
-            wake,
             signer,
         };
         node.describe(true)?;
@@ -302,9 +280,9 @@ impl Node {
         let (server, notes) = (self.server.clone(), self.notes.clone());
         let feed = Arc::downgrade(&self.feed);
         let (consensus, propagation) = (self.consensus.clone(), self.propagation.clone());
-        spawn("mempool", move || {
+        crate::os::start!("mempool", move || {
             loop {
-                let _ = awake.recv_timeout(TICK);
+                let _ = awake.wait(TICK);
                 let Some(feed) = feed.upgrade() else {
                     return;
                 };
@@ -323,7 +301,7 @@ impl Node {
                         return;
                     };
                     let mut owner = Owner { app, pool };
-                    let work = std::mem::take(&mut *lock(&notes));
+                    let work = notes.take();
                     for note in work {
                         match note {
                             Note::Added(key, signer, sequence) => {
@@ -336,7 +314,7 @@ impl Node {
                     }
                     more = driver.drive(&mut owner, SLICE);
                     drop(locked);
-                    std::thread::sleep(PAUSE);
+                    crate::os::sleep(PAUSE);
                 }
             }
         })
@@ -392,46 +370,33 @@ impl Node {
     }
 
     // Take part in consensus until the stop height or an error.
-    fn consensus(mut self, options: &Options, arm: Arm, mut serving: bool) -> Result<(), String> {
+    fn consensus(mut self, options: &Options, mut serving: bool) -> Result<(), String> {
         let raw = lock(&self.ledger).state()?;
         let state = executor::chain_state(&raw)?;
         let mut propagator = prop_reactor::Consensus(self.propagation.clone());
         bft_state::Propagator::prune(&mut propagator, state.last_height);
-        let (notes, wake) = (self.notes.clone(), self.wake.clone());
-        let applied = move |height, keys| {
-            lock(&notes).push(Note::Committed(height, keys));
-            wake();
-        };
         let node = executor::Node::new(
             self.ledger.clone(),
             self.server.clone(),
             self.evidence.clone(),
             self.store.clone(),
-            Box::new(applied),
+            self.notes.clone(),
         );
         let clock = SystemClock;
         let log = Path::new(&options.home).join("data/consensus/wal");
         let now = bft_state::Clock::now(&clock);
         let parts = Parts {
-            clock: Box::new(clock),
-            wal: Box::new(FileWal::open(&log, WAL, now)?),
-            signer: match self.signer.take() {
-                Some(signer) => Some(Box::new(signer)),
-                None => None,
-            },
-            propagator: Box::new(propagator),
-            executor: Box::new(node),
+            clock: clock.into(),
+            wal: FileWal::open(&log, WAL, now)?.into(),
+            signer: self.signer.take().map(Into::into),
+            propagator: propagator.into(),
+            executor: node.into(),
         };
-        let parts = arm(
-            parts,
-            &self.feed,
-            &self.consensus,
-            options.validator.as_deref(),
-        );
+        //test: let parts = self.armed(options, parts);
         let mut core = Core::new(options.consensus.clone(), state, parts)?;
         serving = serving || self.serve_once(options)?;
         let mut trouble = None;
-        let result = self.consensus.drive(&mut core, &mut |event| match event {
+        let result = self.consensus.drive(&mut core, |event| match event {
             Event::Committed { height, .. } => {
                 if !serving {
                     match self.serve_once(options) {
@@ -475,8 +440,19 @@ impl Node {
 }
 
 // Changes the parts of a validator. Tests use this to attack other nodes.
-pub type Arm =
-    fn(Parts<'static>, &Arc<Feed>, &Arc<Consensus>, Option<&str>) -> Parts<'static>;
+#[cfg(test)]
+pub type Arm = fn(Parts, &Arc<Feed>, &Arc<Consensus>, Option<&str>) -> Parts;
+
+#[cfg(test)]
+impl Node {
+    fn armed(&self, options: &Options, parts: Parts) -> Parts {
+        let dir = options.validator.as_deref();
+        match options.arm {
+            Some(arm) => arm(parts, &self.feed, &self.consensus, dir),
+            None => parts,
+        }
+    }
+}
 
 // Block propagation with a thread that gives its results to consensus.
 fn propagation(
@@ -489,8 +465,8 @@ fn propagation(
     let state = executor::chain_state(&ledger.state()?)?;
     let (deliver, received) = prop_reactor::queue(5000);
     let target = Arc::downgrade(consensus);
-    spawn("block parts", move || {
-        while let Ok(delivery) = received.recv() {
+    crate::os::start!("block parts", move || {
+        while let Some(delivery) = received.next() {
             // Nothing sends such a message again, so keep trying.
             loop {
                 let Some(consensus) = target.upgrade() else {
@@ -508,21 +484,17 @@ fn propagation(
         chain: state.chain.clone(),
         committed: state.last_height,
         max_bytes: state.max_bytes(),
-        blocks: store.clone(),
-        transaction: Box::new(move |key| view.get(key)),
-        sign: match raw {
-            Some(raw) => Some(Box::new(move |document| raw.sign(document))),
-            None => None,
-        },
+        blocks: store.clone().into(),
+        transactions: Transactions::Pool(view),
+        signer: raw,
         deliver,
     }))
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    run_with(args, |parts, _, _, _| parts)
+    run_with(Options::parse(args)?)
 }
-pub fn run_with(args: &[String], arm: Arm) -> Result<(), String> {
-    let options = Options::parse(args)?;
+pub fn run_with(options: Options) -> Result<(), String> {
     let node = Node::open(&options)?;
     let mut serving = false;
     let begin = lock(&node.ledger).chain.height();
@@ -537,5 +509,5 @@ pub fn run_with(args: &[String], arm: Arm) -> Result<(), String> {
     crate::show::log!("consensus at height {}", node.height() + 1);
     node.feed.sync.end();
     node.describe(false)?;
-    node.consensus(&options, arm, serving)
+    node.consensus(&options, serving)
 }

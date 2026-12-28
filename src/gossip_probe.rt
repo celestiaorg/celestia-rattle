@@ -9,24 +9,18 @@ use crate::{
     cat_reactor::{Admission, Cat, Config as CatConfig, Owner, Verdict},
     chain::{Replica, sync_response},
     channels::STATE,
-    mconn::lock,
+    maps::BTreeMap,
     node_key,
+    os::{Mutex, lock},
     p2p::Options,
-    prop_reactor::{self, Blocks, Config, Consensus, Delivery, Propagation},
+    privval::RawSigner,
+    prop_reactor::{self, Blocks, Config, Consensus, Deliver, Delivery, Propagation, Transactions},
     proto::{bytes, integer, message},
+    queue::{Receiver, channel},
     sync_pool::Pair,
     sync_reactor::Sync,
 };
-use std::{
-    collections::BTreeMap,
-    io::BufRead,
-    path::Path,
-    sync::{
-        Arc, Mutex,
-        mpsc::{Receiver, sync_channel},
-    },
-    time::Duration,
-};
+use std::{io::BufRead, path::Path, sync::Arc, time::Duration};
 
 const LIMITS: Limits = Limits {
     txs: 1 << 20,
@@ -36,7 +30,7 @@ const LIMITS: Limits = Limits {
 
 // The last blocks, for peers that are behind.
 #[derive(Default)]
-struct Store(Mutex<BTreeMap<i64, PartSet>>);
+pub struct Store(Mutex<BTreeMap<i64, PartSet>>);
 impl Store {
     fn push(&self, height: i64, parts: PartSet) {
         let mut blocks = lock(&self.0);
@@ -100,7 +94,7 @@ impl Probe {
     // Collect a block from the messages for consensus.
     fn consensus(&mut self) -> Res<()> {
         for _ in 0..100 {
-            let Ok(delivery) = self.received.try_recv() else {
+            let Some(delivery) = self.received.take() else {
                 return Ok(());
             };
             match delivery.message {
@@ -232,38 +226,31 @@ pub fn run(args: &[String]) -> Res<()> {
     bytes(&mut leader, 1, &pair[32..]);
 
     let store = Arc::new(Store::default());
-    let propagation = |deliver: prop_reactor::Deliver| {
+    let propagation = |deliver: Deliver| {
         let view = replica.pool.view();
         Propagation::new(Config {
             chain: chain.clone(),
             committed: 0,
             max_bytes: -1,
-            blocks: store.clone(),
-            transaction: Box::new(move |key| view.get(key)),
-            sign: Some(Box::new(move |document| {
-                let mut signature = vec![0; 64];
-                crate::privval::consensus_sign(&pair, document, &mut signature)
-                    .then_some(signature)
-                    .ok_or("cannot sign")
-            })),
+            blocks: store.clone().into(),
+            transactions: Transactions::Pool(view),
+            signer: Some(RawSigner(pair.to_vec())),
             deliver,
         })
     };
     let (deliver, received) = prop_reactor::queue(5000);
-    let (wake, awake) = sync_channel(1);
+    let (wake, awake) = channel(1);
     let (cat, mut driver) = Cat::new(CatConfig {
         view: replica.pool.view(),
         salt: node_key::id(&options.switch.pair[32..]).into_bytes(),
         max_bytes: 400 << 20,
         max_tx: 8 << 20,
-        wake: Box::new(move || {
-            let _ = wake.try_send(());
-        }),
+        wake: Some(wake),
     });
     let mut probe = Probe {
         sync: Sync::new(),
         propagation: propagation(deliver),
-        mirror: propagation(Box::new(|_| true)),
+        mirror: propagation(Deliver::Nowhere),
         received,
         proposal: None,
         rebuilt: BTreeMap::new(),
@@ -272,15 +259,19 @@ pub fn run(args: &[String]) -> Res<()> {
         height: 0,
         replica,
     };
-    let (switch, _pex) = options.start(vec![probe.sync.clone(), probe.propagation.clone(), cat])?;
+    let (switch, _pex) = options.start(vec![
+        probe.sync.clone().into(),
+        probe.propagation.clone().into(),
+        cat.into(),
+    ])?;
     println!("peer {}", switch.address());
     probe.sync.begin(probe.replica.height());
 
-    let (submit, submitted) = sync_channel(100);
-    std::thread::spawn(move || {
+    let (submit, submitted) = channel(100);
+    crate::os::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { return };
-            if submit.send(line).is_err() {
+            if !submit.push(line) {
                 return;
             }
         }
@@ -292,7 +283,7 @@ pub fn run(args: &[String]) -> Res<()> {
             told = probe.height;
             switch.broadcast(STATE.id, round_step(told));
         }
-        let _ = awake.recv_timeout(Duration::from_millis(10));
+        let _ = awake.wait(Duration::from_millis(10));
         probe.consensus()?;
         let applied = probe.apply()?;
         let height = probe.replica.height() as i64 - 1;
@@ -302,7 +293,7 @@ pub fn run(args: &[String]) -> Res<()> {
             let keys: Vec<_> = keys.into_iter().filter_map(|k| k.try_into().ok()).collect();
             driver.committed(&mut owner, height, &keys);
         }
-        while let Ok(line) = submitted.try_recv() {
+        while let Some(line) = submitted.take() {
             let tx = Arc::new(unhex(&line)?);
             if let Verdict::Added { signer, sequence } = owner.admit(&tx) {
                 let key = tx_hash(&tx).try_into().map_err(|_| "invalid tx key")?;
