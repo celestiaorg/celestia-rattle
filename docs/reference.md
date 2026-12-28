@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Thirty-five modules have contracts too. Their functions do what `specs/` says. Those
+Thirty-seven modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -135,6 +135,8 @@ of all but `iavl.rt` also never panic and always return:
 | `decimal.rt` | The operations of the SDK on whole numbers and decimals: each result is the exact one, rounded in the way of Go, and in the range that the store holds. An error means that the result is out of range, or a division by zero. |
 | `multistore.rt` | The app hash is the Merkle root over the name and the root of each store. Two states with one app hash have the same stores with the same roots, or they show two different messages with one SHA-256 hash. The stores are in the order of their names, whatever order they come in. |
 | `trust.rt` | The light client follows a header only to one on the same chain that is higher and later, whose commit is for that header and whose validators have the root in it. For the next height, the trusted header must name those validators. Going back, the trusted header must name the hash of the block below. |
+| `rewards.rt` | The split of the fees of a block. The rewards of the validators and the part for the community give exactly the fees, and each reward is the commission and the part of the delegators. A validator gets its part by voting power, with the rounding of Go. A delegator has earned its stake times the growth of the rewards of one token, for each time between two slashes. A payment is never more than there is, and its whole coins and dust give exactly the amount. |
+| `schedule.rt` | The locked coins of a vesting account: the original coins without the free and the delegated ones, for all four kinds of accounts. A delegation uses the locked coins first, and a payout gives the free ones back first. The two parts together change by exactly the amount. |
 | `money.rt` | Sums and differences of amounts, which the store has as decimal digits. A payment keeps the sum of the two balances, takes the exact amount, and leaves the locked coins. A sum is never above the highest amount. The share of a slash or of a redelegation is the exact quotient, rounded down, and never overflows. |
 | `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. The contracts hold when a function returns. No proof says that each unused node is freed, or that the file has the right nodes. |
 | `inflation.rt` | The yearly rate of new tokens, with the rounding of Go at each step. It is never above the first rate and never below 1.5 percent, and its calculation never overflows. The part of a year since the last block, and the products and quotients of decimals of 128 bits, are the nearest ones, with ties to the even one. |

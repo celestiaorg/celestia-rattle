@@ -3,10 +3,11 @@ use crate::sdk_math::Value;
 use crate::{
     Res, address, bank,
     cache::Cache,
-    json,
+    json, limits,
     mint::amount,
     params::decimal,
     proto::{Msg, bytes, integer, message},
+    rewards,
     state::Tree,
 };
 
@@ -215,9 +216,6 @@ pub fn delegation(
     Ok(())
 }
 
-fn credit(cache: &mut Cache, tree: &Tree, k: Vec<u8>, d: &[u8], n: u128) -> Res<()> {
-    credit_decimal(cache, tree, k, d, n.to_string().as_bytes())
-}
 fn credit_decimal(cache: &mut Cache, tree: &Tree, k: Vec<u8>, d: &[u8], n: &[u8]) -> Res<()> {
     let old = Msg::parse(cache.read(tree, &k).ok_or("missing distribution record")?)?;
     let mut total = n.to_vec();
@@ -283,57 +281,56 @@ pub fn begin(
         return Ok(());
     }
     let votes = Msg::parse(req.b(2))?.many(2);
-    let mut total = 0u128;
     let mut voters = Vec::new();
     for raw in votes {
         let v = Msg::parse(Msg::parse(raw)?.b(1))?;
-        let power = v.n(3) as u128;
-        total = total.checked_add(power).ok_or("power overflow")?;
-        voters.push((v.b(1), power));
+        voters.push((v.b(1), v.n(3) as u128));
     }
+    let powers: Vec<(u128, u128)> = voters.iter().map(|(_, power)| (*power, 0)).collect();
+    let total = rewards::power(&powers)?;
     crate::events::distribute(out, amounts);
     // Store event values as scaled digits so their 18 places survive
     // even when the whole fee fits in u128 but the scaled value does not.
     let mut allocated: Vec<(Vec<u8>, Rewards, Rewards)> =
         vec![(vec![], vec![], vec![]); voters.len()];
-    for (d, fees) in amounts {
-        let mut remaining = crate::mint::product(fees, SCALE)?;
-        if total > 0 {
-            let stake = staking.ok_or("missing staking store")?;
-            let p = Msg::parse(
-                cache
-                    .read(tree, &[9])
-                    .ok_or("missing distribution params")?,
+    // The operator of each voter, and its power and rate.
+    let mut operators = Vec::new();
+    let mut shares = Vec::new();
+    let mut tax = 0;
+    if total > 0 && !amounts.is_empty() {
+        let stake = staking.ok_or("missing staking store")?;
+        let p = Msg::parse(
+            cache
+                .read(tree, &[9])
+                .ok_or("missing distribution params")?,
+        )?;
+        tax = amount(p.b(1))?;
+        for ((address, power), record) in voters.iter().zip(&mut allocated) {
+            let op = stake
+                .at(stake.root, &key(0x22, address))
+                .ok_or("validator does not exist")?;
+            let val = Msg::parse(
+                stake
+                    .at(stake.root, &key(0x21, op))
+                    .ok_or("missing validator")?,
             )?;
-            let multiplier = SCALE
-                .checked_sub(amount(p.b(1))?)
-                .ok_or("invalid community tax")?;
-            let rewards = crate::mint::product(fees, multiplier)?;
-            for ((address, power), record) in voters.iter().zip(&mut allocated) {
-                let op = stake
-                    .at(stake.root, &key(0x22, address))
-                    .ok_or("validator does not exist")?;
-                let val = Msg::parse(
-                    stake
-                        .at(stake.root, &key(0x21, op))
-                        .ok_or("missing validator")?,
-                )?;
-                let rates = Msg::parse(Msg::parse(val.b(10))?.b(1))?;
-                let fraction = power.checked_mul(SCALE).and_then(|n| n.checked_div(total));
-                let fraction = fraction.ok_or("vote power overflow")?;
-                let reward = crate::mint::share(&rewards, fraction, false)?;
-                let commission = crate::mint::share(&reward, amount(rates.b(1))?, true)?;
-                record.0 = address::prefixed(op, b"celestiavaloper");
-                credit_decimal(cache, tree, key(7, op), d, &commission)?;
-                let shared = crate::limits::decimal_sub(&reward, &commission)?;
-                credit_decimal(cache, tree, key(6, op), d, &shared)?;
-                credit_decimal(cache, tree, key(2, op), d, &reward)?;
-                remaining = crate::limits::decimal_sub(&remaining, &reward)?;
-                record.1.push((d.clone(), commission));
-                record.2.push((d.clone(), reward));
-            }
+            let rates = Msg::parse(Msg::parse(val.b(10))?.b(1))?;
+            record.0 = address::prefixed(op, b"celestiavaloper");
+            operators.push(op);
+            shares.push((*power, amount(rates.b(1))?));
         }
-        credit_decimal(cache, tree, vec![0], d, &remaining)?;
+    }
+    for (d, fees) in amounts {
+        // Without votes, all fees go to the community.
+        let (parts, left) = rewards::allocate(fees, tax, &shares, limits::DECIMAL_MAX)?;
+        for ((op, part), record) in operators.iter().zip(parts).zip(&mut allocated) {
+            credit_decimal(cache, tree, key(7, op), d, &part.commission)?;
+            credit_decimal(cache, tree, key(6, op), d, &part.shared)?;
+            credit_decimal(cache, tree, key(2, op), d, &part.reward)?;
+            record.1.push((d.clone(), part.commission));
+            record.2.push((d.clone(), part.reward));
+        }
+        credit_decimal(cache, tree, vec![0], d, &left)?;
     }
     if total > 0 {
         for (op, commission, rewards) in allocated {
@@ -485,11 +482,7 @@ pub fn slash(
     if burn == 0 || tokens == 0 {
         return Ok(());
     }
-    let burn = burn.min(tokens);
-    let (mut fraction, r) = crate::staking::mul_div(SCALE, burn, tokens)?;
-    if r > 0 {
-        fraction = fraction.saturating_add(1);
-    }
+    let fraction = rewards::slashed(burn.min(tokens), tokens)?;
     let period = close(cache, tree, op, tokens)?;
     slash_record(cache, op, height, period, fraction.to_string().as_bytes());
     Ok(())
@@ -566,7 +559,7 @@ fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> 
             tree,
             history.clone(),
             coin.b(1),
-            &crate::limits::ratio(coin.b(2), tokens)?,
+            &rewards::per_token(coin.b(2), tokens)?,
         )?;
     }
     let mut fresh = Vec::new();
@@ -672,27 +665,18 @@ fn calculate(
         let stake = Value::stored(Msg::parse(delegation)?.b(3))?
             .times(amount(validator.b(5))?)?
             .quotient(&Value::stored(validator.b(6))?, false)?;
-        if current.cmp(&stake).is_gt() {
-            if current.minus(&stake)?.cmp(&Value::stored(b"3")?).is_gt() {
-                return Err("calculated final stake greater than current stake");
-            }
-            current = stake;
-        }
+        current = rewards::last_stake(current, stake)?;
     }
     segments.push((current, end));
     let mut out = vec![];
     for raw in Msg::parse(&segments.last().ok_or("missing period")?.1)?.many(1) {
         let c = Msg::parse(raw)?;
         let d = c.b(1);
-        let mut reward = vec![48];
-        let mut prior = read_coin(&initial, d)?;
+        let mut times = Vec::new();
         for (stake, record) in &segments {
-            let next = read_coin(record, d)?;
-            let ratio = crate::limits::decimal_sub(next, prior)?;
-            let part = Value::stored(&ratio)?.fixed_product(stake)?.encode();
-            reward = crate::limits::decimal_add(&reward, &part)?;
-            prior = next;
+            times.push((stake, read_coin(record, d)?));
         }
+        let reward = rewards::earned(read_coin(&initial, d)?, &times, limits::DECIMAL_MAX)?;
         append_digits(&mut out, d, &reward);
     }
     Ok(out)
@@ -734,23 +718,17 @@ pub fn before(
         let c = Msg::parse(item)?;
         let d = c.b(1);
         let reward = read_coin(&calculated, d)?;
-        let available = c.b(2);
-        let reward = if (reward.len(), reward) > (available.len(), available) {
-            available
-        } else {
-            reward
-        };
-        let remaining = crate::limits::decimal_sub(available, reward)?;
+        let (reward, remaining) = rewards::pay(c.b(2), reward, limits::DECIMAL_MAX)?;
         append_digits(&mut left, d, &remaining);
-        let (whole, dust) = crate::mint::split(reward)?;
-        if !whole.is_empty() {
+        let (whole, dust) = rewards::split(&reward, limits::DECIMAL_MAX)?;
+        if whole != b"0" {
             let user = pair(10, &del, &op);
             if cache.read(tree, &user).is_none() {
                 cache.set(user.clone(), Some(Vec::new()));
             }
-            credit_decimal(cache, tree, user, d, whole)?;
+            credit_decimal(cache, tree, user, d, &whole)?;
         }
-        credit(cache, tree, vec![0], d, dust)?;
+        credit_decimal(cache, tree, vec![0], d, &dust)?;
     }
     cache.set(outstanding, Some(left));
     // Even a zero-reward withdrawal rewrites the pool.
@@ -853,9 +831,9 @@ fn commission(cache: &mut Cache, tree: &Tree, op: &[u8]) -> Res<Vec<u8>> {
     let mut remainder = Vec::new();
     for item in Msg::parse(raw)?.many(1) {
         let c = Msg::parse(item)?;
-        let (whole, dust) = crate::mint::split(c.b(2))?;
-        append_digits(&mut paid, c.b(1), whole);
-        append(&mut remainder, c.b(1), dust);
+        let (whole, dust) = rewards::split(c.b(2), limits::DECIMAL_MAX)?;
+        append_digits(&mut paid, c.b(1), &whole);
+        append_digits(&mut remainder, c.b(1), &dust);
     }
     let outstanding = key(2, op);
     let mut left = Vec::new();
@@ -867,7 +845,7 @@ fn commission(cache: &mut Cache, tree: &Tree, op: &[u8]) -> Res<Vec<u8>> {
     .many(1)
     {
         let c = Msg::parse(item)?;
-        let debit = crate::mint::product(read_coin(&paid, c.b(1))?, SCALE)?;
+        let debit = rewards::product(read_coin(&paid, c.b(1))?, SCALE)?;
         append_digits(
             &mut left,
             c.b(1),
@@ -1457,9 +1435,9 @@ pub fn charge_removal(
         let mut interim = cache.clone();
         for raw in Msg::parse(commission)?.many(1) {
             let c = Msg::parse(raw)?;
-            let (_, dust) = crate::mint::split(c.b(2))?;
-            if dust != 0 {
-                credit(&mut interim, tree, vec![0], c.b(1), dust)?;
+            let (_, dust) = rewards::split(c.b(2), limits::DECIMAL_MAX)?;
+            if dust != b"0" {
+                credit_decimal(&mut interim, tree, vec![0], c.b(1), &dust)?;
             }
         }
         pool = interim.read(tree, &[0]).unwrap_or_default().len();
@@ -1519,7 +1497,7 @@ pub fn fund<T: ToString>(
             tree,
             vec![0],
             d,
-            &crate::mint::product(n.to_string().as_bytes(), SCALE)?,
+            &rewards::product(n.to_string().as_bytes(), SCALE)?,
         )?;
     }
     let new = cache
@@ -1534,7 +1512,7 @@ fn combine(a: &[u8], b: &[u8], scale: u128) -> Res<Vec<u8>> {
     for (raw, mul) in [(a, 1), (b, scale)] {
         for c in Msg::parse(raw)?.many(1) {
             let coin = Msg::parse(c)?;
-            let n = crate::mint::product(coin.b(2), mul)?;
+            let n = rewards::product(coin.b(2), mul)?;
             let value = totals.entry(coin.b(1).to_vec()).or_insert(vec![48]);
             *value = crate::limits::decimal_add(value, &n)?;
         }
@@ -1645,7 +1623,7 @@ pub fn spend(cache: &mut Cache, tree: &Tree, coins: &[(&[u8], String)]) -> Res<b
         let Some(value) = remaining.get_mut(*d) else {
             return Ok(false);
         };
-        let cost = crate::mint::product(n.as_bytes(), SCALE)?;
+        let cost = rewards::product(n.as_bytes(), SCALE)?;
         let Ok(left) = crate::limits::decimal_sub(value, &cost) else {
             return Ok(false);
         };
@@ -1755,11 +1733,11 @@ pub fn deposit(
     let mut totals = vec![];
     let mut shared = vec![];
     for (d, n) in &tx.input.coins {
-        let total = crate::mint::product(n.as_bytes(), SCALE)?;
-        let fee = crate::mint::share(&total, rate, true)?;
-        shared.push((d.to_vec(), crate::limits::decimal_sub(&total, &fee)?));
-        commission.push((d.to_vec(), fee));
-        totals.push((d.to_vec(), total));
+        let total = rewards::product(n.as_bytes(), SCALE)?;
+        let part = rewards::divide(total, rate, limits::DECIMAL_MAX)?;
+        shared.push((d.to_vec(), part.shared));
+        commission.push((d.to_vec(), part.commission));
+        totals.push((d.to_vec(), part.reward));
     }
     for (tag, coins) in [(7, &commission), (6, &shared), (2, &totals)] {
         let k = key(tag, &op);
