@@ -76,8 +76,8 @@ All code of both executables is proved memory safe: no access out of bounds,
 use after free or data race, for any input. Code can still stop at a failed
 check, such as an index that is too large.
 
-Fourteen modules have contracts too. Their functions never panic, always return,
-and do what `specs/` says:
+Fifteen modules have contracts too. Their functions do what `specs/` says. Those
+of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
 | --- | --- |
@@ -94,6 +94,7 @@ and do what `specs/` says:
 | `layout.rt` | The layout of ADR-013. The square is the smallest one with room for the shares, and the subtrees of a blob have the width that the threshold gives. Each blob starts at the next multiple of its width. The space that the builder sets aside for blobs is enough, in any order of them. The subtrees of a blob cover its shares in order, each the widest that fits. |
 | `limbs.rt` | Natural numbers of any size. Comparison, sum, difference, product, both divisions, and the decimal text in both directions give the exact number. |
 | `fixed.rt` | The signed numbers and the decimals of the SDK, on `limbs.rt`. Sum, product and quotient are exact, with the sign and the rounding toward zero of Go. A decimal becomes whole toward zero, up, or to the nearest number, with ties to the even one. A number fits when it is less than 2^256. |
+| `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. The contracts hold when a function returns. They do not cover `retain`, `rebuild`, `pin` and `release`, which free the nodes of old versions. |
 | `inflation.rt` | The yearly rate of new tokens, with the rounding of Go at each step. It is never above the first rate and never below 1.5 percent, and its calculation never overflows. The part of a year since the last block, and the products and quotients of decimals of 128 bits, are the nearest ones, with ties to the even one. |
 
 The proofs do not cover:
