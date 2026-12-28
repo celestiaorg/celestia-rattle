@@ -15,6 +15,7 @@ use crate::{
     },
     bft_votes::{self, HeightVotes, VoteError, VoteSet},
     bft_wal::{Record, Wal, WalError},
+    lock::{Cast, Lock},
     sha256::hash,
     ticker::{Ticker, Timeout},
 };
@@ -242,17 +243,6 @@ pub enum Event {
     Warning(String),
 }
 
-// The block that we precommitted. We prevote only this block until a later
-// round has a majority for another one.
-struct Lock {
-    round: i32,
-    id: BlockId,
-    // Votes must be later than this time.
-    time: i128,
-    // A lock from the log has no block when a peer sent it.
-    block: Option<Held>,
-}
-
 // What follows a precommit.
 #[derive(Clone, Copy)]
 enum Next {
@@ -322,7 +312,13 @@ pub struct Core<'a> {
     // did not decode.
     parts: Option<PartSet>,
     block: Option<Held>,
-    lock: Option<Lock>,
+    // The block that we precommitted. We prevote only this block until a later
+    // round has a majority for another one.
+    lock: Lock,
+    // The block of the lock. A lock from the log has none when a peer sent it.
+    locked_block: Option<Held>,
+    // While we have a lock, votes must be later than this time.
+    locked_time: i128,
     // The last block with a prevote majority, and its round.
     valid: Option<(i32, Held)>,
     commit_round: Option<i32>,
@@ -392,7 +388,9 @@ impl<'a> Core<'a> {
             proposal: None,
             parts: None,
             block: None,
-            lock: None,
+            lock: Lock::default(),
+            locked_block: None,
+            locked_time: 0,
             valid: None,
             commit_round: None,
             waited: false,
@@ -540,18 +538,13 @@ impl<'a> Core<'a> {
             || vote.id.nil()
             || vote.height != self.height
             || vote.address != self.address
-            || self.lock.as_ref().is_some_and(|l| l.round >= vote.round)
+            || !self.lock.restore(vote.round as usize, &vote.id)
         {
             return;
         }
-        let block = self.block.clone().filter(|b| b.id() == vote.id);
-        self.lock = Some(Lock {
-            round: vote.round,
-            id: vote.id.clone(),
-            time: vote.time,
-            block: None,
-        });
-        if let Some(block) = block {
+        self.locked_block = None;
+        self.locked_time = vote.time;
+        if let Some(block) = self.block.clone() {
             self.fill_lock(&block);
         }
     }
@@ -567,16 +560,16 @@ impl<'a> Core<'a> {
 
     // Give a lock from the log its block, so that we can propose it again.
     fn fill_lock(&mut self, block: &Held) {
-        let Some(lock) = &mut self.lock else {
+        let Some((round, id)) = self.locked() else {
             return;
         };
-        if lock.block.is_some() || lock.id != block.id() {
+        if self.locked_block.is_some() || *id != block.id() {
             return;
         }
-        lock.block = Some(block.clone());
-        lock.time = block.block.time;
-        if self.valid.as_ref().is_none_or(|v| v.0 < lock.round) {
-            self.valid = Some((lock.round, block.clone()));
+        self.locked_block = Some(block.clone());
+        self.locked_time = block.block.time;
+        if self.valid.as_ref().is_none_or(|v| v.0 < round) {
+            self.valid = Some((round, block.clone()));
         }
     }
 
@@ -766,7 +759,7 @@ impl<'a> Core<'a> {
             last_validators: Some(self.state.last_validators.clone()),
             commit_time: self.commit_time,
             block: self.block.clone(),
-            locked: self.lock.as_ref().map(|l| (l.round, l.block.clone())),
+            locked: self.locked().map(|l| (l.0, self.locked_block.clone())),
             valid: self.valid.clone(),
             commit_round: self.commit_round,
             last_round: self.votes.round(),
@@ -774,7 +767,7 @@ impl<'a> Core<'a> {
         }
     }
     pub fn locked(&self) -> Option<(i32, &BlockId)> {
-        self.lock.as_ref().map(|l| (l.round, &l.id))
+        self.lock.get().map(|(round, id)| (round as i32, id))
     }
 
     // Helpers.
@@ -1008,7 +1001,8 @@ impl<'a> Core<'a> {
         self.proposal = None;
         self.parts = None;
         self.block = None;
-        self.lock = None;
+        self.lock = Lock::default();
+        self.locked_block = None;
         self.valid = None;
         self.commit_round = None;
         self.waited = false;
@@ -1169,9 +1163,16 @@ impl<'a> Core<'a> {
 
     // The block to prevote for.
     fn choose(&mut self) -> BlockId {
-        if let Some(lock) = &self.lock {
-            return lock.id.clone();
-        }
+        let free = if self.locked().is_none() {
+            self.judge()
+        } else {
+            BlockId::default()
+        };
+        self.lock.prevote(free)
+    }
+
+    // The proposed block when it is good, else nil.
+    fn judge(&mut self) -> BlockId {
         let Some(held) = self.block.clone() else {
             return BlockId::default();
         };
@@ -1276,41 +1277,29 @@ impl<'a> Core<'a> {
     // Update the lock for a prevote majority. None is a precommit for nil. The
     // inner block is missing for a lock from the log.
     fn precommit_block(&mut self, height: i64, round: i32, id: &BlockId) -> Option<Option<Held>> {
-        // A replay can resume below the round of a restored lock. An older
-        // majority must not move the lock.
-        if self.lock.as_ref().is_some_and(|l| round < l.round) {
+        let held = self.block.clone().filter(|b| b.id() == *id);
+        let moves = self.lock.moves(round as usize, id);
+        if let Some(held) = held.as_ref().filter(|_| moves)
+            && let Err(why) = self.executor.validate(&self.state, &held.block)
+        {
+            self.fail(format!("majority prevoted for an invalid block: {why}"));
             return None;
         }
-        if id.nil() {
-            self.lock = None;
-            return None;
+        // The application needs the block for an extension. A precommit for nil
+        // keeps the lock and lets the others start the next round.
+        let bare = self.locked_block.is_none() && self.state.extensions(height);
+        let cast = self.lock.precommit(round as usize, id, held.is_some(), bare);
+        if moves {
+            self.locked_time = held.as_ref().map_or(0, |b| b.block.time);
+            self.locked_block = held;
         }
-        if let Some(lock) = self.lock.as_mut().filter(|l| l.id == *id) {
-            lock.round = round;
-            let block = lock.block.clone();
-            // The application needs the block for an extension. A precommit for
-            // nil keeps the lock and lets the others start the next round.
-            if block.is_none() && self.state.extensions(height) {
-                return None;
+        match cast {
+            Cast::Block => return Some(self.locked_block.clone()),
+            Cast::Nil => {}
+            Cast::Fetch => {
+                self.expect(height, round, id);
             }
-            return Some(block);
         }
-        if let Some(held) = self.block.clone().filter(|b| b.id() == *id) {
-            if let Err(why) = self.executor.validate(&self.state, &held.block) {
-                self.fail(format!("majority prevoted for an invalid block: {why}"));
-                return None;
-            }
-            self.lock = Some(Lock {
-                round,
-                id: id.clone(),
-                time: held.block.time,
-                block: Some(held.clone()),
-            });
-            return Some(Some(held));
-        }
-        // The majority has a block that we do not have.
-        self.lock = None;
-        self.expect(height, round, id);
         None
     }
 
@@ -1356,7 +1345,7 @@ impl<'a> Core<'a> {
         let Some(id) = self.majority(round, PRECOMMIT) else {
             return self.fail("commit without a majority".to_string());
         };
-        let locked = self.lock.as_ref().and_then(|l| l.block.clone());
+        let locked = self.locked_block.clone();
         if matches(&locked, &id) {
             self.parts = locked.as_ref().map(|b| (*b.parts).clone());
             self.block = locked;
@@ -1631,8 +1620,8 @@ impl<'a> Core<'a> {
         let majority = self.majority(round, PREVOTE);
         if let Some(id) = &majority {
             // A later majority for another block releases the lock.
-            if round <= self.round {
-                self.lock.take_if(|l| l.round < round && l.id != *id);
+            if round <= self.round && self.lock.release(round as usize, id) {
+                self.locked_block = None;
             }
             if !id.nil() && round == self.round && self.valid.as_ref().is_none_or(|v| v.0 < round) {
                 self.set_valid(round, id);
@@ -1743,8 +1732,8 @@ impl<'a> Core<'a> {
     }
     // The block time is the median vote time, and it must increase.
     fn vote_time(&self) -> i128 {
-        let last = match (&self.lock, &self.block) {
-            (Some(lock), _) => lock.time + MS as i128,
+        let last = match (self.locked(), &self.block) {
+            (Some(_), _) => self.locked_time + MS as i128,
             (None, Some(held)) => held.block.time + MS as i128,
             _ => i128::MIN,
         };
