@@ -120,6 +120,12 @@ pub struct Pool {
     fetch: Option<Fetch>,
 }
 
+// One more request that a peer has to answer.
+fn add(busy: &mut BTreeMap<String, usize>, id: &str) {
+    let count = busy.entry(id.into()).or_default();
+    *count = count.wrapping_add(1);
+}
+
 impl Pool {
     pub fn offer(&mut self, id: &str, snapshot: Snapshot) {
         let count = self.offers.values().filter(|p| p.contains(id)).count();
@@ -139,11 +145,19 @@ impl Pool {
     // the peers with the fewest rejected snapshots come first, or one peer
     // could keep us busy with false ones.
     pub fn best(&self) -> Option<Snapshot> {
-        let best = self.offers.iter().max_by_key(|(s, peers)| {
-            let strikes = peers.iter().map(|id| self.strikes(id)).min();
-            (Reverse(strikes), s.0, peers.len())
-        });
-        best.map(|((height, chunks, meta), _)| Snapshot {
+        let mut best = None;
+        for (snapshot, peers) in &self.offers {
+            let strikes = peers.iter().map(|id| self.strikes(id));
+            let strikes = strikes.fold(u32::MAX, |least, n| least.min(n));
+            let rank = (snapshot.0, peers.len());
+            let better = |(_, least, most): &(&(usize, usize, Vec<u8>), u32, (usize, usize))| {
+                strikes < *least || strikes == *least && rank >= *most
+            };
+            if best.as_ref().is_none_or(better) {
+                best = Some((snapshot, strikes, rank));
+            }
+        }
+        best.map(|((height, chunks, meta), _, _)| Snapshot {
             height: *height,
             chunks: *chunks,
             meta: meta.clone(),
@@ -151,7 +165,8 @@ impl Pool {
     }
     pub fn reject(&mut self, snapshot: &Snapshot) {
         for id in self.offers.remove(&snapshot.key()).unwrap_or_default() {
-            *self.strikes.entry(id).or_default() += 1;
+            let strikes = self.strikes.entry(id).or_default();
+            *strikes = strikes.saturating_add(1);
         }
         self.rejected.insert(hash(snapshot.meta.clone()));
         self.fetch = None;
@@ -201,7 +216,7 @@ impl Pool {
         };
         if let Some(slot) = fetch.slots.get_mut(&index) {
             if slot.chunk.is_none() {
-                fetch.bytes += chunk.len() as u64;
+                fetch.bytes = fetch.bytes.saturating_add(chunk.len() as u64);
                 slot.chunk = Some(chunk);
             }
             slot.asking = None;
@@ -229,7 +244,7 @@ impl Pool {
         let fetch = self.fetch.as_mut()?;
         let chunk = fetch.slots.get_mut(&fetch.next)?.chunk.take()?;
         fetch.slots.remove(&fetch.next);
-        fetch.next += 1;
+        fetch.next = fetch.next.wrapping_add(1);
         Some(chunk)
     }
     pub fn has_next(&self) -> bool {
@@ -243,12 +258,13 @@ impl Pool {
             return Some("no snapshot is being fetched");
         };
         let waiting = fetch.slots.values().any(|s| s.chunk.is_none());
-        let left = fetch.next + fetch.slots.len() < fetch.snapshot.chunks;
+        let left = fetch.next.wrapping_add(fetch.slots.len()) < fetch.snapshot.chunks;
         if !self.offers.contains_key(&fetch.snapshot.key()) && (waiting || left) {
             return Some("no peer has the snapshot any more");
         }
         let late = fetch.stalled > STALLED;
-        let slow = fetch.waited > STALLED + Duration::from_secs(fetch.bytes / SLOWEST);
+        let slow =
+            fetch.waited > STALLED.saturating_add(Duration::from_secs(fetch.bytes / SLOWEST));
         (waiting && (late || slow)).then_some("snapshot chunks take too long")
     }
 
@@ -258,7 +274,7 @@ impl Pool {
         let Some(fetch) = &mut self.fetch else {
             return out;
         };
-        let end = fetch.snapshot.chunks.min(fetch.next + AHEAD);
+        let end = fetch.snapshot.chunks.min(fetch.next.wrapping_add(AHEAD));
         for index in fetch.next..end {
             fetch.slots.entry(index).or_default();
         }
@@ -268,23 +284,25 @@ impl Pool {
             .is_some_and(|s| s.chunk.is_none())
         {
             let passed = now.saturating_duration_since(fetch.checked);
-            fetch.waited += passed;
-            fetch.stalled += passed;
+            fetch.waited = fetch.waited.saturating_add(passed);
+            fetch.stalled = fetch.stalled.saturating_add(passed);
         }
         fetch.checked = now;
         let mut busy: BTreeMap<String, usize> = BTreeMap::new();
         for slot in fetch.slots.values_mut() {
             // A late chunk is still welcome. Meanwhile ask someone else.
-            let patience = (PATIENCE * (1 + slot.tries)).min(MOST_PATIENCE);
+            let patience = PATIENCE
+                .saturating_mul(slot.tries.saturating_add(1))
+                .min(MOST_PATIENCE);
             let late = slot
                 .asking
                 .take_if(|(_, at)| now.saturating_duration_since(*at) > patience);
             if let Some((id, _)) = late {
                 slot.failed = Some(id);
-                slot.tries += 1;
+                slot.tries = slot.tries.saturating_add(1);
             }
             if let Some((id, _)) = &slot.asking {
-                *busy.entry(id.clone()).or_default() += 1;
+                add(&mut busy, id);
             }
         }
         let Some(peers) = self.offers.get(&fetch.snapshot.key()) else {
@@ -292,7 +310,7 @@ impl Pool {
         };
         let height = fetch.snapshot.height;
         for (index, slot) in &mut fetch.slots {
-            if busy.values().sum::<usize>() >= FETCHERS {
+            if busy.values().fold(0usize, |sum, n| sum.wrapping_add(*n)) >= FETCHERS {
                 break;
             }
             if slot.chunk.is_some() || slot.asking.is_some() {
@@ -300,10 +318,17 @@ impl Pool {
             }
             let load = |id: &String| busy.get(id).copied().unwrap_or(0);
             let failed = slot.failed.as_ref();
-            let peer = peers.iter().min_by_key(|id| (failed == Some(id), load(id)));
+            // The peer with the fewest requests that did not fail us.
+            let rank = |id: &String| (failed == Some(id), load(id));
+            let mut peer: Option<&String> = None;
+            for id in peers {
+                if peer.is_none_or(|best| rank(id) < rank(best)) {
+                    peer = Some(id);
+                }
+            }
             if let Some(id) = peer {
                 slot.asking = Some((id.clone(), now));
-                *busy.entry(id.clone()).or_default() += 1;
+                add(&mut busy, id);
                 out.push((id.clone(), height, *index));
             }
         }

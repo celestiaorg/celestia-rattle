@@ -4,9 +4,10 @@ Set CELESTIA_APPD to the Go binary. Every port is chosen freely and the process
 is stopped at the end of the context.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from os import environ
 from pathlib import Path
+from random import randrange
 from shutil import copy
 from time import monotonic, sleep
 from urllib.request import urlopen
@@ -17,11 +18,17 @@ CHAIN = "interop-1"
 
 
 def ports(n):
-    held = [socket.create_server(("127.0.0.1", 0)) for _ in range(n)]
-    found = [s.getsockname()[1] for s in held]
-    for s in held:
+    """Free ports below the ones that the kernel gives to outgoing connections.
+    A node that dials could otherwise take a port before its owner listens."""
+    held = {}
+    while len(held) < n:
+        port = randrange(12000, 32000)
+        if port not in held:
+            with suppress(OSError):
+                held[port] = socket.create_server(("127.0.0.1", port))
+    for s in held.values():
         s.close()
-    return found
+    return list(held)
 
 
 def run(home, *args):

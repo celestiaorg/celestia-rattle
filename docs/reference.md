@@ -75,13 +75,18 @@ RATTLE_HOME=../rattle/rattle ./prove.sh core tools node  # all, 30 GB of memory
 All code of both executables is proved memory safe: no access out of bounds,
 use after free or data race, for any input.
 
-`celestia`, the smaller executable, also never panics. It has the application:
-all state transitions, the formats, the data square, the state tree and the
-snapshots. `#![never_panics]` in `main.rt` makes that the rule for each
-function, with no exceptions. So no transaction, block or stored record can
-stop it with a bad index, an overflow or a failed `unwrap`. The rule does not
-cover running out of stack or memory. The node, `celestia-signed`, uses the
-same modules, but its own network and consensus code can still panic.
+Both executables also never panic. `#![never_panics]` in `main.rt` and in
+`signed.rt` makes that the rule for each function, with no exceptions. It holds
+for the application, the consensus, the networking, the RPC servers, and the
+simulators and test tools. So no transaction, block, vote, packet, request or
+stored record can stop a node with a bad index, an overflow or a failed
+`unwrap`. The rule does not cover running out of stack or memory, and it assumes
+that the foreign functions do not panic.
+
+A proof cannot follow a call through `dyn` or a function pointer. `hosts.rt` has
+an enum for each interface of the consensus core instead. Rattle allows
+`#[cfg(test)]` on whole items only, so a line that only a test needs starts with
+`//test:`, and `rust-source.sh` makes code from it for the unit tests.
 
 A few checks stop the process on purpose, through `halt` in `halt.rt`. Examples
 are a node of the state tree that is missing or released twice, a tree that is
@@ -118,9 +123,9 @@ of all but `iavl.rt` also never panic and always return:
 The proofs do not cover:
 
 - The foreign functions. The proof of the node assumes that the 26 functions
-  that `prove.sh` lists are safe to call and return. They are the Rust library
-  for signatures, hashes, HTTP/2 and compression. The node hashes with the
-  SHA-256 instructions of the CPU when it has them. That `sha256_blocks` then
+  that `prove.sh` lists are safe to call, return and do not panic. They are the
+  Rust library for signatures, hashes, HTTP/2 and compression. The node hashes
+  with the SHA-256 instructions of the CPU when it has them. That `sha256_blocks` then
   gives the state that `sha256.rt` would give is an assumption too.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.

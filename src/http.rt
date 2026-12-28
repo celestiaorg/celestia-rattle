@@ -2,7 +2,7 @@
 // sharing an input buffer across HTTP messages or accepting pipelining.
 use crate::{Res, json, os::Mutex, rpc::Server};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::Arc,
     time::Duration,
@@ -15,25 +15,35 @@ const BAD: &str = "400 Bad Request";
 
 const TOO_LARGE: &str = "RPC body limit exceeded";
 
-fn chunk_line(input: &mut impl BufRead, budget: &mut u64) -> Res<Vec<u8>> {
+fn chunk_line(input: &mut impl Read, budget: &mut u64) -> Res<Vec<u8>> {
     let mut line = Vec::new();
-    let len = input
-        .take((*budget).min(8192))
-        .read_until(b'\n', &mut line)
-        .map_err(|_| BAD)?;
+    read_line(input, (*budget).min(8192), &mut line)?;
+    let len = line.len();
     if !line.ends_with(b"\r\n") {
         return Err(BAD);
     }
-    *budget -= len as u64;
-    line.truncate(len - 2);
+    *budget = budget.wrapping_sub(len as u64);
+    line.truncate(len.wrapping_sub(2));
     Ok(line)
+}
+// Append bytes up to the end of a line, at most `limit` of them.
+fn read_line(input: &mut impl Read, limit: u64, line: &mut Vec<u8>) -> Res<()> {
+    for _ in 0..limit {
+        let mut byte = [0];
+        input.read_exact(&mut byte).map_err(|_| BAD)?;
+        line.extend_from_slice(&byte);
+        if byte == [b'\n'] {
+            break;
+        }
+    }
+    Ok(())
 }
 
 // Each chunk requires framing in addition to its decoded bytes. Bound
 // metadata independently so extensions and trailers cannot grow unchecked.
-fn chunked_body(input: &mut impl BufRead, limit: usize) -> Res<Vec<u8>> {
+fn chunked_body(input: &mut impl Read, limit: usize) -> Res<Vec<u8>> {
     let mut body = Vec::new();
-    let mut budget = HEADER_LIMIT + 3 * limit as u64;
+    let mut budget = HEADER_LIMIT.wrapping_add((limit as u64).wrapping_mul(3));
     loop {
         let line = chunk_line(input, &mut budget)?;
         let digits = line.split(|b| *b == b';').next().ok_or(BAD)?;
@@ -61,11 +71,12 @@ fn chunked_body(input: &mut impl BufRead, limit: usize) -> Res<Vec<u8>> {
             }
         }
         let pos = body.len();
-        if n > limit - pos {
+        if n > limit.wrapping_sub(pos) {
             return Err(TOO_LARGE);
         }
-        body.resize(pos + n, 0);
-        input.read_exact(&mut body[pos..]).map_err(|_| BAD)?;
+        body.resize(pos.wrapping_add(n), 0);
+        let room = body.get_mut(pos..).unwrap_or_default();
+        input.read_exact(room).map_err(|_| BAD)?;
         let mut end = [0; 2];
         input.read_exact(&mut end).map_err(|_| BAD)?;
         if &end != b"\r\n" {
@@ -74,20 +85,18 @@ fn chunked_body(input: &mut impl BufRead, limit: usize) -> Res<Vec<u8>> {
     }
 }
 
-fn headers(mut input: &mut impl BufRead) -> Res<String> {
-    let mut head = String::new();
-    let mut bounded = (&mut input).take(HEADER_LIMIT);
-    loop {
-        if bounded.read_line(&mut head).map_err(|_| BAD)? == 0 {
+fn headers(input: &mut impl Read) -> Res<String> {
+    let mut head = vec![];
+    while !head.ends_with(b"\r\n\r\n") {
+        let left = HEADER_LIMIT.saturating_sub(head.len() as u64);
+        if left == 0 {
             return Err(BAD);
         }
-        if head.ends_with("\r\n\r\n") {
-            break;
-        }
+        read_line(input, left, &mut head)?;
     }
-    Ok(head)
+    String::from_utf8(head).map_err(|_| BAD)
 }
-fn request(head: &str, mut input: &mut impl BufRead, rest: bool) -> Res<Vec<u8>> {
+fn request(head: &str, input: &mut impl Read, rest: bool) -> Res<Vec<u8>> {
     let mut lines = head.split("\r\n");
     let mut req = lines.next().ok_or(BAD)?.split(' ');
     let method = req.next().ok_or(BAD)?;
@@ -145,7 +154,7 @@ fn request(head: &str, mut input: &mut impl BufRead, rest: bool) -> Res<Vec<u8>>
         "GET" => Err(BAD),
         "POST" => {
             let mut body = read_body(
-                &mut input,
+                input,
                 chunked,
                 if chunked {
                     0
@@ -178,7 +187,7 @@ fn request(head: &str, mut input: &mut impl BufRead, rest: bool) -> Res<Vec<u8>>
     }
 }
 
-fn read_body(input: &mut impl BufRead, chunked: bool, size: usize, limit: usize) -> Res<Vec<u8>> {
+fn read_body(input: &mut impl Read, chunked: bool, size: usize, limit: usize) -> Res<Vec<u8>> {
     if chunked {
         return chunked_body(input, limit);
     }
@@ -233,15 +242,15 @@ fn serve(
             if *active >= 100 {
                 return input.get_mut().write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
-            *active += 1;
+            *active = active.wrapping_add(1);
             drop(active);
             let sessions = sessions.clone();
             let app = app.clone();
             crate::os::spawn(move || {
                 let _ = crate::websocket::run(input, &app, key);
                 {
- let mut active = crate::os::lock(&sessions);
-                    *active -= 1;
+                    let mut active = crate::os::lock(&sessions);
+                    *active = active.wrapping_sub(1);
                 }
             });
             return Ok(());
@@ -332,10 +341,9 @@ pub fn run(
     let addr = listener
         .local_addr()
         .map_err(|_| "cannot read bound address")?;
-    println!("{addr}");
-    std::io::stdout()
-        .flush()
-        .map_err(|_| "cannot report bound address")?;
+    if !crate::show::answer(&addr.to_string()) {
+        return Err("cannot report bound address");
+    }
     workers(listener, shared, rest)
 }
 pub fn observer(port: &str, shared: Arc<Mutex<Server>>, rest: bool) -> Res<()> {
@@ -416,6 +424,19 @@ pub fn checkpoint_get(addr: &str, method: &str, height: usize) -> Res<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_and_chunks_end_at_the_right_byte() {
+        let mut input = &b"POST / HTTP/1.1\r\nA: b\r\n\r\n3;x=y\r\nabc\r\n0\r\n\r\nrest"[..];
+        assert_eq!(headers(&mut input).unwrap(), "POST / HTTP/1.1\r\nA: b\r\n\r\n");
+        assert_eq!(chunked_body(&mut input, 3).unwrap(), b"abc");
+        assert_eq!(input, b"rest");
+        assert_eq!(chunked_body(&mut &b"4\r\nabcd\r\n"[..], 3), Err(TOO_LARGE));
+        let long = vec![b'a'; HEADER_LIMIT as usize + 1];
+        assert!(headers(&mut &long[..]).is_err());
+        assert!(headers(&mut &b"GET / HTTP/1.1\r\n"[..]).is_err());
+        assert!(headers(&mut &b"\xff\r\n\r\n"[..]).is_err());
+    }
 
     #[test]
     fn a_client_can_submit_the_largest_transaction() {

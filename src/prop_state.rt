@@ -16,6 +16,7 @@ use crate::{
     os::Instant,
     prop_wire::{Compact, Hash, Haves, Recovery, Wants, encode_part},
     proto::Msg,
+    table::{at, put},
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -51,7 +52,9 @@ pub fn peer_limit(peers: usize, parts: usize) -> usize {
     if peers == 0 || parts == 0 {
         return 1;
     }
-    parts.div_ceil(2).div_ceil((peers * 33).div_ceil(100))
+    parts
+        .div_ceil(2)
+        .div_ceil((peers.wrapping_mul(33)).div_ceil(100))
 }
 // How many peers can be asked for the same part. This is above one only for
 // small blocks.
@@ -163,7 +166,7 @@ impl Entry {
         }
     }
     pub fn total(&self) -> usize {
-        2 * self.header.total
+        self.header.total.wrapping_mul(2)
     }
     pub fn complete(&self) -> bool {
         self.set.complete() && (self.originals || self.held.count() == self.total())
@@ -219,10 +222,11 @@ impl Entry {
             if data.len() != PART_BYTES {
                 return Err("wrong parity size");
             }
-            self.parity[index - self.header.total] = Some(Arc::new(data));
+            let place = index.wrapping_sub(self.header.total);
+            put(&mut self.parity, place, Some(Arc::new(data)));
         } else {
-            let known = self.layout.as_ref().map(|l| l.proofs[index].clone());
-            let proof = known.or(proof).ok_or("missing part proof")?;
+            let known = self.layout.as_ref().and_then(|l| l.proofs.get(index));
+            let proof = known.cloned().or(proof).ok_or("missing part proof")?;
             self.set.add(&Arc::new(Part { index, data, proof }))?;
         }
         self.held.set(index);
@@ -234,8 +238,8 @@ impl Entry {
         self.originals = true;
         self.catchup = true;
         for i in 0..self.header.total {
-            self.parity[i] = None;
-            self.held.clear(self.header.total + i);
+            put(&mut self.parity, i, None);
+            self.held.clear(self.header.total.wrapping_add(i));
         }
     }
 }
@@ -299,14 +303,14 @@ impl Remote {
     }
     fn forget(&mut self, height: i64) {
         if let Some((_, size)) = self.unverified.remove(&height) {
-            self.unverified_bytes -= size;
+            self.unverified_bytes = self.unverified_bytes.wrapping_sub(size);
         }
     }
     fn keep(&mut self, compact: Arc<Compact>, size: usize) {
         let height = compact.proposal.height;
         self.forget(height);
         self.unverified.insert(height, (compact, size));
-        self.unverified_bytes += size;
+        self.unverified_bytes = self.unverified_bytes.wrapping_add(size);
         while self.unverified.len() > MAX_UNVERIFIED || self.unverified_bytes > MAX_UNVERIFIED_BYTES
         {
             let Some(highest) = self.unverified.last_key_value().map(|e| *e.0) else {
@@ -411,7 +415,7 @@ impl State {
     // The position of consensus.
 
     pub fn set_round(&mut self, height: i64, round: i32) {
-        if height > self.height && height == self.committed + 1 {
+        if height > self.height && height == self.committed.wrapping_add(1) {
             for (_, entry) in self.entries.range_mut((height, 0)..=(height, i32::MAX)) {
                 entry.catchup = true;
             }
@@ -461,13 +465,13 @@ impl State {
     // that belongs to a block that the others have already.
     fn unfinished(&self) -> Vec<Key> {
         let mut found: Vec<Key> = vec![];
-        for (key, _) in self.entries.range((self.committed + 1, 0)..) {
+        for (key, _) in self.entries.range((self.committed.wrapping_add(1), 0)..) {
             found.pop_if(|last| last.0 == key.0);
             found.push(*key);
         }
         found.retain(|key| {
-            let entry = &self.entries[key];
-            entry.catchup || !entry.complete()
+            let entry = self.entries.get(key);
+            entry.is_some_and(|e| e.catchup || !e.complete())
         });
         found
     }
@@ -504,6 +508,15 @@ impl State {
         self.insert(key, entry);
         Ok(true)
     }
+    // The entry of a proposal, if it still has this layout.
+    pub fn entry_of(&mut self, key: Key, layout: &Arc<Layout>) -> Option<&mut Entry> {
+        let entry = self.entries.get_mut(&key)?;
+        let same = entry
+            .layout
+            .as_ref()
+            .is_some_and(|l| Arc::ptr_eq(l, layout));
+        same.then_some(entry)
+    }
     pub fn announce(&self, layout: &Layout, from: &str) {
         self.broadcast(from, &layout.message);
     }
@@ -514,16 +527,18 @@ impl State {
             return;
         };
         let n = layout.compact.proposal.id.parts.total;
-        let part = |i: usize| (i, layout.compact.hashes[i].to_vec());
+        let hashes = &layout.compact.hashes;
+        let part = |i: usize| Some((i, hashes.get(i)?.to_vec()));
         let share = n.div_ceil(self.peers.len().max(1));
-        let mut start = 0;
+        let mut start = 0usize;
         for peer in self.peers.values() {
-            let mut parts = vec![part(0)];
+            let mut parts: Vec<_> = part(0).into_iter().collect();
             if n > 1 {
-                parts.push(part(n - 1));
+                parts.extend(part(n.wrapping_sub(1)));
             }
-            parts.extend((start..n.min(start + share)).map(|i| part(n + i)));
-            start = if start + share >= n { 0 } else { start + share };
+            let end = start.wrapping_add(share);
+            parts.extend((start..n.min(end)).filter_map(|i| part(n.wrapping_add(i))));
+            start = if end >= n { 0 } else { end };
             let (height, round) = key;
             let haves = Haves {
                 height,
@@ -600,18 +615,20 @@ impl State {
             let (total, missing, originals) = (entry.total(), entry.missing(), entry.originals);
             let mut wants = Bits::new(total);
             let mut full = vec![];
-            let mut count = 0;
+            let mut count = 0usize;
             let mut offers = std::mem::take(&mut peer.offers);
             while count < room && offers.front().is_some_and(|o| o.0 == key) {
                 let Some((_, index)) = offers.pop_front() else {
                     break;
                 };
-                let entry = &self.entries[&key];
+                let Some(entry) = self.entries.get(&key) else {
+                    break;
+                };
                 let skip = entry.held.get(index)
                     || entry.full.get(index)
                     || wants.get(index)
                     || (originals && index >= total / 2);
-                let own = self.peers[id].known(key);
+                let own = self.peers.get(id).and_then(|p| p.known(key));
                 if skip || own.is_some_and(|x| x.requests.get(index)) {
                     continue;
                 }
@@ -620,7 +637,7 @@ impl State {
                     continue;
                 }
                 wants.set(index);
-                count += 1;
+                count = count.wrapping_add(1);
             }
             if let Some(peer) = self.peers.get_mut(id) {
                 peer.offers = offers;
@@ -649,7 +666,7 @@ impl State {
         if !peer.link.try_send(WANTS.id, &Arc::new(want.encode())) {
             return false;
         }
-        peer.open += count;
+        peer.open = peer.open.wrapping_add(count);
         if let Some(exchange) = peer.exchange(key, want.parts.len()) {
             exchange.requests.add(&want.parts);
             exchange.requested = Some(crate::os::now());
@@ -679,7 +696,9 @@ impl State {
     // Ask all peers again for the parts of unfinished blocks.
     pub fn retry(&mut self, now: Instant) {
         for key in self.unfinished() {
-            let entry = &self.entries[&key];
+            let Some(entry) = self.entries.get(&key) else {
+                continue;
+            };
             let (total, remaining) = (entry.total(), entry.missing());
             if entry.complete() || remaining == 0 || entry.recover {
                 continue;
@@ -711,7 +730,7 @@ impl State {
                 let Some(peer) = self.peers.get_mut(&id) else {
                     continue;
                 };
-                if peer.height.is_some_and(|h| h < key.0 - 1) {
+                if peer.height.is_some_and(|h| h < key.0.wrapping_sub(1)) {
                     continue;
                 }
                 let Some(exchange) = peer.exchange(key, total) else {
@@ -818,14 +837,15 @@ impl State {
                 continue;
             };
             open &= exchange.remaining > 0;
-            if !open || exchange.served[index] >= MAX_SERVES {
+            let served = at(&exchange.served, index);
+            if !open || served >= MAX_SERVES {
                 continue;
             }
             let proof = if wants.prove { entry.proof(index) } else { &[] };
             open = link.try_send(PARTS.id, &encode_part(key.0, key.1, index, data, proof));
             if open {
-                exchange.served[index] += 1;
-                exchange.remaining -= 1;
+                put(&mut exchange.served, index, served.wrapping_add(1));
+                exchange.remaining = exchange.remaining.wrapping_sub(1);
             }
         }
         Served::Done
@@ -842,7 +862,10 @@ impl State {
                 .get(part.index)
                 .is_some_and(|h| h[..] == part.hash[..])
         };
-        let limit = if entry.originals { 1 } else { 2 } * entry.header.total;
+        let limit = entry
+            .header
+            .total
+            .wrapping_mul(if entry.originals { 1 } else { 2 });
         part.index < limit && !entry.held.get(part.index) && entry.layout.as_ref().is_none_or(right)
     }
 }
