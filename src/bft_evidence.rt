@@ -3,26 +3,28 @@
 // signed conflicting votes or blocks until a block contains it.
 use crate::{
     Res,
-    bft_reactor::Records,
+    bft_reactor::{Consensus, Records},
     bft_types::{Vote, stamp},
     block::vote_key,
     canon,
     channels::EVIDENCE,
     evidence::{validate, verify},
+    hosts::AnyRecords,
     light_client,
-    mconn::{Channel, lock},
+    maps::{BTreeMap, BTreeSet},
+    mconn::Channel,
+    os::{Mutex, Signal, lock, wait_at_most},
     promise::timestamp,
     proto::{Msg, bytes, integer, message},
     sha256::hash,
-    switch::{Peer, Reactor, spawn},
+    switch::{Peer, Reactor},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, Weak},
+    time::Duration,
 };
 
 // Go has no limit. A validator can sign any number of conflicting votes, so
@@ -96,8 +98,8 @@ struct Past {
 
 pub struct Pool {
     state: Mutex<State>,
-    arrived: Condvar,
-    records: Arc<dyn Records>,
+    arrived: Signal,
+    records: AnyRecords,
     past: Mutex<BTreeMap<i64, Arc<Past>>>,
 }
 
@@ -242,7 +244,7 @@ impl State {
 
 impl Pool {
     // Open the file at `path`, or create it. `point` is the current state.
-    pub fn open(path: &Path, point: Point, records: Arc<dyn Records>) -> Res<Arc<Self>> {
+    pub fn open(path: &Path, point: Point, records: AnyRecords) -> Res<Arc<Self>> {
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -267,7 +269,7 @@ impl Pool {
         state.rewrite()?;
         Ok(Arc::new(Self {
             state: Mutex::new(state),
-            arrived: Condvar::new(),
+            arrived: Signal::new(),
             records,
             past: Mutex::new(BTreeMap::new()),
         }))
@@ -496,13 +498,10 @@ impl Pool {
             return Some(found);
         }
         let last = state.last;
-        let waited = self
-            .arrived
-            .wait_timeout_while(state, wait, |s| !s.stopped && s.last == last);
-        match waited {
-            Ok((state, _)) => find(&state),
-            Err(poisoned) => find(&poisoned.into_inner().0),
-        }
+        drop(state);
+        find(&wait_at_most(&self.arrived, &self.state, wait, |s| {
+            !s.stopped && s.last == last
+        }))
     }
     // Whether a peer at this height can check evidence of another height.
     fn suits(&self, peer: i64, height: i64) -> bool {
@@ -516,7 +515,19 @@ pub struct Evidence {
     height: Height,
 }
 // The height of a peer, which the consensus reactor knows.
-pub type Height = Arc<dyn Fn(&str) -> Option<i64> + Send + Sync>;
+#[derive(Clone)]
+pub enum Height {
+    Consensus(Weak<Consensus>),
+    //test: Test(Arc<dyn Fn(&str) -> Option<i64> + Send + Sync>),
+}
+impl Height {
+    fn of(&self, id: &str) -> Option<i64> {
+        match self {
+            Self::Consensus(consensus) => consensus.upgrade()?.peer_height(id),
+            //test: Self::Test(find) => find(id),
+        }
+    }
+}
 
 impl Evidence {
     pub fn new(pool: Arc<Pool>, height: Height) -> Arc<Self> {
@@ -525,21 +536,21 @@ impl Evidence {
 }
 fn gossip(pool: &Pool, height: &Height, peer: &Peer) {
     let mut number = 0;
-    let mut round = Instant::now();
+    let mut round = crate::os::now();
     while peer.is_running() && !lock(&pool.state).stopped {
-        let left = REPEAT.saturating_sub(round.elapsed());
+        let left = REPEAT.saturating_sub(crate::os::since(round));
         // This wakes up now and then, to notice that the peer is gone.
         let Some((at, item)) = pool.next(number, left.min(Duration::from_secs(1))) else {
             if left.is_zero() {
                 number = 0;
-                round = Instant::now();
+                round = crate::os::now();
             }
             continue;
         };
-        if (height)(&peer.id).is_some_and(|h| pool.suits(h, at))
+        if height.of(&peer.id).is_some_and(|h| pool.suits(h, at))
             && !peer.send(EVIDENCE.id, &Arc::new(message(1, &item.raw)))
         {
-            std::thread::sleep(RETRY);
+            crate::os::sleep(RETRY);
             continue;
         }
         number = item.number;
@@ -556,7 +567,7 @@ impl Reactor for Evidence {
     }
     fn add_peer(&self, peer: &Arc<Peer>) {
         let (pool, height, p) = (self.pool.clone(), self.height.clone(), peer.clone());
-        if spawn("evidence gossip", move || gossip(&pool, &height, &p)).is_err() {
+        if crate::os::start!("evidence gossip", move || gossip(&pool, &height, &p)).is_err() {
             peer.stop("cannot start a thread");
         }
     }
@@ -623,7 +634,12 @@ mod tests {
     }
     fn open(net: &Net, disk: &Shared, name: &str) -> Arc<Pool> {
         let now = point(&memory::open(disk));
-        Pool::open(&net.dir.join(name), now, Arc::new(disk.clone())).unwrap()
+        Pool::open(
+            &net.dir.join(name),
+            now,
+            crate::hosts::AnyRecords::Test(Arc::new(disk.clone())),
+        )
+        .unwrap()
     }
     fn items(list: &[u8]) -> Vec<Vec<u8>> {
         let list = Msg::parse(list).unwrap();

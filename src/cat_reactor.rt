@@ -5,29 +5,31 @@
 // The threads of peers only check messages, answer requests from the view of
 // the pool, and fill bounded queues. `Driver` empties the queues on the thread
 // that owns the application.
-use crate::os::Mutex;
 use crate::{
     Res,
     abci::App,
     block::tx_hash,
     cat_state::{AHEAD, Buffer, Early, MAX_REQUESTS, PeerId, Tracker, score},
     channels::{MEMPOOL, MEMPOOL_DATA, MEMPOOL_WANTS},
+    hosts::AnyLink,
+    maps::BTreeMap,
     mconn::{Channel, Message},
-    os::lock,
     mempool::{Pool, View},
+    os::{Instant, Mutex, lock},
     prop_state::Link,
     prop_wire::Hash,
     proto::{Msg, bytes, integer, message},
+    queue::Sender,
     switch::{Peer, Reactor},
     wire,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, Weak,
         atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -52,8 +54,8 @@ pub struct Config {
     // The limits of the pool, for all transactions and for one.
     pub max_bytes: usize,
     pub max_tx: usize,
-    // Called when the driver has work. This must not wait.
-    pub wake: Box<dyn Fn() + Send + Sync>,
+    // Gets an item when the driver has work.
+    pub wake: Option<Sender<()>>,
 }
 
 // The application and the pool behind it.
@@ -91,7 +93,7 @@ enum Event {
 
 struct Remote {
     number: PeerId,
-    link: Arc<dyn Link>,
+    link: AnyLink,
     persistent: bool,
     // -1 while the height is unknown.
     height: AtomicI64,
@@ -129,7 +131,7 @@ impl Cat {
             buffer,
             requests: BTreeMap::new(),
             height: 0,
-            tick: Instant::now(),
+            tick: crate::os::now(),
             turn: 0,
         };
         (cat, driver)
@@ -141,7 +143,7 @@ impl Cat {
             peer.height.store(height, Ordering::Relaxed);
         }
     }
-    fn add(&self, link: Arc<dyn Link>, persistent: bool) {
+    fn add(&self, link: AnyLink, persistent: bool) {
         let id = link.id().to_string();
         let remote = Arc::new(Remote {
             number: self.next.fetch_add(1, Ordering::Relaxed),
@@ -161,7 +163,12 @@ impl Cat {
         {
             self.release(&event);
         }
-        (self.config.wake)();
+        self.wake();
+    }
+    fn wake(&self) {
+        if let Some(wake) = &self.config.wake {
+            wake.send(());
+        }
     }
     fn release(&self, event: &Event) {
         if let Event::Data(_, raw) = event {
@@ -173,7 +180,7 @@ impl Cat {
         if events.len() < MAX_EVENTS {
             events.push_back(event);
             drop(events);
-            (self.config.wake)();
+            self.wake();
         } else {
             self.release(&event);
         }
@@ -235,7 +242,7 @@ impl Reactor for Cat {
         vec![MEMPOOL, MEMPOOL_DATA, MEMPOOL_WANTS]
     }
     fn add_peer(&self, peer: &Arc<Peer>) {
-        self.add(peer.clone(), peer.persistent);
+        self.add(peer.clone().into(), peer.persistent);
     }
     fn remove_peer(&self, peer: &Arc<Peer>, _: &str) {
         self.remove(&peer.id);
@@ -270,11 +277,11 @@ impl Driver {
     // Work through the messages of the peers for at most about `time`. The
     // result tells whether there are more. Call this when `wake` was called,
     // and at least each second.
-    pub fn drive(&mut self, app: &mut dyn Admission, time: Duration) -> bool {
+    pub fn drive(&mut self, app: &mut impl Admission, time: Duration) -> bool {
         let Some(cat) = self.cat.upgrade() else {
             return false;
         };
-        let start = Instant::now();
+        let start = crate::os::now();
         self.connections(app, &cat, start);
         if start >= self.tick {
             self.tick = start + TICK;
@@ -294,7 +301,7 @@ impl Driver {
                 cat.release(&event);
                 idle = false;
                 self.event(app, peer, event);
-                if start.elapsed() >= time {
+                if crate::os::since(start) >= time {
                     return true;
                 }
             }
@@ -303,7 +310,7 @@ impl Driver {
             }
         }
     }
-    fn connections(&mut self, app: &mut dyn Admission, cat: &Cat, now: Instant) {
+    fn connections(&mut self, app: &mut impl Admission, cat: &Cat, now: Instant) {
         let current: BTreeMap<PeerId, Arc<Remote>> = lock(&cat.peers)
             .values()
             .map(|p| (p.number, p.clone()))
@@ -322,7 +329,7 @@ impl Driver {
             }
         }
     }
-    fn timeouts(&mut self, app: &mut dyn Admission, now: Instant) {
+    fn timeouts(&mut self, app: &mut impl Admission, now: Instant) {
         let late = self.requests.iter().filter(|(_, r)| now >= r.1);
         for (key, peer) in late.map(|(k, r)| (*k, r.0)).collect::<Vec<_>>() {
             self.requests.remove(&key);
@@ -333,8 +340,8 @@ impl Driver {
             lock(&peer.asked).retain(|_, end| now < *end);
         }
     }
-    fn event(&mut self, app: &mut dyn Admission, peer: &Remote, event: Event) {
-        let now = Instant::now();
+    fn event(&mut self, app: &mut impl Admission, peer: &Remote, event: Event) {
+        let now = crate::os::now();
         match event {
             Event::Has(key) => {
                 self.tracker.add(&key, peer.number, now);
@@ -354,7 +361,7 @@ impl Driver {
     }
     fn seen(
         &mut self,
-        app: &mut dyn Admission,
+        app: &mut impl Admission,
         peer: &Remote,
         key: Hash,
         signer: &[u8],
@@ -410,7 +417,7 @@ impl Driver {
         true
     }
     // Ask another peer that has the transaction.
-    fn find(&mut self, app: &mut dyn Admission, key: &Hash, now: Instant) -> bool {
+    fn find(&mut self, app: &mut impl Admission, key: &Hash, now: Instant) -> bool {
         if app.contains(key) {
             return false;
         }
@@ -433,7 +440,7 @@ impl Driver {
 
     fn data(
         &mut self,
-        app: &mut dyn Admission,
+        app: &mut impl Admission,
         peer: &Remote,
         key: Hash,
         raw: Arc<Vec<u8>>,
@@ -467,7 +474,7 @@ impl Driver {
     }
     fn admit(
         &mut self,
-        app: &mut dyn Admission,
+        app: &mut impl Admission,
         key: &Hash,
         raw: &Arc<Vec<u8>>,
         peer: PeerId,
@@ -489,7 +496,7 @@ impl Driver {
         verdict
     }
     // The application moved this signer. Its next transactions can now follow.
-    fn continue_signer(&mut self, app: &mut dyn Admission, signer: &[u8], now: Instant) {
+    fn continue_signer(&mut self, app: &mut impl Admission, signer: &[u8], now: Instant) {
         if signer.is_empty() {
             return;
         }
@@ -509,7 +516,7 @@ impl Driver {
         self.request_queued(app, signer, now);
     }
     // Ask for the announced transactions that follow without a gap.
-    fn request_queued(&mut self, app: &mut dyn Admission, signer: &[u8], now: Instant) {
+    fn request_queued(&mut self, app: &mut impl Admission, signer: &[u8], now: Instant) {
         let queued = self.tracker.queued(signer);
         let Some(expected) = app.sequence(signer).filter(|_| !queued.is_empty()) else {
             return;
@@ -548,18 +555,18 @@ impl Driver {
     }
 
     // A transaction came into the pool from elsewhere, for example by RPC.
-    pub fn submitted(&mut self, app: &mut dyn Admission, key: &Hash, signer: &[u8], sequence: u64) {
+    pub fn submitted(&mut self, app: &mut impl Admission, key: &Hash, signer: &[u8], sequence: u64) {
         if let Some(cat) = self.cat.upgrade() {
-            self.connections(app, &cat, Instant::now());
+            self.connections(app, &cat, crate::os::now());
         }
         self.tracker.drop_claims(key);
         self.announce(key, signer, sequence);
-        self.continue_signer(app, signer, Instant::now());
+        self.continue_signer(app, signer, crate::os::now());
     }
     // The pool and the application have the state after this height. `keys`
     // are the transactions of the block.
-    pub fn committed(&mut self, app: &mut dyn Admission, height: i64, keys: &[Hash]) {
-        let now = Instant::now();
+    pub fn committed(&mut self, app: &mut impl Admission, height: i64, keys: &[Hash]) {
+        let now = crate::os::now();
         self.height = height;
         keys.iter().for_each(|key| self.tracker.remove(key));
         self.tracker.expire(now);
@@ -599,7 +606,7 @@ impl Driver {
                 continue;
             }
             if peer.link.try_send(MEMPOOL_DATA.id, &seen) {
-                self.tracker.add(key, peer.number, Instant::now());
+                self.tracker.add(key, peer.number, crate::os::now());
                 sent += 1;
                 persistent += usize::from(peer.persistent);
             }
@@ -725,7 +732,7 @@ mod tests {
                 salt: vec![],
                 max_bytes: 100_000,
                 max_tx: 50_000,
-                wake: Box::new(|| {}),
+                wake: None,
             });
             Self {
                 cat,
@@ -740,7 +747,7 @@ mod tests {
                 log: Mutex::default(),
                 full: Mutex::new(false),
             });
-            self.cat.add(fake.clone(), false);
+            self.cat.add(AnyLink::Test(fake.clone()), false);
             fake
         }
         fn seen(&mut self, peer: &Fake, tx: &str) {
@@ -995,9 +1002,9 @@ mod tests {
                 salt: vec![],
                 max_bytes: 10 << 20,
                 max_tx: 8 << 20,
-                wake: Box::new(|| {}),
+                wake: None,
             });
-            let switch = Switch::start(config(), vec![cat.clone()]).unwrap();
+            let switch = Switch::start(config(), vec![cat.clone().into()]).unwrap();
             (cat, Mutex::new((driver, app)), switch)
         };
         let nodes = [node(), node(), node()];
@@ -1038,7 +1045,7 @@ mod tests {
     #[test]
     fn malformed_messages_end_the_connection() {
         let net = Net::new();
-        let switch = Switch::start(config(), vec![net.cat.clone()]).unwrap();
+        let switch = Switch::start(config(), vec![net.cat.clone().into()]).unwrap();
         let mut two = message(1, b"a");
         bytes(&mut two, 1, b"b");
         let mut long = message(1, &[1; 32]);
@@ -1055,7 +1062,7 @@ mod tests {
             message(2, &long),
             message(3, &message(1, &[1; 33])),
         ] {
-            let client = Switch::start(config(), vec![Recorder::on(MEMPOOL_DATA)]).unwrap();
+            let client = Switch::start(config(), vec![Recorder::on(MEMPOOL_DATA).into()]).unwrap();
             client.dial(&address(&switch)).unwrap();
             client.broadcast(MEMPOOL_DATA.id, raw);
             wait("disconnect", || client.peers().is_empty());

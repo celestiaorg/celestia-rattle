@@ -1,0 +1,208 @@
+// A bounded queue between threads.
+//
+// The channels of the standard library have no contracts in Rattle.
+use crate::os::{Mutex, Signal, after, left, lock};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+
+struct Gate {
+    signal: Signal,
+    // The number of senders, and whether the receiver is there. A thread holds
+    // this lock while it uses the items, so that no signal is lost.
+    ends: Mutex<(usize, bool)>,
+}
+struct Shared<T> {
+    size: usize,
+    items: Mutex<VecDeque<T>>,
+}
+struct SenderEnd(Arc<Gate>);
+struct ReceiverEnd(Arc<Gate>);
+
+pub struct Sender<T> {
+    shared: Arc<Shared<T>>,
+    end: SenderEnd,
+}
+pub struct Receiver<T> {
+    shared: Arc<Shared<T>>,
+    end: ReceiverEnd,
+}
+
+impl Clone for SenderEnd {
+    fn clone(&self) -> Self {
+        let mut ends = lock(&self.0.ends);
+        ends.0 = ends.0.saturating_add(1);
+        Self(self.0.clone())
+    }
+}
+impl Drop for SenderEnd {
+    fn drop(&mut self) {
+        let mut ends = lock(&self.0.ends);
+        ends.0 = ends.0.saturating_sub(1);
+        drop(ends);
+        self.0.signal.notify_all();
+    }
+}
+impl Drop for ReceiverEnd {
+    fn drop(&mut self) {
+        lock(&self.0.ends).1 = false;
+        self.0.signal.notify_all();
+    }
+}
+
+pub fn channel<T>(size: usize) -> (Sender<T>, Receiver<T>) {
+    let gate = Arc::new(Gate {
+        signal: Signal::new(),
+        ends: Mutex::new((1, true)),
+    });
+    let shared = Arc::new(Shared {
+        size,
+        items: Mutex::new(VecDeque::new()),
+    });
+    let sender = Sender {
+        shared: shared.clone(),
+        end: SenderEnd(gate.clone()),
+    };
+    (sender, Receiver { shared, end: ReceiverEnd(gate) })
+}
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            end: self.end.clone(),
+        }
+    }
+}
+impl<T> Sender<T> {
+    // False when the queue is full or nobody receives.
+    pub fn send(&self, item: T) -> bool {
+        let ends = lock(&self.end.0.ends);
+        if !ends.1 {
+            return false;
+        }
+        let mut items = lock(&self.shared.items);
+        if items.len() >= self.shared.size {
+            return false;
+        }
+        items.push_back(item);
+        drop(items);
+        drop(ends);
+        self.end.0.signal.notify_all();
+        true
+    }
+    // Wait for room. False when nobody receives.
+    pub fn push(&self, item: T) -> bool {
+        let gate = &self.end.0;
+        loop {
+            let ends = lock(&gate.ends);
+            if !ends.1 {
+                return false;
+            }
+            let mut items = lock(&self.shared.items);
+            if items.len() < self.shared.size {
+                items.push_back(item);
+                drop(items);
+                drop(ends);
+                gate.signal.notify_all();
+                return true;
+            }
+            drop(items);
+            drop(gate.signal.wait(&gate.ends, ends, Duration::from_secs(60)));
+        }
+    }
+}
+pub enum Received<T> {
+    Item(T),
+    Late,
+    Closed,
+}
+impl<T> Receiver<T> {
+    pub fn take(&self) -> Option<T> {
+        let ends = lock(&self.end.0.ends);
+        let item = lock(&self.shared.items).pop_front();
+        drop(ends);
+        if item.is_some() {
+            self.end.0.signal.notify_all();
+        }
+        item
+    }
+    // The next item, after at most this long.
+    pub fn wait(&self, limit: Duration) -> Received<T> {
+        let end = after(limit);
+        loop {
+            let ends = lock(&self.end.0.ends);
+            let item = lock(&self.shared.items).pop_front();
+            if let Some(item) = item {
+                drop(ends);
+                self.end.0.signal.notify_all();
+                return Received::Item(item);
+            }
+            if ends.0 == 0 {
+                return Received::Closed;
+            }
+            let rest = left(end);
+            if rest.is_zero() {
+                return Received::Late;
+            }
+            drop(self.end.0.signal.wait(&self.end.0.ends, ends, rest));
+        }
+    }
+    // The next item, or nothing when all senders are gone.
+    pub fn next(&self) -> Option<T> {
+        loop {
+            match self.wait(Duration::from_secs(60)) {
+                Received::Item(item) => return Some(item),
+                Received::Late => {}
+                Received::Closed => return None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queue_keeps_order_and_sees_both_ends_close() {
+        let (tx, rx) = channel(2);
+        assert!(tx.send(1) && tx.send(2) && !tx.send(3));
+        let other = tx.clone();
+        drop(tx);
+        assert!(matches!(rx.next(), Some(1)));
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(other.send(4));
+        });
+        assert!(matches!(rx.next(), Some(2)));
+        assert!(matches!(rx.wait(Duration::ZERO), Received::Late));
+        // The sender goes away at the end of its thread, and that wakes this one.
+        let start = std::time::Instant::now();
+        assert!(matches!(rx.next(), Some(4)));
+        assert!(rx.next().is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        late.join().unwrap();
+        let (tx, rx) = channel(1);
+        drop(rx);
+        assert!(!tx.send(1) && !tx.push(1));
+    }
+
+    #[test]
+    fn a_push_waits_for_room() {
+        let (tx, rx) = channel(1);
+        assert!(tx.push(0));
+        let pusher = std::thread::spawn(move || (1..1000).all(|i| tx.push(i)));
+        for i in 0..1000 {
+            let item = if i % 2 == 0 { rx.next() } else { None };
+            let item = item.or_else(|| {
+                std::iter::repeat_with(|| rx.take()).find_map(|item| item)
+            });
+            assert_eq!(item, Some(i));
+        }
+        assert!(pusher.join().unwrap());
+        // A push ends when the receiver goes away.
+        let (tx, rx) = channel(1);
+        let pusher = std::thread::spawn(move || tx.push(1) && tx.push(2));
+        std::thread::sleep(Duration::from_millis(50));
+        drop(rx);
+        assert!(!pusher.join().unwrap());
+    }
+}

@@ -18,18 +18,21 @@ use crate::{
     bft_votes::{VoteSet, commit_votes},
     bits::Bits,
     channels::{DATA, STATE, VOTE, VOTE_BITS},
-    mconn::{Channel, lock},
+    hosts::AnyRecords,
+    maps::BTreeMap,
+    mconn::Channel,
+    os::{Instant, Mutex, Signal, lock, wait_at_most},
     peer_state::Peer as Position,
+    pex::Pex,
     proto::Msg,
-    switch::{Peer, Reactor, Switch, jitter, spawn},
+    switch::{Peer, Reactor, Switch, jitter},
 };
 use std::{
-    collections::BTreeMap,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 // How long a peer that fills its queue waits before it is disconnected. Its
@@ -241,7 +244,7 @@ pub fn stored_parts(record: &[u8]) -> Option<PartSet> {
 
 // Stored blocks for peers that are behind.
 struct Archive {
-    records: Arc<dyn Records>,
+    records: AnyRecords,
     commits: Mutex<BTreeMap<i64, Option<Arc<Votes>>>>,
     blocks: Mutex<BTreeMap<i64, Arc<PartSet>>>,
 }
@@ -290,12 +293,20 @@ impl Archive {
     }
 }
 
+// What the consensus thread keeps between two inputs.
+struct Turn {
+    board: Board,
+    ticked: Instant,
+    // A message that the core had no room for.
+    held: Option<(String, Message)>,
+}
+
 pub struct Consensus {
     options: Options,
     inbox: Inbox,
     // The number counts the changes.
     board: Mutex<(u64, Arc<Board>)>,
-    changed: Condvar,
+    changed: Signal,
     links: Mutex<BTreeMap<String, Arc<Link>>>,
     archive: Archive,
     // Set until the core starts. Votes and blocks are then ignored.
@@ -303,7 +314,7 @@ pub struct Consensus {
     switch: Mutex<Weak<Switch>>,
     own: Mutex<Weak<Consensus>>,
     // Called with the ID of a peer that contributed a lot.
-    good: Mutex<Option<Box<dyn Fn(&str) + Send>>>,
+    good: Mutex<Option<Arc<Pex>>>,
 }
 
 // A random choice of the bits that are set.
@@ -329,12 +340,12 @@ fn random() -> usize {
 }
 
 impl Consensus {
-    pub fn new(options: Options, records: Arc<dyn Records>) -> Arc<Self> {
+    pub fn new(options: Options, records: AnyRecords) -> Arc<Self> {
         let this = Arc::new(Self {
             options,
             inbox: Inbox::new(),
             board: Mutex::new((0, Arc::new(Board::default()))),
-            changed: Condvar::new(),
+            changed: Signal::new(),
             links: Mutex::new(BTreeMap::new()),
             archive: Archive {
                 records,
@@ -397,22 +408,41 @@ impl Consensus {
         }
         Ok(peers.join(","))
     }
-    pub fn on_good_peer(&self, action: Box<dyn Fn(&str) + Send>) {
-        *lock(&self.good) = Some(action);
+    pub fn on_good_peer(&self, book: Arc<Pex>) {
+        *lock(&self.good) = Some(book);
     }
 
     // The consensus thread.
 
     // Run the core until this reactor stops. The caller gets the events that
     // do not concern peers. An error means that consensus cannot go on.
-    pub fn drive(&self, core: &mut Core, on: &mut dyn FnMut(Event)) -> Result<(), String> {
-        let result = self.run(core, on);
+    pub fn drive(&self, core: &mut Core, mut on: impl FnMut(Event)) -> Result<(), String> {
+        let result = self.run(core, &mut on);
         // Nobody takes messages any more, so ignore them.
         self.waiting.store(true, Ordering::Release);
         result
     }
-    fn run(&self, core: &mut Core, on: &mut dyn FnMut(Event)) -> Result<(), String> {
-        let clock = SystemClock;
+    fn run(&self, core: &mut Core, on: &mut impl FnMut(Event)) -> Result<(), String> {
+        let Some((mut turn, events, trouble)) = self.begin(core)? else {
+            return Ok(());
+        };
+        for event in events {
+            on(event);
+        }
+        if let Some(why) = trouble {
+            return Err(why);
+        }
+        while !self.inbox.is_closed() {
+            for event in self.turn(core, &mut turn)? {
+                on(event);
+            }
+        }
+        Ok(())
+    }
+    // Start the core, after block sync if that runs first. The last value is
+    // the reason why it did not start. None means that this reactor stopped.
+    #[allow(clippy::type_complexity)]
+    fn begin(&self, core: &mut Core) -> Result<Option<(Turn, Vec<Event>, Option<String>)>, String> {
         let mut board = Board::default();
         board.load(core);
         self.show(&board);
@@ -423,7 +453,7 @@ impl Consensus {
                         core.switch(*state)?;
                         break;
                     }
-                    _ if self.inbox.is_closed() => return Ok(()),
+                    _ if self.inbox.is_closed() => return Ok(None),
                     _ => {}
                 }
             }
@@ -432,58 +462,65 @@ impl Consensus {
         }
         let started = core.start();
         self.waiting.store(false, Ordering::Release);
-        self.publish(core, &mut board, true, on);
-        started.map_err(|e| core.failure().unwrap_or(e).to_string())?;
-        let mut ticked = Instant::now();
-        // A message that the core had no room for.
-        let mut held: Option<(String, Message)> = None;
-        while !self.inbox.is_closed() {
-            if let Some(why) = core.failure() {
-                return Err(why.into());
-            }
-            let due = core.deadline().map_or(TICK, |deadline| {
-                let left = (deadline - clock.now()).clamp(0, TICK.as_nanos() as i128);
-                Duration::from_nanos(left as u64)
-            });
-            let wait = due.min(TICK.saturating_sub(ticked.elapsed()));
-            if wait.is_zero() {
-                core.tick();
-                ticked = Instant::now();
-                self.publish(core, &mut board, true, on);
-                continue;
-            }
-            if let Some((peer, message)) = held.take() {
-                // Only a delayed precommit fills the core, and a tick ends it.
-                if !core.receive(&peer, message.clone()) {
-                    held = Some((peer, message));
-                    std::thread::sleep(wait.min(Duration::from_millis(10)));
-                    continue;
-                }
-                self.publish(core, &mut board, true, on);
-            }
-            match self.inbox.take(wait) {
-                Some(Input::Message(peer, message)) => {
-                    if !core.receive(&peer, message.clone()) {
-                        held = Some((peer, message));
-                        continue;
-                    }
-                    if let Message::Vote(vote) = &message {
-                        board.load_votes(core, vote);
-                    }
-                    self.publish(core, &mut board, false, on);
-                }
-                Some(Input::Claim(peer, height, round, kind, id)) => {
-                    self.claim(core, &peer, height, round, kind, id);
-                }
-                Some(Input::Transactions) => {
-                    core.transactions();
-                    self.publish(core, &mut board, false, on);
-                }
-                // The core is already running.
-                Some(Input::Switch(_)) | None => {}
-            }
+        let events = self.publish(core, &mut board, true);
+        let trouble = match started {
+            Ok(()) => None,
+            Err(e) => Some(core.failure().unwrap_or(e).to_string()),
+        };
+        let turn = Turn {
+            board,
+            ticked: crate::os::now(),
+            held: None,
+        };
+        Ok(Some((turn, events, trouble)))
+    }
+    // Give the core its next input, or the time.
+    fn turn(&self, core: &mut Core, turn: &mut Turn) -> Result<Vec<Event>, String> {
+        if let Some(why) = core.failure() {
+            return Err(why.into());
         }
-        Ok(())
+        let due = core.deadline().map_or(TICK, |deadline| {
+            let left = deadline.saturating_sub(SystemClock.now());
+            Duration::from_nanos(left.clamp(0, TICK.as_nanos() as i128) as u64)
+        });
+        let wait = due.min(TICK.saturating_sub(crate::os::since(turn.ticked)));
+        if wait.is_zero() {
+            core.tick();
+            turn.ticked = crate::os::now();
+            return Ok(self.publish(core, &mut turn.board, true));
+        }
+        let mut events = vec![];
+        if let Some((peer, message)) = turn.held.take() {
+            // Only a delayed precommit fills the core, and a tick ends it.
+            if !core.receive(&peer, message.clone()) {
+                turn.held = Some((peer, message));
+                crate::os::sleep(wait.min(Duration::from_millis(10)));
+                return Ok(events);
+            }
+            events = self.publish(core, &mut turn.board, true);
+        }
+        match self.inbox.take(wait) {
+            Some(Input::Message(peer, message)) => {
+                if !core.receive(&peer, message.clone()) {
+                    turn.held = Some((peer, message));
+                    return Ok(events);
+                }
+                if let Message::Vote(vote) = &message {
+                    turn.board.load_votes(core, vote);
+                }
+                events.extend(self.publish(core, &mut turn.board, false));
+            }
+            Some(Input::Claim(peer, height, round, kind, id)) => {
+                self.claim(core, &peer, height, round, kind, id);
+            }
+            Some(Input::Transactions) => {
+                core.transactions();
+                events.extend(self.publish(core, &mut turn.board, false));
+            }
+            // The core is already running.
+            Some(Input::Switch(_)) | None => {}
+        }
+        Ok(events)
     }
 
     fn show(&self, board: &Board) {
@@ -492,8 +529,10 @@ impl Consensus {
         drop(shown);
         self.changed.notify_all();
     }
-    // Copy the changes to the board, and tell the peers about them.
-    fn publish(&self, core: &mut Core, board: &mut Board, all: bool, on: &mut dyn FnMut(Event)) {
+    // Copy the changes to the board, and tell the peers about them. Return the
+    // events that do not concern peers.
+    fn publish(&self, core: &mut Core, board: &mut Board, all: bool) -> Vec<Event> {
+        let mut rest = vec![];
         let events = core.take_events();
         if all || events.iter().any(|e| matches!(e, Event::Step { .. })) {
             board.load(core);
@@ -547,9 +586,10 @@ impl Consensus {
                         link.peer.stop("invalid consensus vote");
                     }
                 }
-                other => on(other),
+                other => rest.push(other),
             }
         }
+        rest
     }
     fn broadcast(&self, message: Arc<Vec<u8>>, step: bool) {
         for link in lock(&self.links).values() {
@@ -572,9 +612,9 @@ impl Consensus {
         };
         *count += 1;
         if *count % GOOD == 0
-            && let Some(action) = &*lock(&self.good)
+            && let Some(book) = &*lock(&self.good)
         {
-            action(id);
+            book.mark_good(id);
         }
     }
     // Answer a peer's majority with the votes that we have for its block.
@@ -612,12 +652,10 @@ impl Consensus {
 
     // Wait until the board or the peer changes, or for the gossip interval.
     fn rest(&self, link: &Link, seen: u64) {
-        let guard = lock(&self.board);
-        let _ = self
-            .changed
-            .wait_timeout_while(guard, self.options.gossip_sleep, |board| {
-                board.0 == seen && !link.moved.load(Ordering::Acquire)
-            });
+        let wait = self.options.gossip_sleep;
+        drop(wait_at_most(&self.changed, &self.board, wait, |board| {
+            board.0 == seen && !link.moved.load(Ordering::Acquire)
+        }));
         link.moved.store(false, Ordering::Release);
     }
     fn running(&self, link: &Link) -> bool {
@@ -625,7 +663,7 @@ impl Consensus {
     }
     fn gossip_votes(&self, link: &Link) {
         let mut query = 0;
-        let mut query_at = Instant::now();
+        let mut query_at = crate::os::now();
         while self.running(link) {
             let (seen, board) = {
                 let board = lock(&self.board);
@@ -634,11 +672,11 @@ impl Consensus {
             if !self.is_waiting() && link.step_due.swap(false, Ordering::AcqRel) {
                 link.peer.send(STATE.id, &board.packet());
             }
-            if Instant::now() >= query_at {
+            if crate::os::now() >= query_at {
                 let asked = self.query(link, &board, query);
                 query = (query + 1) % 4;
                 if asked || query == 0 {
-                    query_at = Instant::now() + self.options.query_sleep;
+                    query_at = crate::os::now() + self.options.query_sleep;
                 }
                 continue;
             }
@@ -940,11 +978,11 @@ impl Reactor for Consensus {
             return;
         };
         let (reactor, l) = (own.clone(), link.clone());
-        let mut started = spawn("vote gossip", move || reactor.gossip_votes(&l));
+        let mut started = crate::os::start!("vote gossip", move || reactor.gossip_votes(&l));
         if self.options.legacy_blocks && peer.has_channel(DATA.id) {
             started = started.and_then(|_| {
                 let l = link.clone();
-                spawn("block gossip", move || own.gossip_blocks(&l))
+                crate::os::start!("block gossip", move || own.gossip_blocks(&l))
             });
         }
         if started.is_err() {
@@ -1139,17 +1177,21 @@ pub mod tests {
                 ..Options::default()
             };
             change(&mut options);
-            let reactor = Consensus::new(options, Arc::new(disk.clone()));
+            let reactor = Consensus::new(options, AnyRecords::Test(Arc::new(disk.clone())));
             let mut network = config();
             network.pair = pair.unwrap_or(network.pair);
             let pair = network.pair;
             let start = point(&memory::open(&disk));
             let file = self.dir.join(format!("evidence{i}"));
-            let pool = Pool::open(&file, start, Arc::new(disk.clone())).unwrap();
+            let pool = Pool::open(&file, start, AnyRecords::Test(Arc::new(disk.clone()))).unwrap();
             let r = Arc::downgrade(&reactor);
             let height = move |id: &str| r.upgrade()?.peer_height(id);
-            let evidence = Evidence::new(pool.clone(), Arc::new(height));
-            let switch = Switch::start(network, vec![reactor.clone(), evidence]).unwrap();
+            let evidence = Evidence::new(
+                pool.clone(),
+                crate::bft_evidence::Height::Test(Arc::new(height)),
+            );
+            let switch =
+                Switch::start(network, vec![reactor.clone().into(), evidence.into()]).unwrap();
             let pause = Arc::new(Mutex::new(Duration::ZERO));
             let (r, d, p) = (reactor.clone(), disk.clone(), pause.clone());
             let (chain, payload) = (self.chain.clone(), self.payload);
@@ -1165,20 +1207,21 @@ pub mod tests {
                     .exists()
                     .then(|| privval::Signer::open(&signer, CHAIN).unwrap());
                 let parts = Parts {
-                    clock: Box::new(SystemClock),
-                    wal: Box::new(wal),
-                    signer: signer.map(|s| Box::new(s) as Box<dyn state::Signer>),
-                    propagator: Box::new(NoPropagator),
-                    executor: Box::new(Memory {
+                    clock: SystemClock.into(),
+                    wal: wal.into(),
+                    signer: signer.map(Into::into),
+                    propagator: NoPropagator.into(),
+                    executor: Memory {
                         disk: d,
                         fuse,
                         payload,
                         reject: vec![],
                         calls: Arc::default(),
-                    }),
+                    }
+                    .into(),
                 };
                 let mut core = Core::new(state::Config::default(), state, parts).unwrap();
-                r.drive(&mut core, &mut |event| {
+                r.drive(&mut core, |event| {
                     if let Event::Committed {
                         height,
                         id,
@@ -1416,7 +1459,11 @@ pub mod tests {
     impl Client {
         fn new(node: &Node) -> Self {
             let probe = Arc::new(Probe(Mutex::new(vec![])));
-            let switch = Switch::start(config(), vec![probe.clone()]).unwrap();
+            let switch = Switch::start(
+                config(),
+                vec![crate::hosts::AnyReactor::Test(probe.clone())],
+            )
+            .unwrap();
             switch.dial(&address(&node.switch)).unwrap();
             Self { probe, switch }
         }

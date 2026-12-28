@@ -332,12 +332,12 @@ fn listen_as(store: Archive, chain: &[u8], port: u16, pair: [u8; 64]) -> Res<()>
     let address = format!("{}@{addr}", id(&pair[32..]));
     if let Archive::Live(server) | Archive::Cat(server) = &store {
         crate::os::lock(&server).network().listen(&addr);
-        std::thread::spawn(move || accept(listener, store, pair, local));
+        crate::os::spawn(move || accept(listener, store, pair, local));
         crate::show::log!("{address}");
         Ok(())
     } else if matches!(&store,Archive::Snapshot(src) if !matches!(src.as_ref(),crate::state_peer::Source::Fixed(_)))
     {
-        std::thread::spawn(move || accept(listener, store, pair, local));
+        crate::os::spawn(move || accept(listener, store, pair, local));
         crate::show::log!("{address}");
         Ok(())
     } else {
@@ -356,7 +356,7 @@ fn accept(listener: TcpListener, store: Archive, pair: [u8; 64], local: Vec<u8>)
         let count = active.clone();
         let node = local.clone();
         let archive = store.clone();
-        std::thread::spawn(move || {
+        crate::os::spawn(move || {
             let _ = respond(socket, &pair, &node, &archive);
             count.fetch_sub(1, Ordering::Relaxed);
         });
@@ -577,7 +577,7 @@ impl Source {
 pub struct Follower {
     source: Source,
     previous: Option<Vec<u8>>,
-    last_probe: std::time::Instant,
+    last_probe: crate::os::Instant,
 }
 impl Follower {
     pub fn register(&mut self, server: &Shared) -> Res<()> {
@@ -589,7 +589,7 @@ impl Follower {
         Ok(Self {
             source: Source::connect(address, chain, first, None)?,
             previous: None,
-            last_probe: std::time::Instant::now(),
+            last_probe: crate::os::now(),
         })
     }
     pub fn pair(&mut self) -> Res<(Vec<u8>, &[u8])> {
@@ -609,13 +609,13 @@ impl Follower {
                 }
             }
             if self.source.lookahead < self.source.next
-                && self.last_probe.elapsed() >= Duration::from_secs(2)
+                && crate::os::since(self.last_probe) >= Duration::from_secs(2)
             {
                 self.source.probe()?;
-                self.last_probe = std::time::Instant::now();
+                self.last_probe = crate::os::now();
             }
             if self.source.lookahead < self.source.next {
-                std::thread::sleep(Duration::from_millis(500));
+                crate::os::sleep(Duration::from_millis(500));
             }
         }
     }
@@ -639,7 +639,7 @@ pub fn cat(
     if let Some(addr) = peer {
         let link = dial(addr, chain, crate::cat::CHANNELS)?;
         let peer = join(&link, &shared, true)?;
-        std::thread::spawn(move || {
+        crate::os::spawn(move || {
             if let Err(reason) = gossip(link, peer, &shared) {
                 crate::show::log!("CAT peer disconnected: {reason}");
             }
@@ -665,8 +665,8 @@ fn join(link: &Link, shared: &Shared, outbound: bool) -> Res<crate::cat::Peer> {
 // Keep full duplex reads running while a large requested transaction is
 // being written. There is exactly one writer for the outbound sequence.
 fn gossip(link: Link, mut peer: crate::cat::Peer, shared: &Shared) -> Res<()> {
-    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
-    use std::time::Instant;
+    use crate::os::Instant;
+    use crate::queue::{Received, channel};
     let Link {
         stats,
         mut reader,
@@ -679,8 +679,8 @@ fn gossip(link: Link, mut peer: crate::cat::Peer, shared: &Shared) -> Res<()> {
         return Err("CAT socket");
     };
     let received = stats.clone();
-    let (send, recv) = sync_channel(2);
-    std::thread::spawn(move || -> Res<()> {
+    let (send, recv) = channel(2);
+    crate::os::spawn(move || -> Res<()> {
         let mut stream = packets::Stream::default();
         loop {
             let raw = delimited(1040, |dst| reader.exact(dst))?;
@@ -692,34 +692,36 @@ fn gossip(link: Link, mut peer: crate::cat::Peer, shared: &Shared) -> Res<()> {
                 return Err("CAT receive capacity");
             }
             if !packet.is_empty() {
-                send.send(packet).map_err(|_| "CAT closed")?;
+                if !send.push(packet) {
+                    return Err("CAT closed");
+                }
             }
         }
     });
-    let mut tick = Instant::now();
+    let mut tick = crate::os::now();
     let mut ping = tick;
     let result = (|| -> Res<()> {
         loop {
             let mut packets_out = vec![];
-            if Instant::now() >= tick {
+            if crate::os::now() >= tick {
                 let mut state = crate::os::lock(&shared);
                 packets_out = peer.poll(&mut state)?;
-                tick = Instant::now() + Duration::from_millis(100);
+                tick = crate::os::now() + Duration::from_millis(100);
             }
-            if ping.elapsed() >= Duration::from_secs(30) {
+            if crate::os::since(ping) >= Duration::from_secs(30) {
                 let mut buf = vec![];
                 frame(&mut buf, &message(1, &[]));
                 writer.send(&buf)?;
                 stats.outgoing(0, buf.len());
-                ping = Instant::now();
+                ping = crate::os::now();
             }
             for (channel, raw) in packets_out {
                 write_cat(&stats, &mut writer, channel, &raw)?;
             }
-            let packet = match recv.recv_timeout(tick.saturating_duration_since(Instant::now())) {
-                Ok(data) => data,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(_) => return Err("CAT reader closed"),
+            let packet = match recv.wait(tick.saturating_duration_since(crate::os::now())) {
+                Received::Item(data) => data,
+                Received::Late => continue,
+                Received::Closed => return Err("CAT reader closed"),
             };
             let raw = Reader { rest: &packet }.bytes()?;
             let (kind, body) = Msg::parse(raw)?.variant()?;
@@ -776,7 +778,7 @@ pub struct RoundListener {
 impl RoundListener {
     pub fn collect_links(&self, count: usize, start: Option<u32>) -> Res<Vec<Link>> {
         let mut peers = vec![];
-        let start_time = std::time::Instant::now();
+        let start_time = crate::os::now();
         let budget = start.map(|ms| Duration::from_millis(u64::from(ms)));
         // A deadline changes only discovery. Actual signed voting power is
         // checked in the same vote set as for a full group.
@@ -787,13 +789,13 @@ impl RoundListener {
             }
             let mut pause = Duration::from_millis(25);
             if let Some(limit) = budget {
-                let left = limit.saturating_sub(start_time.elapsed());
+                let left = limit.saturating_sub(crate::os::since(start_time));
                 if left.is_zero() {
                     break;
                 }
                 pause = pause.min(left);
             }
-            std::thread::sleep(pause);
+            crate::os::sleep(pause);
         }
         Ok(peers)
     }
@@ -917,16 +919,16 @@ impl Mesh {
         Ok(None)
     }
     pub fn fill(&self, peers: &mut Vec<Link>, wait: u32) -> Res<()> {
-        let start = std::time::Instant::now();
+        let start = crate::os::now();
         let budget = Duration::from_millis(u64::from(wait));
         while peers.len() < self.members.len() {
-            if start.elapsed() >= budget {
+            if crate::os::since(start) >= budget {
                 return Err("mesh startup timeout");
             }
             if let Some(peer) = self.poll(peers)? {
                 peers.push(peer);
             } else {
-                std::thread::sleep(Duration::from_millis(20));
+                crate::os::sleep(Duration::from_millis(20));
             }
         }
         peers.sort_by(|a, b| a.peer_id().cmp(b.peer_id()));

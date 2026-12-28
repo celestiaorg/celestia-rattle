@@ -2,22 +2,23 @@
 // others and keeps enough outbound peers connected.
 use crate::{
     Res, channels,
-    mconn::{Channel, lock},
+    maps::BTreeMap,
+    mconn::Channel,
     netaddr::{self, NetAddr},
+    os::{Instant, Mutex, Signal, lock, wait_at_most},
     peer::record,
     pex_book::Book,
     proto::{Msg, bytes, message},
     secret::SELF,
-    switch::{BUSY, DUPLICATE, Peer, Reactor, Switch, jitter, spawn},
+    switch::{BUSY, DUPLICATE, Peer, Reactor, Switch, jitter},
 };
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const BAN: i64 = 24 * 60 * 60 * 1000;
@@ -61,7 +62,7 @@ struct State {
     // When we asked a peer that has not answered yet.
     asked: BTreeMap<String, Instant>,
     requests: BTreeMap<String, Requests>,
-    attempts: BTreeMap<NetAddr, (u32, Instant)>,
+    attempts: BTreeMap<String, (u32, Instant)>,
     wake: bool,
     stopped: bool,
 }
@@ -70,7 +71,7 @@ pub struct Pex {
     config: Config,
     book: Mutex<Book>,
     state: Mutex<State>,
-    changed: Condvar,
+    changed: Signal,
     switch: Mutex<Weak<Switch>>,
     own: Mutex<Weak<Pex>>,
     dialing_seeds: AtomicBool,
@@ -119,7 +120,7 @@ impl Pex {
             config,
             book: Mutex::new(book),
             state: Mutex::new(State::default()),
-            changed: Condvar::new(),
+            changed: Signal::new(),
             switch: Mutex::new(Weak::new()),
             own: Mutex::new(Weak::new()),
             dialing_seeds: AtomicBool::new(false),
@@ -151,7 +152,7 @@ impl Pex {
             return;
         }
         // Record it first: the answer may arrive before `try_send` returns.
-        state.asked.insert(peer.id.clone(), Instant::now());
+        state.asked.insert(peer.id.clone(), crate::os::now());
         drop(state);
         if !peer.try_send(channels::PEX.id, &Arc::new(message(1, &[]))) {
             lock(&self.state).asked.remove(&peer.id);
@@ -172,7 +173,7 @@ impl Pex {
     }
     fn requested(&self, peer: &Peer) -> Res<()> {
         let mut state = lock(&self.state);
-        let now = Instant::now();
+        let now = crate::os::now();
         let requests = state.requests.entry(peer.id.clone()).or_insert(Requests {
             count: 0,
             last: now,
@@ -210,7 +211,7 @@ impl Pex {
     }
 
     fn run(self: Arc<Self>) {
-        let mut save = Instant::now() + SAVE;
+        let mut save = crate::os::now() + SAVE;
         let mut elapsed = true;
         loop {
             let Some(switch) = lock(&self.switch).upgrade() else {
@@ -218,23 +219,18 @@ impl Pex {
             };
             self.ensure(&switch, elapsed);
             drop(switch);
-            if Instant::now() >= save {
+            if crate::os::now() >= save {
                 self.report_save();
-                save = Instant::now() + SAVE;
+                save = crate::os::now() + SAVE;
             }
-            let state = lock(&self.state);
-            let waited = self
-                .changed
-                .wait_timeout_while(state, self.config.period, |s| !s.wake && !s.stopped);
-            let (mut state, timeout) = match waited {
-                Ok(waited) => waited,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut state =
+                wait_at_most(&self.changed, &self.state, self.config.period, |s| {
+                    !s.wake && !s.stopped
+                });
             if state.stopped {
                 return;
             }
-            state.wake = false;
-            elapsed = timeout.timed_out();
+            elapsed = !std::mem::take(&mut state.wake);
         }
     }
     fn report_save(&self) {
@@ -262,7 +258,7 @@ impl Pex {
         let queue = Arc::new(Mutex::new(queue));
         for _ in 0..dialers {
             let (pex, switch, queue) = (self.clone(), switch.clone(), queue.clone());
-            let _ = spawn("pex dial", move || {
+            let _ = crate::os::start!("pex dial", move || {
                 loop {
                     let Some(addr) = lock(&queue).pop() else {
                         return;
@@ -291,13 +287,13 @@ impl Pex {
     }
     fn may_dial(&self, addr: &NetAddr) -> bool {
         let mut state = lock(&self.state);
-        match state.attempts.get(addr) {
+        match state.attempts.get(&addr.text()) {
             Some((n, _)) if *n > ATTEMPTS => {
-                state.attempts.remove(addr);
+                state.attempts.remove(&addr.text());
                 lock(&self.book).ban(&addr.id, BAN);
                 false
             }
-            Some((_, last)) => last.elapsed() >= REDIAL,
+            Some((_, last)) => crate::os::since(*last) >= REDIAL,
             None => true,
         }
     }
@@ -306,23 +302,23 @@ impl Pex {
         if state.attempts.len() > ATTEMPTS_MAX {
             state
                 .attempts
-                .retain(|_, (_, last)| last.elapsed() < REDIAL);
+                .retain(|_, (_, last)| crate::os::since(*last) < REDIAL);
         }
         match result {
             Err(reason) if reason == BUSY || reason == crate::switch::FULL => {}
             Ok(()) | Err(DUPLICATE) => {
-                state.attempts.remove(addr);
+                state.attempts.remove(&addr.text());
             }
             Err(SELF) => lock(&self.book).add_own(addr),
             // Somebody else answers at this address.
             Err("peer authentication failed" | "wrong peer ID") => {
-                state.attempts.remove(addr);
+                state.attempts.remove(&addr.text());
                 lock(&self.book).ban(&addr.id, BAN);
             }
             Err(_) => {
-                let attempts = state.attempts.entry(addr.clone());
-                let entry = attempts.or_insert((0, Instant::now()));
-                *entry = (entry.0 + 1, Instant::now());
+                let attempts = state.attempts.entry(addr.text());
+                let entry = attempts.or_insert((0, crate::os::now()));
+                *entry = (entry.0 + 1, crate::os::now());
                 lock(&self.book).mark_attempt(&addr.id);
             }
         }
@@ -332,7 +328,7 @@ impl Pex {
             return;
         }
         let (pex, dialer) = (self.clone(), switch.clone());
-        let started = spawn("pex seeds", move || {
+        let started = crate::os::start!("pex seeds", move || {
             let n = pex.config.seeds.len();
             let first = jitter(1 << 32).as_millis() as usize % n;
             for i in 0..n {
@@ -357,7 +353,7 @@ impl Reactor for Pex {
     fn start(&self, switch: &Arc<Switch>) -> Res<()> {
         *lock(&self.switch) = Arc::downgrade(switch);
         let pex = lock(&self.own).upgrade().ok_or("peer exchange is gone")?;
-        spawn("pex", move || pex.run())
+        crate::os::start!("pex", move || pex.run())
     }
     fn stop(&self) {
         lock(&self.state).stopped = true;
@@ -416,7 +412,7 @@ mod tests {
             period: Duration::from_millis(300),
         };
         let pex = Pex::new(options, &id(&p2p.pair[32..])).unwrap();
-        let switch = Switch::start(p2p, vec![pex.clone(), Recorder::new(false)]).unwrap();
+        let switch = Switch::start(p2p, vec![pex.clone().into(), Recorder::new(false).into()]).unwrap();
         Node { switch, pex }
     }
 
@@ -450,7 +446,7 @@ mod tests {
     fn talk(messages: Vec<Vec<u8>>, reason: &str) {
         let hub = node(vec![], None, 0);
         let rude = Recorder::on(channels::PEX);
-        let client = Switch::start(config(), vec![rude.clone()]).unwrap();
+        let client = Switch::start(config(), vec![rude.clone().into()]).unwrap();
         client.dial(&address(&hub.switch)).unwrap();
         for m in messages {
             client.broadcast(0, m);
