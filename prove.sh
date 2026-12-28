@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check the proofs. Usage: RATTLE_HOME=... ./prove.sh [core] [tools] [node]
-#   core   the contracts of varint.rt, reader.rt and rules.rt, in about a minute
+#   core   the contracts of the modules with proofs, in about a minute
 #   tools  the memory safety of all code in the smaller executable
 #   node   the same for the consensus node; the foreign functions are axioms
 # The last two need about 30 GB of memory and 10 minutes on 16 cores.
@@ -34,8 +34,8 @@ for name in "$@"; do
     std='const_eval = True, deps = ["@rattle//library/std"]'
     case $name in
     core)
-        cp src/{varint,reader,rules}.rt "$work/core/src"
-        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod reader;\npub mod rules;\npub mod varint;\n' \
+        cp src/{varint,reader,rules,lock,tally}.rt "$work/core/src"
+        printf '#![dialect(Rust)]\n#![targets("x86_64-linux")]\npub mod lock;\npub mod reader;\npub mod rules;\npub mod tally;\npub mod varint;\n' \
             >"$work/core/src/lib.rt"
         cat >"$work/core/BUILD.bazel" <<EOF
 load("@rattle//bazel:rules.bzl", "rattle_library")
