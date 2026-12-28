@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Forty modules have contracts too. Their functions do what `specs/` says. Those
+Forty-one modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -135,6 +135,7 @@ of all but `iavl.rt` also never panic and always return:
 | `limbs.rt` | Natural numbers of any size. Comparison, sum, difference, product, both divisions, and the decimal text in both directions give the exact number. |
 | `fixed.rt` | The signed numbers and the decimals of the SDK, on `limbs.rt`. Sum, product and quotient are exact, with the sign and the rounding toward zero of Go. A decimal becomes whole toward zero, up, or to the nearest number, with ties to the even one. A number fits when it is less than 2^256. |
 | `decimal.rt` | The operations of the SDK on whole numbers and decimals: each result is the exact one, rounded in the way of Go, and in the range that the store holds. An error means that the result is out of range, or a division by zero. |
+| `saved.rt` | A node of the state tree has one saved form. Reading gives back exactly the node that was written, whatever follows it, and never refuses it. That the database keeps the bytes, and that `state.rt` saves each new node, is tested only. |
 | `multistore.rt` | The app hash is the Merkle root over the name and the root of each store. Two states with one app hash have the same stores with the same roots, or they show two different messages with one SHA-256 hash. The stores are in the order of their names, whatever order they come in. |
 | `trust.rt` | The light client follows a header only to one on the same chain that is higher and later, whose commit is for that header and whose validators have the root in it. For the next height, the trusted header must name those validators. Going back, the trusted header must name the hash of the block below. |
 | `rewards.rt` | The split of the fees of a block. The rewards of the validators and the part for the community give exactly the fees, and each reward is the commission and the part of the delegators. A validator gets its part by voting power, with the rounding of Go. A delegator has earned its stake times the growth of the rewards of one token, for each time between two slashes. A payment is never more than there is, and its whole coins and dust give exactly the amount. |
