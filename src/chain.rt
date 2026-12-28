@@ -7,23 +7,30 @@ use crate::{
     proposer::Committee,
     proto::{Msg, bytes, integer, message},
     sha256::hash,
+    tip::{Head, Outcome, Tip},
     wire::{Reader, frame},
 };
 pub struct Chain {
-    height: usize,
-    chain: Vec<u8>,
-    app: Vec<u8>,
+    tip: Tip,
     params: Vec<u8>,
-    results: Vec<u8>,
     changed_validators: usize,
     changed_params: usize,
     timeouts: Vec<u8>,
-    time: i128,
-    previous: Vec<u8>,
     voters: Option<Committee>,
     current: Committee,
     next: Committee,
 }
+// What a block changes in the tip.
+fn outcome(app: &[u8], results: Vec<u8>, next: &Committee, params: &[u8]) -> Res<Outcome> {
+    let limits = Msg::parse(Msg::parse(params)?.b(1))?;
+    Ok(Outcome {
+        app: app.to_vec(),
+        results,
+        next: next.root(),
+        params: crate::params::block_hash(&limits),
+    })
+}
+
 impl Chain {
     fn init(req: &Msg, resp: &Msg) -> Res<Self> {
         let updates = resp.many(2);
@@ -35,17 +42,14 @@ impl Chain {
         let mut next = current.clone();
         next.advance(vec![])?;
         let params = crate::params::apply(&Msg::parse(req.b(3))?, &Msg::parse(resp.b(1))?);
+        let outcome = outcome(resp.b(3), hash(vec![]), &next, &params)?;
+        let time = crate::promise::timestamp(&Msg::parse(req.b(1))?)?;
         Ok(Self {
-            height: 1,
-            chain: req.b(2).to_vec(),
-            app: resp.b(3).to_vec(),
+            tip: Tip::new(1, req.b(2).to_vec(), time, vec![], current.root(), outcome),
             params,
             changed_validators: 1,
             changed_params: 1,
             timeouts: resp.b(4).to_vec(),
-            results: hash(vec![]),
-            time: crate::promise::timestamp(&Msg::parse(req.b(1))?)?,
-            previous: vec![],
             voters: None,
             current,
             next,
@@ -62,33 +66,22 @@ impl Chain {
         if !Msg::parse(&report)?.b(2).is_empty() || req.b(4) != crate::light::header_hash(&h) {
             return Err("wrong header hash");
         }
-        if h.b(2) != self.chain
-            || req.n(5) != self.height
-            || h.n(3) != self.height
-            || req.b(6) != h.b(4)
-            || now < self.time
-            || self.height > 1 && now == self.time
-        {
-            return Err("invalid header height, chain or time");
+        if req.n(5) != h.n(3) || req.b(6) != h.b(4) || req.b(7) != h.b(9) {
+            return Err("inconsistent block request");
         }
-        if Msg::parse(h.b(5))?.b(1) != self.previous {
-            return Err("wrong previous block");
-        }
-        if h.b(11) != self.app {
-            return Err("wrong application commitment");
-        }
-        if h.b(12) != self.results {
-            return Err("wrong transaction result root");
-        }
-        if h.b(8) != self.current.root() || h.b(9) != self.next.root() || req.b(7) != h.b(9) {
-            return Err("wrong validator set");
-        }
+        self.tip.accepts(&Head {
+            height: h.n(3),
+            chain: h.b(2),
+            time: now,
+            previous: Msg::parse(h.b(5))?.b(1),
+            app: h.b(11),
+            results: h.b(12),
+            validators: h.b(8),
+            next: h.b(9),
+            params: h.b(10),
+        })?;
         if req.b(8) != h.b(14) || !self.current.contains(req.b(8)) {
             return Err("invalid proposer");
-        }
-        let params = Msg::parse(&self.params)?;
-        if h.b(10) != crate::params::block_hash(&Msg::parse(params.b(1))?) {
-            return Err("wrong consensus parameters");
         }
         let commit = Msg::parse(req.b(2))?;
         if let Some(last) = &self.voters {
@@ -138,7 +131,7 @@ impl Chain {
         for raw in resp.many(2) {
             results.push(crate::txproof::result(raw)?);
         }
-        self.results = if results.is_empty() {
+        let results = if results.is_empty() {
             hash(vec![])
         } else {
             crate::square::merkle(&results)
@@ -160,22 +153,22 @@ impl Chain {
                     return Err("validator key type disabled");
                 }
             }
-            self.changed_validators = self.height.wrapping_add(2);
+            self.changed_validators = self.tip.height().wrapping_add(2);
         }
         self.next.advance(updates)?;
         self.timeouts = resp.b(6).to_vec();
         if !resp.many(4).is_empty() {
-            self.changed_params = self.height.wrapping_add(1);
+            self.changed_params = self.tip.height().wrapping_add(1);
             self.params = crate::params::checked_apply(
                 &Msg::parse(&self.params)?,
                 &Msg::parse(resp.b(4))?,
-                self.height,
+                self.tip.height(),
             )?;
         }
-        self.app = resp.b(5).to_vec();
-        self.previous = hash_bytes.to_vec();
-        self.height = self.height.wrapping_add(1);
-        self.time = now;
+        let outcome = outcome(resp.b(5), results, &self.next, &self.params)?;
+        if !self.tip.step(hash_bytes.to_vec(), now, outcome) {
+            return Err("last height");
+        }
         Ok(())
     }
 }
@@ -257,7 +250,7 @@ pub fn audit(data: &[u8], command: &str) -> Res<Vec<u8>> {
     let mut seen = crate::maps::BTreeSet::new();
     let mut blocks = Reader { rest: records };
     let converted = if signed && !(records.is_empty() && (candidate.is_some() || states || node)) {
-        requests(records, &chain.chain, &chain.current.root())?
+        requests(records, chain.tip.chain(), &chain.current.root())?
     } else {
         vec![]
     };
@@ -277,7 +270,7 @@ pub fn audit(data: &[u8], command: &str) -> Res<Vec<u8>> {
         }
         let req = Msg::parse(body)?;
         let now = chain.check(&req, &Msg::parse(proposed)?, true).map_err(|e| {
-            crate::show::log!("height {}", chain.height);
+            crate::show::log!("height {}", chain.tip.height());
             e
         })?;
         if signed {
@@ -286,8 +279,8 @@ pub fn audit(data: &[u8], command: &str) -> Res<Vec<u8>> {
                 let check = verify_extended(
                     record.b(6),
                     record.b(2),
-                    &chain.chain,
-                    chain.height,
+                    chain.tip.chain(),
+                    chain.tip.height(),
                     Msg::parse(Msg::parse(&chain.params)?.b(5))?.n(1),
                 )?;
                 if check != record.b(3) {
@@ -313,7 +306,7 @@ pub fn audit(data: &[u8], command: &str) -> Res<Vec<u8>> {
                 let state = chain.state(commit.b(3))?;
                 let result = Msg::parse(&response)?.b(21);
                 if recovery {
-                    source.check(chain.height.wrapping_sub(1), &state, Some(result))?;
+                    source.check(chain.tip.height().wrapping_sub(1), &state, Some(result))?;
                     journal_record(&mut journal, &mut checksum, raw, &app.committed)?;
                 }
                 state_db.save(&state, Some(result), false)?;
@@ -460,7 +453,7 @@ impl Chain {
         if version.n(1) != 11 || version.n(2) != Msg::parse(params.b(4))?.n(1) {
             return Err("wrong consensus version");
         }
-        if self.height == 1 && self.time != now {
+        if self.tip.height() == 1 && self.tip.time() != now {
             return Err("wrong genesis time");
         }
         let ev = Msg::parse(params.b(2))?;
@@ -470,12 +463,12 @@ impl Chain {
         if block.b(3).is_empty() {
             return Ok(());
         }
-        let mut context = message(2, &self.chain);
-        integer(&mut context, 3, self.height.wrapping_sub(1));
+        let mut context = message(2, self.tip.chain());
+        integer(&mut context, 3, self.tip.height().wrapping_sub(1));
         integer(
             &mut context,
             4,
-            usize::try_from(self.time).map_err(|_| "unsupported evidence time")?,
+            usize::try_from(self.tip.time()).map_err(|_| "unsupported evidence time")?,
         );
         integer(&mut context, 5, ev.n(1));
         let duration = Msg::parse(ev.b(2))?;
@@ -487,7 +480,7 @@ impl Chain {
                 .saturating_mul(1000000000)
                 .saturating_add(duration.n(2)),
         );
-        integer(&mut context, 7, self.height.wrapping_sub(1));
+        integer(&mut context, 7, self.tip.height().wrapping_sub(1));
         for r in history {
             let mut height = vec![];
             // State-synced histories start at H+1.
@@ -636,16 +629,16 @@ impl Chain {
         };
         let last = Msg::parse(commit)?;
         let set = Msg::parse(vals)?;
-        let (sec, ns) = if self.height == 1 {
+        let (sec, ns) = if self.tip.height() == 1 {
             (
-                self.time.div_euclid(1000000000) as i64,
-                self.time.rem_euclid(1000000000) as usize,
+                self.tip.time().div_euclid(1000000000) as i64,
+                self.tip.time().rem_euclid(1000000000) as usize,
             )
         } else {
             median(&set, &last)?
         };
         let now = sec as i128 * 1000000000 + ns as i128;
-        if self.height > 1 && now <= self.time {
+        if self.tip.height() > 1 && now <= self.tip.time() {
             return Err("non-increasing proposal time");
         }
         let mut time = vec![];
@@ -681,14 +674,14 @@ impl Chain {
             &extended(
                 &set,
                 &last,
-                &self.chain,
+                self.tip.chain(),
                 Msg::parse(params.b(5))?.n(1),
                 q.many(4),
             )?,
         );
         let evroot = crate::block::evidence(q.b(3))?;
         misbehavior(&mut req, 4, q.b(3))?;
-        integer(&mut req, 5, self.height);
+        integer(&mut req, 5, self.tip.height());
         bytes(&mut req, 6, &time);
         bytes(&mut req, 7, &self.next.root());
         bytes(&mut req, 8, q.b(1));
@@ -715,8 +708,8 @@ impl Chain {
         integer(&mut version, 1, 11);
         integer(&mut version, 2, Msg::parse(params.b(4))?.n(1));
         let mut header = message(1, &version);
-        bytes(&mut header, 2, &self.chain);
-        integer(&mut header, 3, self.height);
+        bytes(&mut header, 2, self.tip.chain());
+        integer(&mut header, 3, self.tip.height());
         bytes(&mut header, 4, &time);
         bytes(&mut header, 5, last.b(3));
         bytes(&mut header, 6, &crate::consensus::commit(&last)?);
@@ -724,8 +717,8 @@ impl Chain {
         bytes(&mut header, 8, &self.current.root());
         bytes(&mut header, 9, &self.next.root());
         bytes(&mut header, 10, &crate::params::block_hash(&limits));
-        crate::wire::field(&mut header, 90, &self.app);
-        bytes(&mut header, 12, &self.results);
+        crate::wire::field(&mut header, 90, self.tip.app());
+        bytes(&mut header, 12, self.tip.results());
         bytes(&mut header, 13, &evroot);
         bytes(&mut header, 14, q.b(1));
         let mut block = Vec::with_capacity(data.len().wrapping_add(header.len()).wrapping_add(commit.len()).wrapping_add((1 << 16)));
@@ -753,12 +746,12 @@ impl Chain {
         let mut version = message(1, &protocol);
         bytes(&mut version, 2, b"0.38.17");
         let mut out = message(1, &version);
-        bytes(&mut out, 2, &self.chain);
-        integer(&mut out, 3, self.height.wrapping_sub(1));
+        bytes(&mut out, 2, self.tip.chain());
+        integer(&mut out, 3, self.tip.height().wrapping_sub(1));
         bytes(&mut out, 4, id);
         let mut time = vec![];
-        integer(&mut time, 1, self.time.div_euclid(1000000000) as usize);
-        integer(&mut time, 2, self.time.rem_euclid(1000000000) as usize);
+        integer(&mut time, 1, self.tip.time().div_euclid(1000000000) as usize);
+        integer(&mut time, 2, self.tip.time().rem_euclid(1000000000) as usize);
         bytes(&mut out, 5, &time);
         bytes(&mut out, 6, &self.next.encode());
         bytes(&mut out, 7, &self.current.encode());
@@ -768,8 +761,8 @@ impl Chain {
         integer(&mut out, 9, self.changed_validators);
         bytes(&mut out, 10, &self.params);
         integer(&mut out, 11, self.changed_params);
-        bytes(&mut out, 12, &self.results);
-        crate::wire::field(&mut out, 106, &self.app);
+        bytes(&mut out, 12, self.tip.results());
+        crate::wire::field(&mut out, 106, self.tip.app());
         integer(&mut out, 14, 1);
         // TimeoutCommit is field seven on ABCI but field two on disk.
         let source = Msg::parse(&self.timeouts)?;
@@ -799,7 +792,7 @@ pub fn transitions(data: &[u8]) -> Res<Vec<u8>> {
         let header = Msg::parse(rd.bytes()?)?;
         let resp = Msg::parse(rd.bytes()?)?;
         let hash = crate::light::header_hash(&header);
-        if header.n(3) != state.height || header.b(2) != state.chain || Msg::parse(id)?.b(1) != hash
+        if header.n(3) != state.tip.height() || header.b(2) != state.tip.chain() || Msg::parse(id)?.b(1) != hash
         {
             return Err("wrong state transition target");
         }
@@ -973,8 +966,8 @@ pub fn fetch(peer: &str, target: &str) -> Res<Vec<u8>> {
     let mut chain = Chain::init(&init, &Msg::parse(reply.b(6))?)?;
     let mut source = crate::peer_link::Source::open(
         peer,
-        &chain.chain,
-        chain.height,
+        chain.tip.chain(),
+        chain.tip.height(),
         target.parse().map_err(|_| "invalid sync height")?,
     )?;
     chain.synchronize(&mut app, || source.next())
@@ -1001,7 +994,7 @@ impl Chain {
         let second = sync_response(next, most)?;
         let child = Msg::parse(second.b(1))?;
         let header = Msg::parse(child.b(1))?;
-        if header.n(3) != self.height.wrapping_add(1) {
+        if header.n(3) != self.tip.height().wrapping_add(1) {
             return Err("nonconsecutive sync blocks");
         }
         // The commit has no hash that covers unknown fields, and it goes into
@@ -1012,7 +1005,7 @@ impl Chain {
         }
         let mut decision = message(1, first.b(1));
         let enabled = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-        let active = enabled != 0 && self.height >= enabled;
+        let active = enabled != 0 && self.tip.height() >= enabled;
         if active != !first.many(2).is_empty() {
             return Err("sync extension presence mismatch");
         }
@@ -1022,10 +1015,10 @@ impl Chain {
             let current = self.current.encode();
             let mut proof = message(1, &current);
             bytes(&mut proof, 2, &commit);
-            integer(&mut proof, 3, self.height);
+            integer(&mut proof, 3, self.tip.height());
             bytes(&mut proof, 4, header.b(5));
-            crate::consensus::verify(&Msg::parse(&proof)?, &self.chain, &self.current.root())?;
-            let commit = verify_extended(first.b(2), &current, &self.chain, self.height, enabled)?;
+            crate::consensus::verify(&Msg::parse(&proof)?, self.tip.chain(), &self.current.root())?;
+            let commit = verify_extended(first.b(2), &current, self.tip.chain(), self.tip.height(), enabled)?;
             if Msg::parse(&commit)?.b(3) != header.b(5) {
                 return Err("wrong sync extended commit");
             }
@@ -1174,7 +1167,7 @@ impl Chain {
         if h.b(5) != ctx.prior_id {
             return Err("invalid observed parent");
         }
-        if self.height == 1 {
+        if self.tip.height() == 1 {
             // Go does not look at the other fields of this commit.
             if !Msg::parse(block.b(4))?.many(4).is_empty() {
                 return Err("unexpected genesis commit");
@@ -1183,10 +1176,10 @@ impl Chain {
             let voters = self.voters.as_ref().ok_or("missing parent validators")?;
             check_parent(
                 &block,
-                &self.chain,
+                self.tip.chain(),
                 &ctx.parent,
                 &voters.root(),
-                self.height.wrapping_sub(1),
+                self.tip.height().wrapping_sub(1),
                 &ctx.prior_id,
                 crate::promise::timestamp(&Msg::parse(h.b(4))?)?,
             )?;
@@ -1203,7 +1196,7 @@ impl Chain {
         bytes(&mut record, 3, decision.b(2));
         if !decision.many(3).is_empty() {
             let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-            if enable == 0 || self.height < enable {
+            if enable == 0 || self.tip.height() < enable {
                 return Err("unexpected extended commit");
             }
             bytes(&mut record, 6, decision.b(3));
@@ -1244,11 +1237,11 @@ impl Chain {
     }
     fn authenticate(&self, r: &Msg, ctx: &Observed, observed: bool) -> Res<Vec<u8>> {
         let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-        let id = crate::block::verify(r, &self.chain, &self.current.root(), self.height)?;
+        let id = crate::block::verify(r, self.tip.chain(), &self.current.root(), self.tip.height())?;
         if observed
             && enable != 0
-            && self.height >= enable
-            && verify_extended(r.b(6), r.b(2), &self.chain, self.height, enable)? != r.b(3)
+            && self.tip.height() >= enable
+            && verify_extended(r.b(6), r.b(2), self.tip.chain(), self.tip.height(), enable)? != r.b(3)
         {
             return Err("inconsistent extended decision");
         }
@@ -1268,8 +1261,8 @@ impl Chain {
         let current = self.current.encode();
         let root = self.current.root();
         let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-        let mut q = message(1, &self.chain);
-        integer(&mut q, 2, self.height);
+        let mut q = message(1, self.tip.chain());
+        integer(&mut q, 2, self.tip.height());
         integer(&mut q, 3, trace.n(3));
         bytes(&mut q, 4, &self.timeouts);
         bytes(&mut q, 5, &current);
@@ -1277,7 +1270,7 @@ impl Chain {
         integer(&mut q, 7, enable);
         ctx.inbox.events(
             trace,
-            self.height,
+            self.tip.height(),
             self.current.len(),
             self.voters.as_ref().map_or(0, Committee::len),
             &mut q,
@@ -1361,10 +1354,10 @@ impl Chain {
     }
     // Compare the results of the last block with the header after it.
     pub fn confirm(&self, header: &Msg) -> Res<()> {
-        if header.n(3) != self.height || header.b(11) != self.app {
+        if header.n(3) != self.tip.height() || header.b(11) != self.tip.app() {
             return Err("wrong application commitment");
         }
-        if header.b(12) != self.results {
+        if header.b(12) != self.tip.results() {
             return Err("wrong transaction result root");
         }
         Ok(())
@@ -1389,11 +1382,11 @@ impl Chain {
         Ok((chain, response))
     }
     pub fn id(&self) -> &[u8] {
-        &self.chain
+        self.tip.chain()
     }
     // The height of the next block, its validators, and its app version.
     pub fn height(&self) -> usize {
-        self.height
+        self.tip.height()
     }
     pub fn validators(&self) -> Vec<u8> {
         self.current.encode()
@@ -1405,16 +1398,16 @@ impl Chain {
     // the block says. The signatures vouch for the parts, which can be of other
     // bytes than ours when the proposer chose an unusual encoding.
     pub fn verify_commit(&self, r: &Msg) -> Res<()> {
-        let own = crate::block::identity(r.b(1), &self.chain, &self.current.root(), self.height)?;
+        let own = crate::block::identity(r.b(1), self.tip.chain(), &self.current.root(), self.tip.height())?;
         let id = Msg::parse(r.b(3))?.b(3).to_vec();
         if Msg::parse(&own)?.b(1) != Msg::parse(&id)?.b(1) {
             return Err("commit for another block");
         }
         let mut proof = message(1, r.b(2));
         bytes(&mut proof, 2, r.b(3));
-        integer(&mut proof, 3, self.height);
+        integer(&mut proof, 3, self.tip.height());
         bytes(&mut proof, 4, &id);
-        crate::consensus::verify(&Msg::parse(&proof)?, &self.chain, &self.current.root())?;
+        crate::consensus::verify(&Msg::parse(&proof)?, self.tip.chain(), &self.current.root())?;
         Ok(())
     }
     // A sync response with the block as Go encodes it.
@@ -1430,9 +1423,9 @@ impl Chain {
     pub fn candidate(&self, r: &Msg, ctx: &Observed, data: bool) -> Res<Vec<u8>> {
         let root = self.current.root();
         let id = if data {
-            crate::block::candidate(r.b(1), &self.chain, &root, self.height)?
+            crate::block::candidate(r.b(1), self.tip.chain(), &root, self.tip.height())?
         } else {
-            crate::block::sound(r.b(1), &self.chain, &root, self.height)?
+            crate::block::sound(r.b(1), self.tip.chain(), &root, self.tip.height())?
         };
         let block = Msg::parse(r.b(1))?;
         self.check_link(&block, &Msg::parse(block.b(1))?, ctx)?;
@@ -1478,11 +1471,11 @@ impl Replica {
         })
     }
     pub fn name(&self) -> &[u8] {
-        &self.chain.chain
+        self.chain.tip.chain()
     }
     // The next height.
     pub fn height(&self) -> usize {
-        self.chain.height
+        self.chain.tip.height()
     }
     pub fn app_version(&self) -> Res<usize> {
         Ok(Msg::parse(Msg::parse(&self.chain.params)?.b(4))?.n(1))
@@ -1606,7 +1599,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
     if node.block_ms.is_some() && !networked && (node.solo.is_none() || node.participant) {
         return Err("automatic blocks require --solo");
     }
-    let signer_chain = chain.chain.clone();
+    let signer_chain = chain.tip.chain().to_vec();
     let mut signer = if let Some(dir) = node.solo.as_ref() {
         if path.is_none() {
             return Err("local validator requires an observer log");
@@ -1686,9 +1679,9 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         // Initial block sync also commits to the durable log. Do not
         // advance beyond the inclusive stop before entering the live loop.
         let target = node.stop_height.unwrap_or(target).min(target);
-        if target >= chain.height {
+        if target >= chain.tip.height() {
             let mut source =
-                crate::peer_link::Source::open(peer, &chain.chain, chain.height, target)?;
+                crate::peer_link::Source::open(peer, chain.tip.chain(), chain.tip.height(), target)?;
             let mut previous = source.next()?.ok_or("missing sync block")?;
             while let Some(next) = source.next()? {
                 let raw = chain.sync_decision(&previous, &next)?;
@@ -1700,18 +1693,18 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
             }
         }
     }
-    if node.stop_height.is_some_and(|h| chain.height > h) {
+    if node.stop_height.is_some_and(|h| chain.tip.height() > h) {
         return Ok(());
     }
     if let Some(home) = p2p_home {
         if feed.is_none() {
             let app = Msg::parse(Msg::parse(&chain.params)?.b(4))?.n(1);
-            let options = crate::p2p::Options::parse(home, &chain.chain, app, &node.p2p)?;
+            let options = crate::p2p::Options::parse(home, chain.tip.chain(), app, &node.p2p)?;
             feed = Some(crate::p2p::Feed::open(options, false)?);
         }
     }
     if let Some(feed) = &feed {
-        feed.begin(chain.height, &ctx.history)?;
+        feed.begin(chain.tip.height(), &ctx.history)?;
         // The RPC server cannot describe a checkpoint without a block.
         while checkpoint.is_some() && ctx.history.is_empty() {
             let (pair, raw) = feed.next(&chain, &mut ctx);
@@ -1725,17 +1718,17 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
     let mut follower = node
         .follow
         .as_ref()
-        .map(|peer| crate::peer_link::Follower::open(peer, &chain.chain, chain.height))
+        .map(|peer| crate::peer_link::Follower::open(peer, chain.tip.chain(), chain.tip.height()))
         .transpose()?;
     if let (Some(peer), Some((state, _))) = (&mut follower, &checkpoint) {
-        if chain.height == Msg::parse(state)?.n(3).wrapping_add(1) {
+        if chain.tip.height() == Msg::parse(state)?.n(3).wrapping_add(1) {
             let (previous, next) = peer.pair()?;
             let raw = chain.sync_decision(&previous, next)?;
             replay(&mut chain, &mut ctx, &raw)?;
             if let Some(file) = &mut log {
                 append(file, &raw)?;
             }
-            if node.stop_height.is_some_and(|h| chain.height > h) {
+            if node.stop_height.is_some_and(|h| chain.tip.height() > h) {
                 return Ok(());
             }
         }
@@ -1747,7 +1740,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         signer
             .as_mut()
             .ok_or("missing local signer")?
-            .start_wal(chain.height.wrapping_sub(1))?;
+            .start_wal(chain.tip.height().wrapping_sub(1))?;
     }
     if let (Some(log_path), Some(_)) = (path, port) {
         local.restore_evidence(log_path)?;
@@ -1756,7 +1749,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         let saved = signer.as_ref().ok_or("missing validator")?.load_round()?;
         local
             .round()
-            .restore(&genesis, chain.height, &Msg::parse(&saved)?)?;
+            .restore(&genesis, chain.tip.height(), &Msg::parse(&saved)?)?;
     }
     if node.snapshot_port.is_some() || feed.is_some() && node.snapshot_interval() {
         local.snapshots = Some(node.observer_snapshots(&mut local.app)?);
@@ -1775,11 +1768,11 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
             crate::http::observer("", &rest.to_string(), server.clone(), true)?;
         }
         if let Some(sync) = node.sync_port {
-            crate::peer_link::observer(sync, &chain.chain, server.clone(), node.home.as_deref())?;
+            crate::peer_link::observer(sync, chain.tip.chain(), server.clone(), node.home.as_deref())?;
         }
         if let Some(port) = node.snapshot_port {
             crate::peer_link::observer_snapshots(
-                &chain.chain,
+                chain.tip.chain(),
                 port,
                 server.clone(),
                 node.home.as_deref(),
@@ -1788,7 +1781,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         crate::peer_link::cat(
             node.cat_port,
             node.cat_peer.as_deref(),
-            &chain.chain,
+            chain.tip.chain(),
             server.clone(),
             node.home.as_deref(),
         )?;
@@ -1802,7 +1795,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
     let connect = |chain: &Chain, failed: Option<&str>| {
         crate::round_net::Network::new(
             &server,
-            &chain.chain,
+            chain.tip.chain(),
             node,
             chain.current.len(),
             voting(&chain.current),
@@ -1831,9 +1824,9 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
         } else if let Some(rounds) = &mut network {
             let enable = Msg::parse(Msg::parse(&chain.params)?.b(5))?.n(1);
             let outcome = match rounds.catch_up(
-                chain.height,
+                chain.tip.height(),
                 &ctx.history,
-                &chain.chain,
+                chain.tip.chain(),
                 &chain.current,
                 enable,
                 voting(&chain.current),
@@ -1853,8 +1846,8 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
                     let tick = chain.tick(&ctx, ms)?;
                     let stamp = Msg::parse(&tick)?.b(8);
                     let env = crate::vote_set::context(
-                        &chain.chain,
-                        chain.height,
+                        chain.tip.chain(),
+                        chain.tip.height(),
                         &chain.current.encode(),
                         &chain.current.root(),
                         enable,
@@ -1890,7 +1883,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
                     // Only retry transport failures and insufficient power.
                     // Invalid signatures and conflicting votes remain fatal.
                     if node.round_port.is_some() {
-                        crate::show::log!("round regroup at height {} after {reason}", chain.height);
+                        crate::show::log!("round regroup at height {} after {reason}", chain.tip.height());
                         rounds.regroup(node)?;
                     } else {
                         let failed = if matches!(reason, "peer read" | "peer write") {
@@ -1977,7 +1970,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
             if let Some(file) = &mut log {
                 append(file, &raw)?;
                 if let Some(key) = &mut signer {
-                    key.end_height(chain.height.wrapping_sub(1))?;
+                    key.end_height(chain.tip.height().wrapping_sub(1))?;
                 }
             }
             if port.is_some() {
@@ -1992,7 +1985,7 @@ pub fn stream(path: Option<&str>, port: Option<&str>, node: &crate::abci::NodeOp
                 feed.sync.applied(&pair);
             }
             step.emit(&mut out);
-            if node.stop_height.is_some_and(|h| chain.height > h) {
+            if node.stop_height.is_some_and(|h| chain.tip.height() > h) {
                 if !networked && follower.is_none() && feed.is_none() && node.block_ms.is_none() {
                     output.write_all(&out).map_err(|_| "observer write")?;
                 }
@@ -2011,7 +2004,7 @@ impl Chain {
         request: &Msg,
     ) -> Res<Vec<u8>> {
         request.check_tags(&[10, 26], &[])?;
-        if self.height > 1 && ctx.history.is_empty() {
+        if self.tip.height() > 1 && ctx.history.is_empty() {
             return Err("missing parent decision for proposal");
         }
         let set = self.current.encode();
@@ -2063,7 +2056,7 @@ impl Chain {
             let (seconds, nanos) = median(&Msg::parse(&ctx.parent)?, &commit)?;
             seconds as i128 * 1_000_000_000 + nanos as i128
         } else {
-            self.time
+            self.tip.time()
         };
         let now = crate::os::wall()
             .ok_or("invalid system clock")?
@@ -2086,7 +2079,7 @@ impl Chain {
         signer: &mut crate::privval::Signer,
         stamp: &[u8],
     ) -> Res<Vec<u8>> {
-        if self.height > 1 && ctx.history.is_empty() {
+        if self.tip.height() > 1 && ctx.history.is_empty() {
             return Err("missing parent decision for proposal");
         }
         let set = self.current.encode();
@@ -2096,10 +2089,10 @@ impl Chain {
         }
         let saved = signer.load_round()?;
         let prior = Msg::parse(&saved)?;
-        if prior.n(1) > self.height {
+        if prior.n(1) > self.tip.height() {
             return Err("validator ahead of log");
         }
-        let mut checkpoint = if prior.n(1) == self.height {
+        let mut checkpoint = if prior.n(1) == self.tip.height() {
             saved
         } else {
             let ts = Msg::parse(stamp)?;
@@ -2109,7 +2102,7 @@ impl Chain {
             r.bytes()?;
             r.bytes()?;
             let mut raw = vec![];
-            integer(&mut raw, 1, self.height);
+            integer(&mut raw, 1, self.tip.height());
             bytes(&mut raw, 2, r.bytes()?);
             bytes(&mut raw, 3, stamp);
             raw
@@ -2121,8 +2114,8 @@ impl Chain {
         let ts = Msg::parse(stamp)?;
         let b = Msg::parse(block)?;
         let h = Msg::parse(b.b(1))?;
-        if h.n(3) != self.height
-            || h.b(2) != self.chain
+        if h.n(3) != self.tip.height()
+            || h.b(2) != self.tip.chain()
             || h.b(5) != ctx.prior_id
             || h.b(14) != elected.b(1)
             || !b.b(3).is_empty()
@@ -2171,7 +2164,7 @@ impl Chain {
         for (kind, field) in [(32, 4), (1, 5), (2, 6)] {
             let mut unsigned = vec![];
             integer(&mut unsigned, 1, kind);
-            integer(&mut unsigned, 2, self.height);
+            integer(&mut unsigned, 2, self.tip.height());
             if kind == 32 {
                 integer(&mut unsigned, 4, usize::MAX);
                 bytes(&mut unsigned, 5, &bid);
@@ -2193,11 +2186,11 @@ impl Chain {
                 bytes(&mut trace, 8, &message(4, &signed));
                 for part in parts.many(2) {
                     let mut event = message(5, part);
-                    integer(&mut event, 6, self.height);
+                    integer(&mut event, 6, self.tip.height());
                     bytes(&mut trace, 8, &event);
                 }
             } else {
-                if kind == 2 && (enable == 0 || self.height < enable) {
+                if kind == 2 && (enable == 0 || self.tip.height() < enable) {
                     bytes(&mut unsigned, 8, Msg::parse(&signed)?.b(8));
                     signed = unsigned;
                 }
@@ -2238,10 +2231,10 @@ impl Chain {
         let stage = q.n(2);
         let saved = signer.load_round()?;
         let prior = Msg::parse(&saved)?;
-        if prior.n(1) > self.height {
+        if prior.n(1) > self.tip.height() {
             return Err("validator ahead of log");
         }
-        let same_height = prior.n(1) == self.height;
+        let same_height = prior.n(1) == self.tip.height();
         let round = if same_height { prior.n(7) } else { 0 };
         // Field 12 persists the last lock across a round transition. The
         // original block keeps its header even when a new proposer signs.
@@ -2267,7 +2260,7 @@ impl Chain {
         let proposer = Msg::parse(set.b(2))?;
         if stage == 0 {
             let mut out = vec![];
-            integer(&mut out, 1, self.height);
+            integer(&mut out, 1, self.tip.height());
             bytes(&mut out, 2, &set_bytes);
             bytes(&mut out, 3, signer.public());
             integer(&mut out, 4, round);
@@ -2309,7 +2302,7 @@ impl Chain {
         // A timed-out precommit quorum may come from a future round.
         // No other signing step can skip the local round.
         let proof_round = q.n(7);
-        if q.n(1) != self.height
+        if q.n(1) != self.tip.height()
             || (proof_round != round && (stage != 6 || proof_round < round))
             || !matches!(stage, 32 | 1..=6)
         {
@@ -2331,10 +2324,10 @@ impl Chain {
         };
         let resume = same_height && !prior.b(3).is_empty();
         let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-        let extensions = enable != 0 && self.height >= enable;
+        let extensions = enable != 0 && self.tip.height() >= enable;
         let envelope = crate::vote_set::context(
-            &self.chain,
-            self.height,
+            self.tip.chain(),
+            self.tip.height(),
             &set_bytes,
             &self.current.root(),
             enable,
@@ -2376,9 +2369,9 @@ impl Chain {
                         && id
                             == crate::block::candidate(
                                 prior.b(2),
-                                &self.chain,
+                                self.tip.chain(),
                                 &self.current.root(),
-                                self.height,
+                                self.tip.height(),
                             )?
                     {
                         if !precommitted {
@@ -2405,9 +2398,9 @@ impl Chain {
                         && id
                             == crate::block::candidate(
                                 lock.b(1),
-                                &self.chain,
+                                self.tip.chain(),
                                 &self.current.root(),
-                                self.height,
+                                self.tip.height(),
                             )?
                     {
                         relock = Some(id.to_vec());
@@ -2434,7 +2427,7 @@ impl Chain {
                 }
                 let rotated = Committee::rotate(&set_bytes, proof_round + 1 - round)?;
                 let mut checkpoint = vec![];
-                integer(&mut checkpoint, 1, self.height);
+                integer(&mut checkpoint, 1, self.tip.height());
                 integer(&mut checkpoint, 7, proof_round + 1);
                 bytes(&mut checkpoint, 8, &rotated);
                 for v in q.many(6) {
@@ -2471,7 +2464,7 @@ impl Chain {
             let stamp = if resume { prior.b(3) } else { q.b(3) };
             let ts = Msg::parse(stamp)?;
             ts.check_tags(&[8, 16], &[])?;
-            if stamp.is_empty() || crate::promise::timestamp(&ts)? <= self.time {
+            if stamp.is_empty() || crate::promise::timestamp(&ts)? <= self.tip.time() {
                 return Err("invalid nil vote time");
             }
             let mut checkpoint = if unlock {
@@ -2486,7 +2479,7 @@ impl Chain {
                 saved.clone()
             } else {
                 let mut raw = vec![];
-                integer(&mut raw, 1, self.height);
+                integer(&mut raw, 1, self.tip.height());
                 bytes(&mut raw, 3, stamp);
                 integer(&mut raw, 7, round);
                 preserve_valid(&mut raw, true);
@@ -2511,7 +2504,7 @@ impl Chain {
             }
             let mut unsigned = vec![];
             integer(&mut unsigned, 1, stage - 3);
-            integer(&mut unsigned, 2, self.height);
+            integer(&mut unsigned, 2, self.tip.height());
             integer(&mut unsigned, 3, round);
             let vote_id = if let Some(id) = relock {
                 if Msg::parse(prior.b(5))?.b(4) != id {
@@ -2530,7 +2523,7 @@ impl Chain {
                 {
                     return Err("vote time must follow block time");
                 }
-                crate::block::candidate(lock.b(1), &self.chain, &self.current.root(), self.height)?
+                crate::block::candidate(lock.b(1), self.tip.chain(), &self.current.root(), self.tip.height())?
             } else {
                 nil.clone()
             };
@@ -2606,7 +2599,7 @@ impl Chain {
         if header.b(5) != ctx.prior_id {
             return Err("unexpected parent");
         }
-        let id = crate::block::candidate(block, &self.chain, &self.current.root(), self.height)?;
+        let id = crate::block::candidate(block, self.tip.chain(), &self.current.root(), self.tip.height())?;
         if stage == 3 {
             let votes = verify_votes(2)?;
             if votes.majority_id() != Some(id.as_slice()) {
@@ -2711,7 +2704,7 @@ impl Chain {
             saved.clone()
         } else {
             let mut raw = vec![];
-            integer(&mut raw, 1, self.height);
+            integer(&mut raw, 1, self.tip.height());
             bytes(&mut raw, 2, block);
             if late {
                 bytes(&mut raw, 5, prior.b(5));
@@ -2745,7 +2738,7 @@ impl Chain {
             }
             let mut unsigned = vec![];
             integer(&mut unsigned, 1, stage);
-            integer(&mut unsigned, 2, self.height);
+            integer(&mut unsigned, 2, self.tip.height());
             integer(&mut unsigned, 3, round);
             if stage == 32 {
                 integer(&mut unsigned, 4, pol);
@@ -2821,20 +2814,25 @@ pub fn resume(state: &[u8], app: App) -> Res<(App, Chain, Observed)> {
             bytes(&mut timeouts, tag, value);
         }
     }
+    let current = Committee::restore(s.b(7))?;
+    let next = Committee::restore(s.b(6))?;
+    let tip = Tip::new(
+        h.wrapping_add(1),
+        s.b(2).to_vec(),
+        crate::promise::timestamp(&Msg::parse(s.b(5))?)?,
+        Msg::parse(s.b(4))?.b(1).to_vec(),
+        current.root(),
+        outcome(s.b(13), s.b(12).to_vec(), &next, &params)?,
+    );
     let chain = Chain {
-        height: h.wrapping_add(1),
-        chain: s.b(2).to_vec(),
-        app: s.b(13).to_vec(),
+        tip,
         params,
-        results: s.b(12).to_vec(),
         changed_validators: s.n(9),
         changed_params: s.n(11),
         timeouts,
-        time: crate::promise::timestamp(&Msg::parse(s.b(5))?)?,
-        previous: Msg::parse(s.b(4))?.b(1).to_vec(),
         voters: Some(Committee::restore(s.b(8))?),
-        current: Committee::restore(s.b(7))?,
-        next: Committee::restore(s.b(6))?,
+        current,
+        next,
     };
     let mut ctx = Observed::new();
     ctx.prior_id = s.b(4).to_vec();
@@ -2849,8 +2847,8 @@ pub enum Continuation<'a> {
 
 pub fn catch_up(state: &[u8], seen: &[u8], path: &str, input: Continuation<'_>) -> Res<Vec<u8>> {
     let (mut app, mut chain, mut ctx) = resume(state, replayed(state, path)?)?;
-    let h = chain.height.wrapping_sub(1);
-    let name = std::str::from_utf8(&chain.chain).map_err(|_| "invalid chain")?;
+    let h = chain.tip.height().wrapping_sub(1);
+    let name = std::str::from_utf8(chain.tip.chain()).map_err(|_| "invalid chain")?;
     let mut states = crate::state_store::Store::default();
     states.save(state, None, true)?;
     let mut blocks = crate::block_store::Store::bootstrap(h, seen)?;
@@ -2881,7 +2879,7 @@ pub fn catch_up(state: &[u8], seen: &[u8], path: &str, input: Continuation<'_>) 
     match input {
         Continuation::Peer(peer, target) => {
             let mut source =
-                crate::peer_link::Source::open(peer, &chain.chain, chain.height, target)?;
+                crate::peer_link::Source::open(peer, chain.tip.chain(), chain.tip.height(), target)?;
             let mut previous = source.next()?.ok_or("missing sync block")?;
             while let Some(next) = source.next()? {
                 let decision = chain.sync_decision(&previous, &next)?;
@@ -2936,17 +2934,13 @@ pub mod tests {
         integer(&mut limits, 1, 1 << 20);
         bytes(&mut params, 1, &limits);
         bytes(&mut params, 2, &[24, 0x80, 0x80, 0x40]);
+        let outcome = outcome(&[], hash(vec![]), &current, &params).unwrap();
         Chain {
-            height: 1,
-            chain: NAME.to_vec(),
-            app: vec![],
+            tip: Tip::new(1, NAME.to_vec(), 5_000_000_000, vec![], current.root(), outcome),
             params,
             changed_validators: 1,
             changed_params: 1,
             timeouts: vec![],
-            results: hash(vec![]),
-            time: 5_000_000_000,
-            previous: vec![],
             voters: None,
             next: current.clone(),
             current,
