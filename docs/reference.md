@@ -98,12 +98,14 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Twenty-three modules have contracts too. Their functions do what `specs/` says. Those
+Twenty-six modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
 | --- | --- |
 | `varint.rt` | Writing and reading a protobuf number follow the format, and reading what was written gives the number back. |
+| `members.rt` | The change of the validator set. After a change, each address has its new power and its old priority, or stays the same, or is gone. A new member starts at -1.125 times the total power. No address gets a second place, and the total power stays below the limit. The order by power is tested only. |
+| `window.rt` | The window of missed blocks that decides about jail. A new block changes only its own bit, and the counter stays the number of missed blocks in the window. The penalty, the least number of blocks to sign and the end of the jail time are exact. |
 | `reader.rt` | The scan of a protobuf message stops for all bytes, reads only the message, and gives no more fields than bytes. |
 | `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. The share count of a blob is the least one that holds its bytes. A light client's trust level is from one third to one, with the 64-bit product of Go. A step down a Merkle tree keeps the leaf inside the part it enters, and that part has fewer leaves. |
 | `ballots.rt` | The votes of one round, block by block. A validator counts at most once for a block, and only for a block that it voted for. A block has the majority as soon as its voters have more than two thirds of the power, and the majority never changes. |
@@ -115,6 +117,7 @@ of all but `iavl.rt` also never panic and always return:
 | `sha256.rt` | The hash is the one of FIPS 180-4, for a message of any length that memory can hold and in any number of parts. |
 | `merkle.rt` | The root of a list is the root of RFC 6962 over it. A path gives the root that its aunts define, or nothing when their number is wrong. A path that ends in the root of a list has the item at its index, or it holds two different messages with one SHA-256 hash. |
 | `nmt.rt` | The root of a row or a column of the data square. It is the namespaced Merkle root over one or more nodes, or nothing when their namespaces are out of order or their number is not a power of two. Two lists of as many nodes with one root are the same list, or they show two different messages with one SHA-256 hash. |
+| `canonical.rt` | The bytes that a validator signs for a vote, a proposal and a vote extension. Two votes or proposals with the same bytes agree on the kind, height, round, block, time and chain. An extension never has the bytes of a vote. With `guard.rt`: a key that signs only with permits never signs two different votes of one kind, or two proposals, for one height and round. |
 | `commitment.rt` | The share commitment of a blob: the Merkle root over the namespaced roots of the subtrees that `layout.rt` gives. Each root is over the shares of the blob in order, as `shares.rt` makes them. |
 | `layout.rt` | The layout of ADR-013. The square is the smallest one with room for the shares, and the subtrees of a blob have the width that the threshold gives. Each blob starts at the next multiple of its width. The space that the builder sets aside for blobs is enough, in any order of them. The subtrees of a blob cover its shares in order, each the widest that fits. |
 | `shares.rt` | The shares of a blob and of a stream of transactions are those of the format: namespace, version, length, signer, place of the first transaction, data and padding. Data that is not valid gives an error. Reading shares gives their data, and it fails for exactly the shares that no data has. Theorem: two different blobs never have the same shares. |
