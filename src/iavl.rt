@@ -1,0 +1,458 @@
+// The state tree of the Cosmos SDK (IAVL), as nodes in numbered slots. A write
+// copies the path to the root, so older roots stay readable. Slot zero is the
+// empty tree.
+//
+// Mainnet has millions of nodes, so each one is a fixed-size record. A branch
+// names the leaf that holds its lowest key instead of copying the key.
+use crate::{rotation::upto, rules::same, sha256::hash, varint};
+ghost { use Rattle.app.specs.Iavl as spec };
+ghost { use Rattle.app.specs.IavlMap as map };
+
+pub struct Node {
+    pub digest: [u8; 32],
+    // A leaf stores its key followed by its value.
+    pub bytes: Box<[u8]>,
+    pub version: usize,
+    pub split: u32,
+    pub left: u32,
+    pub right: u32,
+    pub low: u32,
+    pub size: u32,
+    // Retained roots and retained parents that point here.
+    pub links: u32,
+    pub height: u8,
+    // Not in a retained version yet.
+    pub fresh: bool,
+    pub hashed: bool,
+}
+
+impl Node {
+    pub fn empty() -> Node
+        ensures { result ≡ spec.empty }
+    {
+        Node {
+            digest: [0; 32],
+            bytes: Vec::new().into_boxed_slice(),
+            version: 0,
+            split: 0,
+            left: 0,
+            right: 0,
+            low: 0,
+            size: 0,
+            links: 0,
+            height: 0,
+            fresh: false,
+            hashed: false,
+        }
+    }
+
+    // Go binary.PutVarint zigzags each nonnegative header field.
+    pub fn prefix(&self) -> Vec<u8>
+        ensures { result ≡ spec.header self.now.height self.now.size self.now.version }
+    {
+        let mut bytes = Vec::new();
+        varint::write(&mut bytes, self.height as usize * 2);
+        varint::write(&mut bytes, self.size as usize * 2);
+        varint::write(&mut bytes, self.version * 2);
+        bytes
+    }
+
+    pub fn value(&self) -> &[u8]
+        ensures { result.now ≡ drop self.now.split self.now.bytes }
+    {
+        &self.bytes[self.split as usize..]
+    }
+}
+
+pub fn less(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ spec.less a.now b.now }
+{
+    !upto(b, a)
+}
+
+// No upper end is above every key.
+fn below(key: &[u8], upper: Option<&[u8]>) -> bool
+    ensures { result ≡ map.below key.now (spec.now upper) }
+{
+    match upper {
+        Some(end) => less(key, end),
+        None => true,
+    }
+}
+
+fn frame(out: &mut Vec<u8>, data: &[u8])
+    ensures { out.new ≡ out.old ++ spec.frame data.now }
+{
+    varint::write(out, data.len());
+    out.extend_from_slice(data);
+}
+
+pub struct Nodes {
+    pub slots: Vec<Node>,
+    // Slots of released nodes, and slots written since the last commit.
+    pub free: Vec<u32>,
+    pub fresh: Vec<u32>,
+}
+
+impl Nodes {
+    // Only the empty tree.
+    pub fn new() -> Nodes
+        ensures { spec.Good result }
+    {
+        let mut zero = Node::empty();
+        zero.digest = hash(Vec::new()).try_into().unwrap();
+        zero.hashed = true;
+        let mut slots = Vec::new();
+        slots.push(zero);
+        Nodes { slots, free: Vec::new(), fresh: Vec::new() }
+    }
+
+    // The lowest key below a node. Its leaf lives as long as the node does.
+    pub fn low(&self, i: usize) -> &[u8]
+        ensures { (t : spec.Tree) → spec.Holds self.now i t → result.now ≡ spec.first t }
+    {
+        let leaf = &self.slots[self.slots[i].low as usize];
+        &leaf.bytes[..leaf.split as usize]
+    }
+
+    fn insert(&mut self, mut node: Node) -> usize
+        ensures { spec.Good self.old → spec.Inserted self.old node self.new result }
+    {
+        let i = match self.free.pop() {
+            Some(i) => i as usize,
+            None => {
+                self.slots.push(Node::empty());
+                self.slots.len() - 1
+            }
+        };
+        // Four billion nodes would need more memory than any supported host.
+        if i > u32::MAX as usize {
+            panic!("tree index overflow");
+        }
+        node.fresh = true;
+        if node.height == 0 {
+            node.low = i as u32;
+        }
+        self.slots[i] = node;
+        self.fresh.push(i as u32);
+        i
+    }
+
+    pub fn leaf(&mut self, key: &[u8], value: &[u8], version: usize) -> usize
+        ensures { spec.Good self.old → length key.now < 2 ^ 32 → spec.Adds self.old self.new result (spec.Tree.leaf key.now value.now version) }
+    {
+        let mut data = Vec::with_capacity(key.len() + value.len());
+        data.extend_from_slice(key);
+        data.extend_from_slice(value);
+        let mut node = Node::empty();
+        node.bytes = data.into_boxed_slice();
+        node.split = key.len() as u32;
+        node.size = 1;
+        node.version = version;
+        self.insert(node)
+    }
+
+    pub fn join(&mut self, left: usize, right: usize, version: usize) -> usize
+        ensures kept { spec.Kept self.old self.new }
+        ensures joined { spec.Joins self.old left right version self.new result }
+    {
+        let a = &self.slots[left];
+        let b = &self.slots[right];
+        let mut node = Node::empty();
+        node.left = left as u32;
+        node.right = right as u32;
+        node.low = a.low;
+        node.height = 1 + if a.height < b.height { b.height } else { a.height };
+        node.size = a.size + b.size;
+        node.version = version;
+        self.insert(node)
+    }
+
+    // Rotate a branch whose left tree is too high.
+    fn turn_right(&mut self, l: usize, r: usize, v: usize) -> usize
+        ensures kept { spec.Kept self.old self.new }
+        ensures turned { spec.TurnsRight self.old l r v self.new result }
+    {
+        let node = &self.slots[l];
+        let a = node.left as usize;
+        let b = node.right as usize;
+        let inner = &self.slots[b];
+        if self.slots[a].height >= inner.height {
+            let right = self.join(b, r, v);
+            return self.join(a, right, v);
+        }
+        let c = inner.left as usize;
+        let d = inner.right as usize;
+        let left = self.join(a, c, v);
+        let right = self.join(d, r, v);
+        self.join(left, right, v)
+    }
+
+    fn turn_left(&mut self, l: usize, r: usize, v: usize) -> usize
+        ensures kept { spec.Kept self.old self.new }
+        ensures turned { spec.TurnsLeft self.old l r v self.new result }
+    {
+        let node = &self.slots[r];
+        let a = node.left as usize;
+        let b = node.right as usize;
+        let inner = &self.slots[a];
+        if self.slots[b].height >= inner.height {
+            let left = self.join(l, a, v);
+            return self.join(left, b, v);
+        }
+        let c = inner.left as usize;
+        let d = inner.right as usize;
+        let left = self.join(l, c, v);
+        let right = self.join(d, b, v);
+        self.join(left, right, v)
+    }
+
+    // A branch over two trees, rotated when their heights differ by more than
+    // one.
+    fn rebalance(&mut self, l: usize, r: usize, v: usize) -> usize
+        ensures kept { spec.Kept self.old self.new }
+        ensures balanced { spec.Balances self.old l r v self.new result }
+    {
+        let lh = self.slots[l].height;
+        let rh = self.slots[r].height;
+        if lh > rh && lh - rh > 1 {
+            self.turn_right(l, r, v)
+        } else if rh > lh && rh - lh > 1 {
+            self.turn_left(l, r, v)
+        } else {
+            self.join(l, r, v)
+        }
+    }
+
+    // Write or delete a key below a node. None means that nothing changed, and
+    // slot zero that nothing is left.
+    pub fn change(&mut self, i: usize, key: &[u8], value: Option<&[u8]>, v: usize) -> Option<usize>
+        ensures kept { spec.KeptFor key.now self.old self.new }
+        ensures changed { spec.Changes self.old i key.now (spec.now value) v self.new result }
+    {
+        let node = &self.slots[i];
+        let l = node.left as usize;
+        let r = node.right as usize;
+        if node.height == 0 {
+            let here = same(key, self.low(i));
+            let Some(bytes) = value else {
+                return if here { Some(0) } else { None };
+            };
+            let fresh = self.leaf(key, bytes, v);
+            if here {
+                return Some(fresh);
+            }
+            return Some(if less(key, self.low(i)) {
+                self.join(fresh, i, v)
+            } else {
+                self.join(i, fresh, v)
+            });
+        }
+        if less(key, self.low(r)) {
+            let next = self.change(l, key, value, v)?;
+            Some(if next == 0 { r } else { self.rebalance(next, r, v) })
+        } else {
+            let next = self.change(r, key, value, v)?;
+            Some(if next == 0 { l } else { self.rebalance(l, next, v) })
+        }
+    }
+
+    // The root after a write to the tree at a root.
+    pub fn write(&mut self, root: usize, key: &[u8], value: Option<&[u8]>, v: usize) -> usize
+        ensures kept { spec.KeptFor key.now self.old self.new }
+        ensures written { spec.Writes self.old root key.now (spec.now value) v self.new result }
+    {
+        if root == 0 {
+            return match value {
+                Some(bytes) => self.leaf(key, bytes, v),
+                None => 0,
+            };
+        }
+        match self.change(root, key, value, v) {
+            Some(next) => next,
+            None => root,
+        }
+    }
+
+    pub fn at(&self, root: usize, key: &[u8]) -> Option<&[u8]>
+        ensures { spec.Reads self.now root key.now (spec.now result) }
+    {
+        let mut i = root;
+        while i != 0 {
+            let node = &self.slots[i];
+            if node.height == 0 {
+                return if same(key, self.low(i)) {
+                    Some(node.value())
+                } else {
+                    None
+                };
+            }
+            i = if less(key, self.low(node.right as usize)) {
+                node.left as usize
+            } else {
+                node.right as usize
+            };
+        }
+        None
+    }
+
+    // The next leaf of a range. The stack starts with the root and holds at
+    // most one pending sibling per level, so a caller can keep it instead of
+    // a reference to the tree.
+    pub fn step(&self, stack: &mut Vec<usize>, lower: &[u8], upper: Option<&[u8]>, reverse: bool) -> Option<usize>
+        ensures { map.Steps self.now lower.now (spec.now upper) reverse stack.old stack.new result }
+    {
+        while let Some(id) = stack.pop() {
+            if id == 0 {
+                continue;
+            }
+            let node = &self.slots[id];
+            if node.height == 0 {
+                let key = self.low(id);
+                if !less(key, lower) && below(key, upper) {
+                    return Some(id);
+                }
+                continue;
+            }
+            let split = self.low(node.right as usize);
+            let left = less(lower, split);
+            let right = below(split, upper);
+            if reverse {
+                if left {
+                    stack.push(node.left as usize);
+                }
+                if right {
+                    stack.push(node.right as usize);
+                }
+            } else {
+                if right {
+                    stack.push(node.right as usize);
+                }
+                if left {
+                    stack.push(node.left as usize);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn digest(&mut self, i: usize) -> [u8; 32]
+        ensures { spec.Digests self.old i self.new result }
+    {
+        let node = &self.slots[i];
+        if node.hashed {
+            return node.digest;
+        }
+        let mut bytes = node.prefix();
+        if node.height == 0 {
+            frame(&mut bytes, self.low(i));
+            frame(&mut bytes, &hash(node.value().to_vec()));
+        } else {
+            let l = node.left as usize;
+            let r = node.right as usize;
+            let left = self.digest(l);
+            frame(&mut bytes, &left);
+            let right = self.digest(r);
+            frame(&mut bytes, &right);
+        }
+        let digest: [u8; 32] = hash(bytes).try_into().unwrap();
+        let node = &mut self.slots[i];
+        node.digest = digest;
+        node.hashed = true;
+        digest
+    }
+
+    pub fn root_hash(&mut self, root: usize) -> Vec<u8>
+        ensures { spec.RootHashes self.old root self.new result }
+    {
+        if root == 0 {
+            return hash(Vec::new());
+        }
+        self.digest(root).to_vec()
+    }
+
+    // Count one more use of a root and of the new nodes below it, and free the
+    // other new nodes, which are intermediate results. Returns the new slots.
+    pub fn retain(&mut self, root: u32) -> Vec<u32> {
+        let mut stack = vec![root];
+        while let Some(i) = stack.pop() {
+            let node = &mut self.slots[i as usize];
+            node.links += 1;
+            if node.fresh {
+                node.fresh = false;
+                if node.height != 0 {
+                    stack.push(node.left);
+                    stack.push(node.right);
+                }
+            }
+        }
+        let mut written = Vec::new();
+        for i in std::mem::take(&mut self.fresh) {
+            if self.slots[i as usize].fresh {
+                self.slots[i as usize] = Node::empty();
+                self.free.push(i);
+            } else {
+                written.push(i);
+            }
+        }
+        written
+    }
+
+    // Count the uses of loaded nodes from these roots, and free every other
+    // loaded slot.
+    pub fn rebuild(&mut self, roots: &[usize]) -> Result<(), &'static str> {
+        for root in roots {
+            let mut stack = vec![u32::try_from(*root).map_err(|_| "invalid saved root")?];
+            while let Some(i) = stack.pop() {
+                let node = self
+                    .slots
+                    .get_mut(i as usize)
+                    .ok_or("missing saved node")?;
+                node.links += 1;
+                if i == 0 {
+                    continue;
+                }
+                if node.size == 0 {
+                    return Err("missing saved node");
+                }
+                if node.fresh {
+                    node.fresh = false;
+                    if node.height != 0 {
+                        stack.push(node.left);
+                        stack.push(node.right);
+                    }
+                }
+            }
+        }
+        for i in 1..self.slots.len() {
+            let node = &mut self.slots[i];
+            if node.size == 0 || node.fresh {
+                *node = Node::empty();
+                self.free.push(i as u32);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pin(&mut self, root: usize) {
+        self.slots[root].links += 1;
+    }
+
+    // Count one use less, and free every node that has none left.
+    pub fn release(&mut self, root: usize) {
+        let mut stack = vec![root as u32];
+        while let Some(i) = stack.pop() {
+            let node = &mut self.slots[i as usize];
+            node.links = node.links.checked_sub(1).expect("released twice");
+            if node.links > 0 || i == 0 {
+                continue;
+            }
+            let node = std::mem::replace(node, Node::empty());
+            if node.height != 0 {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+            self.free.push(i);
+        }
+    }
+}
