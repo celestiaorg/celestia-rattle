@@ -143,9 +143,9 @@ The proofs do not cover:
   code, no theorem covers its executable, only its sources.
 - The rest of the behaviour. Consensus, state transitions and formats have
   tests against Go, not proofs. For agreement, tests show the rest: `Core`
-  counts only votes with a valid signature, asks `lock.rt` in the order of the
-  steps, signs what it answers, and finds the newest lock again in its log
-  after a restart. For signing, they show that the signer stores each new
+  counts only votes with a valid signature, gives `choice.rt` the prevotes of
+  the present round, and finds the newest lock again in its log after a
+  restart. For signing, they show that the signer stores each new
   signature before it leaves.
 
 rustc cannot read a contract, so `rust-source.sh` removes each clause, which
