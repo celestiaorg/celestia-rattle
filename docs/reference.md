@@ -76,7 +76,7 @@ All code of both executables is proved memory safe: no access out of bounds,
 use after free or data race, for any input. Code can still stop at a failed
 check, such as an index that is too large.
 
-Eleven modules have contracts too. Their functions never panic, always return,
+Fourteen modules have contracts too. Their functions never panic, always return,
 and do what `specs/` says:
 
 | Module | What is proved |
@@ -86,12 +86,15 @@ and do what `specs/` says:
 | `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. The share count of a blob is the least one that holds its bytes. A light client's trust level is from one third to one, with the 64-bit product of Go. A step down a Merkle tree keeps the leaf inside the part it enters, and that part has fewer leaves. |
 | `lock.rt` | Each change of a validator's lock follows the rules in `specs/Agreement.antt`. No two blocks get a majority of precommits at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power. |
 | `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
+| `signers.rt` | The signers of a commit, for the light client and for each commit that the node checks. An accepted commit has members with more than the needed power, each counted once and each with a signature that was found valid. When at most a third of the power is bad, a commit at a trust level of one third or more has a signer that is not bad, and two commits with two thirds of one set share one. |
 | `rotation.rt` | The proposer of each round. Every validator gains its power, the one with the highest priority wins, with ties to the lower address, and the winner pays the total power. So a round changes no sum of priorities, unless a priority reaches the end of an `i64`. The scaling and the centering of the priorities before it are the ones of Go. |
 | `sha256.rt` | The hash is the one of FIPS 180-4, for a message of any length that memory can hold and in any number of parts. |
 | `merkle.rt` | The root of a list is the root of RFC 6962 over it. A path gives the root that its aunts define, or nothing when their number is wrong. A path that ends in the root of a list has the item at its index, or it holds two different messages with one SHA-256 hash. |
 | `nmt.rt` | The root of a row or a column of the data square. It is the namespaced Merkle root over one or more nodes, or nothing when their namespaces are out of order or their number is not a power of two. Two lists of as many nodes with one root are the same list, or they show two different messages with one SHA-256 hash. |
+| `layout.rt` | The layout of ADR-013. The square is the smallest one with room for the shares, and the subtrees of a blob have the width that the threshold gives. Each blob starts at the next multiple of its width. The space that the builder sets aside for blobs is enough, in any order of them. The subtrees of a blob cover its shares in order, each the widest that fits. |
 | `limbs.rt` | Natural numbers of any size. Comparison, sum, difference, product, both divisions, and the decimal text in both directions give the exact number. |
 | `fixed.rt` | The signed numbers and the decimals of the SDK, on `limbs.rt`. Sum, product and quotient are exact, with the sign and the rounding toward zero of Go. A decimal becomes whole toward zero, up, or to the nearest number, with ties to the even one. A number fits when it is less than 2^256. |
+| `inflation.rt` | The yearly rate of new tokens, with the rounding of Go at each step. It is never above the first rate and never below 1.5 percent, and its calculation never overflows. The part of a year since the last block, and the products and quotients of decimals of 128 bits, are the nearest ones, with ties to the even one. |
 
 The proofs do not cover:
 
