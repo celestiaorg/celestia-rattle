@@ -98,13 +98,15 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Twenty-six modules have contracts too. Their functions do what `specs/` says. Those
+Twenty-eight modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
 | --- | --- |
 | `varint.rt` | Writing and reading a protobuf number follow the format, and reading what was written gives the number back. |
 | `members.rt` | The change of the validator set. After a change, each address has its new power and its old priority, or stays the same, or is gone. A new member starts at -1.125 times the total power. No address gets a second place, and the total power stays below the limit. The order by power is tested only. |
+| `pace.rt` | The height, the round and the step of the consensus. They only go forward, and a commit ends its height. The fields are private, so no other code can change them. |
+| `choice.rt` | What a validator votes for. The consensus can sign only a `Choice`, and only this module makes one. Each choice keeps the rules of the lock. |
 | `window.rt` | The window of missed blocks that decides about jail. A new block changes only its own bit, and the counter stays the number of missed blocks in the window. The penalty, the least number of blocks to sign and the end of the jail time are exact. |
 | `reader.rt` | The scan of a protobuf message stops for all bytes, reads only the message, and gives no more fields than bytes. |
 | `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. The share count of a blob is the least one that holds its bytes. A light client's trust level is from one third to one, with the 64-bit product of Go. A step down a Merkle tree keeps the leaf inside the part it enters, and that part has fewer leaves. |
@@ -141,9 +143,9 @@ The proofs do not cover:
   code, no theorem covers its executable, only its sources.
 - The rest of the behaviour. Consensus, state transitions and formats have
   tests against Go, not proofs. For agreement, tests show the rest: `Core`
-  counts only votes with a valid signature, asks `lock.rt` in the order of the
-  steps, signs what it answers, and finds the newest lock again in its log
-  after a restart. For signing, they show that the signer stores each new
+  counts only votes with a valid signature, gives `choice.rt` the prevotes of
+  the present round, and finds the newest lock again in its log after a
+  restart. For signing, they show that the signer stores each new
   signature before it leaves.
 
 rustc cannot read a contract, so `rust-source.sh` removes each clause, which
