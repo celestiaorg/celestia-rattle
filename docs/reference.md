@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Thirty-four modules have contracts too. Their functions do what `specs/` says. Those
+Thirty-five modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -114,8 +114,9 @@ of all but `iavl.rt` also never panic and always return:
 | `poll.rt` | An upgrade starts at five sixths of the power, and no two versions can both have it (`one_upgrade` in `proofs/Poll.antt`). The outcome of a governance vote follows from its quorum, veto and majority. The count of the votes of each delegator is tested only. |
 | `fee.rt` | The least fee is the exact price of the gas, rounded up. A charge gives the exact sum, and no charge follows one that went above the limit. The cost of a range of deletions is the one of the deletions one by one. |
 | `window.rt` | The window of missed blocks that decides about jail. A new block changes only its own bit, and the counter stays the number of missed blocks in the window. The penalty, the least number of blocks to sign and the end of the jail time are exact. |
-| `reader.rt` | The scan of a protobuf message stops for all bytes, reads only the message, and gives no more fields than bytes. |
+| `reader.rt` | The fields of a protobuf message. Each field has the tag and the value that the bytes give, in order. When the reader accepts the encoding of some numbers and byte strings, it gives exactly these fields (`parsed` in `proofs/Reader.antt`). Of two fields with one tag, the last one counts. The reader stops for all bytes, and gives no more fields than bytes. What it skips in a group, and that it accepts each good message, is tested only. |
 | `rules.rt` | More than two thirds of the voting power is a quorum. A tree splits at the largest power of two below its size. The signing rule never allows two different documents for one height, round and step, over any number of signatures. The share count of a blob is the least one that holds its bytes. A light client's trust level is from one third to one, with the 64-bit product of Go. A step down a Merkle tree keeps the leaf inside the part it enters, and that part has fewer leaves. |
+| `checked.rt` | A vote whose signature was checked. `ballots.rt` counts no other vote, and only this module makes one, from the exact bytes that the signature must cover. So whoever counts for a block has a signed vote for it, of this height, round and kind (`signed` in `proofs/Checked.antt`). That the caller gives the true result of the signature check is tested only. |
 | `ballots.rt` | The votes of one round, block by block. A validator counts at most once for a block, and only for a block that it voted for. A block has the majority as soon as its voters have more than two thirds of the power, and the majority never changes. |
 | `lock.rt` | The lock of a validator moves only with a majority that `ballots.rt` counted, and each change follows the rules in `specs/Agreement.antt`. No two nodes commit different blocks at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power (`no_fork` in `proofs/Lock.antt`). |
 | `guard.rt` | The guard of the validator key. It gives a permit for each vote and proposal, and a key that signs only with permits never signs two documents for one height, round and step. The signer cannot sign a vote or a proposal without a permit, because only this module can make one. |
@@ -132,7 +133,7 @@ of all but `iavl.rt` also never panic and always return:
 | `limbs.rt` | Natural numbers of any size. Comparison, sum, difference, product, both divisions, and the decimal text in both directions give the exact number. |
 | `fixed.rt` | The signed numbers and the decimals of the SDK, on `limbs.rt`. Sum, product and quotient are exact, with the sign and the rounding toward zero of Go. A decimal becomes whole toward zero, up, or to the nearest number, with ties to the even one. A number fits when it is less than 2^256. |
 | `decimal.rt` | The operations of the SDK on whole numbers and decimals: each result is the exact one, rounded in the way of Go, and in the range that the store holds. An error means that the result is out of range, or a division by zero. |
-| `multistore.rt` | The app hash is the Merkle root over the name and the root of each store. Two states with one app hash have the same stores with the same roots, or they show two different messages with one SHA-256 hash. That the stores are in the order of their names is tested, not proved. |
+| `multistore.rt` | The app hash is the Merkle root over the name and the root of each store. Two states with one app hash have the same stores with the same roots, or they show two different messages with one SHA-256 hash. The stores are in the order of their names, whatever order they come in. |
 | `trust.rt` | The light client follows a header only to one on the same chain that is higher and later, whose commit is for that header and whose validators have the root in it. For the next height, the trusted header must name those validators. Going back, the trusted header must name the hash of the block below. |
 | `money.rt` | Sums and differences of amounts, which the store has as decimal digits. A payment keeps the sum of the two balances, takes the exact amount, and leaves the locked coins. A sum is never above the highest amount. The share of a slash or of a redelegation is the exact quotient, rounded down, and never overflows. |
 | `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. The contracts hold when a function returns. No proof says that each unused node is freed, or that the file has the right nodes. |
@@ -149,10 +150,10 @@ The proofs do not cover:
   code, no theorem covers its executable, only its sources.
 - The rest of the behaviour. Consensus, state transitions and formats have
   tests against Go, not proofs. For agreement, tests show the rest: `Core`
-  counts only votes with a valid signature, gives `choice.rt` the prevotes of
-  the present round, and finds the newest lock again in its log after a
-  restart. For signing, they show that the signer stores each new
-  signature before it leaves.
+  gives `checked.rt` the key of the right validator, asks for each step in
+  its turn, and finds the newest lock again in its log after a restart. For
+  signing, they show that the signer stores each new signature before it
+  leaves.
 
 rustc cannot read a contract, so `rust-source.sh` removes each clause, which
 must be on a line of its own. It also puts `os.rustc` in place of `os.rt`: locks,

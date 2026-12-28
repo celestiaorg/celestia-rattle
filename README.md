@@ -14,13 +14,13 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Thirty-four modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | Thirty-five modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
-The thirty-four proved modules are the protobuf number format, the scan
+The thirty-five proved modules are the protobuf number format, the reader
 of a protobuf message, the rules for a quorum and for signing, the guard
 of the validator key, the bytes that a validator signs, the lock of a
-validator, the two modules that count its votes, the signers of a
+validator, the three modules that check and count its votes, the signers of a
 commit, the header checks of the light client, the turns of the
 proposers, SHA-256, the Merkle trees over it, the namespaced trees of
 the data square, the places of blobs in it, the shares and the
