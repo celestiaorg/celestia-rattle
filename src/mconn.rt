@@ -7,6 +7,7 @@ use crate::{
     os::{Instant, Mutex, MutexGuard, Signal, lock},
     proto::{Msg, integer, message},
     secret::{FrameReader, FrameWriter, delimited},
+    table::{head, tail},
     wire,
 };
 use std::{
@@ -98,12 +99,14 @@ impl Flow {
 }
 
 fn varint_size(n: usize) -> usize {
-    (usize::BITS - n.leading_zeros()).div_ceil(7).max(1) as usize
+    (usize::BITS.wrapping_sub(n.leading_zeros()))
+        .div_ceil(7)
+        .max(1) as usize
 }
 // Go derives the largest packet from a full payload on a one-byte channel.
 fn max_packet(payload: usize) -> usize {
-    let inner = 5 + varint_size(payload) + payload;
-    1 + varint_size(inner) + inner
+    let inner = varint_size(payload).wrapping_add(5).wrapping_add(payload);
+    varint_size(inner).wrapping_add(1).wrapping_add(inner)
 }
 
 fn push_packet(out: &mut Vec<u8>, channel: u8, eof: bool, data: &[u8]) {
@@ -115,7 +118,7 @@ fn push_packet(out: &mut Vec<u8>, channel: u8, eof: bool, data: &[u8]) {
         wire::number(&mut head, data.len());
     }
     let inner = head.len() + data.len();
-    wire::number(out, 1 + varint_size(inner) + inner);
+    wire::number(out, varint_size(inner).wrapping_add(1).wrapping_add(inner));
     out.push(26);
     wire::number(out, inner);
     out.extend_from_slice(&head);
@@ -151,7 +154,7 @@ impl Outbound {
     fn has_room(&self) -> bool {
         // The message being sent has left Go's queue.
         let sending = (self.offset > 0) as usize;
-        self.queue.len() < self.spec.queue + sending && self.bytes < QUEUE_BYTES
+        self.queue.len() < self.spec.queue.wrapping_add(sending) && self.bytes < QUEUE_BYTES
     }
 }
 
@@ -171,27 +174,27 @@ impl State {
     // Pick the channel with the least recent traffic for its priority.
     fn pack(&mut self, payload: usize, out: &mut Vec<u8>) -> Option<(u8, usize)> {
         let ratio = |c: &Outbound| c.recent as f64 / c.spec.priority.max(1) as f64;
-        let mut best: Option<usize> = None;
+        let mut best: Option<(usize, f64)> = None;
         for (i, c) in self.channels.iter().enumerate() {
-            if !c.queue.is_empty() && best.is_none_or(|b| ratio(c) < ratio(&self.channels[b])) {
-                best = Some(i);
+            if !c.queue.is_empty() && best.is_none_or(|b| ratio(c) < b.1) {
+                best = Some((i, ratio(c)));
             }
         }
-        let c = &mut self.channels[best?];
+        let c = self.channels.get_mut(best?.0)?;
         let first = c.queue.front()?;
-        let rest = &first[c.offset..];
-        let chunk = &rest[..rest.len().min(payload)];
+        let rest = tail(first, c.offset);
+        let chunk = head(rest, payload);
         let eof = chunk.len() == rest.len();
         let before = out.len();
         push_packet(out, c.spec.id, eof, chunk);
-        let size = out.len() - before;
+        let size = out.len().wrapping_sub(before);
         c.recent = c.recent.saturating_add(size as u64);
         if eof {
-            c.bytes -= first.len();
+            c.bytes = c.bytes.wrapping_sub(first.len());
             c.offset = 0;
             c.queue.pop_front();
         } else {
-            c.offset += payload;
+            c.offset = c.offset.wrapping_add(payload);
         }
         Some((c.spec.id, size))
     }
@@ -264,14 +267,14 @@ impl Connection {
         let mut state = lock(&self.state);
         state
             .flush_by
-            .get_or_insert(crate::os::now() + FLUSH_TIMEOUT);
+            .get_or_insert(crate::os::after(FLUSH_TIMEOUT));
         drop(state);
         self.work.notify_all();
         self.room.notify_all();
     }
 
     fn queue(&self, id: u8, message: &Message, wait: Duration) -> bool {
-        let deadline = crate::os::now() + wait;
+        let deadline = crate::os::after(wait);
         let mut state = lock(&self.state);
         let Some(i) = state.channels.iter().position(|c| c.spec.id == id) else {
             return false;
@@ -280,7 +283,11 @@ impl Connection {
             if state.closed.is_some() || state.flush_by.is_some() {
                 return false;
             }
-            if state.channels[i].has_room() {
+            if let Some(channel) = state.channels.get_mut(i)
+                && channel.has_room()
+            {
+                channel.bytes = channel.bytes.wrapping_add(message.len());
+                channel.queue.push_back(message.clone());
                 break;
             }
             let left = deadline.saturating_duration_since(crate::os::now());
@@ -289,9 +296,6 @@ impl Connection {
             }
             state = self.room.wait(&self.state, state, left);
         }
-        let channel = &mut state.channels[i];
-        channel.bytes += message.len();
-        channel.queue.push_back(message.clone());
         let wake = std::mem::take(&mut state.idle);
         drop(state);
         if wake {
@@ -312,8 +316,8 @@ impl Connection {
     // Runs on the writer thread until the connection closes.
     pub fn write_loop(&self, mut writer: FrameWriter) {
         let mut flow = Flow::new(self.config.send_rate);
-        let mut ping = crate::os::now() + self.config.ping;
-        let mut decay = crate::os::now() + STATS;
+        let mut ping = crate::os::after(self.config.ping);
+        let mut decay = crate::os::after(STATS);
         let mut out = vec![];
         let mut sent: Vec<(u8, usize)> = vec![];
         loop {
@@ -333,15 +337,17 @@ impl Connection {
                     for c in &mut state.channels {
                         c.recent = c.recent / 5 * 4;
                     }
-                    decay = now + STATS;
+                    decay = crate::os::later(now, STATS);
                 }
                 if std::mem::take(&mut state.pong_due) {
                     wire::frame(&mut out, &message(2, &[]));
                 }
                 if now >= ping {
                     wire::frame(&mut out, &message(1, &[]));
-                    state.pong_by.get_or_insert(now + self.config.pong);
-                    ping = now + self.config.ping;
+                    state
+                        .pong_by
+                        .get_or_insert(crate::os::later(now, self.config.pong));
+                    ping = crate::os::later(now, self.config.ping);
                 }
                 let pending = state.pending();
                 let throttle = flow.wait(now);
@@ -365,7 +371,7 @@ impl Connection {
                     until = until.min(by);
                 }
                 if pending {
-                    until = until.min(now + throttle);
+                    until = until.min(crate::os::later(now, throttle));
                 }
                 state.idle = !pending;
                 let left = until.saturating_duration_since(now);
@@ -383,7 +389,7 @@ impl Connection {
             let mut control = out.len();
             for (channel, size) in &sent {
                 self.stats.outgoing(*channel as usize, *size);
-                control -= size;
+                control = control.wrapping_sub(*size);
             }
             if control > 0 {
                 self.stats.outgoing(usize::MAX, control);
@@ -409,7 +415,7 @@ impl Connection {
                 crate::os::sleep(throttle);
             }
             let raw = delimited(largest, |dst| reader.exact(dst))?;
-            let size = raw.len() + varint_size(raw.len());
+            let size = raw.len().wrapping_add(varint_size(raw.len()));
             flow.add(size);
             self.stats.incoming(size);
             match parse(&raw)? {
@@ -474,7 +480,11 @@ impl Input {
         if c.data.is_empty() && c.skipped == 0 {
             c.limit = c.capacity.min(limit(c.id));
         }
-        let total = c.data.len() + c.skipped + data.len();
+        let total = c
+            .data
+            .len()
+            .wrapping_add(c.skipped)
+            .wrapping_add(data.len());
         if total > c.capacity {
             return Err("peer receive capacity");
         }

@@ -8,7 +8,7 @@
 set -euo pipefail
 cp -r "$(dirname "$0")/src/." "$1"
 for file in "$1"/*.rt; do
-    sed -E '/^#!\[(dialect|targets)\(/d; /^#!\[never_panics\]$/d; /^ghost \{.*\};$/d; /^ *ghost [a-z_]+: \{.*\},$/d; /^ *(requires|ensures|panics_only_if) .*\}$/d; /^ *#\[total\]$/d; s|^( *)//test: |\1#[cfg(test)] |' \
+    sed -E '/^#!\[(dialect|targets)\(/d; /^#!\[never_panics\]$/d; /^ghost \{.*\};$/d; /^ *ghost [a-z_]+: \{.*\},$/d; /^ *(requires|ensures|panics_only_if) .*\}$/d; /^ *#\[(total|never_panics)\]$/d; s|^( *)//test: |\1#[cfg(test)] |' \
         "$file" >"${file%.rt}.rs"
     rm "$file"
 done

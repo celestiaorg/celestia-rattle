@@ -8,12 +8,10 @@ use crate::{
     netaddr::NetAddr,
     node_key::random,
     proto::Msg,
+    sha256::hash,
+    table::{copy, head},
 };
-use std::{
-    hash::{BuildHasher, Hasher, RandomState},
-    net::IpAddr,
-    path::Path,
-};
+use std::{net::IpAddr, path::Path};
 
 const NEW: usize = 256;
 const OLD: usize = 64;
@@ -51,17 +49,17 @@ impl Known {
     // it is a week old or when dialing it keeps failing.
     fn is_bad(&self, now: i64) -> bool {
         !self.old
-            && self.last_attempt <= now - MINUTE
-            && (self.last_attempt < now - 7 * DAY
+            && self.last_attempt <= now.wrapping_sub(MINUTE)
+            && (self.last_attempt < now.wrapping_sub(7 * DAY)
                 || self.last_success == NEVER && self.attempts >= 3
-                || self.last_success < now - 7 * DAY && self.attempts >= 10)
+                || self.last_success < now.wrapping_sub(7 * DAY) && self.attempts >= 10)
     }
 }
 
 pub struct Book {
     strict: bool,
     key: String,
-    hasher: RandomState,
+    seed: [u8; 32],
     known: BTreeMap<String, Known>,
     banned: BTreeMap<String, Known>,
     new: Vec<BTreeSet<String>>,
@@ -107,7 +105,10 @@ fn parse_time(raw: &[u8]) -> Res<i64> {
     };
     let stamp = json::utc(format!("\"{date}Z\"").as_bytes())?;
     let stamp = Msg::parse(&stamp)?;
-    Ok((stamp.n(1) as i64) * 1000 + (stamp.n(2) / 1_000_000) as i64 - offset * MINUTE)
+    Ok((stamp.n(1) as i64)
+        .wrapping_mul(1000)
+        .wrapping_add((stamp.n(2) / 1_000_000) as i64)
+        .wrapping_sub(offset.wrapping_mul(MINUTE)))
 }
 fn show_time(ms: i64) -> Res<String> {
     let seconds = ms.div_euclid(1000) as i128;
@@ -119,19 +120,35 @@ fn show_time(ms: i64) -> Res<String> {
     ))
 }
 
+// A number that others cannot guess without the seed.
+pub fn mix(seed: &[u8], parts: &[&[u8]]) -> u64 {
+    let mut text = seed.to_vec();
+    for part in parts {
+        text.extend_from_slice(part);
+        text.push(0xff);
+    }
+    let mut number = [0; 8];
+    copy(&mut number, head(&hash(text), 8));
+    u64::from_le_bytes(number)
+}
+
 impl Book {
     pub fn new(strict: bool, own_id: &str, private: &[String]) -> Res<Self> {
+        let mut hidden = BTreeSet::new();
+        for id in private {
+            hidden.insert(id.to_ascii_lowercase());
+        }
         Ok(Self {
             strict,
             key: crate::block::hex(&random()?[..12]).to_lowercase(),
-            hasher: RandomState::new(),
+            seed: random()?,
             known: BTreeMap::new(),
             banned: BTreeMap::new(),
             new: vec![BTreeSet::new(); NEW],
             old: vec![BTreeSet::new(); OLD],
             own: BTreeSet::new(),
             own_id: own_id.into(),
-            private: private.iter().map(|id| id.to_ascii_lowercase()).collect(),
+            private: hidden,
         })
     }
     // Read the file if there is one.
@@ -225,12 +242,7 @@ impl Book {
     }
 
     fn hash(&self, parts: &[&[u8]]) -> u64 {
-        let mut hasher = self.hasher.build_hasher();
-        for part in parts {
-            hasher.write(part);
-            hasher.write_u8(0xff);
-        }
-        hasher.finish()
+        mix(&self.seed, parts)
     }
     fn new_bucket(&self, addr: &NetAddr, src: &NetAddr) -> usize {
         let (group, src) = (addr.group(self.strict), src.group(self.strict));
@@ -239,21 +251,23 @@ impl Book {
     }
     fn old_bucket(&self, addr: &NetAddr) -> usize {
         let group = addr.group(self.strict);
-        let slot = self.hash(&[b"old", addr.to_string().as_bytes()]) % OLD_PER_GROUP;
+        let slot = self.hash(&[b"old", addr.text().as_bytes()]) % OLD_PER_GROUP;
         (self.hash(&[group.as_bytes(), &slot.to_be_bytes()]) % OLD as u64) as usize
     }
-    fn bucket(&mut self, old: bool, index: usize) -> &mut BTreeSet<String> {
+    fn bucket(&mut self, old: bool, index: usize) -> Option<&mut BTreeSet<String>> {
         if old {
-            &mut self.old[index]
+            self.old.get_mut(index)
         } else {
-            &mut self.new[index]
+            self.new.get_mut(index)
         }
     }
 
     // Put an address into a bucket. The caller has made room.
     fn put(&mut self, known: Known, index: usize) {
         let id = known.addr.id.clone();
-        self.bucket(known.old, index).insert(id.clone());
+        if let Some(bucket) = self.bucket(known.old, index) {
+            bucket.insert(id.clone());
+        }
         let known = self.known.entry(id).or_insert(known);
         if !known.buckets.contains(&index) {
             known.buckets.push(index);
@@ -262,7 +276,9 @@ impl Book {
     fn take(&mut self, id: &str) -> Option<Known> {
         let mut known = self.known.remove(id)?;
         for index in std::mem::take(&mut known.buckets) {
-            self.bucket(known.old, index).remove(id);
+            if let Some(bucket) = self.bucket(known.old, index) {
+                bucket.remove(id);
+            }
         }
         Some(known)
     }
@@ -270,24 +286,31 @@ impl Book {
         self.take(id);
     }
     fn oldest(&self, bucket: &BTreeSet<String>) -> Option<String> {
-        let known = bucket.iter().filter_map(|id| self.known.get(id));
-        known
-            .min_by_key(|k| k.last_attempt)
-            .map(|k| k.addr.id.clone())
+        let mut oldest: Option<&Known> = None;
+        for known in bucket.iter().filter_map(|id| self.known.get(id)) {
+            if oldest.is_none_or(|k| known.last_attempt < k.last_attempt) {
+                oldest = Some(known);
+            }
+        }
+        oldest.map(|k| k.addr.id.clone())
     }
     fn add_new(&mut self, known: Known, index: usize) {
-        if self.new[index].contains(&known.addr.id) {
+        let Some(bucket) = self.new.get(index) else {
+            return;
+        };
+        if bucket.contains(&known.addr.id) {
             return;
         }
-        if self.new[index].len() > BUCKET {
+        if bucket.len() > BUCKET {
             let now = now();
-            let bucket = &self.new[index];
             let bad = bucket
                 .iter()
                 .find(|id| self.known.get(*id).is_some_and(|k| k.is_bad(now)))
                 .cloned();
-            if let Some(id) = bad.or_else(|| self.oldest(&self.new[index])) {
-                self.new[index].remove(&id);
+            if let Some(id) = bad.or_else(|| self.oldest(bucket)) {
+                if let Some(bucket) = self.new.get_mut(index) {
+                    bucket.remove(&id);
+                }
                 let left = self.known.get_mut(&id).map(|k| {
                     k.buckets.retain(|b| *b != index);
                     k.buckets.len()
@@ -364,8 +387,8 @@ impl Book {
         };
         known.old = true;
         let index = self.old_bucket(&known.addr);
-        if self.old[index].len() > BUCKET {
-            let oldest = self.oldest(&self.old[index]);
+        if let Some(bucket) = self.old.get(index).filter(|b| b.len() > BUCKET) {
+            let oldest = self.oldest(bucket);
             if let Some(mut evicted) = oldest.and_then(|id| self.take(&id)) {
                 evicted.old = false;
                 let index = self.new_bucket(&evicted.addr, &evicted.src);
@@ -379,7 +402,7 @@ impl Book {
             return;
         };
         known.old = false;
-        known.banned_until = now() + ms;
+        known.banned_until = now().wrapping_add(ms);
         if self.banned.len() >= BANNED_MAX {
             self.banned.pop_first();
         }
@@ -398,14 +421,15 @@ impl Book {
     }
     // Every address, in random order.
     pub fn selection(&self) -> Vec<NetAddr> {
-        let order = RandomState::new();
-        let mut all = self
-            .known
-            .values()
-            .map(|k| (order.hash_one(&k.addr.id), &k.addr))
-            .collect::<Vec<_>>();
-        all.sort_unstable();
-        all.into_iter().map(|(_, addr)| addr.clone()).collect()
+        let seed = random().unwrap_or(self.seed);
+        let mut all = BTreeMap::new();
+        for k in self.known.values() {
+            all.insert(
+                (mix(&seed, &[k.addr.id.as_bytes()]), k.addr.text()),
+                &k.addr,
+            );
+        }
+        all.into_values().cloned().collect()
     }
 }
 

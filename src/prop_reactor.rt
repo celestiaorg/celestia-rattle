@@ -25,6 +25,7 @@ use crate::{
     queue::{Receiver, Sender, channel},
     square::digest,
     switch::{Peer, Reactor, Switch},
+    table::{at, copy, head, range, tail},
 };
 use std::{
     sync::{Arc, Weak},
@@ -170,7 +171,7 @@ fn verify(
     } else {
         max_bytes
     };
-    if p.id.parts.total as i64 > (max - 1) / PART_BYTES as i64 + 1 {
+    if p.id.parts.total as i64 > (max.wrapping_sub(1) / PART_BYTES as i64).wrapping_add(1) {
         return Err("too many block parts");
     }
     let doc = crate::validator::canonical(&p.encode(), chain, false)?;
@@ -195,7 +196,7 @@ impl Propagation {
                 max_bytes: config.max_bytes,
                 apply: false,
                 blocked: false,
-                retry: now + RETRY,
+                retry: crate::os::later(now, RETRY),
             }),
             config,
             work: Signal::new(),
@@ -351,7 +352,7 @@ impl Propagation {
         let (Served::Stored, Some(header)) = (served, stored) else {
             return;
         };
-        if wants.parts.len() != 2 * header.total {
+        if wants.parts.len() != header.total.wrapping_mul(2) {
             return;
         }
         let parts = wants.parts.ones().take_while(|i| *i < header.total);
@@ -407,7 +408,7 @@ impl Propagation {
                     return Work::Decode(*key);
                 }
                 if now >= inner.retry {
-                    inner.retry = now + RETRY;
+                    inner.retry = crate::os::later(now, RETRY);
                     return Work::Retry;
                 }
             }
@@ -478,27 +479,31 @@ impl Propagation {
         if let Some(layout) = &layout {
             let compact = &layout.compact;
             let n = compact.proposal.id.parts.total;
-            added = Bits::new(2 * n);
+            added = Bits::new(n.wrapping_mul(2));
             let find = |tx: &crate::prop_wire::TxRange| {
                 let raw = self.config.transactions.get(&tx.key)?;
                 // The block has each transaction with its field header.
-                (tx.end <= n * PART_BYTES)
+                (tx.end <= n.wrapping_mul(PART_BYTES))
                     .then(|| (tx.start, tx.end, crate::proto::message(1, &raw)))
             };
             let found: Vec<_> = compact.txs.iter().filter_map(find).collect();
             // One wrong length means that the proposer lies about the ranges.
             let honest = found
                 .iter()
-                .all(|(start, end, raw)| end - start == raw.len());
+                .all(|(start, end, raw)| end.wrapping_sub(*start) == raw.len());
             let pieces = found.into_iter().map(|(start, _, raw)| (start, raw));
-            let length = (n - 1) * PART_BYTES + compact.last;
+            let length = compact.size();
             let parts = if honest {
                 propagation::fill(pieces.collect(), length).unwrap_or_default()
             } else {
                 vec![]
             };
             for (index, data) in parts {
-                if digest(0, &data, &[]) != compact.hashes[index] {
+                if compact
+                    .hashes
+                    .get(index)
+                    .is_none_or(|h| digest(0, &data, &[]) != *h)
+                {
                     continue;
                 }
                 let mut inner = lock(&self.inner);
@@ -528,27 +533,34 @@ impl Propagation {
             entry.decoding = true;
             (layout, entry.shared())
         };
-        let mut data = vec![0; held.len() * PART_BYTES];
-        let mut flags = vec![0; held.len()];
-        for (i, room) in data.chunks_mut(PART_BYTES).enumerate() {
-            if let Some(part) = &held[i] {
-                room[..part.data().len()].copy_from_slice(part.data());
-                flags[i] = 1;
+        let mut data = vec![0; held.len().wrapping_mul(PART_BYTES)];
+        for (room, part) in data.chunks_mut(PART_BYTES).zip(&held) {
+            if let Some(part) = part {
+                copy(room, part.data());
             }
         }
+        let flags: Vec<u8> = held.iter().map(|p| p.is_some() as u8).collect();
         let compact = &layout.compact;
         let n = compact.proposal.id.parts.total;
-        let end = (n - 1) * PART_BYTES + compact.last;
+        let end = compact.size();
+        let block = n.wrapping_mul(PART_BYTES);
         let restored = propagation::restore(&mut data, &flags).is_ok();
-        let mut right = restored && data[end..n * PART_BYTES].iter().all(|b| *b == 0);
-        data[end..n * PART_BYTES].fill(0);
+        let mut right = restored && range(&data, end, block).iter().all(|b| *b == 0);
+        if let Some(rest) = data.get_mut(end..block) {
+            rest.fill(0);
+        }
         let mut parts = vec![];
         for (i, room) in data.chunks(PART_BYTES).enumerate() {
-            if flags[i] != 0 || !restored {
+            if at(&flags, i) != 0 || !restored {
                 continue;
             }
-            let part = &room[..if i + 1 == n { compact.last } else { PART_BYTES }];
-            if digest(0, part, &[]) == compact.hashes[i] {
+            let last = i.wrapping_add(1) == n;
+            let part = head(room, if last { compact.last } else { PART_BYTES });
+            if compact
+                .hashes
+                .get(i)
+                .is_some_and(|h| digest(0, part, &[]) == *h)
+            {
                 parts.push((i, part.to_vec()));
             } else {
                 right = false;
@@ -556,34 +568,35 @@ impl Propagation {
         }
         drop(data);
         // Other threads get the lock between the parts.
-        let entry = |guard: &mut MutexGuard<Inner>, change: fn(&mut Entry)| {
-            let entry = guard.state.entries.get_mut(&key);
-            let same = |e: &&mut Entry| e.layout.as_ref().is_some_and(|l| Arc::ptr_eq(l, &layout));
-            entry.filter(same).map(change).is_some()
-        };
         if !right {
             let mut inner = lock(&self.inner);
             crate::show::log!(
                 "the parity of block {} does not match, fetching its parts",
                 key.0
             );
-            entry(&mut inner, Entry::drop_parity);
+            if let Some(entry) = inner.state.entry_of(key, &layout) {
+                entry.drop_parity();
+            }
             inner.retry = crate::os::now();
             parts.retain(|(i, _)| *i < n);
         }
         for (index, part) in parts {
             let mut inner = lock(&self.inner);
-            if !entry(&mut inner, |_| {}) {
+            if inner.state.entry_of(key, &layout).is_none() {
                 return;
             }
             self.add(&mut inner, key, index, part, None);
         }
         let mut inner = lock(&self.inner);
-        if !entry(&mut inner, |e| e.decoding = false) || !right {
+        let Some(entry) = inner.state.entry_of(key, &layout) else {
+            return;
+        };
+        entry.decoding = false;
+        if !right {
             return;
         }
-        let mut all = Bits::new(2 * n);
-        (0..2 * n).for_each(|i| all.set(i));
+        let mut all = Bits::new(n.wrapping_mul(2));
+        (0..n.wrapping_mul(2)).for_each(|i| all.set(i));
         inner.state.offer_parts(key, &all, "");
     }
 
@@ -595,20 +608,20 @@ impl Propagation {
         if n == 0 || !parts.complete() || proposal.id.parts != parts.header {
             return Err("incomplete proposal");
         }
-        let mut data = vec![0; 2 * n * PART_BYTES];
-        let mut hashes: Vec<Hash> = Vec::with_capacity(2 * n);
+        let mut data = vec![0; n.wrapping_mul(2).wrapping_mul(PART_BYTES)];
+        let mut hashes: Vec<Hash> = Vec::with_capacity(n.wrapping_mul(2));
         for (i, room) in data.chunks_mut(PART_BYTES).take(n).enumerate() {
             let part = parts.part(i).ok_or("incomplete proposal")?;
-            room[..part.data.len()].copy_from_slice(&part.data);
+            copy(room, &part.data);
             let leaf = Msg::parse(&part.proof)?.b(3);
             hashes.push(leaf.try_into().map_err(|_| "invalid part proof")?);
         }
         let mut flags = vec![1; n];
-        flags.resize(2 * n, 0);
+        flags.resize(n.wrapping_mul(2), 0);
         propagation::restore(&mut data, &flags)?;
         // Without ranges, the peers only fetch more of the block from us.
-        let txs = ranges(&data[..parts.size()]).unwrap_or_default();
-        let parity = &data[n * PART_BYTES..];
+        let txs = ranges(head(&data, parts.size())).unwrap_or_default();
+        let parity = tail(&data, n.wrapping_mul(PART_BYTES));
         let leaves = crate::square::leaves(parity, PART_BYTES)?;
         for leaf in &leaves {
             hashes.push(leaf.as_slice().try_into().map_err(|_| "invalid hash")?);
@@ -620,7 +633,9 @@ impl Propagation {
             txs,
             signature: vec![],
             proposal: proposal.clone(),
-            last: parts.size() - (n - 1) * PART_BYTES,
+            last: parts
+                .size()
+                .wrapping_sub(n.wrapping_sub(1).wrapping_mul(PART_BYTES)),
             hashes,
         };
         compact.signature = signer.sign(&compact.document(&self.config.chain))?;

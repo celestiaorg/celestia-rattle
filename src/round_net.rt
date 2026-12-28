@@ -6,6 +6,7 @@ use crate::{
     peer_link::{self, Link},
     propagation,
     proto::{Msg, bytes, integer, message},
+    table::{at, put},
     vote_set::Round,
 };
 const STATE: usize = 32;
@@ -248,7 +249,7 @@ impl Network {
                     chain,
                     port,
                     node.round_peer.as_deref(),
-                    size + usize::from(port.is_some() && !voting),
+                    size.wrapping_add(usize::from(port.is_some() && !voting)),
                     node.home.as_deref(),
                     node.round_start,
                     failed,
@@ -318,7 +319,7 @@ impl Network {
             if let Some(span) = graph.diameter()? {
                 if distance >= span {
                     // Keep one repair pass for interrupted direct delivery.
-                    self.span_limit = graph.size() - 1;
+                    self.span_limit = graph.size().wrapping_sub(1);
                     return Ok(span.max(2));
                 }
             }
@@ -356,15 +357,19 @@ impl Network {
     ) -> Res<Vec<T>> {
         let mut results = vec![];
         for batch in self.peers.chunks_mut(32) {
-            std::thread::scope(|scope| {
+            crate::os::scope(|scope| {
                 let mut readers = vec![];
                 for (offset, peer) in batch.iter_mut().enumerate() {
-                    let index = results.len() + offset;
+                    let index = results.len().wrapping_add(offset);
                     let read = &read;
-                    readers.push(scope.spawn(move || read(index, peer)));
+                    let work = move || read(index, peer);
+                    readers.push(crate::os::Builder::new().spawn_scoped(scope, work));
                 }
                 for reader in readers {
-                    results.push(reader.join().unwrap_or(Err("round reader failed")));
+                    results.push(match reader {
+                        Ok(reader) => crate::os::join(reader),
+                        Err(_) => Err("cannot start a round reader"),
+                    });
                 }
             });
         }
@@ -380,10 +385,10 @@ impl Network {
     // signature checks never change the voting-power threshold.
     fn relay(&mut self, mut op: impl FnMut(usize, &mut Link) -> Res<()>) -> Res<()> {
         let mut result = Ok(());
-        let mut index = 0;
+        let mut index = 0usize;
         self.peers.retain_mut(|peer| {
             let i = index;
-            index += 1;
+            index = index.wrapping_add(1);
             if result.is_err() {
                 return true;
             }
@@ -469,9 +474,10 @@ impl Network {
             .ok_or("missing mesh identity")?
             .to_owned();
         let batches = self.gather_indexed(|i, peer| {
+            let inventory = inventories.get(i).ok_or("missing mesh inventory")?;
             let send = |peer: &mut Link| {
                 for (slot, v) in known.iter().enumerate() {
-                    if !v.is_empty() && !inventories[i].contains(&slot) {
+                    if !v.is_empty() && !inventory.contains(&slot) {
                         send_vote(peer, v)?;
                     }
                 }
@@ -492,8 +498,8 @@ impl Network {
                 }
                 let v = vote_payload(&raw)?;
                 let slot = index(v)?;
-                if !known[slot].is_empty()
-                    || !inventories[i].contains(&slot)
+                if known.get(slot).is_none_or(|v| !v.is_empty())
+                    || !inventory.contains(&slot)
                     || received.insert(slot, v.to_vec()).is_some()
                 {
                     return Err("unexpected forwarded vote");
@@ -506,7 +512,7 @@ impl Network {
         })?;
         for batch in batches {
             for (slot, v) in batch {
-                let prior = &votes.slots()[slot];
+                let prior = votes.slots().get(slot).ok_or("unknown vote")?;
                 if prior.is_empty() {
                     votes.observe_unique(&v)?;
                 } else if prior != &v {
@@ -534,7 +540,7 @@ impl Network {
         )?;
         let size = self.committee;
         let received = self.gather_indexed(|i, peer| {
-            match (&offer, remote[i]) {
+            match (&offer, at(&remote, i)) {
                 (Some(local), false) => local.send(peer, h, r)?,
                 (None, true) => {
                     let (ch, raw) = peer.read_channel(4096)?;
@@ -569,23 +575,27 @@ impl Network {
         let mut failed = vec![false; self.peers.len()];
         let mut ready: Vec<(usize, &mut Link)> = Vec::new();
         for (group, peers) in self.peers.chunks_mut(32).enumerate() {
-            std::thread::scope(|scope| -> Res<()> {
-                let (tx, rx) = std::sync::mpsc::channel();
+            crate::os::scope(|scope| -> Res<()> {
                 let count = peers.len();
+                let (tx, rx) = crate::queue::channel(count);
                 for (offset, peer) in peers.iter_mut().enumerate() {
                     let tx = tx.clone();
-                    scope.spawn(move || {
+                    let index = group.wrapping_mul(32).wrapping_add(offset);
+                    let work = move || {
                         let result = read(peer);
-                        let _ = tx.send((group * 32 + offset, peer, result));
-                    });
+                        tx.send((index, peer, result));
+                    };
+                    crate::os::Builder::new()
+                        .spawn_scoped(scope, work)
+                        .map_err(|_| "cannot start a round reader")?;
                 }
                 drop(tx);
                 for _ in 0..count {
-                    let (index, peer, result) = rx.recv().map_err(|_| "round reader failed")?;
+                    let (index, peer, result) = rx.next().ok_or("round reader failed")?;
                     let raw = match result {
                         Ok(raw) => raw,
                         Err("peer read" | "peer write") => {
-                            failed[index] = true;
+                            put(&mut failed, index, true);
                             continue;
                         }
                         Err(reason) => return Err(reason),
@@ -596,10 +606,10 @@ impl Network {
                 Ok(())
             })?;
         }
-        let mut index = 0;
+        let mut index = 0usize;
         self.peers.retain(|_| {
-            let keep = !failed[index];
-            index += 1;
+            let keep = !at(&failed, index);
+            index = index.wrapping_add(1);
             keep
         });
         Ok(())
@@ -616,10 +626,10 @@ impl Network {
         self.stream(vote, |raw, index, peer, ready, failed| {
             checked.observe_unique(&raw)?;
             for (j, other) in ready {
-                if !failed[*j] {
+                if !at(failed, *j) {
                     match send_vote(other, &raw) {
                         Ok(()) => (),
-                        Err("peer write") => failed[*j] = true,
+                        Err("peer write") => put(failed, *j, true),
                         Err(reason) => return Err(reason),
                     }
                 }
@@ -632,7 +642,7 @@ impl Network {
                 match send_vote(peer, prior) {
                     Ok(()) => (),
                     Err("peer write") => {
-                        failed[index] = true;
+                        put(failed, index, true);
                         break;
                     }
                     Err(reason) => return Err(reason),
@@ -688,11 +698,11 @@ impl Network {
         if self.hub {
             return self.relay_votes(checked, own, &end);
         }
-        let peer = &mut self.peers[0];
+        let peer = self.peers.first_mut().ok_or("no round peer")?;
         let vote = own.ok_or("missing local vote")?;
         checked.observe_unique(vote)?;
         send_vote(peer, vote)?;
-        let mut count = 1;
+        let mut count = 1usize;
         loop {
             let (ch, raw) = peer.read_channel(2 << 20)?;
             if ch == STATE && raw == end {
@@ -702,7 +712,7 @@ impl Network {
                 return Err("unexpected round vote batch");
             }
             checked.observe_unique(vote_payload(&raw)?)?;
-            count += 1;
+            count = count.wrapping_add(1);
         }
         Ok(checked.into_votes())
     }
@@ -822,7 +832,7 @@ impl Network {
                         for (j, other) in waiting {
                             match block.send(other, h, round) {
                                 Ok(()) => (),
-                                Err("peer write") => failed[*j] = true,
+                                Err("peer write") => put(failed, *j, true),
                                 Err(reason) => return Err(reason),
                             }
                         }
@@ -830,7 +840,7 @@ impl Network {
                     if !source {
                         match block.send(peer, h, round) {
                             Ok(()) => (),
-                            Err("peer write") => failed[index] = true,
+                            Err("peer write") => put(failed, index, true),
                             Err(reason) => return Err(reason),
                         }
                     }
@@ -838,7 +848,7 @@ impl Network {
                 })?;
             }
         } else {
-            let peer = &mut self.peers[0];
+            let peer = self.peers.first_mut().ok_or("no round peer")?;
             if let Some(local) = &offer {
                 local.send(peer, h, round)?;
             } else {
@@ -870,7 +880,7 @@ impl Network {
         }
         let mut previous: Vec<Vec<u8>> = vec![];
         for phase in 1..=3 {
-            let mut q = command(if offer.is_some() { phase } else { phase + 3 });
+            let mut q = command(if offer.is_some() { phase } else { phase.wrapping_add(3) });
             if let Some(block) = &offer {
                 block.append(&mut q, phase < 3);
             }
@@ -902,7 +912,7 @@ impl Network {
             // lacks a majority, the timeout path independently verifies
             // the same signatures and requires >2/3 power for any votes.
             let timeout = || {
-                let mut nil = command(phase + 3);
+                let mut nil = command(phase.wrapping_add(3));
                 for vote in &previous {
                     bytes(&mut nil, 6, vote);
                 }
@@ -1027,7 +1037,7 @@ fn received_commit(peer: &mut Link, h: usize, set: &[u8], chain: &[u8]) -> Res<V
     let mut votes = crate::vote_set::Round::at(&Msg::parse(&env)?, r, 2)?;
     loop {
         let (channel, raw) = peer.read_channel(2 << 20)?;
-        if channel == STATE && raw == step(h + 1, 0, 1) {
+        if channel == STATE && raw == step(h.wrapping_add(1), 0, 1) {
             return votes.decision(false);
         }
         if channel != VOTE || !votes.observe(vote_payload(&raw)?)? {
@@ -1216,19 +1226,20 @@ impl Network {
                     if heights.len() != count {
                         return Err("mesh disconnected during discovery");
                     }
-                    let tip = heights.iter().copied().max().unwrap_or(h);
+                    let tip = heights.iter().fold(0, |most, n| most.max(*n));
                     let source = heights.iter().position(|&n| n == tip && n > h);
                     let requests = self.gather_indexed(|i, peer| {
+                        let height = at(&heights, i);
                         let selected = source == Some(i);
                         peer.channel(STATE, &step(h, 0, if selected { 2 } else { 1 }))?;
                         let (ch, raw) = peer.read_channel(4096)?;
                         if ch != STATE {
                             return Err("expected mesh sync selection");
                         }
-                        if raw == step(heights[i], 0, 1) {
+                        if raw == step(height, 0, 1) {
                             return Ok(false);
                         }
-                        if heights[i] < h && raw == step(heights[i], 0, 2) {
+                        if height < h && raw == step(height, 0, 2) {
                             return Ok(true);
                         }
                         Err("invalid mesh sync selection")
@@ -1237,11 +1248,11 @@ impl Network {
                         return Err("mesh disconnected during selection");
                     }
                     self.gather_indexed(|i, peer| {
-                        if !requests[i] {
+                        if !at(&requests, i) {
                             return Ok(());
                         }
                         let start = sync_height(peer)?;
-                        if start != heights[i] {
+                        if start != at(&heights, i) {
                             return Err("mesh height changed");
                         }
                         serve_history(peer, h, history, start)
@@ -1252,7 +1263,7 @@ impl Network {
                     self.syncing = source.map(|i| (i, tip));
                 }
                 if let Some((i, tip)) = self.syncing {
-                    let peer = &mut self.peers[i];
+                    let peer = self.peers.get_mut(i).ok_or("no round peer")?;
                     peer.channel(SYNC, &request(h))?;
                     match read_history(peer, h, chain, set, enable)? {
                         Some(decision) if h < tip => return Ok(Some(decision)),
@@ -1260,7 +1271,7 @@ impl Network {
                         _ => return Err("inconsistent mesh sync height"),
                     }
                 }
-                self.sync_pass += 1;
+                self.sync_pass = self.sync_pass.wrapping_add(1);
             }
             self.direct(
                 |peer| peer.channel(STATE, &step(h, 0, 1)),
@@ -1284,20 +1295,24 @@ impl Network {
             };
             loop {
                 let continuing = source.is_some();
-                let Some(i) = source.take().or_else(|| {
-                    heights
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, tip)| **tip > h)
-                        .max_by_key(|(_, tip)| *tip)
-                        .map(|(i, _)| i)
-                }) else {
+                let mut next = source.take();
+                if !continuing {
+                    // The highest peer, and the last one of those.
+                    let mut most = h.wrapping_add(1);
+                    for (i, tip) in heights.iter().enumerate() {
+                        if *tip >= most {
+                            (next, most) = (Some(i), *tip);
+                        }
+                    }
+                }
+                let Some(i) = next else {
                     break;
                 };
-                let peer = &mut self.peers[i];
+                let height = at(&heights, i);
+                let peer = self.peers.get_mut(i).ok_or("no round peer")?;
                 let response = (|| {
                     if !continuing {
-                        peer.channel(STATE, &step(heights[i], 0, 2))?;
+                        peer.channel(STATE, &step(height, 0, 2))?;
                     }
                     peer.channel(SYNC, &request(h))?;
                     read_history(peer, h, chain, set, enable)
@@ -1305,23 +1320,25 @@ impl Network {
                 match response {
                     Err("peer read" | "peer write") => {
                         self.peers.remove(i);
-                        heights.remove(i);
+                        if i < heights.len() {
+                            heights.remove(i);
+                        }
                     }
                     Err(e) => return Err(e),
-                    Ok(Some(decision)) if h < heights[i] => {
+                    Ok(Some(decision)) if h < height => {
                         self.reverse_sync = Some((heights, i));
                         return Ok(Some(decision));
                     }
-                    Ok(None) if h == heights[i] => break,
+                    Ok(None) if h == height => break,
                     _ => return Err("inconsistent relay sync height"),
                 }
             }
-            self.gather_indexed(|i, peer| serve_history(peer, h, history, heights[i]))?;
+            self.gather_indexed(|i, peer| serve_history(peer, h, history, at(&heights, i)))?;
             for peer in &self.peers {
                 peer.round_timeout(self.timeout)?;
             }
         } else {
-            let peer = &mut self.peers[0];
+            let peer = self.peers.first_mut().ok_or("no round peer")?;
             peer.channel(SYNC, &request(h))?;
             let (channel, raw) = peer.read_channel(132 << 20)?;
             let result = if channel == STATE && raw == step(h, 0, 2) {
@@ -1398,7 +1415,7 @@ impl Network {
                 };
                 for other in transitions {
                     if other.round > best.round {
-                        let mut checked = Round::at(context, other.round - 1, 2)?;
+                        let mut checked = Round::at(context, other.round.wrapping_sub(1), 2)?;
                         for v in &other.proof {
                             checked.observe_unique(v)?;
                         }
@@ -1414,7 +1431,7 @@ impl Network {
                 }
             }
         } else {
-            let peer = &mut self.peers[0];
+            let peer = self.peers.first_mut().ok_or("no round peer")?;
             best.send(peer, h)?;
             best = Transition::receive(peer, h, self.committee)?;
         }
@@ -1544,7 +1561,7 @@ impl Network {
             }
             Ok(best)
         } else {
-            let peer = &mut self.peers[0];
+            let peer = self.peers.first_mut().ok_or("no round peer")?;
             Certified::send(peer, h, round, best.as_ref())?;
             Certified::receive(peer, h, round, self.committee)
         }
