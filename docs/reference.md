@@ -98,13 +98,16 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Thirty-one modules have contracts too. Their functions do what `specs/` says. Those
+Thirty-four modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
 | --- | --- |
 | `varint.rt` | Writing and reading a protobuf number follow the format, and reading what was written gives the number back. |
-| `members.rt` | The change of the validator set. After a change, each address has its new power and its old priority, or stays the same, or is gone. A new member starts at -1.125 times the total power. No address gets a second place, and the total power stays below the limit. The order by power is tested only. |
+| `members.rt` | The change of the validator set. After a change, each address has its new power and its old priority, or stays the same, or is gone. A new member starts at -1.125 times the total power. No address gets a second place, and the total power stays below the limit. |
+| `rank.rt` | The order of the validators: the most power first, then the lowest address. This is a total order, and the sort keeps every member. The active set of the staking module is the first `max_validators` of the candidates that have power, in this order. |
+| `header.rt` | The hash of a block header is the Merkle root over its fields, in the encoding of Go. Two headers with one hash have the same fields, or they show two different messages with one SHA-256 hash (`one_header` in `proofs/Header.antt`). |
+| `fault.rt` | Evidence is too old only when both its limits have passed. A double vote has two different blocks with one kind, height and round. A key that signs only with permits never makes such a pair (`honest` in `proofs/Fault.antt`), so its votes cannot be evidence of a double vote. |
 | `pace.rt` | The height, the round and the step of the consensus. They only go forward, and a commit ends its height. The fields are private, so no other code can change them. |
 | `choice.rt` | What a validator votes for. The consensus can sign only a `Choice`, and only this module makes one. Each choice keeps the rules of the lock. |
 | `median.rt` | The time of a block is the weighted median of the times in the last commit, with the rule of app versions 9 to 11. It is between the times of two good validators as long as the others have less than half of the power (`between` in `proofs/Median.antt`). |
@@ -122,7 +125,7 @@ of all but `iavl.rt` also never panic and always return:
 | `sha256.rt` | The hash is the one of FIPS 180-4, for a message of any length that memory can hold and in any number of parts. |
 | `merkle.rt` | The root of a list is the root of RFC 6962 over it. A path gives the root that its aunts define, or nothing when their number is wrong. A path that ends in the root of a list has the item at its index, or it holds two different messages with one SHA-256 hash. |
 | `nmt.rt` | The root of a row or a column of the data square. It is the namespaced Merkle root over one or more nodes, or nothing when their namespaces are out of order or their number is not a power of two. Two lists of as many nodes with one root are the same list, or they show two different messages with one SHA-256 hash. |
-| `canonical.rt` | The bytes that a validator signs for a vote, a proposal and a vote extension. Two votes or proposals with the same bytes agree on the kind, height, round, block, time and chain. An extension never has the bytes of a vote. With `guard.rt`: a key that signs only with permits never signs two different votes of one kind, or two proposals, for one height and round. |
+| `canonical.rt` | The bytes that a validator signs for a vote, a proposal and a vote extension. Two votes or proposals with the same bytes agree on the kind, height, round, block, time and chain. An extension never has the bytes of a vote. With `guard.rt`: a key that signs only with permits never signs two different votes of one kind, or two proposals, for one height and round. The node checks the signature of each vote, proposal and commit over these bytes too. |
 | `commitment.rt` | The share commitment of a blob: the Merkle root over the namespaced roots of the subtrees that `layout.rt` gives. Each root is over the shares of the blob in order, as `shares.rt` makes them. |
 | `layout.rt` | The layout of ADR-013. The square is the smallest one with room for the shares, and the subtrees of a blob have the width that the threshold gives. Each blob starts at the next multiple of its width. The space that the builder sets aside for blobs is enough, in any order of them. The subtrees of a blob cover its shares in order, each the widest that fits. |
 | `shares.rt` | The shares of a blob and of a stream of transactions are those of the format: namespace, version, length, signer, place of the first transaction, data and padding. Data that is not valid gives an error. Reading shares gives their data, and it fails for exactly the shares that no data has. Theorem: two different blobs never have the same shares. |
