@@ -161,6 +161,13 @@ The proofs do not cover:
   gives the state that `sha256.rt` would give is an assumption too.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
+- The Reed-Solomon code of the data square (`leopard.rt`, `erasure.rt`). For
+  squares wider than 128 shares, the node encodes with a foreign function. The
+  tests compare the parity bytes and the roots with Go.
+- The code of the state machine around the proved functions: which records a
+  message reads and writes, in which order, and its gas. This includes the
+  Hyperlane message tree, the periodic limits of fee grants, and the escrow and
+  the names of IBC tokens.
 - The rest of the behaviour. Consensus, state transitions and formats have
   tests against Go, not proofs. For agreement, tests show the rest: `Core`
   gives `checked.rt` the key of the right validator, asks for each step in
