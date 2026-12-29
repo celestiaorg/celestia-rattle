@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Forty-two modules have contracts too. Their functions do what `specs/` says. Those
+Forty-five modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -142,6 +142,7 @@ of all but `iavl.rt` also never panic and always return:
 | `trust.rt` | The light client follows a header only to one on the same chain that is higher and later, whose commit is for that header and whose validators have the root in it. For the next height, the trusted header must name those validators. Going back, the trusted header must name the hash of the block below. |
 | `rewards.rt` | The split of the fees of a block. The rewards of the validators and the part for the community give exactly the fees, and each reward is the commission and the part of the delegators. A validator gets its part by voting power, with the rounding of Go. A delegator has earned its stake times the growth of the rewards of one token, for each time between two slashes. A payment is never more than there is, and its whole coins and dust give exactly the amount. The new coins of a block are the exact part of the coins of a year, rounded as in Go. |
 | `stake.rt` | The shares of a validator. A delegation raises the tokens by its coins, and the shares of the validator and of the delegator by the same amount. Leaving is the reverse. The coins that shares are worth have the rounding of Go. Some of the shares are never worth more than all tokens (`within`), and all of them are worth all tokens (`all_out`). Who joins and leaves again gets no more coins than it paid (`no_gain`). That the shares of a validator are the sum of its delegations, and the queue of leaving coins, are tested only. |
+| `chosen.rt` | The members of a multisig account that sign. They are the keys whose bit is on, at least as many as the threshold (`members`), each a key of the account (`is_key`), and no key counts twice (`different`). That each chosen key gets the check of its own signature is tested only. |
 | `schedule.rt` | The locked coins of a vesting account: the original coins without the free and the delegated ones, for all four kinds of accounts. A delegation uses the locked coins first, and a payout gives the free ones back first. The two parts together change by exactly the amount. |
 | `money.rt` | Sums and differences of amounts, which the store has as decimal digits. A payment keeps the sum of the two balances, takes the exact amount, and leaves the locked coins. An issue of new coins raises the supply by the amount that the receiver gets, and a burn lowers both by the same amount. A sum is never above the highest amount. The share of a slash or of a redelegation is the exact quotient, rounded down, and never overflows. |
 | `balance.rt` | A payment with many outputs is accepted only when its outputs have, for each denomination, exactly the sum that the input has. So it creates and destroys no coins. That a payment with equal sums is also accepted is tested only. |
