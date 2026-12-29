@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Forty-seven modules have contracts too. Their functions do what `specs/` says. Those
+Forty-eight modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -138,13 +138,14 @@ of all but `iavl.rt` also never panic and always return:
 | `decimal.rt` | The operations of the SDK on whole numbers and decimals: each result is the exact one, rounded in the way of Go, and in the range that the store holds. An error means that the result is out of range, or a division by zero. |
 | `exist.rt` | ICS-23 proofs about the state tree (IAVL) of another chain. When a proof of membership gives the root of a sorted tree, a lookup of the key in this tree gives this value. When the proofs of the pairs on both sides of a gap give the root, a lookup of the key gives nothing; this also holds before the first pair and after the last one. For the app hash above this tree, an accepted proof shows that the chain has a store with this name and this root. `across` joins both proofs, from the app hash to the value of a key. The exception in each case is that the state and a proof contain two different messages with the same hash. That `ics23.rt` decodes the proofs and refuses what Go refuses, longer leaf prefixes for the app hash, and the proofs for other kinds of trees are tested only. |
 | `saved.rt` | A node of the state tree has one saved form. Reading gives back exactly the node that was written, whatever follows it, and never refuses it. That the database keeps the bytes, and that `state.rt` saves each new node, is tested only. |
-| `record.rt` | The frame around each record of the consensus log. After a crash the log has all frames that were written, and maybe a part of one more. The reader then gives exactly the records that were written, in their order, and stops (`recovered`). This holds for any checksum of 32 bits. That `bft_wal.rt` reads the files in order, computes the checksum of Go, and finds and repairs damage, is tested only. |
+| `record.rt` | The frame around each record of the consensus log. After a crash the log has all frames that were written, and maybe a part of one more. The reader then gives exactly the records that were written, in their order, and stops (`recovered`). This holds for any checksum of 32 bits. The log of the validator key (`signer_wal.rt`) uses the same frame, and does not start with a torn or damaged record. That `bft_wal.rt` reads the files in order, computes the checksum of Go, and finds and repairs damage, is tested only. |
 | `multistore.rt` | The app hash is the Merkle root over the name and the root of each store. Two states with one app hash have the same stores with the same roots, or they show two different messages with one SHA-256 hash. The stores are in the order of their names, whatever order they come in. |
 | `trust.rt` | The light client follows a header only to one on the same chain that is higher and later, whose commit is for that header and whose validators have the root in it. For the next height, the trusted header must name those validators. Going back, the trusted header must name the hash of the block below. |
 | `rewards.rt` | The split of the fees of a block. The rewards of the validators and the part for the community give exactly the fees, and each reward is the commission and the part of the delegators. A validator gets its part by voting power, with the rounding of Go. A delegator has earned its stake times the growth of the rewards of one token, for each time between two slashes. A payment is never more than there is, and its whole coins and dust give exactly the amount. The new coins of a block are the exact part of the coins of a year, rounded as in Go. |
 | `stake.rt` | The shares of a validator. A delegation raises the tokens by its coins, and the shares of the validator and of the delegator by the same amount. Leaving is the reverse. The coins that shares are worth have the rounding of Go. Some of the shares are never worth more than all tokens (`within`), and all of them are worth all tokens (`all_out`). Who joins and leaves again gets no more coins than it paid (`no_gain`). That the shares of a validator are the sum of its delegations, and the queue of leaving coins, are tested only. |
 | `chosen.rt` | The members of a multisig account that sign. They are the keys whose bit is on, at least as many as the threshold (`members`), each a key of the account (`is_key`), and no key counts twice (`different`). That each chosen key gets the check of its own signature is tested only. |
 | `deadline.rt` | The timeout of an IBC packet, by height or by time. It stays passed in each later block (`stays`). So when a chain accepts a timeout with a proof from one block, no block from there on takes the packet, and no packet is both received and paid back (`one_fate`). That `ibc.rt` checks the receipt, the proof and the commitment is tested only. |
+| `calendar.rt` | The text of a time in the keys of the queues, for example of the coins that leave a validator. Each day has the date after the one of the day before, in the Gregorian calendar (`one_day`). The order of two texts is the order of their times, from the year 1 to the year 9999 (`in_order`, `only_order`). So the keys up to now are the entries that are due. That each queue reads this range is tested only. |
 | `schedule.rt` | The locked coins of a vesting account: the original coins without the free and the delegated ones, for all four kinds of accounts. A delegation uses the locked coins first, and a payout gives the free ones back first. The two parts together change by exactly the amount. |
 | `money.rt` | Sums and differences of amounts, which the store has as decimal digits. A payment keeps the sum of the two balances, takes the exact amount, and leaves the locked coins. An issue of new coins raises the supply by the amount that the receiver gets, and a burn lowers both by the same amount. A sum is never above the highest amount. The share of a slash or of a redelegation is the exact quotient, rounded down, and never overflows. |
 | `balance.rt` | A payment with many outputs is accepted only when its outputs have, for each denomination, exactly the sum that the input has. So it creates and destroys no coins. That a payment with equal sums is also accepted is tested only. |
@@ -160,6 +161,13 @@ The proofs do not cover:
   gives the state that `sha256.rt` would give is an assumption too.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
+- The Reed-Solomon code of the data square (`leopard.rt`, `erasure.rt`). For
+  squares wider than 128 shares, the node encodes with a foreign function. The
+  tests compare the parity bytes and the roots with Go.
+- The code of the state machine around the proved functions: which records a
+  message reads and writes, in which order, and its gas. This includes the
+  Hyperlane message tree, the periodic limits of fee grants, and the escrow and
+  the names of IBC tokens.
 - The rest of the behaviour. Consensus, state transitions and formats have
   tests against Go, not proofs. For agreement, tests show the rest: `Core`
   gives `checked.rt` the key of the right validator, asks for each step in
