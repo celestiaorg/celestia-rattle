@@ -14,10 +14,10 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Forty-one modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | Forty-two modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
-The forty-one proved modules are the protobuf number format, the reader
+The forty-two proved modules are the protobuf number format, the reader
 of a protobuf message, the rules for a quorum and for signing, the guard
 of the validator key, the bytes that a validator signs, the lock of a
 validator, the three modules that check and count its votes, the signers of a
@@ -31,7 +31,7 @@ validator set and the order of its members, the hash of a block header,
 the match of a header with the state of the chain,
 the rules of evidence, the steps of the consensus, the choice of each vote, the
 time of a block, the start of an upgrade and the outcome of a governance
-vote, the fee and the gas, the rewards, the locked coins of a vesting account, the state tree (IAVL), the saved form of its nodes, and the app hash. The
+vote, the fee and the gas, the rewards, the locked coins of a vesting account, the state tree (IAVL), the saved form of its nodes, the IBC proofs about the state tree of another chain, and the app hash. The
 signing rule never allows two different votes for one height, round and
 step, so the evidence of a double vote never names a validator that keeps
 it. When at most one third of the power breaks the lock rules, no two
