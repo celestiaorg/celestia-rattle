@@ -98,7 +98,7 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Forty-six modules have contracts too. Their functions do what `specs/` says. Those
+Forty-seven modules have contracts too. Their functions do what `specs/` says. Those
 of all but `iavl.rt` also never panic and always return:
 
 | Module | What is proved |
@@ -107,6 +107,7 @@ of all but `iavl.rt` also never panic and always return:
 | `members.rt` | The change of the validator set. After a change, each address has its new power and its old priority, or stays the same, or is gone. A new member starts at -1.125 times the total power. No address gets a second place, and the total power stays below the limit. |
 | `rank.rt` | The order of the validators: the most power first, then the lowest address. This is a total order, and the sort keeps every member. The active set of the staking module is the first `max_validators` of the candidates that have power, in this order. |
 | `header.rt` | The hash of a block header is the Merkle root over its fields, in the encoding of Go. Two headers with one hash have the same fields, or they show two different messages with one SHA-256 hash (`one_header` in `proofs/Header.antt`). |
+| `roster.rt` | The hash of a validator set is the Merkle root over its keys and powers, in the encoding of Go. Two sets with one hash have the same keys and powers in the same order, or they show two different messages with one SHA-256 hash (`one_roster` in `proofs/Roster.antt`). So the hash in a header names one set. |
 | `tip.rt` | The header that can follow the state of the chain. A header is accepted exactly when it has the height, the chain, the last block, the app hash, the results, the two sets of validators and the parameters of the state, and a later time (the first block can have the time of the genesis). So each accepted header names the one before it, and its validators are the ones that the header before announced (`linked` in `proofs/Tip.antt`). That the caller reads these fields from the header, and that it gives the hash and the results of the block it executed, is tested only. |
 | `fault.rt` | Evidence is too old only when both its limits have passed. A double vote has two different blocks with one kind, height and round. A key that signs only with permits never makes such a pair (`honest` in `proofs/Fault.antt`), so its votes cannot be evidence of a double vote. |
 | `pace.rt` | The height, the round and the step of the consensus. They only go forward, and a commit ends its height. The fields are private, so no other code can change them. |
