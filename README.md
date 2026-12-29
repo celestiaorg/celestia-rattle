@@ -14,10 +14,10 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Forty-five modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | Forty-seven modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
-The forty-five proved modules are the protobuf number format, the reader
+The forty-seven proved modules are the protobuf number format, the reader
 of a protobuf message, the rules for a quorum and for signing, the guard
 of the validator key, the bytes that a validator signs, the lock of a
 validator, the three modules that check and count its votes, the signers of a
@@ -28,10 +28,11 @@ commitment of a blob, the four modules for the arithmetic of coins, the
 sums of a payment with many outputs, the
 inflation schedule, the window of missed blocks, the change of the
 validator set and the order of its members, the hash of a block header,
+the hash of a validator set,
 the match of a header with the state of the chain,
 the rules of evidence, the steps of the consensus, the choice of each vote, the
 time of a block, the start of an upgrade and the outcome of a governance
-vote, the fee and the gas, the rewards, the shares of a validator, the keys of a multisig account, the locked coins of a vesting account, the state tree (IAVL), the saved form of its nodes, the IBC proofs about the state of another chain, the records of the consensus log, and the app hash. The
+vote, the fee and the gas, the rewards, the shares of a validator, the keys of a multisig account, the timeout of IBC packets, the locked coins of a vesting account, the state tree (IAVL), the saved form of its nodes, the IBC proofs about the state of another chain, the records of the consensus log, and the app hash. The
 signing rule never allows two different votes for one height, round and
 step, so the evidence of a double vote never names a validator that keeps
 it. When at most one third of the power breaks the lock rules, no two
