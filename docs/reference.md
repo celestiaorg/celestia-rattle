@@ -91,15 +91,16 @@ an enum for each interface of the consensus core instead. Rattle allows
 A few checks stop the process on purpose, through `halt` in `halt.rt`. Examples
 are a node of the state tree that is missing or released twice, a tree that is
 too large, a copy to a place that is too small, and a clock that the kernel
-refuses to read. To go on after one of these could give a wrong state. No proof
-says that they never happen.
+refuses to read. To go on after one of these could give a wrong state. For
+`iavl.rt` the proofs say when they cannot happen. For the others no proof says it.
 
 `table::at` and the functions beside it give a default value for a place that
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
 Forty-eight modules have contracts too. Their functions do what `specs/` says. Those
-of all but `iavl.rt` also never panic and always return:
+also never panic and always return. In `iavl.rt` most of them return only for a good
+tree, as its row says:
 
 | Module | What is proved |
 | --- | --- |
@@ -149,7 +150,7 @@ of all but `iavl.rt` also never panic and always return:
 | `schedule.rt` | The locked coins of a vesting account: the original coins without the free and the delegated ones, for all four kinds of accounts. A delegation uses the locked coins first, and a payout gives the free ones back first. The two parts together change by exactly the amount. |
 | `money.rt` | Sums and differences of amounts, which the store has as decimal digits. A payment keeps the sum of the two balances, takes the exact amount, and leaves the locked coins. An issue of new coins raises the supply by the amount that the receiver gets, and a burn lowers both by the same amount. A sum is never above the highest amount. The share of a slash or of a redelegation is the exact quotient, rounded down, and never overflows. |
 | `balance.rt` | A payment with many outputs is accepted only when its outputs have, for each denomination, exactly the sum that the input has. So it creates and destroys no coins. That a payment with equal sums is also accepted is tested only. |
-| `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. The contracts hold when a function returns. No proof says that each unused node is freed, or that the file has the right nodes. |
+| `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. No function panics. Each one returns, and does not stop the process through `halt`, when its condition in `specs/IavlEnds.antt` holds: the tree is good and has room, with at most 2^32 slots, fewer than 2^32 leaves and uses of a node, and versions below 2^63 for a hash. That the code which calls these functions always keeps the conditions is not proved, and a damaged tree still stops the process. No proof says that each unused node is freed, or that the file has the right nodes. |
 | `inflation.rt` | The yearly rate of new tokens, with the rounding of Go at each step. It is never above the first rate and never below 1.5 percent, and its calculation never overflows. The part of a year since the last block, and the products and quotients of decimals of 128 bits, are the nearest ones, with ties to the even one. |
 
 The proofs do not cover:
