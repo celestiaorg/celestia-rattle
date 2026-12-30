@@ -1,0 +1,184 @@
+// The bytes around a transaction.
+use crate::{proto::Msg, wire::Reader};
+use std::borrow::Cow;
+ghost { use Rattle.app.specs.Proto as proto };
+ghost { use Rattle.app.specs.Reader as fields };
+ghost { use Rattle.app.specs.TxEnvelope as spec };
+ghost { use Rattle.app.specs.TxFields as known };
+
+type Res<T> = Result<T, &'static str>;
+
+#[total]
+pub fn reason(err: &str) -> &'static str {
+    match err {
+        "varint overflow" => "proto: variable length integer overflow",
+        _ => "unexpected EOF",
+    }
+}
+#[total]
+pub fn envelope(raw: &[u8]) -> Result<(), String>
+    ensures { known.When (spec.Ordered 0 raw.now) result }
+{
+    let mut r = Reader { rest: raw };
+    let mut prev = 0;
+    let invalid = |e| format!("invalid length; {}", reason(e));
+    while !r.rest.is_empty() {
+        let tag = r.number().map_err(invalid)?;
+        let n = tag >> 3;
+        if n == 0 || n > 0x7fffffff {
+            return Err("invalid length; proto: invalid field number".into());
+        }
+        if tag % 8 != 2 {
+            return Err(format!("expected 2 wire type, got {}", tag % 8));
+        }
+        if n < prev {
+            return Err(format!(
+                "txRaw must follow ADR-027, got tagNum {n} after tagNum {prev}"
+            ));
+        }
+        prev = n;
+        let before = r.rest.len();
+        let len = r.number().map_err(invalid)?;
+        let used = before - r.rest.len();
+        if used > 1 && len < crate::table::power((used - 1) * 7) {
+            return Err(format!(
+                "length prefix varint for tagNum {n} is not as short as possible"
+            ));
+        }
+        r.take(len).map_err(invalid)?;
+    }
+    Ok(())
+}
+// Gogoproto accepts ten-byte uint32 fields with high bits discarded.
+// Lengths and SDK wire checks keep their stricter protobuf-go semantics.
+#[total]
+fn skip_index(r: &mut Reader) -> Res<()>
+    ensures shorter { length r.new.rest.now ≤ length r.old.rest.now }
+    ensures consumes { fields.Good result → length r.new.rest.now < length r.old.rest.now }
+{
+    let mut i = 0usize;
+    while i < 10 {
+        if r.take(1)?[0] < 128 {
+            return Ok(());
+        }
+        i += 1;
+    }
+    Err("invalid share index")
+}
+#[total]
+pub fn index_wrapper(raw: &[u8]) -> Res<&[u8]>
+    ensures { spec.Indexed (λ it. it.now) raw.now result }
+{
+    let mut r = Reader { rest: raw };
+    let mut tx = &raw[..0];
+    let mut marker = &raw[..0];
+    while !r.rest.is_empty() {
+        let tag = r.number()?;
+        match tag {
+            10 => tx = r.bytes()?,
+            16 => skip_index(&mut r)?,
+            18 => {
+                let mut packed = Reader { rest: r.bytes()? };
+                while !packed.rest.is_empty() {
+                    skip_index(&mut packed)?;
+                }
+            }
+            26 => marker = r.bytes()?,
+            0..=31 => return Err("invalid index wrapper"),
+            _ if tag % 8 == 3 => r.group(tag >> 3)?,
+            _ => r.skip(tag)?,
+        }
+    }
+    if crate::rules::same(marker, b"INDX") {
+        Ok(tx)
+    } else {
+        Err("not an index wrapper")
+    }
+}
+#[total]
+pub fn duplicate(tx: &[u8], legacy: bool) -> Result<(), String>
+    ensures { legacy ≡ false → result ≡ Ok tt }
+{
+    if !legacy {
+        return Ok(());
+    }
+    // v9 consumes one whole field at a time and stops at the first
+    // duplicate, even if a subsequent field is truncated.
+    let mut seen = crate::maps::BTreeSet::new();
+    let mut reader = Reader { rest: tx };
+    while !reader.rest.is_empty() {
+        let Ok(tag) = reader.number() else {
+            break;
+        };
+        let field = tag >> 3;
+        // protowire.ConsumeTag accepts positive int32 field numbers.
+        // Only the wire type is needed to consume a non-group value.
+        if field == 0 || field > i32::MAX as usize {
+            break;
+        }
+        let consumed = if tag % 8 == 3 {
+            reader.group(field)
+        } else {
+            reader.skip(8 + tag % 8)
+        };
+        if consumed.is_err() {
+            break;
+        }
+        if field != 3 && !seen.insert(field) {
+            return Err("transaction contains a duplicate TxRaw field".into());
+        }
+    }
+    Ok(())
+}
+// Private fields of a normalized TxRaw: the body and the auth info as signed,
+// and a mark for dropped fields. No accepted transaction can hold them.
+pub const SIGNED: [usize; 2] = [101, 102];
+pub const DROPPED: usize = 103;
+// Handlers work on decoded values in Go and store them in its own encoding.
+// Here they read, and in part store, the encoded message. So give them the
+// encoding of Go. The signature still covers the original bytes.
+#[total]
+pub fn normalized<'a>(tx: &'a [u8], raw: &Msg, body: &[u8], auth: &[u8], lost: bool) -> Cow<'a, [u8]> {
+    if crate::rules::same(body, raw.b(1)) && crate::rules::same(auth, raw.b(2)) {
+        return Cow::Borrowed(tx);
+    }
+    Cow::Owned(rebuilt(raw, body, auth, lost))
+}
+#[total]
+fn rebuilt(raw: &Msg, body: &[u8], auth: &[u8], lost: bool) -> Vec<u8>
+    ensures { result ≡ spec.rebuilt body.now auth.now raw.now.fields lost }
+{
+    use crate::proto::{bytes, integer};
+    let mut out = Vec::new();
+    bytes(&mut out, 1, body);
+    bytes(&mut out, 2, auth);
+    for signature in raw.many(3) {
+        bytes(&mut out, 3, signature);
+    }
+    bytes(&mut out, SIGNED[0], raw.b(1));
+    bytes(&mut out, SIGNED[1], raw.b(2));
+    integer(&mut out, DROPPED, lost as usize);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_envelope_has_ordered_fields_of_bytes() {
+        for raw in [&b""[..], b"\x0a\x01a\x12\x00\x1a\x00\x1a\x01b"] {
+            assert_eq!(envelope(raw), Ok(()));
+        }
+        for (raw, why) in [
+            (&b"\x12\x00\x0a\x00"[..], "txRaw must follow ADR-027, got tagNum 1 after tagNum 2"),
+            (b"\x08\x01", "expected 2 wire type, got 0"),
+            (b"\x0f\x01", "expected 2 wire type, got 7"),
+            (b"\x02\x00", "invalid length; proto: invalid field number"),
+            (b"\x0a\x81\x00a", "length prefix varint for tagNum 1 is not as short as possible"),
+            (b"\x0a\x02a", "invalid length; unexpected EOF"),
+        ] {
+            assert_eq!(envelope(raw), Err(why.into()));
+        }
+    }
+}

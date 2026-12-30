@@ -1,0 +1,468 @@
+// The fields of a transaction and of its messages against the table of types.
+use crate::{go_text::go_string, tx_envelope::reason, tx_schema::*, versions::is_v046, wire::Reader};
+use std::borrow::Cow;
+ghost { use Rattle.app.specs.TxFields as spec };
+ghost { use Rattle.app.specs.TxSchema as schema };
+
+type Res<T> = Result<T, &'static str>;
+
+#[total]
+pub fn walk(rules: &Rules, raw: &[u8], schema: usize, allow: bool, legacy: bool, custom: bool) -> Result<(), String>
+    ensures { spec.When (spec.Known rules.now allow custom legacy schema raw.now) result }
+{
+    // Resume the parent after each child without consuming the host stack.
+    let mut stack = vec![(raw, schema, 0usize)];
+    while let Some((raw, schema, depth)) = stack.pop() {
+        if raw.is_empty() {
+            continue;
+        }
+        if depth >= 10000 {
+            return Err("recursion limit reached".into());
+        }
+        let (name, go, _, _, _) = row(rules, schema);
+        let mut r = Reader { rest: raw };
+        while !r.rest.is_empty() {
+            let tag = r.number().map_err(|_| "invalid length")?;
+            let n = tag >> 3;
+            let wt = tag % 8;
+            let got = WIRE[wt];
+            if n == 0 || n > 0x7fffffff {
+                return Err("invalid length".into());
+            }
+            let field = known(rules, schema, n, legacy);
+            if let Some((_, kind, _, _, _)) = field {
+                let want = wanted(kind);
+                if wt != want && !(wt == 2 && want == 0) {
+                    return Err(format!(
+                        "Mismatched {go:?}: {{TagNum: {n}, GotWireType: {got:?} != WantWireType: {:?}}}",
+                        WIRE[want]
+                    ));
+                }
+            } else if !allow || n / 1024 % 2 == 0 {
+                return Err(format!(
+                    "errUnknownField {go:?}: {{TagNum: {n}, WireType:{got:?}}}"
+                ));
+            }
+            let failure = |e: &str| {
+                format!("could not consume field value for tagNum: {n}, wireType: {got:?}; {e}")
+            };
+            let err = |e| failure(reason(e));
+            match wt {
+                0 => {
+                    r.number().map_err(err)?;
+                }
+                1 => {
+                    r.take(8).map_err(err)?;
+                }
+                2 => {
+                    let data = r.bytes().map_err(err)?;
+                    if let Some((_, kind, child, repeated, code)) = field {
+                        if custom {
+                            if !repeated && !matches!(kind, 9 | 11 | 12) {
+                                return Err(format!("proto: wrong wireType = 2 for field {n}"));
+                            }
+                            if !(legacy && name == "hyperlane.warp.v1.RemoteRouter" && n == 2) {
+                                check_custom(rules.version, code, data)?;
+                            }
+                        }
+                        if kind == 11 {
+                            stack.push((r.rest, schema, depth));
+                            if !custom && is_any(rules, child) {
+                                // Check Any's own fields before resolving its payload.
+                                walk(rules, data, child, allow, legacy, false)?;
+                                let any = parse(data)?;
+                                let inner = resolve(rules, any.b(1), legacy)?;
+                                stack.push((any.b(2), inner, depth + 1));
+                            } else {
+                                stack.push((data, child, depth + 1));
+                            }
+                            break;
+                        }
+                    }
+                }
+                5 => {
+                    r.take(4).map_err(err)?;
+                }
+                3 => r.group(n).map_err(err)?,
+                4 => return Err(failure("proto: mismatching end group marker")),
+                _ => return Err(failure("proto: cannot parse reserved wire type")),
+            }
+        }
+    }
+    Ok(())
+}
+// Host packets use the same per-message registry limits as SDK transactions.
+// Their concrete messages are decoded with gogoproto's unknown-field rules.
+#[total]
+pub fn unpack_host(rules: &Rules, raw: &[u8], legacy: bool) -> Result<(), String>
+    ensures { spec.When (spec.Unpacks rules.now true legacy 0 raw.now) result }
+{
+    unpack_mode(rules, true, legacy, raw, 0, nesting(rules.version), &mut 100)
+}
+// A stored account is itself an Any, so its public key has one level and one
+// call less than a key inside a transaction.
+#[total]
+pub fn stored_key(rules: &Rules, raw: &[u8]) -> Result<(), String>
+    ensures { spec.When (spec.Unpacks rules.now true false 1 raw.now) result }
+{
+    unpack_mode(rules, true, false, raw, 1, 9, &mut 99)
+}
+#[total]
+pub fn unpack_mode(
+    rules: &Rules,
+    host: bool,
+    legacy: bool,
+    raw: &[u8],
+    iface: usize,
+    depth: usize,
+    left: &mut usize,
+) -> Result<(), String>
+    ensures calls { left.new ≤ left.old }
+    ensures value { spec.When (spec.Unpacks rules.now host legacy iface raw.now) result }
+{
+    let old = is_v046(rules.version);
+    if depth == 0 {
+        return Err("max depth exceeded".into());
+    }
+    if *left == 0 && !old {
+        return Err("call limit exceeded".into());
+    }
+    let any = parse(raw)?;
+    if any.b(1).is_empty() {
+        return Ok(());
+    }
+    *left = left.saturating_sub(1);
+    let ty = match iface {
+        0 if old => "types.Msg",
+        _ => crate::table::at(&INTERFACES, iface),
+    };
+    if iface == 9 {
+        return Err(format!("no registered implementations of type {ty}"));
+    }
+    let wrong_type = || {
+        format!(
+            "no concrete type registered for type URL {} against interface *{ty}",
+            go_string(any.b(1))
+        )
+    };
+    let i = resolve(rules, any.b(1), legacy).map_err(|why| if host { wrong_type() } else { why })?;
+    let implements = match iface {
+        10 => row(rules, i).0.ends_with(".Header"),
+        11 => row(rules, i).0.ends_with(".Misbehaviour"),
+        _ => row(rules, i).3.wrapping_shr(iface as u32) % 2 == 1,
+    };
+    if !implements {
+        return Err(wrong_type());
+    }
+    let value = if host {
+        Cow::Owned(host_wire(rules, legacy, any.b(2), Some(i), 0)?)
+    } else {
+        walk(rules, any.b(2), i, true, legacy, true)?;
+        Cow::Borrowed(any.b(2))
+    };
+    let msg = parse(&value)?;
+    let children: &[(usize, usize)] = match row(rules, i).0 {
+        "cosmos.authz.v1beta1.MsgExec" => &[(2, 0)],
+        "cosmos.authz.v1beta1.MsgGrant" => {
+            return unpack_mode(rules, host, legacy, parse(msg.b(3))?.b(1), 2, depth - 1, left);
+        }
+        "cosmos.crypto.multisig.LegacyAminoPubKey" => &[(2, 1)],
+        "cosmos.evidence.v1beta1.MsgSubmitEvidence" => &[(2, 5)],
+        "cosmos.feegrant.v1beta1.AllowedMsgAllowance" => &[(1, 3)],
+        "cosmos.feegrant.v1beta1.MsgGrantAllowance" => &[(3, 3)],
+        "cosmos.gov.v1.MsgExecLegacyContent" | "cosmos.gov.v1beta1.MsgSubmitProposal" => &[(1, 4)],
+        "cosmos.gov.v1.MsgSubmitProposal" => &[(1, 0)],
+        "cosmos.staking.v1beta1.MsgCreateValidator" => &[(6, 1)],
+        "ibc.core.client.v1.MsgCreateClient" => &[(1, 6), (2, 7)],
+        "ibc.core.client.v1.MsgUpdateClient" if old => &[(2, 10)],
+        "ibc.core.client.v1.MsgSubmitMisbehaviour" if old => &[(2, 11)],
+        "ibc.core.client.v1.MsgUpdateClient" | "ibc.core.client.v1.MsgSubmitMisbehaviour" => {
+            &[(2, 8)]
+        }
+        "ibc.core.client.v1.MsgUpgradeClient" => &[(2, 6), (3, 7)],
+        "ibc.core.client.v1.MsgIBCSoftwareUpgrade" => &[(2, 6)],
+        "ibc.core.client.v1.UpgradeProposal" | "ibc.core.connection.v1.MsgConnectionOpenAck" => {
+            &[(4, 6)]
+        }
+        "ibc.core.connection.v1.MsgConnectionOpenTry" => &[(3, 6)],
+        "ibc.lightclients.solomachine.v2.ClientState"
+        | "ibc.lightclients.solomachine.v3.ClientState" => {
+            if msg.many(3).is_empty() {
+                return Err(
+                    "runtime error: invalid memory address or nil pointer dereference: panic"
+                        .into(),
+                );
+            }
+            return unpack_mode(rules, host, legacy, parse(msg.b(3))?.b(1), 1, depth - 1, left);
+        }
+        "ibc.lightclients.solomachine.v2.ConsensusState"
+        | "ibc.lightclients.solomachine.v3.ConsensusState" => &[(1, 1)],
+        "ibc.lightclients.solomachine.v2.Header" => &[(4, 1)],
+        "ibc.lightclients.solomachine.v3.Header" => &[(3, 1)],
+        _ => &[],
+    };
+    for &(field, kind) in children {
+        let repeated = matches!(
+            row(rules, i).0,
+            "cosmos.authz.v1beta1.MsgExec"
+                | "cosmos.crypto.multisig.LegacyAminoPubKey"
+                | "cosmos.gov.v1.MsgSubmitProposal"
+        );
+        if !repeated {
+            unpack_mode(rules, host, legacy, msg.b(field), kind, depth - 1, left)?;
+            continue;
+        }
+        for child in msg.many(field) {
+            unpack_mode(rules, host, legacy, child, kind, depth - 1, left)?;
+        }
+    }
+    Ok(())
+}
+// CosmosTx is delivered inside ICS-27, outside the ADR-027 transaction
+// envelope. Its protobuf decoder skips unknown fields, including groups.
+#[total]
+fn host_error(e: &str) -> String {
+    if e == "varint overflow" {
+        "proto: integer overflow".into()
+    } else {
+        "unexpected EOF".into()
+    }
+}
+// The name of a field in Go: the letter at the start is a capital one too.
+#[total]
+fn go_name(rules: &Rules, ty: Option<usize>, number: usize) -> String {
+    let Some(ty) = ty else {
+        return "Messages".into();
+    };
+    let at = find(row(rules, ty).4, number).unwrap_or(0);
+    let name = crate::table::at(crate::table::at(crate::text_fields::FIELDS, ty), at).0;
+    let key = crate::go_text::camel(name);
+    let (first, rest) = key.split_at_checked(1).unwrap_or((&key, ""));
+    format!("{}{rest}", first.to_ascii_uppercase())
+}
+// Read a message with the decoder that Go generates, which accepts more than the
+// protobuf library, and return its strict encoding.
+#[total]
+pub fn loose(rules: &Rules, raw: &[u8], name: &str) -> Result<Vec<u8>, String>
+    ensures { (out : _) → result ≡ Ok out → (ty : ℕ) × schema.Named rules.now name.now ty × spec.Strict rules.now (Some ty) out }
+{
+    host_wire(rules, false, raw, Some(id(rules, name)), 0)
+}
+#[total]
+pub fn host_wire(
+    rules: &Rules,
+    legacy: bool,
+    data: &[u8],
+    ty: Option<usize>,
+    depth: usize,
+) -> Result<Vec<u8>, String>
+    ensures { spec.Encoded rules.now ty result }
+{
+    if depth > 100 {
+        return Err("max depth exceeded".into());
+    }
+    let mut r = Reader { rest: data };
+    let mut out = vec![];
+    let any = match ty {
+        Some(i) => is_any(rules, i),
+        None => false,
+    };
+    let name = ty
+        .map(|i| row(rules, i).0.rsplit('.').next().unwrap_or_default())
+        .unwrap_or("CosmosTx");
+    // gogoproto skips groups by nesting level, without matching field numbers.
+    let mut groups = 0usize;
+    while !r.rest.is_empty() {
+        let tag = r.loose_number().map_err(host_error)?;
+        let n = (tag >> 3) as i32 as usize;
+        let wt = tag % 8;
+        if groups == 0 && wt == 4 {
+            return Err(format!("proto: {name}: wiretype end group for non-group"));
+        }
+        if groups == 0 && (n == 0 || n > 0x7fffffff) {
+            return Err(format!(
+                "proto: {name}: illegal tag {} (wire type {tag})",
+                n as i32
+            ));
+        }
+        let field = match ty {
+            _ if groups > 0 => None,
+            None if n == 1 => Some((1, 11, id(rules, "google.protobuf.Any"), true, 0)),
+            None => None,
+            Some(i) => known(rules, i, n, false),
+        };
+        if let Some((_, kind, _, many, _)) = field {
+            let want = wanted(kind);
+            if wt != want && !(wt == 2 && many) {
+                return Err(format!("proto: wrong wireType = {wt} for field {}", go_name(rules, ty, n)));
+            }
+        }
+        // Only an Any keeps its unknown fields.
+        let keep = field.is_some() || (any && groups == 0);
+        match wt {
+            0 => {
+                let v = r.loose_number().map_err(host_error)?;
+                if keep {
+                    crate::wire::number(&mut out, n.wrapping_mul(8));
+                    crate::wire::number(&mut out, v);
+                }
+            }
+            1 | 5 => {
+                let v = r.take(if wt == 1 { 8 } else { 4 }).map_err(host_error)?;
+                if keep {
+                    crate::wire::number(&mut out, n.wrapping_mul(8) + wt);
+                    out.extend_from_slice(v);
+                }
+            }
+            2 => {
+                let len = r.loose_number().map_err(host_error)?;
+                if len > isize::MAX as usize {
+                    return Err("proto: negative length found during unmarshaling".into());
+                }
+                let value = r.take(len).map_err(host_error)?;
+                if let Some((_, kind, child, _, custom)) = field {
+                    if !(legacy
+                        && n == 2
+                        && ty.is_some_and(|id| row(rules, id).0 == "hyperlane.warp.v1.RemoteRouter"))
+                    {
+                        check_custom(rules.version, custom, value)?;
+                    }
+                    if kind == 11 {
+                        let nested = host_wire(rules, legacy, value, Some(child), depth + 1)?;
+                        crate::proto::bytes(&mut out, n, &nested);
+                        continue;
+                    }
+                }
+                if keep {
+                    crate::proto::bytes(&mut out, n, value);
+                }
+            }
+            3 => groups = groups.saturating_add(1),
+            4 => groups = groups.saturating_sub(1),
+            _ => return Err(format!("proto: illegal wireType {wt}")),
+        }
+    }
+    if groups != 0 {
+        return Err("unexpected EOF".into());
+    }
+    Ok(out)
+}
+// The messages of an interchain account, without a check of their types.
+#[total]
+pub fn loose_cosmos_tx(rules: &Rules, data: &[u8]) -> Result<Vec<u8>, String>
+    ensures { spec.Encoded rules.now None result }
+{
+    host_wire(rules, false, data, None, 0)
+}
+#[total]
+fn visit(rules: &Rules, ty: usize, raw: &[u8], dynamic: bool, depth: usize) -> Res<Option<String>> {
+    if depth > 100 {
+        return Err("signer message depth");
+    }
+    let mut r = Reader { rest: raw };
+    while !r.rest.is_empty() {
+        let tag = r.number()?;
+        if tag % 8 != 2 {
+            match tag % 8 {
+                3 => r.group(tag >> 3)?,
+                _ => r.skip(tag)?,
+            }
+            continue;
+        }
+        let v = r.bytes()?;
+        let fields = row(rules, ty).4;
+        let Some(i) = find(fields, tag >> 3) else {
+            continue;
+        };
+        let (_, kind, child, _, _) = fields[i];
+        // Go lacks the descriptor of this file, so it skips these types.
+        if kind == 11
+            && !matches!(
+                row(rules, child).0,
+                "ibc.core.channel.v1.Upgrade"
+                    | "ibc.core.channel.v1.UpgradeFields"
+                    | "ibc.core.channel.v1.ErrorReceipt"
+            )
+        {
+            if let Some(bad) = visit(rules, child, v, dynamic, depth + 1)? {
+                return Ok(Some(bad));
+            }
+        }
+        if kind == 9 && std::str::from_utf8(v).is_err() {
+            if dynamic {
+                let name = crate::table::at(crate::table::at(crate::text_fields::FIELDS, ty), i).0;
+                let name = format!("{}.{name}", row(rules, ty).0);
+                return Ok(Some(format!("proto: field {name} contains invalid UTF-8")));
+            }
+            // The SDK decodes its own messages without this check, but an
+            // Any belongs to the protobuf library.
+            if is_any(rules, ty) {
+                return Ok(Some("string field contains invalid UTF-8".into()));
+            }
+        }
+    }
+    Ok(None)
+}
+// Dynamic signer extraction re-reads the message, including nested
+// strings such as Coin.denom and QueryRequest.path. Bytes stay opaque.
+#[total]
+pub fn signer_text(rules: &Rules, url: &[u8], raw: &[u8]) -> Res<Option<String>> {
+    let Ok(ty) = resolve(rules, url, false) else {
+        return Ok(None);
+    };
+    let dynamic = listed(crate::text_fields::DYNAMIC, ty);
+    visit(rules, ty, raw, dynamic, 0)
+}
+// Why Go cannot decode a stored message.
+#[total]
+pub fn stored_message(rules: &Rules, any: &[u8], legacy: bool) -> Result<(), String>
+    ensures { spec.When (spec.Unpacks rules.now false legacy 0 any.now) result }
+{
+    unpack_mode(rules, false, legacy, any, 0, 10, &mut 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULES: Rules = Rules { version: 9, types: crate::registry::TYPES };
+
+    fn field(id: usize, data: &[u8]) -> Vec<u8> {
+        crate::proto::message(id, data)
+    }
+
+    #[test]
+    fn an_unknown_field_must_say_that_it_can_be_left_out() {
+        let coin = id(&RULES, "cosmos.base.v1beta1.Coin");
+        for number in [3, 1023, 1024, 1025, 2047, 2048, 3071, 3072] {
+            let raw = field(number, b"x");
+            assert_eq!(walk(&RULES, &raw, coin, true, false, false).is_ok(), number & 1024 != 0, "{number}");
+            assert!(walk(&RULES, &raw, coin, false, false, false).is_err());
+        }
+        assert_eq!(walk(&RULES, &field(1, b"utia"), coin, false, false, true), Ok(()));
+        assert!(walk(&RULES, b"\x08\x01", coin, true, false, true).is_err());
+    }
+
+    #[test]
+    fn a_host_packet_takes_the_tags_of_go() {
+        let read = |raw: &[u8]| host_wire(&RULES, false, raw, Some(id(&RULES, "cosmos.base.v1beta1.Coin")), 0);
+        // A field with a number of 1 once Go cuts it to 32 bits is the field 1.
+        assert_eq!(read(b"\x8a\x80\x80\x80\x80\x01\x01a"), Ok(b"\x0a\x01a".to_vec()));
+        assert_eq!(read(b"\x1a\x01x\x0a\x01a"), Ok(b"\x0a\x01a".to_vec()));
+        for tag in [&b"\x02"[..], b"\x82\x80\x80\x80\x40", b"\xfa\xff\xff\xff\x7f"] {
+            assert!(read(&[tag, b"\x00"].concat()).unwrap_err().contains("illegal tag"));
+        }
+        assert!(read(b"\x1c").unwrap_err().contains("wiretype end group for non-group"));
+    }
+
+    #[test]
+    fn an_any_must_have_the_interface_of_its_place() {
+        let any = |url: &[u8]| [field(1, url), field(2, b"")].concat();
+        let key = any(b"/cosmos.crypto.secp256k1.PubKey");
+        assert_eq!(stored_key(&RULES, &key), Ok(()));
+        assert!(unpack_host(&RULES, &key, false).is_err());
+        let send = any(b"/cosmos.bank.v1beta1.MsgSend");
+        assert_eq!(unpack_host(&RULES, &send, false), Ok(()));
+        assert!(stored_key(&RULES, &send).is_err());
+    }
+}
