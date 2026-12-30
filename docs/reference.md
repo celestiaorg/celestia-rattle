@@ -91,16 +91,17 @@ an enum for each interface of the consensus core instead. Rattle allows
 A few checks stop the process on purpose, through `halt` in `halt.rt`. Examples
 are a node of the state tree that is missing or released twice, a tree that is
 too large, a copy to a place that is too small, and a clock that the kernel
-refuses to read. To go on after one of these could give a wrong state. No proof
-says that they never happen.
+refuses to read. To go on after one of these could give a wrong state. For
+`iavl.rt` the proofs say when they cannot happen. For the others no proof says it.
 
 `table::at` and the functions beside it give a default value for a place that
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Fifty modules have contracts too. Their functions do what `specs/` says. Those
-of all but `iavl.rt` also never panic and always return. `deflate.rt` is in the
-table for its small parts only:
+Fifty-eight modules have contracts too. Their functions do what `specs/` says.
+Those also never panic and always return. In `iavl.rt` most of them return only
+for a good tree, as its row says. `deflate.rt` is in the table for its small
+parts only:
 
 | Module | What is proved |
 | --- | --- |
@@ -128,7 +129,7 @@ table for its small parts only:
 | `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
 | `signers.rt` | The signers of a commit, for the light client and for each commit that the node checks. An accepted commit has members with more than the needed power, each counted once and each with a signature that was found valid. When at most a third of the power is bad, a commit at a trust level of one third or more has a signer that is not bad, and two commits with two thirds of one set share one. |
 | `rotation.rt` | The proposer of each round. Every validator gains its power, the one with the highest priority wins, with ties to the lower address, and the winner pays the total power. So a round changes no sum of priorities, unless a priority reaches the end of an `i64`. The scaling and the centering of the priorities before it are the ones of Go. |
-| `sha256.rt` | The hash is the one of FIPS 180-4, for a message of any length that memory can hold and in any number of parts. |
+| `sha256.rt` | The hash is the one of FIPS 180-4, for a message of any length that memory can hold and in any number of parts. This includes `Hasher`, which takes the parts one by one (`Taken` in `specs/Sha256.antt`). |
 | `merkle.rt` | The root of a list is the root of RFC 6962 over it. A path gives the root that its aunts define, or nothing when their number is wrong. A path that ends in the root of a list has the item at its index, or it holds two different messages with one SHA-256 hash. |
 | `nmt.rt` | The root of a row or a column of the data square. It is the namespaced Merkle root over one or more nodes, or nothing when their namespaces are out of order or their number is not a power of two. Two lists of as many nodes with one root are the same list, or they show two different messages with one SHA-256 hash. |
 | `canonical.rt` | The bytes that a validator signs for a vote, a proposal and a vote extension. Two votes or proposals with the same bytes agree on the kind, height, round, block, time and chain. An extension never has the bytes of a vote. With `guard.rt`: a key that signs only with permits never signs two different votes of one kind, or two proposals, for one height and round. The node checks the signature of each vote, proposal and commit over these bytes too. |
@@ -158,7 +159,7 @@ table for its small parts only:
 | `capped.rt` | The sums and differences of `limits.rt`, with the limits of the Cosmos SDK. A sum of two amounts is exact and below 2^256, and a sum of two decimals is below 2^256 with 18 places. A difference is exact, and it is refused when the result would be below zero. The coins of a fee grant, which `limits.rt` reads from protobuf, are tested only. |
 | `bits.rt` | The bit array of the votes and block parts of a peer. An array of some size has a word for each 64 bits. `set` and `clear` change one bit below the size and no other, and `get` reads it. `add` sets the bits of another array, `missing` gives the bits that only the other one has, and `count` is the number of set bits in the words. `update` puts the bits of a peer in the place of the first bits, or in the place of our own votes when we know them, and leaves no bit past the size. Words from a peer get the size of the array or are refused. The encodings in `bits_wire.rt` are tested only. |
 | `balance.rt` | A payment with many outputs is accepted only when its outputs have, for each denomination, exactly the sum that the input has. So it creates and destroys no coins. That a payment with equal sums is also accepted is tested only. |
-| `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. The contracts hold when a function returns. No proof says that each unused node is freed, or that the file has the right nodes. |
+| `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. No function panics. Each one returns, and does not stop the process through `halt`, when its condition in `specs/IavlEnds.antt` holds: the tree is good and has room, with at most 2^32 slots, fewer than 2^32 leaves and uses of a node, and versions below 2^63 for a hash. That the code which calls these functions always keeps the conditions is not proved, and a damaged tree still stops the process. No proof says that each unused node is freed, or that the file has the right nodes. |
 | `inflation.rt` | The yearly rate of new tokens, with the rounding of Go at each step. It is never above the first rate and never below 1.5 percent, and its calculation never overflows. The part of a year since the last block, and the products and quotients of decimals of 128 bits, are the nearest ones, with ties to the even one. |
 | `table.rt` | Reads and writes at an index that never fail. A read past the end gives the default value, and a write past the end changes nothing. The first items, the last items and a part of a list are exactly those of the list, cut at its end. A power of two below 64 is exact, and a power of ten is exact or the largest number. `copy` has no proof, because it stops the node when there is no room. |
 | `scan.rt` | The JSON reader that `json.rt` gives to the node. White space at the start goes and nothing else (`trim`). A number is one of the JSON grammar in `specs/Scan.antt`. The end of a value is inside the input and after its start, so each loop over values ends. `parse` gives the value at the start of the input with only white space after it. `text` gives the bytes between two quotes. A container has fewer entries than bytes. The bytes of an unescaped string are UTF-8, also after the repair of Go. That a value has the nesting of JSON has tests, not a proof. |

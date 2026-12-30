@@ -14,7 +14,7 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Fifty modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | Fifty-eight modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
 `python3 tests/proof_coverage.py` prints how much of the code has a proof. On
@@ -22,9 +22,11 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 panic, and 378 of them (7.29%) have a contract that says what the result is.
 Add `--files` for the modules without one.
 
-The fifty proved modules are the reads and writes in a table, the JSON reader,
-the protobuf number format, the reader
-of a protobuf message, the rules for a quorum and for signing, the guard
+The fifty-eight proved modules are the reads and writes in a table, the JSON
+reader, the bit array of the votes, the rules of each app version, the packets
+between peers, the limits of requests to peers, the sums with the limits of the
+Cosmos SDK, the heights of the saved validator sets, the protobuf number format,
+the writer and the reader of a protobuf message, the rules for a quorum and for signing, the guard
 of the validator key, the bytes that a validator signs, the lock of a
 validator, the three modules that check and count its votes, the signers of a
 commit, the header checks of the light client, the turns of the

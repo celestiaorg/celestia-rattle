@@ -39,7 +39,7 @@ def lines(text):
 def main():
     names = re.search(r"cp src/\{([^}]*)\}\.rt", open("prove.sh").read()).group(1)
     checked = {f"src/{name}.rt" for name in names.split(",")}
-    functions = proved = stated = all_lines = proved_lines = 0
+    functions = proved = stated = limited = all_lines = proved_lines = 0
     rows = []
     for path in sorted(glob.glob("src/**/*.rt", recursive=True)):
         text = code(path)
@@ -51,6 +51,7 @@ def main():
         stated += contracts(text) if path in checked else 0
         if path in checked:
             proved_lines += lines(text)
+            limited += len(re.findall(r"^\s*total_if\b", text, re.M))
         rows.append((count - min(total, count), path, count))
     percent = 100 * proved / functions
     if "--files" in sys.argv:
@@ -62,6 +63,7 @@ def main():
         f"of these, with a contract for the result: {stated} of {functions} "
         f"({100 * stated / functions:.2f}%)"
     )
+    print(f"not counted above, proved to return under a condition (total_if): {limited}")
     print(
         f"lines in modules that the prover checks: {proved_lines} of {all_lines} "
         f"({100 * proved_lines / all_lines:.2f}%)"
