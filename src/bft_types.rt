@@ -1,16 +1,18 @@
 // Typed messages of the consensus core. The encodings are the ones that
 // CometBFT writes, because they reach peers, sign bytes and the WAL.
 use crate::{
-    Res, canon,
+    Res,
+    bft_packet::Packet,
+    canon,
     proposer::Committee,
-    proto::{Msg, bytes, integer, message},
+    proto::Msg,
     tally::Tally,
-    wire,
 };
 use std::sync::Arc;
 pub use crate::messages::{
-    BlockId, MAX_PARTS, PART_BYTES, PRECOMMIT, PREVOTE, Part, PartHeader, Proposal, Vote,
+    BlockId, MAX_PARTS, Message, PART_BYTES, PRECOMMIT, PREVOTE, Part, PartHeader, Proposal, Vote,
 };
+pub use crate::parts::PartSet;
 pub use crate::times::{SECOND, ZERO_TIME, read_stamp, stamp};
 
 // Go reads a block limit of -1 as this constant.
@@ -39,24 +41,7 @@ impl Proposal {
     }
 }
 
-// Parts are shared, because a block of parts is held by several fields.
-#[derive(Clone)]
-pub struct PartSet {
-    pub header: PartHeader,
-    parts: Vec<Option<Arc<Part>>>,
-    count: usize,
-    size: usize,
-}
 impl PartSet {
-    // The header comes from a decoded BlockId, so the slots are bounded.
-    pub fn empty(header: &PartHeader) -> Self {
-        Self {
-            header: header.clone(),
-            parts: vec![None; header.total.min(MAX_PARTS)],
-            count: 0,
-            size: 0,
-        }
-    }
     pub fn split(data: &[u8]) -> Res<Self> {
         if data.is_empty() || data.len() > MAX_PARTS * PART_BYTES {
             return Err("invalid block size");
@@ -64,72 +49,7 @@ impl PartSet {
         let leaves = crate::square::leaves(data, PART_BYTES)?;
         let raw = crate::propagation::proof_set(&leaves)?;
         let set = Msg::parse(&raw)?;
-        let mut parts = vec![];
-        for (i, (chunk, proof)) in data.chunks(PART_BYTES).zip(set.many(2)).enumerate() {
-            parts.push(Some(Arc::new(Part {
-                index: i,
-                data: chunk.to_vec(),
-                proof: proof.to_vec(),
-            })));
-        }
-        Ok(Self {
-            header: PartHeader {
-                total: parts.len(),
-                root: set.b(1).to_vec(),
-            },
-            count: parts.len(),
-            size: data.len(),
-            parts,
-        })
-    }
-    pub fn add(&mut self, part: &Arc<Part>) -> Res<bool> {
-        let slot = self
-            .parts
-            .get_mut(part.index)
-            .ok_or("part index out of range")?;
-        if slot.is_some() {
-            return Ok(false);
-        }
-        let proof = Msg::parse(&part.proof)?;
-        if proof.n(1) != self.header.total || proof.n(2) != part.index {
-            return Err("wrong part proof");
-        }
-        // Only the last part can be short.
-        if part.data.len() > PART_BYTES
-            || (part.index + 1 < self.header.total && part.data.len() != PART_BYTES)
-        {
-            return Err("wrong part size");
-        }
-        crate::txproof::verify_leaf(&proof, &self.header.root, &part.data)?;
-        *slot = Some(part.clone());
-        self.count = self.count.wrapping_add(1);
-        self.size = self.size.wrapping_add(part.data.len());
-        Ok(true)
-    }
-    pub fn part(&self, index: usize) -> Option<&Arc<Part>> {
-        self.parts.get(index)?.as_ref()
-    }
-    pub fn complete(&self) -> bool {
-        self.count == self.parts.len()
-    }
-    pub fn size(&self) -> usize {
-        self.size
-    }
-    pub fn bits(&self) -> crate::bits::Bits {
-        let mut bits = crate::bits::Bits::new(self.parts.len());
-        for (i, part) in self.parts.iter().enumerate() {
-            if part.is_some() {
-                bits.set(i);
-            }
-        }
-        bits
-    }
-    pub fn data(&self) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(self.size);
-        for part in &self.parts {
-            out.extend_from_slice(&part.as_ref()?.data);
-        }
-        Some(out)
+        Ok(Self::cut(data, set.b(1), &set.many(2)))
     }
 }
 
@@ -271,74 +191,20 @@ impl Held {
     }
 }
 
-// What the state machine exchanges with peers and with itself.
-#[derive(Clone)]
-pub enum Message {
-    Proposal(Arc<Proposal>),
-    Part(i64, i32, Arc<Part>),
-    Vote(Arc<Vote>),
-}
 impl Message {
-    // The packet of the consensus channels.
-    pub fn encode(&self) -> Vec<u8> {
-        match self {
-            Self::Proposal(p) => message(3, &message(1, &p.encode())),
-            Self::Vote(v) => message(6, &message(1, &v.encode())),
-            Self::Part(height, round, part) => {
-                let mut out = vec![];
-                integer(&mut out, 1, *height as usize);
-                integer(&mut out, 2, *round as i64 as usize);
-                bytes(&mut out, 3, &part.encode());
-                message(5, &out)
-            }
-        }
-    }
     // The packet of a peer must also pass ValidateBasic. The WAL holds
     // messages that passed it already.
     pub fn receive(raw: &[u8]) -> Res<Self> {
-        Self::read(raw, true)
+        Self::read(&canon::packet(raw)?, true)
     }
     pub fn decode(raw: &[u8]) -> Res<Self> {
-        Self::read(raw, false)
+        Self::read(&canon::packet(raw)?, false)
     }
-    fn read(raw: &[u8], strict: bool) -> Res<Self> {
-        let raw = canon::packet(raw)?;
-        let packet = Msg::parse(&raw)?;
-        let found = packet.last_message(&[3, 5, 6]);
-        let (tag, body) = found.ok_or("not a state machine message")?;
-        Self::clean(tag, body, strict)
-    }
-    // Read the body of a packet that went through `canon`.
-    pub fn clean(tag: usize, body: &[u8], strict: bool) -> Res<Self> {
-        let m = Msg::parse(body)?;
-        Ok(match tag {
-            3 => Self::Proposal(Arc::new(Proposal::clean(m.b(1))?)),
-            5 => {
-                let (height, round) = (m.n(1) as i64, m.n(2) as i32);
-                if strict && (height < 0 || round < 0) {
-                    return Err("invalid block part");
-                }
-                Self::Part(height, round, Arc::new(Part::decode(m.b(3))?))
-            }
-            6 => {
-                if m.many(1).is_empty() {
-                    return Err("missing vote");
-                }
-                let vote = Vote::clean(m.b(1))?;
-                if strict {
-                    vote.check()?;
-                }
-                Self::Vote(Arc::new(vote))
-            }
-            _ => return Err("not a state machine message"),
-        })
-    }
-    pub fn size(&self) -> usize {
-        (match self {
-            Self::Part(_, _, p) => p.data.len() + p.proof.len(),
-            Self::Vote(v) => v.extension.len(),
-            Self::Proposal(_) => 0,
-        }).wrapping_add(256)
+}
+impl Packet {
+    // Decode and validate the packet of a peer.
+    pub fn decode(raw: &[u8]) -> Res<Self> {
+        Self::clean(&canon::packet(raw)?)
     }
 }
 
