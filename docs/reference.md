@@ -98,10 +98,9 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Fifty-nine modules have contracts too. Their functions do what `specs/` says.
+Seventy-two modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
-for a good tree, as its row says. `deflate.rt` is in the table for its small
-parts only:
+for a good tree, as its row says:
 
 | Module | What is proved |
 | --- | --- |
@@ -168,7 +167,20 @@ parts only:
 | `inflation.rt` | The yearly rate of new tokens, with the rounding of Go at each step. It is never above the first rate and never below 1.5 percent, and its calculation never overflows. The part of a year since the last block, and the products and quotients of decimals of 128 bits, are the nearest ones, with ties to the even one. |
 | `table.rt` | Reads and writes at an index that never fail. A read past the end gives the default value, and a write past the end changes nothing. The first items, the last items and a part of a list are exactly those of the list, cut at its end. A power of two below 64 is exact, and a power of ten is exact or the largest number. `copy` has no proof, because it stops the node when there is no room. |
 | `scan.rt` | The JSON reader that `json.rt` gives to the node. White space at the start goes and nothing else (`trim`). A number is one of the JSON grammar in `specs/Scan.antt`. The end of a value is inside the input and after its start, so each loop over values ends. `parse` gives the value at the start of the input with only white space after it. `text` gives the bytes between two quotes. A container has fewer entries than bytes. The bytes of an unescaped string are UTF-8, also after the repair of Go. That a value has the nesting of JSON has tests, not a proof. |
-| `deflate.rt` | The small parts of the zlib encoder. The first offset of a code and its count of extra bits are those of RFC 1951 (`offset_base`, `offset_extra`). A match token gives back its length and its offset (`halves`). A count goes up by one at its place only (`add`). After `align` no bits wait. The hash is inside its table and a length code is one of the 29. The search for a match, the bit writer and the first state of the encoder end and do not panic. The code lengths (`counts`), the blocks and the loop of the encoder have tests against Go, not proofs. |
+| `sdk_value.rt` | The numbers of the Cosmos SDK that `sdk_math.rt` gives to the modules. A text gives the number of its digits, and the text of a number has these digits, with one zero before the point where there is no other. A 256-bit number has the value of its 32 bytes. An `i64` has the value of the number, or the number is out of range. Powers and roots follow the steps of Go in `specs/SdkValue.antt`, with its rounding at each step. How near a root is to the exact one is not proved. |
+| `minting.rt` | The arithmetic of `mint.rt`. An amount is the number of its digits, and each number below 2^128 is accepted. The rate of a year and the coins of a block are those of `inflation.rt` for the time between two blocks. The store is tested only. |
+| `queue_keys.rt` | The keys and records of the queues in `unbond.rt`, byte for byte. The text of a time is the one of `calendar.rt` for the seconds since 1970. A text that is read as a time is the start of the text of this time, and the places that are not there are zeros. The end of an unbonding is the sum of the time and the delay, with less than a second of nanoseconds. The store is tested only. |
+| `json.rt` | The fields of a genesis file. A UTC time gives the timestamp message of the time that its text shows. A string is written as it is unescaped, or left out. An enumeration is the place of its name, or its number. |
+| `blocksync.rt` | The first check of a block sync message, before the node decodes it. A message that passes has at most the allowed size, count of fields, transactions, votes, vote extensions and signatures in its evidence (`Checked` in `specs/Blocksync.antt`). That a good message always passes is tested only. |
+| `netaddr.rt` | The address of a peer. The node ID, the split of host and port, the test of a domain name, the choice of IPv4 first, the routable ranges and the group of an address for the address book follow `specs/Netaddr.antt`. The DNS lookup is outside of the proof. |
+| `validator.rt` | The requests of the consensus to the validator key. The signed bytes are those of `canonical.rt` for the vote or proposal in the request, `guard.rt` gave a permit for them, and a request for the same place gets the old signature and time back. The check of a signature is outside of the proof. |
+| `wal.rt` | The consensus log on `record.rt`, with the CRC-32C of Go. Each record that the reader accepts is a whole frame with the right checksum around a valid event. The good first part of a log, the end of a height and the records after it are found as `specs/Wal.antt` says. The access to the files is outside of the proof. |
+| `letters.rt` | The upper case of a text and the text that `encoding/json` matches. Each character becomes the one that the first row with it in the table gives, or stays as it is. That the table is the one of Go is tested only. |
+| `deflate.rt` | The zlib encoder. The package merge of the code lengths ends, because each step leaves less work (`work` in `specs/Deflate.antt`), and no code is longer than its limit. The run-length code of the lengths describes exactly these lengths, as in RFC 1951 (`Coded`). The first offset of a code and its count of extra bits are those of RFC 1951, a match token gives back its length and its offset, and a count goes up by one at its place only. The bits that are written come one after the other with nothing lost (`Adds`), and the head of a stored block is the one of RFC 1951 (`Stored`). The window keeps its size, and a match stays inside the bytes that are there. The whole encoder ends and does not panic. That its bytes are those of Go is tested only. |
+| `galois.rt` | The arithmetic of GF(2^8) and GF(2^16) with the polynomials and the numbering of Leopard. The logarithm and power tables give the product of the field, and the factors of the butterflies are those of the code. |
+| `coding.rt` | The encoder of the data square without threads and vector instructions. For each square width the parity shards are those of the Leopard code. |
+| `repair.rt` | The parts of the recovery of missing shares: the tables of products and inverses, the weights of the interpolation and the shape of the square. A repair keeps all sizes and never marks a known share as missing. That the repaired bytes are the original ones is not proved; the node compares the data root. |
+| `eds.rt` | The trees over the extended square. The root of a row, a column or a blob is over the shares of that part in order, and only the first quarter has namespaces of its own. The fields of the header are the row roots and then the column roots. |
 
 The proofs do not cover:
 
@@ -179,9 +191,10 @@ The proofs do not cover:
   gives the state that `sha256.rt` would give is an assumption too.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
-- The Reed-Solomon code of the data square (`leopard.rt`, `erasure.rt`). For
-  squares wider than 128 shares, the node encodes with a foreign function. The
-  tests compare the parity bytes and the roots with Go.
+- That a repaired square has its original bytes (`repair.rt`). The node encodes
+  it again and compares the data root. For squares wider than 128 shares, the
+  node encodes with a foreign function. The tests compare its parity bytes with
+  those of `coding.rt`, and the roots with Go.
 - The code of the state machine around the proved functions: which records a
   message reads and writes, in which order, and its gas. This includes the
   Hyperlane message tree, the periodic limits of fee grants, and the escrow and

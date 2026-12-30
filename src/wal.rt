@@ -1,52 +1,92 @@
 // CometBFT consensus WAL. Independent of the application's replay journal.
 use crate::{
-    Res,
     proto::{Msg, bytes, integer},
+    record::{self, Next},
+    table::{part, range},
     wire::Reader,
 };
+ghost { from native.List use length };
+ghost { use Rattle.app.specs.Wal as spec };
+
+type Res<T> = Result<T, &'static str>;
 pub const MAX: usize = crate::record::MAX;
 
-pub fn crc(data: &[u8]) -> u32 {
-    let mut sum = !0u32;
-    for &byte in data {
-        sum ^= byte as u32;
-        for _ in 0..8 {
-            sum = (sum >> 1) ^ if sum & 1 != 0 { 0x82f63b78 } else { 0 };
-        }
+// One byte more in a CRC-32C, a bit at a time. The count goes up, because rustc then sees that
+// the loop is a CRC and makes it four times faster.
+#[total]
+fn mix(sum: u32, byte: u8) -> u32
+    ensures { result ≡ spec.rounds 8 (bit_xor sum byte) }
+{
+    let mut sum = sum ^ byte as u32;
+    let mut done = 0usize;
+    while done < 8 {
+        sum = (sum / 2) ^ (if sum % 2 != 0 { 0x82f63b78 } else { 0 });
+        done += 1;
     }
-    !sum
+    sum
+}
+#[total]
+pub fn crc(data: &[u8]) -> u32
+    ensures { result ≡ spec.crc data.now }
+{
+    let mut sum = u32::MAX;
+    for &byte in data {
+        sum = mix(sum, byte);
+    }
+    u32::MAX - sum
 }
 
-fn classify(raw: &[u8]) -> Res<Option<i64>> {
+// The kind of an event, or zero when it has none. The lowest one counts.
+#[total]
+fn kind(envelope: &Msg) -> usize
+    ensures { result ≡ spec.kind envelope.now.fields }
+{
+    if !envelope.many(1).is_empty() {
+        return 1;
+    }
+    if !envelope.many(2).is_empty() {
+        return 2;
+    }
+    if !envelope.many(3).is_empty() {
+        return 3;
+    }
+    if !envelope.many(4).is_empty() {
+        return 4;
+    }
+    0
+}
+// Check a record. The end of a height gives the height, in the bits of an i64.
+#[total]
+fn classify(raw: &[u8]) -> Res<Option<usize>>
+    ensures { spec.Classed raw.now result }
+{
     let timed = Msg::parse(raw)?;
     let time = Msg::parse(timed.b(1))?;
     if time.n(2) >= 1_000_000_000 {
         return Err("invalid timestamp");
     }
     let envelope = Msg::parse(timed.b(2))?;
-    for kind in 1..=4 {
-        if envelope.many(kind).is_empty() {
-            continue;
-        }
-        let value = Msg::parse(envelope.b(kind))?;
-        if kind == 4 {
-            return Ok(Some(value.n(1) as i64));
-        }
-        if kind == 2 {
-            if value.b(1).is_empty() {
-                return Err("nil msg");
-            }
-            Msg::parse(value.b(1))?;
-        }
-        if kind == 3 {
-            Msg::parse(value.b(1))?;
-        }
-        return Ok(None);
+    let kind = kind(&envelope);
+    if kind == 0 {
+        return Err("nil WAL message");
     }
-    Err("nil WAL message")
+    let value = Msg::parse(envelope.b(kind))?;
+    if kind == 4 {
+        return Ok(Some(value.n(1)));
+    }
+    if kind == 2 && value.b(1).is_empty() {
+        return Err("nil msg");
+    }
+    if kind != 1 {
+        Msg::parse(value.b(1))?;
+    }
+    Ok(None)
 }
 
-pub fn encode(data: &[u8]) -> Res<Vec<u8>> {
+#[total]
+pub fn encode(data: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.Encoded data.now result }
+{
     let mut rd = Reader { rest: data };
     let mut out = vec![];
     while !rd.rest.is_empty() {
@@ -55,9 +95,7 @@ pub fn encode(data: &[u8]) -> Res<Vec<u8>> {
             return Err("oversized WAL message");
         }
         classify(raw)?;
-        out.extend_from_slice(&crc(raw).to_be_bytes());
-        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
-        out.extend_from_slice(raw);
+        record::write(&mut out, crc(raw), raw);
     }
     Ok(out)
 }
@@ -67,64 +105,149 @@ struct Decoder<'a> {
     pos: usize,
 }
 impl Decoder<'_> {
-    fn word(&mut self) -> Option<usize> {
-        let word: [u8; 4] = self.take(4).try_into().ok()?;
-        Some(u32::from_be_bytes(word) as usize)
-    }
-    // The next bytes, or all that are left.
-    fn take(&mut self, len: usize) -> &[u8] {
-        let rest = self.data.get(self.pos..).unwrap_or(&[]);
-        let raw = rest.get(..len).unwrap_or(rest);
-        self.pos = self.pos.saturating_add(raw.len());
-        raw
-    }
-    // A short checksum is a clean stop. All other errors advance past
-    // the bytes already consumed, so a marker search can continue.
-    fn next(&mut self) -> Result<Option<Option<i64>>, String> {
-        let Some(sum) = self.word() else {
-            return Ok(None);
+    // The next record. A short checksum is a clean stop. All other errors advance
+    // past the bytes already consumed, so a marker search can continue.
+    #[total]
+    fn next(&mut self) -> Result<Option<Option<usize>>, String>
+        ensures same { self.new.data ≡ self.old.data }
+        ensures inside { self.old.pos ≤ length self.old.data.now → self.new.pos ≤ length self.old.data.now }
+        ensures onward { spec.Onward self.old.data.now self.old.pos self.new.pos result }
+        ensures value { self.old.pos ≤ length self.old.data.now → spec.Found self.old.data.now self.old.pos self.new.pos result }
+    {
+        let head = part(self.data, self.pos, 8);
+        self.pos = self.pos.saturating_add(head.len());
+        let (sum, len) = match record::next(head) {
+            Next::End | Next::Torn => return Ok(None),
+            Next::Short => return Err(String::from("failed to read length: EOF")),
+            Next::Long(len) => {
+                return Err(format!(
+                    "length {len} exceeded maximum possible value of {MAX} bytes"
+                ));
+            }
+            Next::Empty => {
+                return Err(String::from(
+                    "failed to read data: given empty slice (read: 0, wanted: 0)",
+                ));
+            }
+            Next::Data { sum, len } => (sum, len),
         };
-        let len = self
-            .word()
-            .ok_or("failed to read length: EOF".to_string())?;
-        if len > MAX {
-            return Err(format!(
-                "length {len} exceeded maximum possible value of {MAX} bytes"
-            ));
-        }
-        if len == 0 {
-            return Err("failed to read data: given empty slice (read: 0, wanted: 0)".to_string());
-        }
-        let raw = self.take(len);
+        let raw = part(self.data, self.pos, len);
+        self.pos = self.pos.saturating_add(raw.len());
         if raw.len() != len {
+            let read = raw.len();
             return Err(format!(
-                "failed to read data: EOF (read: {}, wanted: {len})",
-                raw.len()
+                "failed to read data: EOF (read: {read}, wanted: {len})"
             ));
         }
         let actual = crc(raw);
-        if actual as usize != sum {
+        if actual != sum {
             return Err(format!(
                 "checksums do not match: read: {sum}, actual: {actual}"
             ));
         }
-        classify(raw)
-            .map(Some)
-            .map_err(|e| format!("failed to convert from proto: {e}"))
+        match classify(raw) {
+            Ok(height) => Ok(Some(height)),
+            Err(e) => Err(format!("failed to convert from proto: {e}")),
+        }
     }
 }
 
-pub fn prefix(data: &[u8]) -> Res<Vec<u8>> {
+#[total]
+pub fn prefix(data: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.Whole data.now result }
+{
     let mut d = Decoder { data, pos: 0 };
     let mut good = 0;
     while let Ok(Some(_)) = d.next() {
         good = d.pos;
     }
-    Ok(data.get(..good).unwrap_or(data).to_vec())
+    Ok(part(data, 0, good).to_vec())
 }
 
-pub fn search(data: &[u8], height: &str, limit: usize) -> Res<Vec<u8>> {
-    let height = height.parse::<i64>().map_err(|_| "invalid WAL height")?;
+// Whether a height is above zero and below another one, as i64 values.
+#[total]
+fn earlier(last: usize, height: usize) -> bool
+    ensures { result ≡ (leb 1 last && ltb last height && ltb height (2 ^ 63)) }
+{
+    last > 0 && last < height && height <= i64::MAX as usize
+}
+// The records from a place up to the first one that is not good, and what is wrong with that one.
+#[total]
+fn tail(out: &mut Vec<u8>, d: &mut Decoder)
+    ensures { d.old.pos ≤ length d.old.data.now → spec.Tail d.old.data.now d.old.pos out.old out.new }
+{
+    let start = d.pos;
+    let mut end = d.pos;
+    let mut problem = None;
+    'records: loop {
+        match d.next() {
+            Ok(Some(_)) => end = d.pos,
+            Ok(None) => break 'records,
+            Err(e) => {
+                problem = Some(e);
+                break 'records;
+            }
+        }
+    }
+    bytes(out, 2, range(d.data, start, end));
+    if let Some(e) = problem {
+        let mut text = String::from("DataCorruptionError[");
+        text.push_str(&e);
+        text.push(']');
+        bytes(out, 3, text.as_bytes());
+    }
+}
+// Go to the end of a height. Records that are not good are passed over.
+#[total]
+fn seek(d: &mut Decoder, height: usize, last: &mut usize) -> bool
+    ensures same { d.new.data ≡ d.old.data }
+    ensures inside { d.old.pos ≤ length d.old.data.now → d.new.pos ≤ length d.old.data.now }
+    ensures found { d.old.pos ≤ length d.old.data.now → result ≡ true → spec.Ends d.old.data.now height d.new.pos }
+{
+    'records: loop {
+        match d.next() {
+            Ok(None) => break 'records,
+            Ok(Some(Some(h))) => {
+                *last = h;
+                if h == height {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+// The bits of an i64.
+#[total]
+fn unsigned(n: i64) -> usize
+    ensures { spec.Bits n result }
+{
+    n as usize
+}
+// The last segment with at least `limit` bytes from its start to the end, or the last of all.
+#[total]
+fn begin(offsets: &[usize], size: usize, limit: usize) -> usize
+    ensures { spec.Begins offsets.now size limit result }
+{
+    let mut first = 0usize;
+    while first + 1 < offsets.len() {
+        if limit == 0 || size.saturating_sub(offsets[first]) < limit {
+            break;
+        }
+        first += 1;
+    }
+    first
+}
+
+#[total]
+pub fn search(data: &[u8], height: &str, limit: usize) -> Res<Vec<u8>>
+    ensures { spec.Searched data.now height.now result }
+{
+    let height = match height.parse::<i64>() {
+        Ok(height) => unsigned(height),
+        Err(_) => return Err("invalid WAL height"),
+    };
     let mut reader = Reader { rest: data };
     let mut segments = vec![];
     let mut offsets = vec![];
@@ -135,51 +258,54 @@ pub fn search(data: &[u8], height: &str, limit: usize) -> Res<Vec<u8>> {
     if offsets.is_empty() {
         return Err("expected WAL segments");
     }
-    let mut first = 0;
-    let mut start = 0;
-    for (index, offset) in offsets.iter().enumerate() {
-        (first, start) = (index, *offset);
-        if limit == 0 || segments.len().saturating_sub(start) < limit {
-            break;
-        }
-    }
+    let first = begin(&offsets, segments.len(), limit);
     let mut out = vec![];
     integer(&mut out, 4, first);
-    integer(&mut out, 5, segments.len().saturating_sub(start));
-    let mut last = -1;
-    for &pos in offsets.iter().skip(first).rev() {
+    integer(&mut out, 5, segments.len().saturating_sub(offsets[first]));
+    let mut last = usize::MAX;
+    let mut index = offsets.len();
+    while index > first {
+        index -= 1;
         let mut d = Decoder {
             data: &segments,
-            pos,
+            pos: offsets[index],
         };
-        loop {
-            match d.next() {
-                Ok(None) => break,
-                Ok(Some(Some(h))) => last = h,
-                _ => continue,
-            }
-            if last != height {
-                continue;
-            }
+        if seek(&mut d, height, &mut last) {
             integer(&mut out, 1, 1);
-            let start = d.pos;
-            loop {
-                let end = d.pos;
-                match d.next() {
-                    Ok(Some(_)) => continue,
-                    result => {
-                        bytes(&mut out, 2, segments.get(start..end).unwrap_or(&[]));
-                        if let Err(e) = result {
-                            bytes(&mut out, 3, format!("DataCorruptionError[{e}]").as_bytes());
-                        }
-                        return Ok(out);
-                    }
-                }
-            }
+            tail(&mut out, &mut d);
+            return Ok(out);
         }
-        if last > 0 && last < height {
+        if earlier(last, height) {
             break;
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checksum_is_crc32c() {
+        assert_eq!(crc(b""), 0);
+        assert_eq!(crc(b"123456789"), 0xe306_9283);
+    }
+
+    #[test]
+    fn a_damaged_record_ends_the_good_part() {
+        // The ends of heights 1 and 2, each with its length before it.
+        let events = [8, 10, 0, 18, 4, 34, 2, 8, 1, 8, 10, 0, 18, 4, 34, 2, 8, 2];
+        let mut log = encode(&events).unwrap();
+        assert_eq!(log.len(), 32);
+        assert_eq!(prefix(&log).unwrap(), log);
+        let mut segment = vec![32];
+        segment.extend_from_slice(&log);
+        // One segment is searched. Height 1 is there, and one more record of 16 bytes follows it.
+        let found = search(&segment, "1", 0).unwrap();
+        assert_eq!(found[found.len() - 16..], log[16..]);
+        assert_eq!(search(&segment, "x", 0), Err("invalid WAL height"));
+        log[31] ^= 1;
+        assert_eq!(prefix(&log).unwrap(), log[..16]);
+    }
 }
