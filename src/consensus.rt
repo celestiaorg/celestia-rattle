@@ -1,106 +1,28 @@
 // Stateless Tendermint type checks and full signed commit verification.
 use crate::{
-    Res,
+    Res, commits,
     median::{Stamp, median},
     proto::{Msg, bytes, integer, message},
     sha256::hash,
-    signers::{Signers, needed},
     square::merkle,
     table::{copy, head},
-    validator, wire,
+    wire,
 };
 
-pub use crate::keys::{key_address, set_root, validator_key};
-
-pub fn id(raw: &[u8], required: bool) -> Res<Vec<u8>> {
-    let m = Msg::parse(raw)?;
-    let p = Msg::parse(m.b(2))?;
-    if !matches!(m.b(1).len(), 0 | 32) || !matches!(p.b(2).len(), 0 | 32) {
-        return Err("invalid_hash_length");
-    }
-    let value = validator::block(raw).map_err(|_| "invalid_block_id")?;
-    if (value.is_empty() && required) || p.n(1) > 2049 {
-        return Err("invalid_block_id");
-    }
-    Ok(value)
-}
-
-// A commit can have an incomplete ID, but a vote or a proposal can not.
-fn complete(id: &[u8]) -> Res<()> {
-    let id = Msg::parse(id)?;
-    let parts = Msg::parse(id.b(2))?;
-    let filled = [!id.b(1).is_empty(), parts.n(1) != 0, !parts.b(2).is_empty()];
-    if filled[0] != filled[1] || filled[1] != filled[2] {
-        return Err("invalid_block_id");
-    }
-    Ok(())
-}
+pub use crate::commits::{block_id as id, canonical_commit};
+use crate::commits::{complete, precommit};
+pub use crate::keys::{key_address, set_root};
 
 pub fn commit(c: &Msg) -> Res<Vec<u8>> {
-    if c.n(1) > i64::MAX as usize {
-        return Err("invalid_height");
-    }
-    if c.n(2) > i32::MAX as usize {
-        return Err("invalid_round");
-    }
-    id(c.b(3), c.n(1) != 0)?;
+    commits::place(c)?;
     let mut leaves = vec![];
     for raw in c.many(4) {
         // Go hashes what it decoded, and not these bytes.
         let raw = crate::canon::signature(raw)?;
-        let sig = Msg::parse(&raw)?;
-        let t = Msg::parse(sig.b(3))?;
-        match sig.n(1) {
-            1 if sig.b(2).is_empty()
-                && sig.b(4).is_empty()
-                && (sig.many(3).is_empty() || t.n(1) as i64 == -62135596800 && t.n(2) == 0) => {}
-            2 | 3
-                if sig.b(2).len() == 20
-                    && (1..=64).contains(&sig.b(4).len())
-                    && t.n(2) < 1_000_000_000 => {}
-            _ => return Err("invalid_commit_sig"),
-        }
+        commits::slot(&raw)?;
         leaves.push(raw);
     }
-    if leaves.is_empty() {
-        if c.n(1) != 0 {
-            return Err("invalid_commit");
-        }
-        return Ok(hash(vec![]));
-    }
-    Ok(merkle(&leaves))
-}
-
-// The commit as Go encodes it again after decoding, without unknown fields.
-pub fn canonical_commit(raw: &[u8]) -> Res<Vec<u8>> {
-    let c = Msg::parse(raw)?;
-    let mut out = vec![];
-    integer(&mut out, 1, c.n(1));
-    integer(&mut out, 2, c.n(2));
-    bytes(&mut out, 3, &id(c.b(3), true)?);
-    for raw in c.many(4) {
-        let s = Msg::parse(raw)?;
-        let mut sig = vec![];
-        integer(&mut sig, 1, s.n(1));
-        wire::field(&mut sig, 18, s.b(2));
-        bytes(&mut sig, 3, &validator::timestamp(&s, 3)?);
-        wire::field(&mut sig, 34, s.b(4));
-        bytes(&mut out, 4, &sig);
-    }
-    Ok(out)
-}
-
-fn precommit(c: &Msg, s: &Msg, chain: &[u8]) -> Res<Vec<u8>> {
-    let mut vote = vec![8, 2];
-    integer(&mut vote, 2, c.n(1));
-    integer(&mut vote, 3, c.n(2));
-    if s.n(1) == 2 {
-        bytes(&mut vote, 4, c.b(3));
-    }
-    if !s.many(3).is_empty() {
-        bytes(&mut vote, 5, s.b(3));
-    }
-    validator::canonical(&vote, chain, false)
+    commits::root(c, &leaves)
 }
 
 // The parts of the last request that this thread verified. Block sync checks
@@ -329,8 +251,7 @@ pub fn run(args: &[String], data: &[u8]) -> Res<Vec<u8>> {
     }
 }
 
-// Trusting verification uses address lookup in the previous set. Normal
-// verification binds each signature to its exact index in the current set.
+// Whether the signers have the needed power. See `gather` in commits.rt.
 pub fn quorum(
     set: &Msg,
     c: &Msg,
@@ -339,79 +260,18 @@ pub fn quorum(
     full: bool,
     all: bool,
 ) -> Res<()> {
-    let vals = set.many(1);
-    let sigs = c.many(4);
-    if trust.is_none() && vals.len() != sigs.len() {
-        return Err("wrong signature count");
-    }
-    let mut total = 0i64;
-    let mut batch = sigs.len() >= 2;
-    let mut members = vec![];
-    let mut powers = vec![];
-    for raw in vals {
-        let v = Msg::parse(raw)?;
-        if v.n(3) > i64::MAX as usize / 8 {
-            return Err("invalid voting power");
-        }
-        total = total
-            .checked_add(v.n(3) as i64)
-            .ok_or("invalid validator power")?;
-        batch &= !Msg::parse(v.b(2))?.b(1).is_empty();
-        powers.push(v.n(3));
-        members.push(v);
-    }
-    let (num, den) = trust.unwrap_or((2, 3));
-    let needed = needed(total, num as i64, den as i64).ok_or("invalid trust fraction")?;
-    let mut signers = Signers::new(powers, needed).ok_or("invalid validator power")?;
-    let mut signed = vec![];
-    let mut collect = || {
-        for (i, raw) in sigs.iter().enumerate() {
-            let sig = Msg::parse(raw)?;
-            let flag = sig.n(1);
-            if flag == 1 || !full && flag != 2 {
-                continue;
-            }
-            if !matches!(flag, 2 | 3) {
-                return Err("invalid commit flag");
-            }
-            // Single verification checks shape even for validators outside the trusted set.
-            if !batch && (sig.b(2).len() != 20 || !(1..=64).contains(&sig.b(4).len())) {
-                return Err("invalid commit signature");
-            }
-            let index = if trust.is_none() {
-                i
-            } else {
-                let Some(v) = members.iter().position(|v| v.b(1) == sig.b(2)) else {
-                    continue;
-                };
-                v
-            };
-            if members.get(index).is_none_or(|v| v.b(1) != sig.b(2)) {
-                return Err("address mismatch");
-            }
-            if !signers.pick(index, flag == 2) {
-                return Err("duplicate signer");
-            }
-            signed.push((precommit(c, &sig, chain)?, sig.b(4)));
-            if !all && signers.enough() {
-                break;
-            }
-        }
-        Ok(())
-    };
+    let ballot = commits::gather(set, c, chain, trust, full, all)?;
     // The signatures take most of the time, so check them together. The first
     // error still counts: a wrong signature comes before what stopped us.
-    let stopped = collect();
-    let tasks = crate::parallel::cores().min(signed.len() / 8);
-    let valid = crate::parallel::map(signed.len(), tasks, |i| {
-        let (doc, signature) = signed.get(i).ok_or("unknown signer")?;
-        let member = signers.member(i).and_then(|m| members.get(m));
-        let member = member.ok_or("unknown signer")?;
-        let key = Msg::parse(member.b(2))?;
-        Ok(if !key.b(1).is_empty() {
-            crate::validator_signature(key.b(1), doc, signature)
+    let count = ballot.len();
+    let tasks = crate::parallel::cores().min(count / 8);
+    let valid = crate::parallel::map(count, tasks, |i| {
+        let ask = ballot.ask(i)?;
+        let doc = ballot.text(i);
+        Ok(if !ask.ed.is_empty() {
+            crate::validator_signature(ask.ed, doc, ask.signature)
         } else {
-            crate::verify_cosmos_direct(key.b(2), member.b(1), doc, signature)
+            crate::verify_cosmos_direct(ask.other, ask.addr, doc, ask.signature)
         })
     })?;
     let mut good = Vec::with_capacity(valid.len());
@@ -421,11 +281,7 @@ pub fn quorum(
         }
         good.push(true);
     }
-    stopped?;
-    if !signers.accept(&good) || batch && signed.is_empty() {
-        return Err("insufficient voting power");
-    }
-    Ok(())
+    ballot.decide(&good)
 }
 
 fn commit_report(req: &Msg) -> Res<Vec<u8>> {
