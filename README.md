@@ -14,15 +14,15 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Fifty-eight modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | Fifty-nine modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
 `python3 tests/proof_coverage.py` prints how much of the code has a proof. On
-2026-12-30, 401 of 5,186 functions (7.73%) are proved to return without a
-panic, and 378 of them (7.29%) have a contract that says what the result is.
+2026-12-30, 506 of 5,222 functions (9.69%) are proved to return without a
+panic, and 483 of them (9.25%) have a contract that says what the result is.
 Add `--files` for the modules without one.
 
-The fifty-eight proved modules are the reads and writes in a table, the JSON
+The fifty-nine proved modules are the reads and writes in a table, the JSON
 reader, the bit array of the votes, the rules of each app version, the packets
 between peers, the limits of requests to peers, the sums with the limits of the
 Cosmos SDK, the heights of the saved validator sets, the protobuf number format,

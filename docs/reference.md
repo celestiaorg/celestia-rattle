@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Fifty-eight modules have contracts too. Their functions do what `specs/` says.
+Fifty-nine modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says. `deflate.rt` is in the table for its small
 parts only:
