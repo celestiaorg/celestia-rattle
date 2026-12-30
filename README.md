@@ -17,6 +17,10 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | Proofs of behaviour | None | None | Forty-eight modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
+`python3 tests/proof_coverage.py` prints how much of the code has a proof of
+behaviour: 352 of 5,178 functions (6.80%) on 2026-12-30. Add `--files` for the
+modules without one.
+
 The forty-eight proved modules are the protobuf number format, the reader
 of a protobuf message, the rules for a quorum and for signing, the guard
 of the validator key, the bytes that a validator signs, the lock of a
