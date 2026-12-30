@@ -5,7 +5,9 @@ A function counts as proved when it is marked #[total] in a module that
 `prove.sh core` checks: it never panics and it always returns. The second
 line counts those that also have an `ensures`, which says what the result is.
 Test modules are not counted. With --min N, exit with 1 when the percentage
-of proved functions is below N.
+of proved functions is below N, or when a module with proofs is missing in
+one of the executables: the specs name its types, so the proof of that
+executable would fail.
 """
 import glob
 import re
@@ -69,6 +71,12 @@ def main():
         f"({100 * proved_lines / all_lines:.2f}%)"
     )
     if "--min" in sys.argv:
+        for root in ("src/main.rt", "src/signed.rt"):
+            modules = set(re.findall(r"^(?:pub )?mod (\w+);", open(root).read(), re.M))
+            absent = sorted(name for name in names.split(",") if name not in modules)
+            if absent:
+                print(f"{root} has no line `mod x;` for: {', '.join(absent)}")
+                return 1
         return percent < float(sys.argv[sys.argv.index("--min") + 1])
     return 0
 
