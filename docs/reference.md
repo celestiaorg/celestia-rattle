@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Fifty-nine modules have contracts too. Their functions do what `specs/` says.
+Seventy-two modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -166,7 +166,6 @@ for a good tree, as its row says:
 | `minting.rt` | The arithmetic of `mint.rt`. An amount is the number of its digits, and each number below 2^128 is accepted. The rate of a year and the coins of a block are those of `inflation.rt` for the time between two blocks. The store is tested only. |
 | `queue_keys.rt` | The keys and records of the queues in `unbond.rt`, byte for byte. The text of a time is the one of `calendar.rt` for the seconds since 1970. A text that is read as a time is the start of the text of this time, and the places that are not there are zeros. The end of an unbonding is the sum of the time and the delay, with less than a second of nanoseconds. The store is tested only. |
 | `json.rt` | The fields of a genesis file. A UTC time gives the timestamp message of the time that its text shows. A string is written as it is unescaped, or left out. An enumeration is the place of its name, or its number. |
-| `deflate.rt` | The small parts of the zlib encoder. The first offset of a code and its count of extra bits are those of RFC 1951 (`offset_base`, `offset_extra`). A match token gives back its length and its offset (`halves`). A count goes up by one at its place only (`add`). After `align` no bits wait. The hash is inside its table and a length code is one of the 29. The search for a match, the bit writer and the first state of the encoder end and do not panic. The code lengths (`counts`), the blocks and the loop of the encoder have tests against Go, not proofs. |
 | `blocksync.rt` | The first check of a block sync message, before the node decodes it. A message that passes has at most the allowed size, count of fields, transactions, votes, vote extensions and signatures in its evidence (`Checked` in `specs/Blocksync.antt`). That a good message always passes is tested only. |
 | `netaddr.rt` | The address of a peer. The node ID, the split of host and port, the test of a domain name, the choice of IPv4 first, the routable ranges and the group of an address for the address book follow `specs/Netaddr.antt`. The DNS lookup is outside of the proof. |
 | `validator.rt` | The requests of the consensus to the validator key. The signed bytes are those of `canonical.rt` for the vote or proposal in the request, `guard.rt` gave a permit for them, and a request for the same place gets the old signature and time back. The check of a signature is outside of the proof. |
@@ -187,9 +186,10 @@ The proofs do not cover:
   gives the state that `sha256.rt` would give is an assumption too.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
-- The Reed-Solomon code of the data square (`leopard.rt`, `erasure.rt`). For
-  squares wider than 128 shares, the node encodes with a foreign function. The
-  tests compare the parity bytes and the roots with Go.
+- That a repaired square has its original bytes (`repair.rt`). The node encodes
+  it again and compares the data root. For squares wider than 128 shares, the
+  node encodes with a foreign function. The tests compare its parity bytes with
+  those of `coding.rt`, and the roots with Go.
 - The code of the state machine around the proved functions: which records a
   message reads and writes, in which order, and its gas. This includes the
   Hyperlane message tree, the periodic limits of fee grants, and the escrow and
