@@ -126,7 +126,7 @@ parts only:
 | `ticker.rt` | Only a timeout of a later height, round or step replaces the deadline, and a deadline fires once. A duration that is read has one sign and fits in 64 bits. Reading what was written gives the timeout back. |
 | `messages.rt` | The bytes of votes, proposals, block IDs and parts are exactly the protobuf fields of CometBFT. A message of a peer passes the rules of `ValidateBasic`. Reading what was written gives the same vote, proposal, block ID or part (`proofs/Messages.antt`). |
 | `parts.rt` | A block part is kept only when its slot was empty, its size is right and its Merkle proof leads from its place to the root. The parts of a block that is cut are the block again. |
-| `bft_packet.rt` | The bytes of each packet of the consensus channels are exact. A packet that is accepted has the values of its last field, and its heights, steps, hashes and bit arrays are inside the limits of Go. |
+| `bft_packet.rt` | The bytes of each packet of the consensus channels are exact. A packet that is accepted has the values of its last field, and its heights, steps, hashes and bit arrays are inside the limits of Go. A step, a `HasVote` and a `VoteSetMaj23` keep all their values when their bytes are read again. |
 | `pledge.rt` | What a Fibre payment promise costs, and the exact bytes that its owner signs. |
 | `loose.rt` | A field of a protobuf message is read as Go's generated code reads it: a long number loses its high bits, and a group is skipped up to its own end. |
 | `clean.rt` | A commit, evidence, vote, proposal or packet that is accepted gives the bytes that Go writes after it read the same message. The specification lists the fields of each message. That a message is refused only for a good reason is tested only. |
