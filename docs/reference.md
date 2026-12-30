@@ -100,8 +100,7 @@ a wrong value and not a panic, and only the tests against Go can find it.
 
 Fifty-nine modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
-for a good tree, as its row says. `deflate.rt` is in the table for its small
-parts only:
+for a good tree, as its row says:
 
 | Module | What is proved |
 | --- | --- |
@@ -168,6 +167,12 @@ parts only:
 | `queue_keys.rt` | The keys and records of the queues in `unbond.rt`, byte for byte. The text of a time is the one of `calendar.rt` for the seconds since 1970. A text that is read as a time is the start of the text of this time, and the places that are not there are zeros. The end of an unbonding is the sum of the time and the delay, with less than a second of nanoseconds. The store is tested only. |
 | `json.rt` | The fields of a genesis file. A UTC time gives the timestamp message of the time that its text shows. A string is written as it is unescaped, or left out. An enumeration is the place of its name, or its number. |
 | `deflate.rt` | The small parts of the zlib encoder. The first offset of a code and its count of extra bits are those of RFC 1951 (`offset_base`, `offset_extra`). A match token gives back its length and its offset (`halves`). A count goes up by one at its place only (`add`). After `align` no bits wait. The hash is inside its table and a length code is one of the 29. The search for a match, the bit writer and the first state of the encoder end and do not panic. The code lengths (`counts`), the blocks and the loop of the encoder have tests against Go, not proofs. |
+| `blocksync.rt` | The first check of a block sync message, before the node decodes it. A message that passes has at most the allowed size, count of fields, transactions, votes, vote extensions and signatures in its evidence (`Checked` in `specs/Blocksync.antt`). That a good message always passes is tested only. |
+| `netaddr.rt` | The address of a peer. The node ID, the split of host and port, the test of a domain name, the choice of IPv4 first, the routable ranges and the group of an address for the address book follow `specs/Netaddr.antt`. The DNS lookup is outside of the proof. |
+| `validator.rt` | The requests of the consensus to the validator key. The signed bytes are those of `canonical.rt` for the vote or proposal in the request, `guard.rt` gave a permit for them, and a request for the same place gets the old signature and time back. The check of a signature is outside of the proof. |
+| `wal.rt` | The consensus log on `record.rt`, with the CRC-32C of Go. Each record that the reader accepts is a whole frame with the right checksum around a valid event. The good first part of a log, the end of a height and the records after it are found as `specs/Wal.antt` says. The access to the files is outside of the proof. |
+| `letters.rt` | The upper case of a text and the text that `encoding/json` matches. Each character becomes the one that the first row with it in the table gives, or stays as it is. That the table is the one of Go is tested only. |
+| `deflate.rt` | The zlib encoder. The package merge of the code lengths ends, because each step leaves less work (`work` in `specs/Deflate.antt`), and no code is longer than its limit. The run-length code of the lengths describes exactly these lengths, as in RFC 1951 (`Coded`). The first offset of a code and its count of extra bits are those of RFC 1951, a match token gives back its length and its offset, and a count goes up by one at its place only. The bits that are written come one after the other with nothing lost (`Adds`), and the head of a stored block is the one of RFC 1951 (`Stored`). The window keeps its size, and a match stays inside the bytes that are there. The whole encoder ends and does not panic. That its bytes are those of Go is tested only. |
 
 The proofs do not cover:
 
