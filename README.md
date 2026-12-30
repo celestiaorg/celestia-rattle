@@ -14,14 +14,16 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Forty-eight modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | Fifty modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
-`python3 tests/proof_coverage.py` prints how much of the code has a proof of
-behaviour: 352 of 5,178 functions (6.80%) on 2026-12-30. Add `--files` for the
-modules without one.
+`python3 tests/proof_coverage.py` prints how much of the code has a proof. On
+2026-12-30, 401 of 5,186 functions (7.73%) are proved to return without a
+panic, and 378 of them (7.29%) have a contract that says what the result is.
+Add `--files` for the modules without one.
 
-The forty-eight proved modules are the protobuf number format, the reader
+The fifty proved modules are the reads and writes in a table, the JSON reader,
+the protobuf number format, the reader
 of a protobuf message, the rules for a quorum and for signing, the guard
 of the validator key, the bytes that a validator signs, the lock of a
 validator, the three modules that check and count its votes, the signers of a

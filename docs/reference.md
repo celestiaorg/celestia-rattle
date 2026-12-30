@@ -98,8 +98,9 @@ says that they never happen.
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Forty-eight modules have contracts too. Their functions do what `specs/` says. Those
-of all but `iavl.rt` also never panic and always return:
+Fifty modules have contracts too. Their functions do what `specs/` says. Those
+of all but `iavl.rt` also never panic and always return. `deflate.rt` is in the
+table for its small parts only:
 
 | Module | What is proved |
 | --- | --- |

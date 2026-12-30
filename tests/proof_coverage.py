@@ -2,8 +2,10 @@
 """Print how much of src/ has a proof of behaviour.
 
 A function counts as proved when it is marked #[total] in a module that
-`prove.sh core` checks. Test modules are not counted. With --min N, exit
-with 1 when the percentage of proved functions is below N.
+`prove.sh core` checks: it never panics and it always returns. The second
+line counts those that also have an `ensures`, which says what the result is.
+Test modules are not counted. With --min N, exit with 1 when the percentage
+of proved functions is below N.
 """
 import glob
 import re
@@ -20,6 +22,16 @@ def code(path):
     return text if end < 0 else text[:end]
 
 
+def contracts(text):
+    """Count the #[total] functions that have an `ensures`."""
+    count = 0
+    for part in text.split("#[total]")[1:]:
+        starts = [found.start() for found in FUNCTION.finditer(part)]
+        own = part[: starts[1]] if len(starts) > 1 else part
+        count += bool(re.search(r"^\s*ensures\b", own, re.M))
+    return count
+
+
 def lines(text):
     return sum(1 for row in text.splitlines() if row.strip() and not row.strip().startswith("//"))
 
@@ -27,7 +39,7 @@ def lines(text):
 def main():
     names = re.search(r"cp src/\{([^}]*)\}\.rt", open("prove.sh").read()).group(1)
     checked = {f"src/{name}.rt" for name in names.split(",")}
-    functions = proved = all_lines = proved_lines = 0
+    functions = proved = stated = all_lines = proved_lines = 0
     rows = []
     for path in sorted(glob.glob("src/**/*.rt", recursive=True)):
         text = code(path)
@@ -36,6 +48,7 @@ def main():
         functions += count
         proved += min(total, count)
         all_lines += lines(text)
+        stated += contracts(text) if path in checked else 0
         if path in checked:
             proved_lines += lines(text)
         rows.append((count - min(total, count), path, count))
@@ -44,7 +57,11 @@ def main():
         for missing, path, count in sorted(rows, reverse=True):
             if missing:
                 print(f"{missing:5} of {count:5} functions without a proof  {path}")
-    print(f"functions with a proof of behaviour: {proved} of {functions} ({percent:.2f}%)")
+    print(f"functions proved to return without a panic: {proved} of {functions} ({percent:.2f}%)")
+    print(
+        f"of these, with a contract for the result: {stated} of {functions} "
+        f"({100 * stated / functions:.2f}%)"
+    )
     print(
         f"lines in modules that the prover checks: {proved_lines} of {all_lines} "
         f"({100 * proved_lines / all_lines:.2f}%)"
