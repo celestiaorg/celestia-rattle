@@ -48,6 +48,9 @@ fn sha256_blocks(state: &mut [u8], blocks: &[u8]) -> bool
     let _ = (state, blocks);
     false
 }
+fn validator_signature(_key: &[u8], _data: &[u8], _sig: &[u8]) -> bool {
+    false
+}
 EOF
         cat >"$work/core/BUILD.bazel" <<EOF
 load("@rattle//bazel:rules.bzl", "rattle_library")
