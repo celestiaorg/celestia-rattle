@@ -14,38 +14,34 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Fifty-nine modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | Seventy-two modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
 `python3 tests/proof_coverage.py` prints how much of the code has a proof. On
-2026-12-30, 506 of 5,222 functions (9.69%) are proved to return without a
-panic, and 483 of them (9.25%) have a contract that says what the result is.
+2026-12-30, 704 of 5,291 functions (13.31%) are proved to return without a
+panic, and 686 of them (12.97%) have a contract that says what the result is.
 Add `--files` for the modules without one.
 
-The fifty-nine proved modules are the reads and writes in a table, the JSON
-reader, the bit array of the votes, the rules of each app version, the packets
-between peers, the limits of requests to peers, the sums with the limits of the
-Cosmos SDK, the heights of the saved validator sets, the protobuf number format,
-the writer and the reader of a protobuf message, the rules for a quorum and for signing, the guard
-of the validator key, the bytes that a validator signs, the lock of a
-validator, the three modules that check and count its votes, the signers of a
-commit, the header checks of the light client, the turns of the
-proposers, SHA-256, the Merkle trees over it, the namespaced trees of
-the data square, the places of blobs in it, the square itself, the shares and the
-commitment of a blob, the four modules for the arithmetic of coins, the
-sums of a payment with many outputs, the
-inflation schedule, the window of missed blocks, the change of the
-validator set and the order of its members, the hash of a block header,
-the hash of a validator set,
-the match of a header with the state of the chain,
-the rules of evidence, the steps of the consensus, the choice of each vote, the
-time of a block, the start of an upgrade and the outcome of a governance
-vote, the fee and the gas, the rewards, the shares of a validator, the keys of a multisig account, the timeout of IBC packets, the dates in the keys of the queues, the locked coins of a vesting account, the state tree (IAVL), the saved form of its nodes, the IBC proofs about the state of another chain, the records of the consensus log, and the app hash. The
-signing rule never allows two different votes for one height, round and
-step, so the evidence of a double vote never names a validator that keeps
-it. When at most one third of the power breaks the lock rules, no two
-blocks get a majority at one height. A Merkle proof shows that an item
-is in the tree, or it contains two messages with the same hash.
+The seventy-two proved modules cover:
+
+- **Consensus:** the steps, the lock and the choice of each vote, the count of
+  votes, the turns of the proposers, the rules of evidence and the consensus log.
+- **Signing:** the exact bytes that a validator signs, and the guard of its key.
+- **Data availability:** the layout of the square, its Reed-Solomon code and
+  roots, and the commitment of a blob.
+- **State:** the state tree (IAVL), the app hash and the proofs of another chain.
+- **Coins:** exact arithmetic, fees, gas, rewards, inflation, stakes and vesting.
+- **Formats:** protobuf, JSON, SHA-256, Merkle trees, zlib and peer addresses.
+
+[The reference](docs/reference.md) says what is proved for each module, and what
+is not. Three results:
+
+- The signing rule never allows two different votes for one height, round and
+  step, so the evidence of a double vote never names a validator that keeps it.
+- When at most one third of the power breaks the lock rules, no two blocks get a
+  majority at one height.
+- A Merkle proof shows that an item is in the tree, or it contains two messages
+  with the same hash.
 
 The proofs do not cover the compiler, the 26 foreign functions (a Rust
 library for signatures, hashes, HTTP/2 and compression), or the rest of the
