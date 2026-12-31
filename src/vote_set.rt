@@ -2,11 +2,10 @@
 // votes to be tracked separately without counting a validator twice.
 use crate::{
     Res,
-    ballots::Ballots,
     checked::{self, Claim},
     lock::{BlockId, PartHeader},
     proto::{Msg, bytes, integer, message},
-    table::put,
+    raw_votes::{Known, RawVote, RawVotes},
     tally::Tally,
     wire,
 };
@@ -61,11 +60,6 @@ pub fn prevote_proof<'a>(
     Ok(())
 }
 
-// `ballots` counts the votes. This holds the votes for one block.
-struct Candidate {
-    id: Vec<u8>,
-    votes: Vec<(usize, Vec<u8>)>,
-}
 pub struct Round<'a> {
     chain: &'a [u8],
     height: usize,
@@ -74,9 +68,7 @@ pub struct Round<'a> {
     extensions: bool,
     members: std::rc::Rc<Vec<Msg<'a>>>,
     tally: std::rc::Rc<Tally>,
-    ballots: Ballots,
-    votes: Vec<Vec<u8>>,
-    blocks: Vec<Candidate>,
+    votes: RawVotes,
     // The block that each peer claims.
     peers: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -144,11 +136,9 @@ impl<'a> Round<'a> {
             extensions: kind == 2
                 && crate::params::activation(enable, req.n(2) as i64)
                     .map_err(|_| "invalid height")?,
-            votes: vec![vec![]; members.len()],
             members: std::rc::Rc::new(members),
-            ballots: Ballots::new(req.n(2), round, kind == 2, &tally),
+            votes: RawVotes::new(req.n(2), round, kind == 2, &tally),
             tally: std::rc::Rc::new(tally),
-            blocks: vec![],
             peers: vec![],
         })
     }
@@ -160,21 +150,10 @@ impl<'a> Round<'a> {
             kind,
             extensions: kind == 2 && self.extensions,
             members: self.members.clone(),
-            ballots: Ballots::new(self.height, round, kind == 2, &self.tally),
+            votes: RawVotes::new(self.height, round, kind == 2, &self.tally),
             tally: self.tally.clone(),
-            votes: vec![vec![]; self.members.len()],
-            blocks: vec![],
             peers: vec![],
         }
-    }
-    // The votes for a block.
-    fn candidate(&mut self, id: Vec<u8>) -> Res<&mut Candidate> {
-        let place = self.blocks.iter().position(|v| v.id == id);
-        if let Some(place) = place {
-            return self.blocks.get_mut(place).ok_or("unknown block");
-        }
-        self.blocks.push(Candidate { id, votes: vec![] });
-        self.blocks.last_mut().ok_or("unknown block")
     }
     pub fn claim(&mut self, peer: &[u8], raw: &[u8]) -> Res<bool> {
         let id = key(raw)?;
@@ -184,8 +163,7 @@ impl<'a> Round<'a> {
             }
             return Ok(false);
         }
-        self.ballots.claim(&name(&id)?);
-        self.candidate(id.clone())?;
+        self.votes.claim(&name(&id)?, &id);
         self.peers.push((peer.to_vec(), id));
         Ok(true)
     }
@@ -213,27 +191,12 @@ impl<'a> Round<'a> {
         {
             return Err("invalid extension");
         }
-        // The vote of a conflict can replace the first one without being in the
-        // list of its block. Go looks here first.
-        let slot = self.votes.get_mut(i).ok_or("invalid validator index")?;
-        if !slot.is_empty() {
-            let old = Msg::parse(slot)?;
-            if key(old.b(4))? == id {
-                if old.b(8) != m.b(8) {
-                    return Err("non-deterministic signature");
-                }
-                return Ok(false);
-            }
-        }
-        if let Some(block) = self.blocks.iter().find(|b| b.id == id) {
-            if let Some(v) = block.votes.iter().find(|v| v.0 == i) {
-                if Msg::parse(&v.1)?.b(8) != m.b(8) {
-                    return Err("non-deterministic signature");
-                }
-                return Ok(false);
-            }
-        }
         let block = name(&id)?;
+        match self.votes.known(i, &block, m.b(8)) {
+            Known::No => {}
+            Known::Yes => return Ok(false),
+            Known::Changed => return Err("non-deterministic signature"),
+        }
         // The report has the document that the signature covers.
         let place = (m.n(1), m.n(2), m.n(3));
         let claim = checked::claim(
@@ -250,30 +213,15 @@ impl<'a> Round<'a> {
         }) else {
             return Err("invalid vote");
         };
-        let won = self.ballots.majority().is_some();
-        let conflict = !slot.is_empty();
-        if conflict {
-            bytes(result, 6, slot);
-            if self.ballots.majority() == Some(&block) {
-                *slot = raw.to_vec();
-            }
-        } else {
-            *slot = raw.to_vec();
+        let vote = RawVote::new(raw, m.b(8));
+        let (counted, old) = self.votes.count(vote, &checked, &id);
+        if !old.is_empty() {
+            bytes(result, 6, &old);
         }
-        if !self.ballots.count(&checked) {
+        if !counted {
             return Err("conflicting vote");
         }
-        let candidate = self.candidate(id)?;
-        candidate.votes.push((i, raw.to_vec()));
-        if !won {
-            let votes = candidate.votes.clone();
-            if self.ballots.majority().is_some() {
-                for (j, v) in votes {
-                    put(&mut self.votes, j, v);
-                }
-            }
-        }
-        if conflict {
+        if !old.is_empty() {
             bytes(result, 2, b"conflicting vote");
         }
         Ok(true)
@@ -284,7 +232,7 @@ impl<'a> Round<'a> {
         integer(&mut out, 1, self.height);
         integer(&mut out, 2, self.round);
         bytes(&mut out, 3, id);
-        for raw in &self.votes {
+        for raw in self.slots() {
             if raw.is_empty() {
                 bytes(&mut out, 4, &absent());
                 continue;
@@ -325,7 +273,7 @@ pub fn run(req: &Msg) -> Res<Vec<u8>> {
             Ok(added) => integer(&mut result, 1, added as usize),
             Err(e) => bytes(&mut result, 2, e.as_bytes()),
         }
-        integer(&mut result, 3, round.ballots.power());
+        integer(&mut result, 3, round.votes.ballots().power());
         integer(&mut result, 4, round.quorum() as usize);
         if let Some(id) = round.majority_id() {
             bytes(&mut result, 5, id);
@@ -433,26 +381,20 @@ pub fn height(req: &Msg) -> Res<Vec<u8>> {
             let mut votes = crate::bits::Bits::new(template.members.len());
             let mut block_votes = None;
             if let Some(set) = sets.get(&(r, kind)) {
-                integer(&mut step, 6, set.ballots.power());
+                integer(&mut step, 6, set.votes.ballots().power());
                 integer(&mut step, 7, set.quorum() as usize);
-                integer(&mut step, 8, set.ballots.all() as usize);
+                integer(&mut step, 8, set.votes.ballots().all() as usize);
                 if let Some(id) = set.majority_id() {
                     bytes(&mut step, 9, id);
                 }
-                for (i, v) in set.votes.iter().enumerate() {
+                for (i, v) in set.slots().enumerate() {
                     if !v.is_empty() {
                         votes.set(i);
                     }
                 }
                 if !op.many(6).is_empty() {
                     let id = key(op.b(6))?;
-                    if let Some(block) = set.blocks.iter().find(|b| b.id == id) {
-                        let mut bits = crate::bits::Bits::new(template.members.len());
-                        for (i, _) in &block.votes {
-                            bits.set(*i);
-                        }
-                        block_votes = Some(bits);
-                    }
+                    block_votes = set.votes.block_bits(&name(&id)?);
                 }
             }
             bytes(&mut step, 10, &votes.encode());
@@ -467,13 +409,17 @@ pub fn height(req: &Msg) -> Res<Vec<u8>> {
 
 impl Round<'_> {
     // Indexed by committed validator position. Empty slots have no vote.
-    pub fn slots(&self) -> &[Vec<u8>] {
+    pub fn slots(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.votes.size()).map(|i| self.votes.slot(i))
+    }
+    // The votes without the members, for other threads.
+    pub fn held(&self) -> &RawVotes {
         &self.votes
     }
     pub fn into_votes(self) -> Vec<Vec<u8>> {
-        self.votes
-            .into_iter()
+        self.slots()
             .filter(|raw| !raw.is_empty())
+            .map(|raw| raw.to_vec())
             .collect()
     }
     pub fn observe_unique(&mut self, raw: &[u8]) -> Res<()> {
@@ -486,7 +432,7 @@ impl Round<'_> {
         self.add(raw, &mut vec![])
     }
     pub fn quorum(&self) -> bool {
-        self.ballots.quorum()
+        self.votes.ballots().quorum()
     }
     pub fn decision(&self, extended: bool) -> Res<Vec<u8>> {
         if self.kind != 2 {
@@ -495,8 +441,6 @@ impl Round<'_> {
         self.commit(extended)
     }
     pub fn majority_id(&self) -> Option<&[u8]> {
-        let won = self.ballots.majority()?;
-        let is_won = |b: &&Candidate| name(&b.id).is_ok_and(|id| id == *won);
-        Some(self.blocks.iter().find(is_won)?.id.as_slice())
+        self.votes.majority()
     }
 }
