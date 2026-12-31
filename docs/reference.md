@@ -139,6 +139,8 @@ for a good tree, as its row says:
 | `peer_limits.rt`, `peer_maps.rt` | What a peer can make a height remember: one claim for each vote set, and two rounds above the current one. Both stop at 1000 peers. |
 | `raw_votes.rt` | The encoded votes that `vote_set.rt` counts, with the rules of `vote_board.rt` and the encoded ID of each block. |
 | `meter.rt` | The gas meter of a transaction. The used gas is the exact sum of the charges up to and with the first one above the limit, so it stops where Go stops. It never goes down and never wraps. The costs of each access to a store are the ones of the SDK. |
+| `peer_round.rt` | What a node knows of the consensus of a peer. The peer never goes back to an earlier step, a new round starts without votes, and a vote counts only at its own height, round and type. |
+| `wants.rt` | The parts of a block that a peer has and asks for. A read message has no negative height, at most 4098 parts, and hashes of 32 bytes. |
 | `lock.rt` | The lock of a validator moves only with a majority that `ballots.rt` counted, and each change follows the rules in `specs/Agreement.antt`. No two nodes commit different blocks at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power (`no_fork` in `proofs/Lock.antt`). |
 | `guard.rt` | The guard of the validator key. It gives a permit for each vote and proposal, and a key that signs only with permits never signs two documents for one height, round and step. The signer cannot sign a vote or a proposal without a permit, because only this module can make one. |
 | `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
