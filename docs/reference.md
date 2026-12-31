@@ -135,6 +135,7 @@ for a good tree, as its row says:
 | `wrapped.rt` | The hash of a transaction covers the transaction inside an `IndexWrapper` or a `BlobTx`, read field by field as the decoders of Go do, or all its bytes when it has no such wrapper. |
 | `forms.rt` | A vote or a proposal has nothing wrong exactly when the rules of `ValidateBasic` hold. |
 | `blocks.rt` | A block that is accepted is inside the limits and has a valid header. The header has the hashes of the last commit, of the transactions or the data root, and of the evidence, and each item of evidence has the form that Go accepts. |
+| `exhibits.rt` | Evidence in the pool has the height and the hash that Go gives it. Its record in the file has a length, a checksum and all its fields. |
 | `electors.rt` | A validator set that consensus accepts has valid members with power, its proposer is one of them, and the count of its votes has their powers. The set after some rounds is the one that Go gives. |
 | `census.rt` | A block that passes the check has at most the allowed number of transactions and signatures. The counts inside evidence stay below their limits. |
 | `checked.rt` | A vote whose signature was checked. `ballots.rt` counts no other vote, and only this module makes one, from the exact bytes that the signature must cover. So whoever counts for a block has a signed vote for it, of this height, round and kind (`signed` in `proofs/Checked.antt`). That the caller gives the true result of the signature check is tested only. |
