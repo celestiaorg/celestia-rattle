@@ -72,7 +72,28 @@ if __name__ == "__main__":
         "use crate::abci_wire::Kind::{self,*};",
         "pub const MESSAGES:&[(bool,&[(usize,Kind,bool)])]=&[",
     ]
+    # The same table for the proofs.
+    spec = [
+        "-- The ABCI messages of celestia-core. tests/generate_abci.py writes this file with src/abci_schema.rt.",
+        "from Rattle.app.specs.AbciWire use Table",
+        "from Rattle.app.types use abci_wire-Kind as Kind",
+        "from std.Bool use false, true",
+        "from std.List use [], ◌∷◌",
+        "",
+        "abbrev pub messages : Table",
+        "messages =",
+    ]
     for name, oneof, fields in schema():
+        rows = ", ".join(
+            f"({k}, Kind.{t.replace('(', ' ').replace(')', '')}, {str(m).lower()})"
+            for k, t, m in fields
+        )
+        rows = f"[ {rows} ]" if rows else "[]"
+        mark = "[" if len(lines) == 3 else ","
+        spec.append(
+            f"  {mark} ({str(oneof).lower()}, record {{ now = {rows} }}) -- {name}"
+        )
         rows = ",".join(f"({k},{t},{str(m).lower()})" for k, t, m in fields)
         lines.append(f"({str(oneof).lower()},&[{rows}]), // {name}")
     Path("src/abci_schema.rt").write_text("\n".join(lines + ["];", ""]))
+    Path("specs/AbciSchema.antt").write_text("\n".join(spec + ["  ]", ""]))
