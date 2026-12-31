@@ -30,6 +30,7 @@ RECORDED = [
     "ica_conditions",
     "ica_envelopes",
     "ica_packets",
+    "ica_receipts",
     "ica_reopen",
     "ica_timeout",
     "local_forward",
