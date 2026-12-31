@@ -1,16 +1,38 @@
 // Sparse consensus-state indexes. Reconstruct proposer priorities from the
 // last validator change or the most recent 100,000-height checkpoint.
+ghost { use Rattle.app.specs.StateStore as spec };
 use crate::{
-    Res,
     maps::BTreeMap,
     proposer::Committee,
     proto::{Msg, bytes, integer, message},
+    rules::same,
     sets::{checkpoint, whole},
     wire::{Reader, frame},
 };
-const VAL: &str = "validatorsKey";
-const PARAM: &str = "consensusParamsKey";
-const RESP: &str = "abciResponsesKey";
+type Res<T> = Result<T, &'static str>;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Validators,
+    Params,
+    Response,
+}
+
+// The name of the entry of a height.
+#[total]
+fn key(kind: Kind, height: usize) -> String
+    ensures { result ≡ spec.name kind height }
+{
+    let mut name = String::new();
+    name.push_str(match kind {
+        Kind::Validators => "validatorsKey",
+        Kind::Params => "consensusParamsKey",
+        Kind::Response => "abciResponsesKey",
+    });
+    name.push_str(":");
+    name.push_str(&height.to_string());
+    name
+}
 
 #[derive(Default)]
 pub struct Store {
@@ -23,132 +45,161 @@ pub struct Store {
     pub floor: usize,
 }
 impl Store {
-    fn index(&mut self, kind: &str, h: usize, changed: usize, value: &[u8]) -> Res<()> {
-        let floor = match self.floor {
-            0 => 0,
-            floor if kind == VAL => floor.wrapping_add(1),
-            floor => floor,
+    #[total]
+    fn index(&mut self, kind: Kind, h: usize, changed: usize, value: &[u8]) -> Res<()>
+        ensures { spec.Indexes self.old kind h changed value.now self.new result }
+    {
+        let floor = match kind {
+            Kind::Validators if self.floor != 0 => self.floor.wrapping_add(1),
+            _ => self.floor,
         };
         let changed = changed.max(floor.min(h));
         if changed > h {
             return Err("change height exceeds index height");
         }
         let mut info = vec![];
-        let full = if kind == VAL { whole(h, changed) } else { h == changed };
+        let full = match kind {
+            Kind::Validators => whole(h, changed),
+            _ => h == changed,
+        };
         if full {
             bytes(&mut info, 1, value);
         }
         integer(&mut info, 2, changed);
-        self.entries.insert(format!("{kind}:{h}"), info);
+        self.entries.insert(key(kind, h), info);
         Ok(())
     }
-    pub fn save(&mut self, raw: &[u8], resp: Option<&[u8]>, bootstrap: bool) -> Res<()> {
+    // The last block and the response to it. A node can discard the responses
+    // to all blocks but the last one.
+    #[total]
+    fn respond(&mut self, state: &Msg<'_>, height: usize, resp: Option<&[u8]>) -> Res<()>
+        ensures { spec.Responded self.old height state.now (spec.given resp) self.new result }
+    {
+        let Some(result) = resp else {
+            return Ok(());
+        };
+        let r = Msg::parse(result)?;
+        if !same(state.b(13), r.b(5)) {
+            return Err("inconsistent application root");
+        }
+        if !self.discard {
+            self.entries.insert(key(Kind::Response, height), result.to_vec());
+        }
+        let mut info = vec![];
+        integer(&mut info, 2, height);
+        bytes(&mut info, 3, result);
+        self.entries.insert(String::from("lastABCIResponseKey"), info);
+        Ok(())
+    }
+    #[total]
+    pub fn save(&mut self, raw: &[u8], resp: Option<&[u8]>, bootstrap: bool) -> Res<()>
+        ensures { spec.Saves self.old raw.now (spec.given resp) bootstrap self.new result }
+    {
         let s = Msg::parse(raw)?;
         let height = s.n(3);
-        if height > i64::MAX as usize - 2
-            || s.n(14) != 1
-            || !bootstrap && height != self.tip.wrapping_add(resp.is_some() as usize)
-        {
+        if height > i64::MAX as usize - 2 || s.n(14) != 1 {
+            return Err("invalid state height");
+        }
+        if !bootstrap && height != self.tip.wrapping_add(resp.is_some() as usize) {
             return Err("invalid state height");
         }
         let next = height + 1;
-        if let Some(result) = resp {
-            let r = Msg::parse(result)?;
-            if s.b(13) != r.b(5) {
-                return Err("inconsistent application root");
-            }
-            if !self.discard {
-                self.entries
-                    .insert(format!("{RESP}:{height}"), result.to_vec());
-            }
-            let mut info = vec![];
-            integer(&mut info, 2, height);
-            bytes(&mut info, 3, result);
-            self.entries.insert("lastABCIResponseKey".into(), info);
-        }
+        self.respond(&s, height, resp)?;
         if bootstrap && height > 0 && !s.b(8).is_empty() {
-            self.index(VAL, height, height, s.b(8))?;
+            self.index(Kind::Validators, height, height, s.b(8))?;
         }
         if bootstrap || height == 0 {
-            self.index(VAL, next, next, s.b(7))?;
+            self.index(Kind::Validators, next, next, s.b(7))?;
         }
-        self.index(
-            VAL,
-            next + 1,
-            if bootstrap { next + 1 } else { s.n(9) },
-            s.b(6),
-        )?;
-        self.index(PARAM, next, s.n(11), s.b(10))?;
-        self.entries.insert("stateKey".into(), raw.to_vec());
+        let changed = if bootstrap { next + 1 } else { s.n(9) };
+        self.index(Kind::Validators, next + 1, changed, s.b(6))?;
+        self.index(Kind::Params, next, s.n(11), s.b(10))?;
+        self.entries.insert(String::from("stateKey"), raw.to_vec());
         self.tip = height;
         Ok(())
     }
-    fn info(&self, kind: &str, h: usize) -> Res<Msg<'_>> {
-        Msg::parse(
-            self.entries
-                .get(&format!("{kind}:{h}"))
-                .ok_or("missing state index")?,
-        )
+    #[total]
+    fn info(&self, kind: Kind, h: usize) -> Res<Msg<'_>>
+        ensures { spec.Reads self.now.entries (spec.name kind h) result }
+    {
+        Msg::parse(self.entries.get(&key(kind, h)).ok_or("missing state index")?)
     }
-    fn load(&self, kind: &str, h: usize) -> Res<Vec<u8>> {
+    #[total]
+    fn load(&self, kind: Kind, h: usize) -> Res<Vec<u8>>
+        ensures { spec.Loads self.now.entries kind h result }
+    {
         let info = self.info(kind, h)?;
         if !info.b(1).is_empty() {
             return Ok(info.b(1).to_vec());
         }
-        let from = if kind == VAL {
-            checkpoint(h, info.n(2))
-        } else {
-            info.n(2)
+        let from = match kind {
+            Kind::Validators => checkpoint(h, info.n(2)),
+            _ => info.n(2),
         };
-        let value = self.info(kind, from)?.b(1);
+        let far = self.info(kind, from)?;
+        let value = far.b(1);
         if value.is_empty() || from >= h {
             return Err("missing state checkpoint");
         }
-        if kind == VAL {
-            return Committee::rotate(value, h - from);
+        match kind {
+            Kind::Validators => Committee::rotate(value, h - from),
+            _ => Ok(value.to_vec()),
         }
-        Ok(value.to_vec())
     }
-    pub fn prune(&mut self, from: usize, to: usize, evidence: usize) -> Res<()> {
-        if from == 0
-            || from >= to
-            || to > self.tip.wrapping_add(1)
-            || to - from > self.entries.len()
-        {
-            return Err("invalid state pruning range");
+    // The heights that `h` needs, or zeros when it has its value itself.
+    #[total]
+    fn needs(&self, kind: Kind, h: usize, base: usize) -> Res<(usize, usize)>
+        ensures { spec.Needs self.now.entries kind h base result }
+    {
+        let info = self.info(kind, h)?;
+        if !info.b(1).is_empty() {
+            return Ok((0, 0));
         }
-        let vals = self.info(VAL, to.min(evidence))?;
-        let params = self.info(PARAM, to)?;
-        let changed = vals.n(2);
-        let keep = if vals.b(1).is_empty() {
-            [changed, checkpoint(to, changed)]
-        } else {
-            [0, 0]
-        };
-        let p = if params.b(1).is_empty() {
-            params.n(2)
-        } else {
-            0
-        };
-        for h in (from..to).rev() {
-            for (kind, retain, remove) in [
-                (VAL, keep.contains(&h), h < evidence),
-                (PARAM, p == h, true),
-            ] {
-                if retain {
-                    if self.info(kind, h)?.b(1).is_empty() {
-                        let value = self.load(kind, h)?;
-                        self.index(kind, h, h, &value)?;
-                    }
-                } else if remove {
-                    self.entries.remove(&format!("{kind}:{h}"));
-                }
+        let changed = info.n(2);
+        Ok((changed, match kind {
+            Kind::Validators => checkpoint(base, changed),
+            _ => changed,
+        }))
+    }
+    // A retained height gets its value itself, because the height that it
+    // refers to goes next.
+    #[total]
+    fn settle(&mut self, kind: Kind, h: usize, retain: bool, remove: bool) -> Res<()>
+        ensures { spec.Settled self.old kind h retain remove self.new result }
+    {
+        if retain {
+            let empty = self.info(kind, h)?.b(1).is_empty();
+            if empty {
+                let value = self.load(kind, h)?;
+                self.index(kind, h, h, &value)?;
             }
-            self.entries.remove(&format!("{RESP}:{h}"));
+        } else if remove {
+            self.entries.remove(&key(kind, h));
         }
         Ok(())
     }
-    pub fn export(&self) -> Vec<u8> {
+    #[total]
+    pub fn prune(&mut self, from: usize, to: usize, evidence: usize) -> Res<()>
+        ensures { spec.Prunes self.old from to evidence self.new result }
+    {
+        if from == 0 || from >= to || to > self.tip.wrapping_add(1) || to - from > self.entries.len() {
+            return Err("invalid state pruning range");
+        }
+        let (a, b) = self.needs(Kind::Validators, to.min(evidence), to)?;
+        let (p, _) = self.needs(Kind::Params, to, to)?;
+        let mut h = to;
+        while h > from {
+            h -= 1;
+            self.settle(Kind::Validators, h, h == a || h == b, h < evidence)?;
+            self.settle(Kind::Params, h, h == p, true)?;
+            self.entries.remove(&key(Kind::Response, h));
+        }
+        Ok(())
+    }
+    #[total]
+    pub fn export(&self) -> Vec<u8>
+        ensures { result ≡ spec.written self.now.entries }
+    {
         let mut out = vec![];
         for (key, value) in &self.entries {
             frame(&mut out, key.as_bytes());
@@ -175,8 +226,8 @@ pub fn run(input: &[u8]) -> Res<Vec<u8>> {
         match q.n(1) {
             1 => store.save(q.b(2), Some(q.b(3)), false)?,
             2 | 3 => {
-                let kind = if q.n(1) == 2 { VAL } else { PARAM };
-                if store.entries.contains_key(&format!("{kind}:{}", q.n(2))) {
+                let kind = if q.n(1) == 2 { Kind::Validators } else { Kind::Params };
+                if store.entries.contains_key(&key(kind, q.n(2))) {
                     reply = message(1, &store.load(kind, q.n(2))?);
                 }
             }
@@ -195,15 +246,18 @@ pub fn run(input: &[u8]) -> Res<Vec<u8>> {
     Ok(out)
 }
 
-pub fn decode(data: &[u8]) -> Res<BTreeMap<String, Vec<u8>>> {
+#[total]
+pub fn decode(data: &[u8]) -> Res<BTreeMap<String, Vec<u8>>>
+    ensures { spec.Reads_all data.now result }
+{
     let mut rd = Reader { rest: data };
     let mut entries = BTreeMap::new();
     while !rd.rest.is_empty() {
-        let key = std::str::from_utf8(rd.bytes()?).map_err(|_| "invalid database key")?;
-        if entries
-            .insert(key.to_string(), rd.bytes()?.to_vec())
-            .is_some()
-        {
+        let Ok(name) = std::str::from_utf8(rd.bytes()?) else {
+            return Err("invalid database key");
+        };
+        let value = rd.bytes()?;
+        if entries.insert(String::from(name), value.to_vec()).is_some() {
             return Err("duplicate database key");
         }
     }
@@ -211,7 +265,10 @@ pub fn decode(data: &[u8]) -> Res<BTreeMap<String, Vec<u8>>> {
 }
 
 impl Store {
-    pub fn open(data: &[u8]) -> Res<Self> {
+    #[total]
+    pub fn open(data: &[u8]) -> Res<Self>
+        ensures { spec.Opens data.now result }
+    {
         let entries = decode(data)?;
         let tip = Msg::parse(entries.get("stateKey").ok_or("missing state")?)?.n(3);
         if tip > i64::MAX as usize {
@@ -224,47 +281,64 @@ impl Store {
             floor: 0,
         })
     }
-    pub fn validators(&self, height: usize) -> Res<Vec<u8>> {
-        self.load(VAL, height)
+    #[total]
+    pub fn validators(&self, height: usize) -> Res<Vec<u8>>
+        ensures { spec.Loads self.now.entries (spec.validators) height result }
+    {
+        self.load(Kind::Validators, height)
     }
-    pub fn height(&self) -> usize {
+    #[total]
+    pub fn height(&self) -> usize
+        ensures { result ≡ self.now.tip }
+    {
         self.tip
     }
-    pub fn check(&self, h: usize, state: &[u8], response: Option<&[u8]>) -> Res<()> {
-        if self.tip == h && self.entries.get("stateKey").map(Vec::as_slice) != Some(state) {
-            return Err("replayed consensus state mismatch");
-        }
-        if let Some(raw) = response {
-            if let Some(saved) = self.entries.get(&format!("{RESP}:{h}")) {
-                if saved.as_slice() != raw {
-                    return Err("replayed block response mismatch");
-                }
+    #[total]
+    pub fn check(&self, h: usize, state: &[u8], response: Option<&[u8]>) -> Res<()>
+        ensures { spec.Agrees self.now h state.now (spec.given response) result }
+    {
+        if self.tip == h {
+            let known = match self.entries.get("stateKey") {
+                Some(saved) => same(saved, state),
+                None => false,
+            };
+            if !known {
+                return Err("replayed consensus state mismatch");
             }
-            if let Some(last) = self.entries.get("lastABCIResponseKey") {
-                let info = Msg::parse(last)?;
-                if info.n(2) == h && info.b(3) != raw {
-                    return Err("replayed last response mismatch");
-                }
+        }
+        let Some(raw) = response else {
+            return Ok(());
+        };
+        if let Some(saved) = self.response(h) {
+            if !same(saved, raw) {
+                return Err("replayed block response mismatch");
+            }
+        }
+        if let Some(last) = self.entries.get("lastABCIResponseKey") {
+            let info = Msg::parse(last)?;
+            if info.n(2) == h && !same(info.b(3), raw) {
+                return Err("replayed last response mismatch");
             }
         }
         Ok(())
     }
-}
-impl Store {
-    pub fn params(&self, height: usize) -> Res<Vec<u8>> {
-        self.load(PARAM, height)
+    #[total]
+    pub fn params(&self, height: usize) -> Res<Vec<u8>>
+        ensures { spec.Loads self.now.entries (spec.params) height result }
+    {
+        self.load(Kind::Params, height)
     }
-    pub fn response(&self, height: usize) -> Option<&[u8]> {
-        self.entries
-            .get(&format!("{RESP}:{height}"))
-            .map(Vec::as_slice)
+    #[total]
+    pub fn response(&self, height: usize) -> Option<&[u8]>
+        ensures { spec.given result ≡ spec.at self.now.entries (spec.name spec.response height) }
+    {
+        self.entries.get(&key(Kind::Response, height)).map(Vec::as_slice)
     }
-    pub fn latest(&self) -> Res<Msg<'_>> {
-        Msg::parse(
-            self.entries
-                .get("stateKey")
-                .ok_or("missing consensus state")?,
-        )
+    #[total]
+    pub fn latest(&self) -> Res<Msg<'_>>
+        ensures { spec.Reads self.now.entries spec.state_name result }
+    {
+        Msg::parse(self.entries.get("stateKey").ok_or("missing consensus state")?)
     }
 }
 
@@ -302,11 +376,11 @@ mod tests {
             store.save(&state(height), Some(&[]), false).unwrap();
             store.prune(height, height + 1, height + 1).unwrap();
             for next in height + 1..=height + 2 {
-                store.info(VAL, next).unwrap();
-                let from = checkpoint(next, store.info(VAL, next).unwrap().n(2));
-                assert!(!store.info(VAL, from).unwrap().b(1).is_empty());
+                store.info(Kind::Validators, next).unwrap();
+                let from = checkpoint(next, store.info(Kind::Validators, next).unwrap().n(2));
+                assert!(!store.info(Kind::Validators, from).unwrap().b(1).is_empty());
             }
-            assert_eq!(store.load(PARAM, height + 1).unwrap(), b"params");
+            assert_eq!(store.load(Kind::Params, height + 1).unwrap(), b"params");
         }
     }
 }
