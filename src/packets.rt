@@ -1,13 +1,21 @@
 // Offline MConnection packet codec. A message stream uses the packet schema
 // with each data message marked EOF. Channel buffers never share payloads.
 use crate::{
-    Res,
+    maps::BTreeMap,
     proto::{Msg, integer, message},
+    rules,
     wire::{self, Reader},
 };
+ghost { use Rattle.app.specs.Pieces as spec };
+
+type Res<T> = Result<T, &'static str>;
+
 const MAX_MESSAGE: usize = 128 * 1024 * 1024;
 
-pub fn packet(channel: usize, eof: bool, data: &[u8]) -> Vec<u8> {
+#[total]
+pub fn packet(channel: usize, eof: bool, data: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.packet channel eof data.now }
+{
     let mut p = vec![];
     integer(&mut p, 1, channel);
     integer(&mut p, 2, eof as usize);
@@ -15,111 +23,266 @@ pub fn packet(channel: usize, eof: bool, data: &[u8]) -> Vec<u8> {
     message(3, &p)
 }
 
-pub fn run(mode: &str, limit: usize, data: &[u8]) -> Res<Vec<u8>> {
-    let mut stream = Stream::default();
+// A ping, a pong, or a part of a message on a channel.
+enum Packet<'a> {
+    Control(usize),
+    Part(usize, bool, &'a [u8]),
+}
+
+#[total]
+fn read(raw: &[u8]) -> Res<Packet<'_>>
+    ensures { spec.Read raw.now result }
+{
+    let p = Msg::parse(raw)?;
+    let (kind, body) = p.variant()?;
+    if kind == 1 || kind == 2 {
+        if !body.is_empty() {
+            return Err("unexpected control payload");
+        }
+        return Ok(Packet::Control(kind));
+    }
+    if kind != 3 {
+        return Err("unknown packet");
+    }
+    let m = Msg::parse(body)?;
+    m.check_tags(&[8, 16, 26], &[])?;
+    let channel = m.n(1);
+    if channel > 255 || m.n(2) > 1 {
+        return Err("invalid channel or EOF");
+    }
+    Ok(Packet::Part(channel, m.n(2) == 1, m.b(3)))
+}
+
+// Cut a message into packets with `limit` bytes of it each.
+#[total]
+fn cut(out: &mut Vec<u8>, channel: usize, limit: usize, size: usize, data: &[u8]) -> Res<()>
+    requires { 0 < limit }
+    ensures { spec.Good result → out.new ≡ out.old ++ spec.pieces channel limit data.now }
+{
+    let mut rest = data;
+    'part: loop {
+        let last = rest.len() <= limit;
+        let part = packet(channel, last, crate::table::head(rest, limit));
+        if part.len() > size {
+            return Err("channel exceeds packet size budget");
+        }
+        wire::frame(out, &part);
+        if last {
+            return Ok(());
+        }
+        rest = crate::table::tail(rest, limit);
+    }
+}
+
+// Each packet of the input is a whole message. Cut them.
+#[total]
+fn encode(limit: usize, size: usize, data: &[u8]) -> Res<Vec<u8>>
+    requires { 0 < limit }
+    ensures { spec.Sent limit data.now result }
+{
+    let mut out = vec![];
+    let mut rd = Reader { rest: data };
+    while !rd.rest.is_empty() {
+        match read(rd.bytes()?)? {
+            Packet::Control(kind) => wire::frame(&mut out, &message(kind, &[])),
+            Packet::Part(channel, eof, payload) => {
+                if payload.len() > MAX_MESSAGE {
+                    return Err("oversized message");
+                }
+                if !eof {
+                    return Err("expected complete messages");
+                }
+                cut(&mut out, channel, limit, size, payload)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// Write each packet in the only way that Go writes it.
+#[total]
+fn canonical(limit: usize, data: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.Same limit data.now result }
+{
+    let mut out = vec![];
+    let mut rd = Reader { rest: data };
+    while !rd.rest.is_empty() {
+        match read(rd.bytes()?)? {
+            Packet::Control(kind) => wire::frame(&mut out, &message(kind, &[])),
+            Packet::Part(channel, eof, payload) => {
+                if payload.len() > limit {
+                    return Err("oversized message");
+                }
+                wire::frame(&mut out, &packet(channel, eof, payload));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[total]
+pub fn run(mode: &str, limit: usize, data: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.Ran mode.now limit data.now result }
+{
+    let mut stream = Stream::new();
     let out = stream.process(mode, limit, data)?;
     stream.finish()?;
     Ok(out)
 }
 #[derive(Default)]
 pub struct Stream {
-    channels: crate::maps::BTreeMap<usize, Vec<u8>>,
+    channels: BTreeMap<usize, Vec<u8>>,
     pending: usize,
+    ghost room: { spec.Room channels pending },
 }
 impl Stream {
-    pub fn pending_bytes(&self) -> usize {
+    #[total]
+    fn new() -> Self
+        ensures { result.channels ≡ [] }
+    {
+        Self { channels: BTreeMap::new(), pending: 0 }
+    }
+    // The bytes of the messages that are not complete.
+    #[total]
+    pub fn pending_bytes(&self) -> usize
+        ensures { (result ≡ spec.waiting self.now.channels) × (result ≤ 134217728) }
+    {
         self.pending
     }
-    pub fn finish(&self) -> Res<()> {
+    #[total]
+    pub fn finish(&self) -> Res<()>
+        ensures { spec.Good result ↔ self.now.channels ≡ [] }
+    {
         if self.channels.is_empty() {
             Ok(())
         } else {
             Err("incomplete channel message")
         }
     }
-    pub fn decode(&mut self, limit: usize, data: &[u8]) -> Res<Vec<u8>> {
+    #[total]
+    pub fn decode(&mut self, limit: usize, data: &[u8]) -> Res<Vec<u8>>
+        ensures { spec.Got limit (spec.held self.old.channels) data.now (spec.held self.new.channels) result }
+    {
         self.process("decode", limit, data)
     }
-    fn process(&mut self, mode: &str, limit: usize, data: &[u8]) -> Res<Vec<u8>> {
+    #[total]
+    fn process(&mut self, mode: &str, limit: usize, data: &[u8]) -> Res<Vec<u8>>
+        ensures { spec.Did mode.now limit (spec.held self.old.channels) data.now (spec.held self.new.channels) result }
+        ensures alone { (mode.now ≡ spec.decode → ⊥) → self.new.channels ≡ self.old.channels }
+    {
         if limit == 0 || limit > MAX_MESSAGE {
             return Err("invalid packet payload limit");
         }
-        let mut out = vec![];
         // Go derives this limit using a one-byte channel ID and EOF set.
         let size = crate::packing::largest(limit);
-        if mode == "size" {
+        let name = mode.as_bytes();
+        if rules::same(name, b"size") {
+            let mut out = vec![];
             wire::number(&mut out, size);
             return Ok(out);
         }
-        if !matches!(mode, "encode" | "decode" | "canonical") {
+        if rules::same(name, b"encode") {
+            return encode(limit, size, data);
+        }
+        if rules::same(name, b"canonical") {
+            return canonical(limit, data);
+        }
+        if !rules::same(name, b"decode") {
             return Err("invalid packet operation");
         }
+        self.receive(limit, size, data)
+    }
+    #[total]
+    fn receive(&mut self, limit: usize, size: usize, data: &[u8]) -> Res<Vec<u8>>
+        requires { limit ≤ 134217728 }
+        ensures { spec.Got limit (spec.held self.old.channels) data.now (spec.held self.new.channels) result }
+    {
+        let mut out = vec![];
         let mut rd = Reader { rest: data };
         while !rd.rest.is_empty() {
             let raw = rd.bytes()?;
-            if mode == "decode" && raw.len() > size {
+            if raw.len() > size {
                 return Err("oversized packet");
             }
-            let p = Msg::parse(raw)?;
-            let (kind, body) = p.variant()?;
-            if kind == 1 || kind == 2 {
-                if !body.is_empty() {
-                    return Err("unexpected control payload");
+            match read(raw)? {
+                Packet::Control(kind) => wire::frame(&mut out, &message(kind, &[])),
+                Packet::Part(channel, eof, payload) => {
+                    if payload.len() > limit {
+                        return Err("oversized message");
+                    }
+                    self.join(&mut out, channel, eof, payload)?;
                 }
-                wire::frame(&mut out, &message(kind, &[]));
-                continue;
-            }
-            if kind != 3 {
-                return Err("unknown packet");
-            }
-            let m = Msg::parse(body)?;
-            m.check_tags(&[8, 16, 26], &[])?;
-            let ch = m.n(1);
-            if ch > 255 || m.n(2) > 1 {
-                return Err("invalid channel or EOF");
-            }
-            let eof = m.n(2) == 1;
-            let payload = m.b(3);
-            if payload.len() > MAX_MESSAGE || mode != "encode" && payload.len() > limit {
-                return Err("oversized message");
-            }
-            match mode {
-                "encode" => {
-                    if !eof {
-                        return Err("expected complete messages");
-                    }
-                    if payload.is_empty() {
-                        wire::frame(&mut out, &packet(ch, true, &[]))
-                    }
-                    for (i, chunk) in payload.chunks(limit).enumerate() {
-                        let part = packet(
-                            ch,
-                            i.saturating_add(1).saturating_mul(limit) >= payload.len(),
-                            chunk,
-                        );
-                        if part.len() > size {
-                            return Err("channel exceeds packet size budget");
-                        }
-                        wire::frame(&mut out, &part);
-                    }
-                }
-                "decode" => {
-                    if self.pending.saturating_add(payload.len()) > MAX_MESSAGE {
-                        return Err("receive capacity exceeded");
-                    }
-                    let mut buffer = self.channels.remove(&ch).unwrap_or_default();
-                    buffer.extend_from_slice(payload);
-                    self.pending = self.pending.saturating_add(payload.len());
-                    if eof {
-                        wire::frame(&mut out, &packet(ch, true, &buffer));
-                        self.pending = self.pending.saturating_sub(buffer.len())
-                    } else {
-                        self.channels.insert(ch, buffer);
-                    }
-                }
-                _ => wire::frame(&mut out, &packet(ch, eof, payload)),
             }
         }
         Ok(out)
+    }
+    // Add a part to the message of its channel. The last part ends it.
+    #[total]
+    fn join(&mut self, out: &mut Vec<u8>, channel: usize, eof: bool, payload: &[u8]) -> Res<()>
+        ensures { spec.Good result → spec.Joined channel eof payload.now out.old (spec.held self.old.channels) out.new (spec.held self.new.channels) }
+    {
+        if payload.len() > MAX_MESSAGE - self.pending {
+            return Err("receive capacity exceeded");
+        }
+        let mut buffer = match self.channels.remove(&channel) {
+            Some(start) => start,
+            None => Vec::new(),
+        };
+        buffer.extend_from_slice(payload);
+        if eof {
+            self.pending -= buffer.len() - payload.len();
+            wire::frame(out, &packet(channel, true, &buffer));
+        } else {
+            self.pending += payload.len();
+            self.channels.insert(channel, buffer);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_is_cut_and_joined() {
+        let mut whole = Vec::new();
+        wire::frame(&mut whole, &packet(7, true, &[1, 2, 3, 4, 5]));
+        wire::frame(&mut whole, &message(2, &[]));
+        wire::frame(&mut whole, &packet(32, true, &[]));
+        // Two full parts of channel 7, its last part, a pong, and an empty message.
+        let mut parts = Vec::new();
+        wire::frame(&mut parts, &packet(7, false, &[1, 2]));
+        wire::frame(&mut parts, &packet(7, false, &[3, 4]));
+        wire::frame(&mut parts, &packet(7, true, &[5]));
+        wire::frame(&mut parts, &message(2, &[]));
+        wire::frame(&mut parts, &packet(32, true, &[]));
+        assert_eq!(run("encode", 2, &whole), Ok(parts.clone()));
+        assert_eq!(run("decode", 2, &parts), Ok(whole.clone()));
+        assert_eq!(run("canonical", 2, &parts), Ok(parts.clone()));
+        assert_eq!(run("canonical", 2, &whole), Err("oversized message"));
+        assert_eq!(run("encode", 2, &parts), Err("expected complete messages"));
+        assert_eq!(run("size", 1024, &[]), Ok(vec![138, 8]));
+        assert_eq!(run("other", 2, &[]), Err("invalid packet operation"));
+        assert_eq!(run("encode", 0, &[]), Err("invalid packet payload limit"));
+    }
+
+    #[test]
+    fn channels_do_not_share_bytes() {
+        let mut stream = Stream::default();
+        let mut input = Vec::new();
+        wire::frame(&mut input, &packet(1, false, &[1]));
+        wire::frame(&mut input, &packet(2, false, &[2, 3]));
+        assert_eq!(stream.decode(4, &input), Ok(vec![]));
+        assert_eq!((stream.pending_bytes(), stream.finish().is_ok()), (3, false));
+        let mut input = Vec::new();
+        wire::frame(&mut input, &packet(1, true, &[4]));
+        let mut out = Vec::new();
+        wire::frame(&mut out, &packet(1, true, &[1, 4]));
+        assert_eq!(stream.decode(4, &input), Ok(out));
+        assert_eq!((stream.pending_bytes(), stream.finish().is_ok()), (2, false));
+        let mut input = Vec::new();
+        wire::frame(&mut input, &packet(256, true, &[4]));
+        assert_eq!(stream.decode(4, &input), Err("invalid channel or EOF"));
     }
 }
