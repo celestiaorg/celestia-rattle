@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Seventy-two modules have contracts too. Their functions do what `specs/` says.
+Eighty-nine modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -130,6 +130,7 @@ for a good tree, as its row says:
 | `pledge.rt` | What a Fibre payment promise costs, and the exact bytes that its owner signs. |
 | `loose.rt` | A field of a protobuf message is read as Go's generated code reads it: a long number loses its high bits, and a group is skipped up to its own end. |
 | `clean.rt` | A commit, evidence, vote, proposal or packet that is accepted gives the bytes that Go writes after it read the same message. The specification lists the fields of each message. That a message is refused only for a good reason is tested only. |
+| `canon.rt` | A block that is accepted gives the bytes that Go writes after it read the same block. A block whose data already has these bytes is kept without a copy: equal length means equal bytes when each field is in order and has its shortest form. |
 | `census.rt` | A block that passes the check has at most the allowed number of transactions and signatures. The counts inside evidence stay below their limits. |
 | `checked.rt` | A vote whose signature was checked. `ballots.rt` counts no other vote, and only this module makes one, from the exact bytes that the signature must cover. So whoever counts for a block has a signed vote for it, of this height, round and kind (`signed` in `proofs/Checked.antt`). That the caller gives the true result of the signature check is tested only. |
 | `ballots.rt` | The votes of one round, block by block. A validator counts at most once for a block, and only for a block that it voted for. A block has the majority as soon as its voters have more than two thirds of the power, and the majority never changes. |
@@ -143,6 +144,7 @@ for a good tree, as its row says:
 | `heads.rt` | Which headers are taken. A header is good only when it passes the checks of `ValidateBasic` in Go, and a light client takes one only when it has the hash, height, time and validators that the trusted header allows; `light_verify.rt` then counts the signatures. |
 | `trail.rt` | What a light client reads from its blocks and finds in its store. After a step that was too large, the next height is always above the trusted one and below the one that failed, so the search ends. |
 | `witness.rt` | Whom a light client asks for a block. The primary answers first; when it has nothing, the first witness that has the block becomes the primary, and at least one witness must stay. |
+| `accuse.rt` | The evidence of an attack on a light client. Everyone who is accused signed the conflicting block, and every member who did so against the rules is accused, in the order of power and address. |
 | `sha256.rt` | The hash is the one of FIPS 180-4, for a message of any length that memory can hold and in any number of parts. This includes `Hasher`, which takes the parts one by one (`Taken` in `specs/Sha256.antt`). |
 | `merkle.rt` | The root of a list is the root of RFC 6962 over it. A path gives the root that its aunts define, or nothing when their number is wrong. A path that ends in the root of a list has the item at its index, or it holds two different messages with one SHA-256 hash. |
 | `nmt.rt` | The root of a row or a column of the data square. It is the namespaced Merkle root over one or more nodes, or nothing when their namespaces are out of order or their number is not a power of two. Two lists of as many nodes with one root are the same list, or they show two different messages with one SHA-256 hash. |
@@ -155,6 +157,8 @@ for a good tree, as its row says:
 | `fixed.rt` | The signed numbers and the decimals of the SDK, on `limbs.rt`. Sum, product and quotient are exact, with the sign and the rounding toward zero of Go. A decimal becomes whole toward zero, up, or to the nearest number, with ties to the even one. A number fits when it is less than 2^256. |
 | `decimal.rt` | The operations of the SDK on whole numbers and decimals: each result is the exact one, rounded in the way of Go, and in the range that the store holds. An error means that the result is out of range, or a division by zero. |
 | `exist.rt` | ICS-23 proofs about the state tree (IAVL) of another chain. When a proof of membership gives the root of a sorted tree, a lookup of the key in this tree gives this value. When the proofs of the pairs on both sides of a gap give the root, a lookup of the key gives nothing; this also holds before the first pair and after the last one. For the app hash above this tree, an accepted proof shows that the chain has a store with this name and this root. `across` joins both proofs, from the app hash to the value of a key. The exception in each case is that the state and a proof contain two different messages with the same hash. That `ics23.rt` decodes the proofs and refuses what Go refuses, longer leaf prefixes for the app hash, and the proofs for other kinds of trees are tested only. |
+| `ics23.rt` | ICS-23 proofs under the proof spec of an IBC client, which anyone can write. No input stops the node, and the loops end. An accepted proof of membership has a leaf and steps that fit the spec, and their hashes lead to the root. An accepted proof of absence has valid proofs of the pairs beside the key, with the key between them, and their paths are neighbors (`neighbors_beside` in `proofs/Ics23Facts.antt`). A chain of proofs leads from the value to the app hash. The panics of Go give code 111222 exactly where the spec names them. The hashes are foreign code, and that they have the sizes of the spec and that number 1 is SHA-256 is assumed and tested. That Go accepts and refuses the same proofs is tested only. |
+| `multikey.rt` | The key tree of a multisig account. The address is the first 20 bytes of the SHA-256 hash of the Amino encoding of the whole tree, with at most 10 levels and 100 single keys. The signatures to check are those of the members whose bit is on, at each level at least as many as the threshold, each with the key and the mode of its own member (`Signs` in `specs/Multikey.antt`). The same holds for the keys that gas is paid for, the signatures that are missing in a simulation, and the events of a signature. That `multisig.rt` then checks each signature over the right document is tested only. |
 | `saved.rt` | A node of the state tree has one saved form. Reading gives back exactly the node that was written, whatever follows it, and never refuses it. That the database keeps the bytes, and that `state.rt` saves each new node, is tested only. |
 | `record.rt` | The frame around each record of the consensus log. After a crash the log has all frames that were written, and maybe a part of one more. The reader then gives exactly the records that were written, in their order, and stops (`recovered`). This holds for any checksum of 32 bits. The log of the validator key (`signer_wal.rt`) uses the same frame, and does not start with a torn or damaged record. That `bft_wal.rt` reads the files in order, computes the checksum of Go, and finds and repairs damage, is tested only. |
 | `multistore.rt` | The app hash is the Merkle root over the name and the root of each store. Two states with one app hash have the same stores with the same roots, or they show two different messages with one SHA-256 hash. The stores are in the order of their names, whatever order they come in. |
@@ -207,7 +211,8 @@ The proofs do not cover:
   that `prove.sh` lists are safe to call, return and do not panic. They are the
   Rust library for signatures, hashes, HTTP/2 and compression. The node hashes
   with the SHA-256 instructions of the CPU when it has them. That `sha256_blocks` then
-  gives the state that `sha256.rt` would give is an assumption too.
+  gives the state that `sha256.rt` would give is an assumption
+  too, and that `cosmos_address` keeps the length of its output.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
 - That a repaired square has its original bytes (`repair.rt`). The node encodes
