@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Eighty-nine modules have contracts too. Their functions do what `specs/` says.
+106 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -192,6 +192,14 @@ for a good tree, as its row says:
 | `minting.rt` | The arithmetic of `mint.rt`. An amount is the number of its digits, and each number below 2^128 is accepted. The rate of a year and the coins of a block are those of `inflation.rt` for the time between two blocks. The store is tested only. |
 | `queue_keys.rt` | The keys and records of the queues in `unbond.rt`, byte for byte. The text of a time is the one of `calendar.rt` for the seconds since 1970. A text that is read as a time is the start of the text of this time, and the places that are not there are zeros. The end of an unbonding is the sum of the time and the delay, with less than a second of nanoseconds. The store is tested only. |
 | `json.rt` | The fields of a genesis file. A UTC time gives the timestamp message of the time that its text shows. A string is written as it is unescaped, or left out. An enumeration is the place of its name, or its number. |
+| `literal.rt` | The integers and decimals in the text of a transaction, in the literal syntax of Go. An accepted text gives the number of its digits in its base, inside the limits of the SDK, and is stored as this number in plain digits with its sign (`Canonical` in `specs/Literal.antt`). |
+| `go_text.rt` | Text that Go does not check for UTF-8. `restore` puts back each byte that `go_string` has replaced. That the two are inverse is tested only. |
+| `tx_schema.rt` | The table of message types that a release knows. A type URL gives the type with its name, and a field gives its entry, or none when the release does not have it. A field with a Go type of its own holds a number, address, time or duration in the limits of Go (`Custom` in `specs/TxSchema.antt`). |
+| `tx_envelope.rt` | The outside of a transaction. An accepted envelope has only fields of bytes, in order, each with its length in the shortest form (ADR-027). The envelope with places in the square gives back the transaction inside it. |
+| `blob_tx.rt` | A transaction with blobs. An accepted one has one blob or more, each with a namespace, version, signer and data that are valid together. It gives back the transaction inside it, and except in old releases it is the one encoding of its parts (`Holds` in `specs/BlobTx.antt`). |
+| `tx_fields.rt` | The fields of a decoded message. At each depth, an accepted message has only fields of the table with the right wire type, or, where Go permits it, fields whose number says that they can be left out (`Known` in `specs/TxFields.antt`). Each `Any` has a type that its place accepts. |
+| `tx_form.rt` | The form that Go gives a decoded message: only fields of the table, in its order, each number in its shortest form. An accepted transaction has all the rules above for its envelope, body and signer data (`Accepted` in `specs/TxForm.antt`). Each function returns for any bytes. |
+| `address.rt` | Bech32 addresses. An accepted text is a prefix, the digit 1 and letters with a right checksum, all in one case, and the bytes that are returned have the bits of these letters. An account has the asked prefix and 1 to 255 bytes. The text that is written has the right checksum too. The comparison without case has no contract. |
 | `blocksync.rt` | The first check of a block sync message, before the node decodes it. A message that passes has at most the allowed size, count of fields, transactions, votes, vote extensions and signatures in its evidence (`Checked` in `specs/Blocksync.antt`). That a good message always passes is tested only. |
 | `netaddr.rt` | The address of a peer. The node ID, the split of host and port, the test of a domain name, the choice of IPv4 first, the routable ranges and the group of an address for the address book follow `specs/Netaddr.antt`. The DNS lookup is outside of the proof. |
 | `validator.rt` | The requests of the consensus to the validator key. The signed bytes are those of `canonical.rt` for the vote or proposal in the request, `guard.rt` gave a permit for them, and a request for the same place gets the old signature and time back. The check of a signature is outside of the proof. |
@@ -211,7 +219,9 @@ The proofs do not cover:
   Rust library for signatures, hashes, HTTP/2 and compression. The node hashes
   with the SHA-256 instructions of the CPU when it has them. That `sha256_blocks` then
   gives the state that `sha256.rt` would give is an assumption
-  too, and that `cosmos_address` keeps the length of its output.
+  too, and that `cosmos_address` keeps the length of its output, that
+  `valid_p256` returns, and that `ics23_hash` returns a digest of the right size,
+  which is SHA-256 for its first kind.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
 - That a repaired square has its original bytes (`repair.rt`). The node encodes

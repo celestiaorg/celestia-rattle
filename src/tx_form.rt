@@ -1,0 +1,992 @@
+// The encoding that Go gives a decoded transaction, and the checks of a whole
+// transaction. The rules of the release are an argument.
+use crate::{blob_tx::blob, literal::canonical_number, proto::Msg, tx_envelope::*, tx_fields::*, tx_schema::*, wire::Reader};
+use std::borrow::Cow;
+ghost { use Rattle.app.specs.Proto as proto };
+ghost { use Rattle.app.specs.Reader as reader };
+ghost { use Rattle.app.specs.TxFields as known };
+ghost { use Rattle.app.specs.TxForm as spec };
+ghost { use Rattle.app.specs.TxSchema as schema };
+ghost { from native.List use get_elem? };
+
+type Res<T> = Result<T, &'static str>;
+
+#[total]
+pub fn cosmos_tx(rules: &Rules, data: &[u8], legacy: bool) -> Result<Vec<u8>, String>
+    ensures { (out : _) → result ≡ Ok out → (values : _) × (out ≡ spec.each 1 values) }
+{
+    let out = host_wire(rules, legacy, data, None, 0)?;
+    let mut normalized = Vec::new();
+    for item in parse(&out)?.many(1) {
+        let mut form = Form::new(legacy);
+        form.host = true;
+        let value = normal(rules, item, id(rules, "google.protobuf.Any"), 0, &mut form)?;
+        unpack_host(rules, &value, legacy)?;
+        crate::proto::bytes(&mut normalized, 1, &value);
+    }
+    Ok(normalized)
+}
+
+// Each message of the body, and each extension, is an Any with the right interface.
+#[total]
+fn unpack_all(rules: &Rules, legacy: bool, values: &[&[u8]], iface: usize) -> Result<(), String>
+    ensures { known.When (known.All (λ it. known.Unpacks rules.now false legacy iface it.now) values.now) result }
+{
+    for value in values {
+        unpack_mode(rules, false, legacy, value, iface, nesting(rules.version), &mut 100)?;
+    }
+    Ok(())
+}
+// Returns the normalized transaction.
+#[total]
+fn sdk<'a>(rules: &Rules, tx: &'a [u8], legacy: bool) -> Result<Cow<'a, [u8]>, String>
+    ensures { spec.Accepts rules.now legacy tx.now result }
+{
+    let (raw_type, body_type, auth_type) = (
+        id(rules, "cosmos.tx.v1beta1.TxRaw"),
+        id(rules, "cosmos.tx.v1beta1.TxBody"),
+        id(rules, "cosmos.tx.v1beta1.AuthInfo"),
+    );
+    envelope(tx)?;
+    walk(rules, tx, raw_type, false, legacy, false)?;
+    let raw = parse(tx)?;
+    walk(rules, raw.b(1), body_type, true, legacy, false)?;
+    walk(rules, raw.b(1), body_type, true, legacy, true)?;
+    let mut form = Form::new(legacy);
+    let content = normal(rules, raw.b(1), body_type, 0, &mut form)?;
+    let body = parse(&content)?;
+    unpack_all(rules, legacy, &body.many(1), 0)?;
+    unpack_all(rules, legacy, &body.many(1023), 9)?;
+    unpack_all(rules, legacy, &body.many(2047), 9)?;
+    walk(rules, raw.b(2), auth_type, false, legacy, false)?;
+    walk(rules, raw.b(2), auth_type, false, legacy, true)?;
+    let auth = normal(rules, raw.b(2), auth_type, 0, &mut form)?;
+    for signer in parse(&auth)?.many(1) {
+        unpack_mode(rules, false, legacy, parse(signer)?.b(1), 1, nesting(rules.version), &mut 100)?;
+    }
+    Ok(normalized(tx, &raw, &content, &auth, form.lost))
+}
+
+#[total]
+pub fn validate(rules: &Rules, tx: &[u8], legacy: bool) -> Result<(), String>
+    ensures { spec.Decodes rules.now legacy tx.now result }
+{
+    decoded(rules, tx, legacy)?;
+    Ok(())
+}
+
+// An index wrapper holds a transaction with one message, which pays for blobs.
+#[total]
+fn only_pays(inner: &[u8]) -> Result<(), String>
+    ensures { (ok : _) → result ≡ Ok ok → spec.OnlyPays inner.now }
+{
+    let body = parse(parse(inner)?.b(1))?;
+    if body.many(1).len() != 1 {
+        return Err("index wrapper txs must contain exactly one message".into());
+    }
+    if !crate::rules::same(parse(body.b(1))?.b(1), PAY_FOR_BLOBS) {
+        return Err("index wrapper txs must contain a MsgPayForBlobs".into());
+    }
+    Ok(())
+}
+
+// Keep the original SDK bytes for signature verification after peeling
+// the optional BlobTx and IndexWrapper envelopes.
+#[total]
+pub fn decoded<'a>(rules: &Rules, tx: &'a [u8], legacy: bool) -> Result<Cow<'a, [u8]>, String>
+    ensures { spec.Decodes rules.now legacy tx.now result }
+{
+    if !legacy && tx.is_empty() {
+        return Err("tx bytes are empty".into());
+    }
+    let raw = blob(tx, legacy)?;
+    let (inner, wrapped) = match index_wrapper(raw) {
+        Ok(inner) => (inner, true),
+        Err(_) => (raw, false),
+    };
+    let tx = match sdk(rules, inner, legacy) {
+        Ok(tx) => tx,
+        Err(e) => return Err(if e.ends_with(": panic") { e } else { format!("{e}: tx parse error") }),
+    };
+    if !legacy && wrapped {
+        only_pays(inner)?;
+    }
+    Ok(tx)
+}
+// A proposal and an allowance store the value of a nested Any as sent, and the
+// error of a MsgExec prints it. All use the decoded message. So the normal form
+// of such an Any holds the original value before the decoded one.
+#[total]
+pub fn sent<'a>(any: &Msg<'a>) -> &'a [u8]
+    ensures { result.now ≡ spec.first (proto.key 2) any.now.fields }
+{
+    let parts = any.many(2);
+    if parts.is_empty() { &[] } else { parts[0] }
+}
+// An Any is the only message that keeps its unknown fields in Go.
+#[total]
+fn extras(any: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.Rest any.now result }
+{
+    let mut out = Vec::new();
+    let mut r = Reader { rest: any };
+    while !r.rest.is_empty() {
+        let start = r.rest;
+        let tag = r.number()?;
+        if tag % 8 == 3 {
+            r.group(tag / 8)?;
+        } else {
+            r.skip(tag)?;
+        }
+        if tag / 8 > 2 {
+            out.extend_from_slice(&start[..start.len() - r.rest.len()]);
+        }
+    }
+    Ok(out)
+}
+struct Form {
+    legacy: bool,
+    // The packet of an interchain account can hold unknown fields.
+    host: bool,
+    // Unknown fields were dropped.
+    lost: bool,
+    // Whether the next Any is stored (1), or is nested in a stored one (2).
+    keep: usize,
+}
+impl Form {
+    #[total]
+    fn new(legacy: bool) -> Self
+        ensures { result ≡ record { legacy = legacy; host = false; lost = false; keep = 0 } }
+    {
+        Self {
+            legacy,
+            host: false,
+            lost: false,
+            keep: 0,
+        }
+    }
+}
+// The decoded form of a message in an Any.
+#[total]
+pub fn unpacked(rules: &Rules, any: &[u8], legacy: bool) -> Res<Vec<u8>>
+    ensures { spec.NormalAny rules.now any.now result }
+{
+    normal(rules, any, id(rules, "google.protobuf.Any"), 0, &mut Form::new(legacy))
+}
+// The decoded form of a key that is in the state. An interchain account can put
+// unknown fields there.
+#[total]
+pub fn held_key(rules: &Rules, any: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.NormalAny rules.now any.now result }
+{
+    let mut form = Form::new(false);
+    form.host = true;
+    normal(rules, any, id(rules, "google.protobuf.Any"), 0, &mut form)
+}
+// The Any that Go encodes again: with its value as sent.
+#[total]
+pub fn original(rules: &Rules, any: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.EncodedAny rules.now any.now result }
+{
+    encoded(rules, any, id(rules, "google.protobuf.Any"), Style::Go)
+}
+// Whether Go has a pointer for this entry of a message, so that it can be absent.
+#[total]
+fn pointer(ty: usize, at: usize) -> bool {
+    crate::table::at(crate::table::at(crate::text_fields::FIELDS, ty), at).1
+}
+// The fields of a delegated message.
+#[total]
+fn fill(rules: &Rules, raw: &[u8], ty: usize) -> Res<Vec<u8>>
+    ensures { spec.Filled rules.now ty result }
+{
+    let m = parse(raw)?;
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for &entry in row(rules, ty).4 {
+        let required = !entry.3 && !pointer(ty, at);
+        at = at.wrapping_add(1);
+        fill_field(rules, &mut out, raw, &m, entry, required)?;
+    }
+    Ok(out)
+}
+#[total]
+fn fill_field(rules: &Rules, out: &mut Vec<u8>, raw: &[u8], m: &Msg, entry: Entry, required: bool) -> Res<()>
+    requires { reader.Message true raw.now m.now.fields [] }
+    ensures { spec.Adds entry.0 out.old out.new result }
+{
+    let (field, kind, child, _, custom) = entry;
+    if custom == 1 && required && m.b(field).is_empty() {
+        crate::proto::bytes(out, field, b"0");
+        return Ok(());
+    }
+    let values = m.many(field);
+    let mut i = 0usize;
+    while i < values.len() {
+        if kind == 11 && !is_any(rules, child) {
+            crate::proto::bytes(out, field, &fill(rules, values[i], child)?);
+        } else {
+            crate::proto::bytes(out, field, values[i]);
+        }
+        i += 1;
+    }
+    crate::proto::integer(out, field, m.n(field));
+    Ok(())
+}
+// Go encodes a delegated message to find its signers. That turns its omitted
+// integers into zeros, before the message runs.
+#[total]
+pub fn delegated(rules: &Rules, any: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.Delegated rules.now any.now result }
+{
+    let any = parse(any)?;
+    let Ok(ty) = resolve(rules, any.b(1), false) else {
+        return Err("unknown delegated message");
+    };
+    let mut out = crate::proto::message(1, any.b(1));
+    crate::proto::bytes(&mut out, 2, &fill(rules, any.b(2), ty)?);
+    Ok(out)
+}
+// The content of a singular text or bytes field. An empty part does not change
+// a Go number that an earlier part set, except if the number is a pointer.
+#[total]
+fn single<'a>(m: &Msg<'a>, field: usize, custom: u8, pointer: bool) -> &'a [u8]
+    ensures last { (pointer ≡ true) ⊎ ((custom ≡ 1 → ⊥) × (custom ≡ 2 → ⊥)) → result.now ≡ proto.last_bytes (proto.key field) m.now.fields }
+    ensures some { (result.now ≡ []) ⊎ ((i : ℕ) × (part : _) × (get_elem? (reader.every (λ f. f.data) (proto.key field) m.now.fields) i ≡ Some part) × (part.now ≡ result.now)) }
+{
+    if matches!(custom, 1 | 2) && !pointer {
+        let parts = m.many(field);
+        let mut i = parts.len();
+        while i > 0 {
+            i -= 1;
+            if !parts[i].is_empty() {
+                return parts[i];
+            }
+        }
+        return b"";
+    }
+    m.b(field)
+}
+// The encoding that Go gives a message after decoding it. Missing integers and
+// addresses stay missing, because Go tells them from zero before it encodes.
+#[total]
+fn normal(rules: &Rules, raw: &[u8], ty: usize, depth: usize, form: &mut Form) -> Res<Vec<u8>>
+    ensures { spec.Formed rules.now ty depth raw.now result }
+{
+    // Each level copies its content, so bound the work. Go refuses more than ten
+    // levels of Any. The mode of a deeper multisig keeps its encoding.
+    if depth > 200 {
+        return Ok(raw.to_vec());
+    }
+    let (name, _, _, _, fields) = row(rules, ty);
+    let outer = form.keep;
+    if matches!(
+        name,
+        "cosmos.gov.v1.MsgSubmitProposal"
+            | "cosmos.feegrant.v1beta1.MsgGrantAllowance"
+            | "cosmos.authz.v1beta1.MsgExec"
+            | "ibc.core.client.v1.MsgCreateClient"
+            | "ibc.core.client.v1.MsgUpdateClient"
+    ) {
+        form.keep = form.keep.max(1);
+    } else if name == "cosmos.crypto.multisig.LegacyAminoPubKey" {
+        form.keep = 2;
+    }
+    let m = parse(raw)?;
+    let one = choice(name);
+    let last = m.last_message(one).map(|v| v.0);
+    let mut known = Vec::with_capacity(fields.len());
+    for f in fields {
+        known.push(f.0);
+    }
+    if m.other_than(&known) {
+        form.lost = true;
+    }
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for &entry in fields {
+        let pointer = pointer(ty, at);
+        at = at.wrapping_add(1);
+        let member = contains(one, entry.0);
+        if unknown(rules.version, name, entry.0, form.legacy) || (member && last != Some(entry.0)) {
+            continue;
+        }
+        normal_field(rules, &mut out, &m, name, entry, member, pointer, depth, form)?;
+    }
+    if crate::rules::same(name.as_bytes(), b"google.protobuf.Any") {
+        out.extend_from_slice(&extras(raw)?);
+    }
+    form.keep = outer;
+    Ok(out)
+}
+#[total]
+fn contains(items: &[usize], value: usize) -> bool
+    ensures { result ≡ proto.has value items.now }
+{
+    for &item in items {
+        if item == value {
+            return true;
+        }
+    }
+    false
+}
+#[total]
+fn normal_field(
+    rules: &Rules,
+    out: &mut Vec<u8>,
+    m: &Msg,
+    name: &str,
+    entry: Entry,
+    member: bool,
+    pointer: bool,
+    depth: usize,
+    form: &mut Form,
+) -> Res<()>
+    requires { depth ≤ 200 }
+    ensures { spec.Adds entry.0 out.old out.new result }
+{
+    use crate::proto::{bytes, integer};
+    let (field, kind, child, many, custom) = entry;
+    let required = !many && !member && !pointer;
+    match kind {
+        11 if many => {
+            let values = m.many(field);
+            let mut i = 0usize;
+            while i < values.len() {
+                bytes(out, field, &normal(rules, values[i], child, depth + 1, form)?);
+                i += 1;
+            }
+        }
+        // Go merges the parts of a message. It replaces a whole time, and a
+        // whole member of a oneof.
+        11 => {
+            let values = m.many(field);
+            if values.is_empty() {
+                if required && custom == 0 {
+                    bytes(out, field, &normal(rules, &[], child, depth + 1, form)?);
+                }
+            } else if member || matches!(custom, 4 | 8) {
+                bytes(out, field, &normal(rules, m.b(field), child, depth + 1, form)?);
+            } else {
+                bytes(out, field, &normal(rules, &values.concat(), child, depth + 1, form)?);
+            }
+        }
+        9 | 12 if many => {
+            let values = m.many(field);
+            let mut i = 0usize;
+            while i < values.len() {
+                bytes(out, field, values[i]);
+                i += 1;
+            }
+        }
+        9 | 12 => {
+            let v = single(m, field, custom, pointer);
+            // Go decodes the value of a registered Any in the same way.
+            if name == "google.protobuf.Any" && field == 2 {
+                if let Ok(inner) = resolve(rules, m.b(1), false) {
+                    let next = normal_value(rules, v, inner, depth, form)?;
+                    if form.keep == 2 && !crate::rules::same(&next, v) {
+                        bytes(out, field, v);
+                        bytes(out, field, &next);
+                    } else if !next.is_empty() {
+                        bytes(out, field, &next);
+                    }
+                    return Ok(());
+                }
+            }
+            if matches!(custom, 1 | 2) && !v.is_empty() {
+                // Go numbers can have a base prefix, a sign or zeros.
+                bytes(out, field, &canonical_number(rules.version, v, custom == 2)?);
+            } else if !v.is_empty() || member || (custom != 0 && !m.many(field).is_empty()) {
+                bytes(out, field, v);
+            }
+        }
+        _ if many => {
+            let mut packed = Vec::new();
+            for n in m.numbers(field)? {
+                crate::wire::number(&mut packed, whole(kind as usize, n));
+            }
+            if !packed.is_empty() {
+                bytes(out, field, &packed);
+            }
+        }
+        _ => integer(out, field, whole(kind as usize, m.n(field))),
+    }
+    Ok(())
+}
+// The value of an Any with a type of the table. Every part must be valid, also
+// one that a later part replaces. The unpacking step reports the others.
+#[total]
+fn normal_value(rules: &Rules, sent: &[u8], ty: usize, depth: usize, form: &mut Form) -> Res<Vec<u8>>
+    requires { depth ≤ 200 }
+{
+    let host;
+    let value = if form.host {
+        let Ok(strict) = host_wire(rules, form.legacy, sent, Some(ty), 0) else {
+            return Ok(sent.to_vec());
+        };
+        host = strict;
+        host.as_slice()
+    } else {
+        if walk(rules, sent, ty, true, form.legacy, true).is_err() {
+            return Ok(sent.to_vec());
+        }
+        sent
+    };
+    let keep = form.keep;
+    if keep == 1 {
+        form.keep = 2;
+    }
+    let next = normal(rules, value, ty, depth + 19, form)?;
+    form.keep = keep;
+    Ok(next)
+}
+struct WireError {
+    path: String,
+    reason: String,
+}
+impl From<&str> for WireError {
+    #[total]
+    fn from(reason: &str) -> Self {
+        Self {
+            path: String::new(),
+            reason: reason.into(),
+        }
+    }
+}
+impl WireError {
+    #[total]
+    fn field(mut self, rules: &Rules, ty: usize, field: usize) -> Self {
+        let name = row(rules, ty).0.rsplit('.').next().unwrap_or_default();
+        let key = if name == "ModeInfo" {
+            "sum"
+        } else {
+            crate::table::at(crate::amino_fields::FIELDS, ty)
+                .2
+                .iter()
+                .find(|f| f.0 == field)
+                .map_or("", |f| f.1)
+        };
+        self.path.push_str(&format!("{name}.{key}: "));
+        self
+    }
+    #[total]
+    fn query(self, root: &str) -> (usize, String)
+        ensures { result.0 ≡ 18 }
+    {
+        (
+            18,
+            format!(
+                "failed to decode Protobuf message: {}{root}.tx: {}: invalid request",
+                self.path, self.reason
+            ),
+        )
+    }
+}
+// Go can decode deeper multisig trees than the protobuf request parser.
+// Fold ModeInfo from the leaves using a heap stack, preserving child order.
+#[total]
+fn modes(rules: &Rules, raw: &[u8]) -> Result<Vec<u8>, WireError>
+    ensures { (out : _) → result ≡ Ok out → spec.Mode out }
+{
+    use crate::proto::{bytes, message};
+    let mut stack: Vec<(&[u8], Option<usize>)> = Vec::new();
+    stack.push((raw, None));
+    let mut built: Vec<Vec<u8>> = Vec::new();
+    while let Some((input, start)) = stack.pop() {
+        if let Some(at) = start {
+            let mut multi = canonical(rules, input, id(rules, "cosmos.tx.v1beta1.ModeInfo.Multi"), 0, Style::Go)?;
+            for child in built.split_off(at.min(built.len())) {
+                bytes(&mut multi, 2, &child);
+            }
+            built.push(message(2, &multi));
+            continue;
+        }
+        let mode = parse(input)?;
+        match mode.variant() {
+            Ok((1, value)) => built.push(message(
+                1,
+                &canonical(rules, value, id(rules, "cosmos.tx.v1beta1.ModeInfo.Single"), 0, Style::Go)?,
+            )),
+            Ok((2, value)) => {
+                let children = parse(value)?.many(2);
+                stack.push((value, Some(built.len())));
+                let mut i = children.len();
+                while i > 0 {
+                    i -= 1;
+                    stack.push((children[i], None));
+                }
+            }
+            _ => built.push(Vec::new()),
+        }
+    }
+    match built.pop() {
+        Some(out) => Ok(out),
+        None => Err("missing mode info".into()),
+    }
+}
+// The SDK tx service round-trips TxBody and AuthInfo through protobuf.
+// Preserve opaque Any.value bytes, even for types the encoder cannot route.
+#[derive(Clone, Copy)]
+enum Style {
+    // From a text format, without the decoding of custom types.
+    Text,
+    Go,
+    // As Go, in app version 9.
+    Legacy,
+}
+// The error of a message that cannot be read.
+#[total]
+fn unreadable(raw: &[u8], why: &str) -> WireError {
+    if why == "invalid wire type" {
+        let mut reader = Reader { rest: raw };
+        if let Ok(tag) = reader.number() {
+            if tag % 8 > 5 {
+                return format!("invalid wire type value: {}", tag % 8).as_str().into();
+            }
+        }
+    }
+    why.into()
+}
+#[total]
+fn canonical(rules: &Rules, raw: &[u8], ty: usize, depth: usize, style: Style) -> Result<Vec<u8>, WireError>
+    ensures { spec.Encodes rules.now ty raw.now result }
+{
+    let decode = !matches!(style, Style::Text);
+    let (name, _, _, _, fields) = row(rules, ty);
+    if decode && crate::rules::same(name.as_bytes(), b"cosmos.tx.v1beta1.ModeInfo") {
+        return modes(rules, raw);
+    }
+    if depth >= 100 {
+        return Err("recursion limit reached".into());
+    }
+    let m = match parse(raw) {
+        Ok(m) => m,
+        Err(why) => return Err(unreadable(raw, why)),
+    };
+
+    let mut out = Vec::new();
+    let oneof = match name {
+        "cosmos.tx.v1beta1.ModeInfo" => match m.variant() {
+            Ok((field, _)) => Some(field),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    let folded = decode && name == "cosmos.tx.v1beta1.ModeInfo.Multi";
+    let mut at = 0usize;
+    for &entry in fields {
+        // gogoproto always writes a member that is not a Go pointer.
+        let required = decode && !entry.3 && !pointer(ty, at);
+        at = at.wrapping_add(1);
+        if (folded && entry.0 == 2) || oneof.is_some_and(|n| n != entry.0) {
+            continue;
+        }
+        canonical_field(rules, &mut out, raw, &m, ty, entry, required, depth, style)?;
+    }
+    if crate::rules::same(name.as_bytes(), b"google.protobuf.Any") {
+        out.extend_from_slice(&extras(raw)?);
+    }
+    Ok(out)
+}
+#[total]
+fn canonical_field(
+    rules: &Rules,
+    out: &mut Vec<u8>,
+    raw: &[u8],
+    m: &Msg,
+    ty: usize,
+    entry: Entry,
+    required: bool,
+    depth: usize,
+    style: Style,
+) -> Result<(), WireError>
+    requires { (depth < 100) × reader.Message true raw.now m.now.fields [] }
+    ensures { spec.Adds entry.0 out.old out.new result }
+{
+    use crate::proto::{bytes, integer};
+    let (field, kind, child, many, custom) = entry;
+    let name = row(rules, ty).0;
+    match kind {
+        11 => {
+            if name == "cosmos.staking.v1beta1.StakeAuthorization" && matches!(field, 2 | 3) {
+                if let Some((tag, v)) = m.last_message(&[2, 3]) {
+                    if tag == field {
+                        bytes(out, field, &canonical(rules, v, child, depth + 1, style)?);
+                    }
+                }
+                return Ok(());
+            }
+            let values = m.many(field);
+            if many {
+                let mut i = 0usize;
+                while i < values.len() {
+                    match canonical(rules, values[i], child, depth + 1, style) {
+                        Ok(value) => bytes(out, field, &value),
+                        Err(e) => return Err(e.field(rules, ty, field)),
+                    }
+                    i += 1;
+                }
+            } else if values.is_empty() && required && custom == 4 {
+                // The zero time.Time is in the year 1.
+                let mut zero = Vec::new();
+                integer(&mut zero, 1, -62135596800i64 as usize);
+                bytes(out, field, &zero);
+            } else if !values.is_empty() || required {
+                match canonical(rules, &values.concat(), child, depth + 1, style) {
+                    Ok(value) => bytes(out, field, &value),
+                    Err(e) => return Err(e.field(rules, ty, field)),
+                }
+            }
+        }
+        9 | 12 => {
+            if many {
+                let values = m.many(field);
+                let mut i = 0usize;
+                while i < values.len() {
+                    bytes(out, field, values[i]);
+                    i += 1;
+                }
+            } else if !matches!(style, Style::Text)
+                && matches!(custom, 1..=3)
+                // The receiver of a route was free text until app version 10.
+                && !(custom == 3
+                    && matches!(style, Style::Legacy)
+                    && name == "hyperlane.warp.v1.RemoteRouter")
+            {
+                let v = single(m, field, custom, !required);
+                let value = match custom {
+                    1 | 2 if v.is_empty() => b"0".to_vec(),
+                    1 | 2 => canonical_number(rules.version, v, custom == 2)?,
+                    _ if v.is_empty() => format!("0x{:064x}", 0).into_bytes(),
+                    _ => {
+                        let digits = v.strip_prefix(b"0x").unwrap_or(v);
+                        [b"0x", digits].concat().to_ascii_lowercase()
+                    }
+                };
+                if required || !v.is_empty() {
+                    bytes(out, field, &value);
+                }
+            } else {
+                let v = if name == "google.protobuf.Any" && field == 2 { sent(m) } else { m.b(field) };
+                if !v.is_empty() {
+                    bytes(out, field, v);
+                }
+            }
+        }
+        3 | 4 | 5 | 8 | 13 | 14 => {
+            if many {
+                let mut packed = Vec::new();
+                for n in m.numbers(field)? {
+                    crate::wire::number(&mut packed, whole(kind as usize, n));
+                }
+                if !packed.is_empty() {
+                    bytes(out, field, &packed);
+                }
+            } else {
+                integer(out, field, whole(kind as usize, m.n(field)));
+            }
+        }
+        _ => return Err("unsupported tx field".into()),
+    }
+    Ok(())
+}
+#[total]
+fn encoded(rules: &Rules, raw: &[u8], ty: usize, style: Style) -> Res<Vec<u8>>
+    ensures { spec.Encodes rules.now ty raw.now result }
+{
+    match canonical(rules, raw, ty, 0, style) {
+        Ok(out) => Ok(out),
+        Err(_) => Err("invalid message encoding"),
+    }
+}
+// Decode a message as Go does and encode it again.
+#[total]
+pub fn gogo(rules: &Rules, raw: &[u8], name: &str) -> Result<Vec<u8>, String>
+    ensures { (out : _) → result ≡ Ok out → (ty : ℕ) × (strict : _) × schema.Named rules.now name.now ty × spec.Encoding rules.now ty strict out }
+{
+    let strict = loose(rules, raw, name)?;
+    match canonical(rules, &strict, id(rules, name), 0, Style::Go) {
+        Ok(out) => Ok(out),
+        Err(e) => Err(e.reason),
+    }
+}
+#[total]
+pub fn repack(rules: &Rules, url: &[u8], raw: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → (ty : ℕ) × schema.Resolves rules.now url.now ty × spec.Encoding rules.now ty raw.now out }
+{
+    repack_for(rules, url, raw, false)
+}
+#[total]
+pub fn repack_for(rules: &Rules, url: &[u8], raw: &[u8], legacy: bool) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → (ty : ℕ) × schema.Resolves rules.now url.now ty × spec.Encoding rules.now ty raw.now out }
+{
+    let Ok(ty) = resolve(rules, url, false) else {
+        return Err("unknown message");
+    };
+    let style = if legacy { Style::Legacy } else { Style::Go };
+    encoded(rules, raw, ty, style)
+}
+// Marshal the fixed-size addresses of a Hyperlane message, which decode to
+// zero when omitted. Integers keep their input: Go leaves those nil.
+#[total]
+pub fn hyperlane(rules: &Rules, url: &[u8], raw: &[u8], legacy: bool) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → (ty : ℕ) × schema.Resolves rules.now url.now ty × spec.Laid (schema.fields rules.now ty) out }
+{
+    let Ok(ty) = resolve(rules, url, false) else {
+        return Err("unknown message");
+    };
+    match addresses(rules, raw, ty, legacy, 0) {
+        Ok(out) => Ok(out),
+        Err(_) => Err("invalid message encoding"),
+    }
+}
+#[total]
+fn addresses(rules: &Rules, raw: &[u8], ty: usize, legacy: bool, depth: usize) -> Result<Vec<u8>, WireError>
+    ensures { spec.Filled rules.now ty result }
+{
+    let mut out = Vec::new();
+    let m = parse(raw)?;
+    if depth >= 100 {
+        return Err("recursion limit reached".into());
+    }
+    let (name, _, _, _, fields) = row(rules, ty);
+    // The receiver of a route was free text until app version 10.
+    let free = legacy && name == "hyperlane.warp.v1.RemoteRouter";
+    let mut at = 0usize;
+    for &entry in fields {
+        let required = !entry.3 && !pointer(ty, at);
+        at = at.wrapping_add(1);
+        address_field(rules, &mut out, &m, entry, required, free, legacy, depth)?;
+    }
+    Ok(out)
+}
+#[total]
+fn address_field(
+    rules: &Rules,
+    out: &mut Vec<u8>,
+    m: &Msg,
+    entry: Entry,
+    required: bool,
+    free: bool,
+    legacy: bool,
+    depth: usize,
+) -> Result<(), WireError>
+    requires { depth < 100 }
+    ensures { spec.Adds entry.0 out.old out.new result }
+{
+    use crate::proto::bytes;
+    let (field, kind, child, many, custom) = entry;
+    match kind {
+        11 => {
+            let values = m.many(field);
+            if many {
+                let mut i = 0usize;
+                while i < values.len() {
+                    bytes(out, field, &addresses(rules, values[i], child, legacy, depth + 1)?);
+                    i += 1;
+                }
+            } else if required || !values.is_empty() {
+                bytes(out, field, &addresses(rules, &values.concat(), child, legacy, depth + 1)?);
+            }
+        }
+        9 | 12 if many => {
+            let values = m.many(field);
+            let mut i = 0usize;
+            while i < values.len() {
+                bytes(out, field, values[i]);
+                i += 1;
+            }
+        }
+        9 | 12 => {
+            let mut v = m.b(field).to_vec();
+            if custom == 3 && !free {
+                if v.is_empty() && required {
+                    v = format!("0x{:064x}", 0).into_bytes();
+                }
+                v.make_ascii_lowercase();
+            }
+            if !v.is_empty() {
+                bytes(out, field, &v);
+            }
+        }
+        // Enumerations and the numbers with a sign keep their bits.
+        8 | 13 => crate::proto::integer(out, field, whole(kind as usize, m.n(field))),
+        _ => crate::proto::integer(out, field, m.n(field)),
+    }
+    Ok(())
+}
+#[total]
+pub fn legacy_simulation(rules: &Rules, raw: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → (ty : ℕ) × schema.Named rules.now spec.tx_name ty × spec.Encoding rules.now ty raw.now out }
+{
+    match canonical(rules, raw, id(rules, "cosmos.tx.v1beta1.Tx"), 0, Style::Text) {
+        Ok(out) => Ok(out),
+        Err(_) => Err("invalid embedded transaction"),
+    }
+}
+type Refusal = (usize, String);
+#[total]
+fn wire(why: &str) -> Refusal
+    ensures { result.0 ≡ 18 }
+{
+    (18, format!("{why}: invalid request"))
+}
+#[total]
+fn bad(why: &str) -> Refusal
+    ensures { result.0 ≡ 18 }
+{
+    (18, format!("rpc error: code = InvalidArgument desc = {why}: invalid request"))
+}
+#[total]
+pub fn query(rules: &Rules, data: &[u8], decode: bool, legacy: bool) -> Result<Vec<u8>, Refusal>
+    ensures { spec.Answers rules.now decode legacy data.now result }
+{
+    let req = match parse(data) {
+        Ok(req) => req,
+        Err(why) => return Err(wire(why)),
+    };
+    if decode { decode_query(rules, &req, legacy) } else { encode_query(rules, &req) }
+}
+#[total]
+fn decode_query(rules: &Rules, req: &Msg, legacy: bool) -> Result<Vec<u8>, Refusal>
+    ensures { spec.Shows rules.now legacy (proto.last_bytes (proto.key 1) req.now.fields) result }
+{
+    use crate::proto::{bytes, message};
+    let tx = req.b(1);
+    // Go: a missing field is nil, but an empty one is not.
+    if req.many(1).is_empty() {
+        return Err(bad("invalid empty tx bytes"));
+    }
+    if tx.is_empty() && !legacy {
+        return Err(wire("tx bytes are empty"));
+    }
+    let outer = match blob(tx, legacy) {
+        Ok(outer) => outer,
+        Err(why) => return Err(wire(&why)),
+    };
+    let inner = match index_wrapper(outer) {
+        Ok(inner) => inner,
+        Err(_) => outer,
+    };
+    if let Err(why) = sdk(rules, inner, legacy) {
+        return Err(if why.ends_with(": panic") {
+            (111222, format!("{why}: panic"))
+        } else {
+            (6, format!("{why}: tx parse error: unknown request"))
+        });
+    }
+    // Only the wrapper can still be wrong.
+    if let Err(why) = decoded(rules, tx, legacy) {
+        return Err((6, format!("{why}: unknown request")));
+    }
+    let raw = match parse(inner) {
+        Ok(raw) => raw,
+        Err(why) => return Err(wire(why)),
+    };
+    let mut value = Vec::new();
+    for (field, name) in [
+        (1, "cosmos.tx.v1beta1.TxBody"),
+        (2, "cosmos.tx.v1beta1.AuthInfo"),
+    ] {
+        match canonical(rules, raw.b(field), id(rules, name), 0, Style::Go) {
+            Ok(part) => bytes(&mut value, field, &part),
+            Err(e) => return Err(e.query("TxDecodeRequest")),
+        }
+    }
+    for sig in raw.many(3) {
+        bytes(&mut value, 3, sig);
+    }
+    Ok(message(1, &value))
+}
+#[total]
+fn encode_query(rules: &Rules, req: &Msg) -> Result<Vec<u8>, Refusal>
+    ensures { (out : _) → result ≡ Ok out → (value : _) × ((out ≡ []) ⊎ (out ≡ proto.bytes 1 value)) }
+{
+    let parts = req.many(1);
+    if parts.is_empty() {
+        return Err(bad("invalid empty tx"));
+    }
+    let tx = match canonical(rules, &parts.concat(), id(rules, "cosmos.tx.v1beta1.Tx"), 0, Style::Text) {
+        Ok(tx) => tx,
+        Err(e) => return Err(e.query("TxEncodeRequest")),
+    };
+    let raw = match canonical(rules, &tx, id(rules, "cosmos.tx.v1beta1.TxRaw"), 0, Style::Text) {
+        Ok(raw) => raw,
+        Err(e) => return Err(e.query("TxEncodeRequest")),
+    };
+    Ok(if raw.is_empty() {
+        Vec::new()
+    } else {
+        crate::proto::message(1, &raw)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, integer};
+
+    const RULES: Rules = Rules { version: 9, types: crate::registry::TYPES };
+
+    fn any(url: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut out = crate::proto::message(1, url);
+        bytes(&mut out, 2, value);
+        out
+    }
+
+    #[test]
+    fn a_missing_amount_becomes_zero() {
+        let url = b"/cosmos.staking.v1beta1.MsgDelegate";
+        let coin = |denom: &[u8], amount: &[u8]| {
+            let mut coin = crate::proto::message(1, denom);
+            if !amount.is_empty() {
+                bytes(&mut coin, 2, amount);
+            }
+            let mut raw = crate::proto::message(1, b"a");
+            bytes(&mut raw, 3, &coin);
+            any(url, &raw)
+        };
+        assert_eq!(delegated(&RULES, &coin(b"utia", b"")), Ok(coin(b"utia", b"0")));
+        assert_eq!(delegated(&RULES, &coin(b"utia", b"5")), Ok(coin(b"utia", b"5")));
+        assert!(delegated(&RULES, &any(b"/none", b"")).is_err());
+    }
+
+    #[test]
+    fn only_an_any_keeps_unknown_fields_and_after_the_others() {
+        let mut raw = Vec::new();
+        bytes(&mut raw, 7, b"x");
+        integer(&mut raw, 9, 300);
+        let kept = raw.clone();
+        bytes(&mut raw, 1, b"/none");
+        bytes(&mut raw, 2, b"v");
+        assert_eq!(unpacked(&RULES, &raw, false), Ok([any(b"/none", b"v"), kept].concat()));
+        let mut coin = crate::proto::message(7, b"x");
+        bytes(&mut coin, 1, b"utia");
+        let mut form = Form::new(false);
+        assert_eq!(normal(&RULES, &coin, id(&RULES, "cosmos.base.v1beta1.Coin"), 0, &mut form), Ok(crate::proto::message(1, b"utia")));
+        assert!(form.lost);
+        assert_eq!(normal(&RULES, &coin, 0, 201, &mut form), Ok(coin));
+    }
+
+    #[test]
+    fn modes_keep_their_order() {
+        let mode = |n: usize| {
+            let mut out = Vec::new();
+            integer(&mut out, 1, n);
+            crate::proto::message(1, &out)
+        };
+        let multi = |members: &[Vec<u8>]| {
+            let mut out = crate::proto::message(1, b"\x08\x03");
+            for member in members {
+                bytes(&mut out, 2, member);
+            }
+            crate::proto::message(2, &out)
+        };
+        let mut tree = multi(&[mode(1), multi(&[mode(2), Vec::new()]), mode(127)]);
+        for _ in 0..150 {
+            tree = multi(&[tree]);
+        }
+        assert_eq!(modes(&RULES, &tree).ok(), Some(tree));
+    }
+}
