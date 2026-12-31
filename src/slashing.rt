@@ -154,48 +154,52 @@ fn bitmap(
     Ok(was)
 }
 
-// A slash for downtime. Go slashes between the votes, so the events of the
-// votes up to this one come first.
+// A slash for downtime.
 pub struct Penalty {
     pub validator: Vec<u8>,
     pub burned: u128,
     pub factor: u128,
     pub power: usize,
-    pub earlier: Vec<u8>,
 }
-// Counts the votes. Leaves in `out` the events after the last penalty.
-pub fn begin(
-    cache: &mut Cache,
-    tree: &Tree,
-    req: &Msg,
-    out: &mut Vec<u8>,
-    staking: Option<&Tree>,
-) -> Res<Vec<Penalty>> {
-    let mut penalties = Vec::new();
-    let raw_params = cache
-        .read(tree, &[0])
-        .ok_or("missing slashing params")?
-        .to_vec();
-    let params = Msg::parse(&raw_params)?;
-    let size = params.n(1);
-    if size == 0 && !Msg::parse(req.b(2))?.many(2).is_empty() {
-        return Err("invalid signing window");
+
+// The parameters that count the votes of a block.
+pub struct Rules {
+    size: usize,
+    min: usize,
+    factor: Vec<u8>,
+    delay: (usize, usize),
+}
+
+impl Rules {
+    pub fn load(cache: &Cache, tree: &Tree, req: &Msg) -> Res<Self> {
+        let raw = cache.read(tree, &[0]).ok_or("missing slashing params")?;
+        let params = Msg::parse(raw)?;
+        let size = params.n(1);
+        if size == 0 && !Msg::parse(req.b(2))?.many(2).is_empty() {
+            return Err("invalid signing window");
+        }
+        let min = window::least(amount(params.b(2))?, size).ok_or("signing window overflow")?;
+        let delay = Msg::parse(params.b(3))?;
+        Ok(Rules {
+            size,
+            min: min as usize,
+            factor: params.b(5).to_vec(),
+            delay: (delay.n(1), delay.n(2)),
+        })
     }
-    let min = window::least(amount(params.b(2))?, size).ok_or("signing window overflow")? as usize;
-    for vote in Msg::parse(req.b(2))?.many(2) {
+
+    // Count one vote. The caller applies a penalty before it counts the next
+    // vote, because the penalty can jail another validator.
+    pub fn count(
+        &self,
+        cache: &mut Cache,
+        tree: &Tree,
+        req: &Msg,
+        vote: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Res<Option<Penalty>> {
         let v = Msg::parse(vote)?;
         let addr = Msg::parse(v.b(1))?.b(1);
-        // The previous commit may still contain a vote from a validator
-        // jailed at the prior height, before the set change takes effect.
-        if let Some(store) = staking {
-            let op = operator(store, addr).ok_or("validator does not exist")?;
-            let val = store
-                .at(store.root, &key(0x21, op)?)
-                .ok_or("unknown operator")?;
-            if Msg::parse(val)?.n(3) != 0 {
-                continue;
-            }
-        }
         let k = key(1, addr)?;
         let raw = cache
             .read(tree, &k)
@@ -209,7 +213,7 @@ pub fn begin(
             tree,
             addr,
             index
-                .checked_rem(size)
+                .checked_rem(self.size)
                 .ok_or("invalid signed blocks window")?,
             missed,
             false,
@@ -227,21 +231,13 @@ pub fn begin(
                 ],
             );
         }
-        if window::down(req.n(5), info.n(2), size, count, min) {
-            let power = Msg::parse(v.b(1))?.n(3) as u128;
-            let factor = amount(params.b(5))?;
-            let burned = window::burned(power, factor).ok_or("penalty overflow")?;
-            penalties.push(Penalty {
-                validator: addr.to_vec(),
-                burned,
-                factor,
-                power: power as usize,
-                earlier: std::mem::take(out),
-            });
-            let delay = Msg::parse(params.b(3))?;
+        if window::down(req.n(5), info.n(2), self.size, count, self.min) {
+            let power = Msg::parse(v.b(1))?.n(3);
+            let factor = amount(&self.factor)?;
+            let burned = window::burned(power as u128, factor).ok_or("penalty overflow")?;
             let time = Msg::parse(req.b(6))?;
-            let (seconds, nanos) = window::later((time.n(1), time.n(2)), (delay.n(1), delay.n(2)))
-                .ok_or("jail overflow")?;
+            let (seconds, nanos) =
+                window::later((time.n(1), time.n(2)), self.delay).ok_or("jail overflow")?;
             let mut until = Vec::new();
             integer(&mut until, 1, seconds);
             integer(&mut until, 2, nanos);
@@ -253,7 +249,12 @@ pub fn begin(
             for bitmap in cache.prefix_keys(tree, &key(0x12, addr)?) {
                 cache.set(bitmap, None);
             }
-            continue;
+            return Ok(Some(Penalty {
+                validator: addr.to_vec(),
+                burned,
+                factor,
+                power,
+            }));
         }
         let mut next = message(1, info.b(1));
         integer(&mut next, 2, info.n(2));
@@ -266,6 +267,40 @@ pub fn begin(
         integer(&mut next, 5, info.n(5));
         integer(&mut next, 6, count);
         cache.set(k, Some(next));
+        Ok(None)
+    }
+}
+
+// Whether the voter is in jail now. The previous commit may still contain a
+// vote from a validator that went to jail before the set change takes effect.
+pub fn jailed(stake: &Cache, tree: &Tree, vote: &[u8]) -> Res<bool> {
+    let v = Msg::parse(vote)?;
+    let addr = Msg::parse(v.b(1))?.b(1);
+    let op = key(0x22, addr)
+        .ok()
+        .and_then(|k| stake.read(tree, &k))
+        .ok_or("validator does not exist")?;
+    let val = stake.read(tree, &key(0x21, op)?).ok_or("unknown operator")?;
+    Ok(Msg::parse(val)?.n(3) != 0)
+}
+
+// Counts the votes of a recorded block, whose penalties are in its writes.
+pub fn begin(
+    cache: &mut Cache,
+    tree: &Tree,
+    req: &Msg,
+    staking: Option<&Tree>,
+) -> Res<Vec<Penalty>> {
+    let mut penalties = Vec::new();
+    let rules = Rules::load(cache, tree, req)?;
+    let stake = Cache::new();
+    for vote in Msg::parse(req.b(2))?.many(2) {
+        if let Some(store) = staking {
+            if jailed(&stake, store, vote)? {
+                continue;
+            }
+        }
+        penalties.extend(rules.count(cache, tree, req, vote, &mut vec![])?);
     }
     Ok(penalties)
 }
