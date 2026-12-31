@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Seventy-two modules have contracts too. Their functions do what `specs/` says.
+Eighty-nine modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -130,6 +130,7 @@ for a good tree, as its row says:
 | `pledge.rt` | What a Fibre payment promise costs, and the exact bytes that its owner signs. |
 | `loose.rt` | A field of a protobuf message is read as Go's generated code reads it: a long number loses its high bits, and a group is skipped up to its own end. |
 | `clean.rt` | A commit, evidence, vote, proposal or packet that is accepted gives the bytes that Go writes after it read the same message. The specification lists the fields of each message. That a message is refused only for a good reason is tested only. |
+| `canon.rt` | A block that is accepted gives the bytes that Go writes after it read the same block. A block whose data already has these bytes is kept without a copy: equal length means equal bytes when each field is in order and has its shortest form. |
 | `census.rt` | A block that passes the check has at most the allowed number of transactions and signatures. The counts inside evidence stay below their limits. |
 | `checked.rt` | A vote whose signature was checked. `ballots.rt` counts no other vote, and only this module makes one, from the exact bytes that the signature must cover. So whoever counts for a block has a signed vote for it, of this height, round and kind (`signed` in `proofs/Checked.antt`). That the caller gives the true result of the signature check is tested only. |
 | `ballots.rt` | The votes of one round, block by block. A validator counts at most once for a block, and only for a block that it voted for. A block has the majority as soon as its voters have more than two thirds of the power, and the majority never changes. |
@@ -199,7 +200,8 @@ The proofs do not cover:
   that `prove.sh` lists are safe to call, return and do not panic. They are the
   Rust library for signatures, hashes, HTTP/2 and compression. The node hashes
   with the SHA-256 instructions of the CPU when it has them. That `sha256_blocks` then
-  gives the state that `sha256.rt` would give is an assumption too.
+  gives the state that `sha256.rt` would give is an assumption
+  too, and that `cosmos_address` keeps the length of its output.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
 - That a repaired square has its original bytes (`repair.rt`). The node encodes
