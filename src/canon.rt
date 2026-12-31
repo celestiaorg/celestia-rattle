@@ -3,456 +3,130 @@
 // Go hashes a commit and evidence after this round trip. A proposer can choose
 // an unusual encoding: unknown fields, fields in another order, a field twice,
 // or long varints. Go accepts such a block, so its hashes must be those of the
-// clean encoding here too.
+// clean encoding here too. `clean.rt` has the encoding itself.
 use crate::{
-    Res,
-    promise::timestamp,
-    proto::{self, Msg},
-    table::put,
+    clean::{Shape, datas, encode, fields, pick, rewrite},
+    loose::Field,
+    proto::{bytes, message},
+    rules::same,
+    varint::size,
     wire,
 };
-use Kind::*;
+ghost { use Rattle.app.specs.Canon as spec };
+ghost { use Rattle.app.specs.Clean as clean };
+pub use crate::clean::{commit, evidence, evidence_list, packet, proposal, signature, vote};
 
-type Schema = &'static [(usize, Kind)];
+type Res<T> = Result<T, &'static str>;
 
-#[derive(Clone, Copy)]
-enum Kind {
-    // int64 and uint64
-    Long,
-    // int32 and enumerations
-    Int,
-    // uint32
-    Word,
-    // An enumeration that Go keeps in one byte.
-    Flag,
-    Bytes,
-    Each,
-    // A time.Time. Without a value it is year 1 and not 1970.
-    Time,
-    // A message that is always written, a pointer, and a list.
-    One(Schema),
-    Maybe(Schema),
-    Many(Schema),
-    // Members of a oneof. The last one wins, also when it is empty.
-    Key,
-    Choice(Schema),
-    // Go computes this value again and does not write it.
-    Drop,
-    Bool,
-    // Repeated numbers, in one field or in many.
-    Packed,
-}
-
-const PART_HEADER: Schema = &[(1, Word), (2, Bytes)];
-const BLOCK_ID: Schema = &[(1, Bytes), (2, One(PART_HEADER))];
-const HEADER: Schema = &[
-    (1, One(&[(1, Long), (2, Long)])),
-    (2, Bytes),
-    (3, Long),
-    (4, Time),
-    (5, One(BLOCK_ID)),
-    (6, Bytes),
-    (7, Bytes),
-    (8, Bytes),
-    (9, Bytes),
-    (10, Bytes),
-    (11, Bytes),
-    (12, Bytes),
-    (13, Bytes),
-    (14, Bytes),
-];
-const DATA: Schema = &[(1, Each), (5, Long), (6, Bytes)];
-const SIGNATURE: Schema = &[(1, Flag), (2, Bytes), (3, Time), (4, Bytes)];
-const COMMIT: Schema = &[
-    (1, Long),
-    (2, Int),
-    (3, One(BLOCK_ID)),
-    (4, Many(SIGNATURE)),
-];
-const VOTE: Schema = &[
-    (1, Int),
-    (2, Long),
-    (3, Int),
-    (4, One(BLOCK_ID)),
-    (5, Time),
-    (6, Bytes),
-    (7, Int),
-    (8, Bytes),
-    (9, Bytes),
-    (10, Bytes),
-];
-const VALIDATOR: Schema = &[
-    (1, Bytes),
-    (2, One(&[(1, Key), (2, Key)])),
-    (3, Long),
-    (4, Long),
-];
-const LIGHT_BLOCK: Schema = &[
-    (1, Maybe(&[(1, Maybe(HEADER)), (2, Maybe(COMMIT))])),
-    (
-        2,
-        Maybe(&[(1, Many(VALIDATOR)), (2, Maybe(VALIDATOR)), (3, Drop)]),
-    ),
-];
-const EVIDENCE: Schema = &[
-    (
-        1,
-        Choice(&[
-            (1, Maybe(VOTE)),
-            (2, Maybe(VOTE)),
-            (3, Long),
-            (4, Long),
-            (5, Time),
-        ]),
-    ),
-    (
-        2,
-        Choice(&[
-            (1, Maybe(LIGHT_BLOCK)),
-            (2, Long),
-            (3, Many(VALIDATOR)),
-            (4, Long),
-            (5, Time),
-        ]),
-    ),
-];
-const BITS: Schema = &[(1, Long), (2, Packed)];
-const PROPOSAL: Schema = &[
-    (1, Int),
-    (2, Long),
-    (3, Int),
-    (4, Int),
-    (5, One(BLOCK_ID)),
-    (6, Time),
-    (7, Bytes),
-];
-const PROOF: Schema = &[(1, Long), (2, Long), (3, Bytes), (4, Each)];
-const PART: Schema = &[(1, Word), (2, Bytes), (3, One(PROOF))];
-// The packets of the consensus channels.
-const PACKET: Schema = &[
-    (
-        1,
-        Choice(&[(1, Long), (2, Int), (3, Word), (4, Long), (5, Int)]),
-    ),
-    (
-        2,
-        Choice(&[
-            (1, Long),
-            (2, Int),
-            (3, One(PART_HEADER)),
-            (4, Maybe(BITS)),
-            (5, Bool),
-        ]),
-    ),
-    (3, Choice(&[(1, One(PROPOSAL))])),
-    (4, Choice(&[(1, Long), (2, Int), (3, One(BITS))])),
-    (5, Choice(&[(1, Long), (2, Int), (3, One(PART))])),
-    (6, Choice(&[(1, Maybe(VOTE))])),
-    (7, Choice(&[(1, Long), (2, Int), (3, Int), (4, Int)])),
-    (
-        8,
-        Choice(&[(1, Long), (2, Int), (3, Int), (4, One(BLOCK_ID))]),
-    ),
-    (
-        9,
-        Choice(&[
-            (1, Long),
-            (2, Int),
-            (3, Int),
-            (4, One(BLOCK_ID)),
-            (5, One(BITS)),
-        ]),
-    ),
-];
-const EVIDENCE_LIST: Schema = &[(1, Many(EVIDENCE))];
-const BLOCK: Schema = &[
-    (1, One(HEADER)),
-    (2, One(DATA)),
-    (3, One(EVIDENCE_LIST)),
-    (4, Maybe(COMMIT)),
-];
-
-#[derive(Clone, Copy)]
-pub struct Field<'a> {
-    pub id: i32,
-    pub wire: usize,
-    pub n: usize,
-    pub data: &'a [u8],
-}
-
-// Bits past 64 are dropped.
-fn varint(rest: &mut &[u8]) -> Res<usize> {
-    let mut n = 0u64;
-    for shift in (0..70).step_by(7) {
-        let (first, tail) = rest.split_first().ok_or("short varint")?;
-        *rest = tail;
-        n |= ((first & 127) as u64).wrapping_shl(shift);
-        if *first < 128 {
-            return Ok(n as usize);
-        }
+// The bytes that Go writes for a field of the data of a block. It is zero when
+// Go leaves the field out, or when other bytes of the same length can mean the
+// same: the tenth byte of a number has bits that Go drops.
+#[total]
+fn firm(f: &Field) -> usize
+    ensures { spec.Sized f.now result }
+{
+    match f.id {
+        5 if f.n != 0 && f.n < 1 << 63 => 1 + size(f.n),
+        6 if f.data.is_empty() => 0,
+        1 | 6 => 1 + size(f.data.len()) + f.data.len(),
+        _ => 0,
     }
-    Err("invalid varint")
-}
-fn take<'a>(rest: &mut &'a [u8], size: usize) -> Res<&'a [u8]> {
-    if size > rest.len() {
-        return Err("truncated field");
-    }
-    let (data, tail) = rest.split_at(size);
-    *rest = tail;
-    Ok(data)
-}
-// Skip a group. Go counts the nesting, but does not compare the numbers.
-fn group(rest: &mut &[u8]) -> Res<()> {
-    let mut depth = 1usize;
-    while depth > 0 {
-        match varint(rest)? & 7 {
-            0 => {
-                varint(rest)?;
-            }
-            1 => {
-                take(rest, 8)?;
-            }
-            2 => {
-                let size = varint(rest)?;
-                take(rest, size)?;
-            }
-            3 => depth = depth.wrapping_add(1),
-            4 => depth -= 1,
-            5 => {
-                take(rest, 4)?;
-            }
-            _ => return Err("invalid wire type"),
-        }
-    }
-    Ok(())
-}
-// Visit the fields of a message in order.
-pub fn scan<'a>(raw: &'a [u8], mut each: impl FnMut(Field<'a>) -> Res<()>) -> Res<()> {
-    let mut rest = raw;
-    while !rest.is_empty() {
-        let tag = varint(&mut rest)?;
-        let mut field = Field {
-            id: (tag >> 3) as i32,
-            wire: tag & 7,
-            n: 0,
-            data: &[],
-        };
-        match field.wire {
-            0 => field.n = varint(&mut rest)?,
-            1 => field.data = take(&mut rest, 8)?,
-            2 => {
-                let size = varint(&mut rest)?;
-                field.data = take(&mut rest, size)?;
-            }
-            3 => group(&mut rest)?,
-            5 => field.data = take(&mut rest, 4)?,
-            _ => return Err("invalid wire type"),
-        }
-        each(field)?;
-    }
-    Ok(())
 }
 
-// The fields of a schema. A repeated single message counts as one message with
-// the fields of all, but each must be complete.
-fn fields<'a>(raws: &[&'a [u8]], schema: Schema) -> Res<Vec<Field<'a>>> {
-    let mut out = vec![];
-    for raw in raws {
-        scan(raw, |field| {
-            if field.id <= 0 {
-                return Err("invalid field");
-            }
-            let Some((_, kind)) = schema.iter().find(|(id, _)| *id == field.id as usize) else {
-                return Ok(());
-            };
-            let wire = match kind {
-                Long | Int | Word | Flag | Drop | Bool => 0,
-                Packed if field.wire == 0 => 0,
-                _ => 2,
-            };
-            if field.wire != wire {
-                return Err("invalid wire type");
-            }
-            out.push(field);
-            Ok(())
-        })?;
-    }
-    Ok(out)
-}
-
-fn time(raw: Option<&[u8]>) -> Res<Vec<u8>> {
-    let mut ns = crate::bft_types::ZERO_TIME;
-    if let Some(raw) = raw {
-        let mut parts = [0; 2];
-        for f in fields(&[raw], &[(1, Long), (2, Int)])? {
-            put(&mut parts, (f.id as usize).wrapping_sub(1), f.n);
-        }
-        // The nanoseconds are an int32. A negative one is out of range.
-        let mut clean = vec![];
-        proto::integer(&mut clean, 1, parts[0]);
-        proto::integer(&mut clean, 2, parts[1] as u32 as usize);
-        ns = timestamp(&Msg::parse(&clean)?)?;
-        let end = 253402300800 * crate::bft_types::SECOND;
-        if !(crate::bft_types::ZERO_TIME..end).contains(&ns) {
-            return Err("invalid timestamp");
-        }
-    }
-    Ok(crate::bft_types::stamp(ns))
-}
-
-fn encode(raws: &[&[u8]], schema: Schema) -> Res<Vec<u8>> {
-    write(&fields(raws, schema)?, schema)
-}
-fn write(fields: &[Field], schema: Schema) -> Res<Vec<u8>> {
-    let mut out = vec![];
-    let choice = fields.last().map(|f| f.id as usize);
-    for (id, kind) in schema {
-        let all: Vec<&Field> = fields.iter().filter(|f| f.id as usize == *id).collect();
-        let last = all.last();
-        let n = last.map_or(0, |f| f.n);
-        let raws = || all.iter().map(|f| f.data).collect::<Vec<_>>();
-        match kind {
-            Long => proto::integer(&mut out, *id, n),
-            Int => proto::integer(&mut out, *id, n as i32 as i64 as usize),
-            Word => proto::integer(&mut out, *id, n as u32 as usize),
-            Flag => proto::integer(&mut out, *id, n & 255),
-            Drop => {}
-            Bool => proto::integer(&mut out, *id, (n != 0) as usize),
-            Packed => {
-                let mut packed = vec![];
-                for f in all {
-                    let mut rest = f.data;
-                    if f.wire == 0 {
-                        wire::number(&mut packed, f.n);
-                    }
-                    while !rest.is_empty() {
-                        wire::number(&mut packed, varint(&mut rest)?);
-                    }
-                }
-                wire::field(&mut out, (*id as u8).wrapping_mul(8) + 2, &packed);
-            }
-            Bytes => {
-                if let Some(f) = last.filter(|f| !f.data.is_empty()) {
-                    proto::bytes(&mut out, *id, f.data);
-                }
-            }
-            Each => {
-                for f in all {
-                    proto::bytes(&mut out, *id, f.data);
-                }
-            }
-            Time => {
-                // Go also refuses an invalid time that a later one replaces.
-                let mut value = time(None)?;
-                for f in all {
-                    value = time(Some(f.data))?;
-                }
-                proto::bytes(&mut out, *id, &value);
-            }
-            One(schema) => proto::bytes(&mut out, *id, &encode(&raws(), schema)?),
-            Maybe(schema) => {
-                if !all.is_empty() {
-                    proto::bytes(&mut out, *id, &encode(&raws(), schema)?);
-                }
-            }
-            Many(schema) => {
-                for f in all {
-                    proto::bytes(&mut out, *id, &encode(&[f.data], schema)?);
-                }
-            }
-            Key => {
-                if let Some(f) = last.filter(|_| choice == Some(*id)) {
-                    proto::bytes(&mut out, *id, f.data);
-                }
-            }
-            Choice(schema) => {
-                for (i, f) in all.iter().enumerate() {
-                    let value = encode(&[f.data], schema)?;
-                    if choice == Some(*id) && i.wrapping_add(1) == all.len() {
-                        proto::bytes(&mut out, *id, &value);
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub fn commit(raw: &[u8]) -> Res<Vec<u8>> {
-    encode(&[raw], COMMIT)
-}
-pub fn signature(raw: &[u8]) -> Res<Vec<u8>> {
-    encode(&[raw], SIGNATURE)
-}
-// One tendermint.types.Evidence. It is empty when no known kind is set.
-pub fn evidence(raw: &[u8]) -> Res<Vec<u8>> {
-    encode(&[raw], EVIDENCE)
-}
-
-pub fn evidence_list(raw: &[u8]) -> Res<Vec<u8>> {
-    encode(&[raw], EVIDENCE_LIST)
-}
-pub fn vote(raw: &[u8]) -> Res<Vec<u8>> {
-    encode(&[raw], VOTE)
-}
-pub fn proposal(raw: &[u8]) -> Res<Vec<u8>> {
-    encode(&[raw], PROPOSAL)
-}
-pub fn packet(raw: &[u8]) -> Res<Vec<u8>> {
-    encode(&[raw], PACKET)
-}
-
-// Whether data of a block is already clean. This avoids a copy of the block.
-fn tidy(data: &[u8], fields: &[Field]) -> bool {
-    // The size of a tag and a number.
-    let varint = |n: usize| {
-        let bits = usize::BITS.wrapping_sub((n | 1).leading_zeros());
-        bits.div_ceil(7).wrapping_add(1) as usize
-    };
-    let mut size = 0usize;
-    for (i, f) in fields.iter().enumerate() {
-        let next = fields.get(i.wrapping_add(1)).map_or(7, |f| f.id);
-        if f.id > next || (f.id != 1 && f.id == next) {
+// Whether data of a block is already clean, from its fields and its length.
+// This avoids a copy of the block.
+#[total]
+fn tidy(fields: &[Field], length: usize) -> bool
+    ensures { result ≡ true → spec.Tidy 1 fields.now × (spec.total fields.now % 2 ^ 64 ≡ length) }
+{
+    let mut last = 1i32;
+    let mut sum = 0usize;
+    for f in fields {
+        let more = firm(f);
+        if more == 0 || f.id < last || (f.id == last && last != 1) {
             return false;
         }
-        size = size.wrapping_add(match f.id {
-            5 if f.n != 0 => varint(f.n),
-            6 if f.data.is_empty() => return false,
-            1 | 6 => varint(f.data.len()).wrapping_add(f.data.len()),
-            _ => return false,
-        });
+        last = f.id;
+        sum = sum.wrapping_add(more);
     }
-    size == data.len()
+    sum == length
 }
 
 // The clean encoding of a block, usually the same bytes.
-pub fn block(raw: Vec<u8>) -> Res<Vec<u8>> {
-    let sections = fields(&[&raw], BLOCK)?;
-    let raws = |id| -> Vec<&[u8]> {
-        let all = sections.iter().filter(|f| f.id == id);
-        all.map(|f| f.data).collect()
-    };
-    let mut head = proto::message(1, &encode(&raws(1), HEADER)?);
-    let mut tail = proto::message(3, &encode(&raws(3), EVIDENCE_LIST)?);
-    if !raws(4).is_empty() {
-        proto::bytes(&mut tail, 4, &encode(&raws(4), COMMIT)?);
+#[total]
+pub fn block(raw: Vec<u8>) -> Res<Vec<u8>>
+    ensures { clean.Found (spec.block raw) result }
+{
+    let sections = fields(&[&raw], Shape::Block)?;
+    let mut head = message(1, &encode(&datas(&pick(&sections, 1)), Shape::Header)?);
+    let mut tail = message(3, &encode(&datas(&pick(&sections, 3)), Shape::EvidenceList)?);
+    let commits = pick(&sections, 4);
+    if !commits.is_empty() {
+        bytes(&mut tail, 4, &encode(&datas(&commits), Shape::Commit)?);
     }
-    let data = fields(&raws(2), DATA)?;
-    if let [only] = raws(2)[..]
-        && tidy(only, &data)
-    {
+    let raws = datas(&pick(&sections, 2));
+    let data = fields(&raws, Shape::Data)?;
+    if raws.len() == 1 && tidy(&data, raws[0].len()) {
+        let only = raws[0];
         head.push(18);
         wire::number(&mut head, only.len());
-        if raw.len() == head.len().wrapping_add(only.len()).wrapping_add(tail.len())
-            && raw.starts_with(&head)
-            && raw.ends_with(&tail)
-        {
+        let end = head.len() + only.len();
+        if end <= raw.len() && same(&raw[..head.len()], &head) && same(&raw[end..], &tail) {
             return Ok(raw);
         }
         head.extend_from_slice(only);
     } else {
-        proto::bytes(&mut head, 2, &write(&data, DATA)?);
+        bytes(&mut head, 2, &rewrite(&data, Shape::Data)?);
     }
     head.extend_from_slice(&tail);
     Ok(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::integer;
+
+    // The parts of a block with this data.
+    fn whole(data: &[u8]) -> Vec<u8> {
+        let header = encode(&[], Shape::Header).unwrap();
+        let mut out = message(1, &header);
+        bytes(&mut out, 2, data);
+        bytes(&mut out, 3, &[]);
+        out
+    }
+
+    #[test]
+    fn a_clean_block_stays_and_another_one_is_written_again() {
+        let mut data = message(1, b"one");
+        bytes(&mut data, 1, b"two");
+        let txs = data.clone();
+        integer(&mut data, 5, 300);
+        bytes(&mut data, 6, &[7; 32]);
+        let clean = whole(&data);
+        assert!(block(clean.clone()) == Ok(clean.clone()));
+        // An unknown field, a second header, and data in two pieces.
+        for odd in [&[120, 1][..], &[10, 0], &[18, 0]] {
+            assert!(block([&clean[..], odd].concat()) == Ok(clean.clone()));
+        }
+        // The hash before the transactions, twice, and empty. The size as zero, and too long.
+        let hash = message(6, &[7; 32]);
+        let size = [40, 172, 2];
+        for odd in [
+            [&hash[..], &txs, &size].concat(),
+            [&txs[..], &size, &hash, &hash].concat(),
+            [&txs[..], &size, &[50, 0], &hash].concat(),
+            [&txs[..], &[40, 0], &size, &hash].concat(),
+            [&txs[..], &[40, 172, 130, 0], &hash].concat(),
+        ] {
+            assert!(block(whole(&odd)) == Ok(clean.clone()));
+        }
+    }
+
+    #[test]
+    fn the_dropped_bits_of_a_long_number_are_not_kept() {
+        let long = |last: u8| [&[40][..], &[128; 9], &[last]].concat();
+        assert!(block(whole(&long(1))) == Ok(whole(&long(1))));
+        assert!(block(whole(&long(3))) == Ok(whole(&long(1))));
+    }
 }
