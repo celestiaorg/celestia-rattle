@@ -14,25 +14,29 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | Eighty-nine modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | 106 modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
 `python3 tests/proof_coverage.py` prints how much of the code has a proof. On
-2026-12-31, 916 of 5,378 functions (17.03%) are proved to return without a
-panic, and 896 of them (16.66%) have a contract that says what the result is.
+2026-12-31, 1,208 of 5,514 functions (21.91%) are proved to return without a
+panic, and 1,167 of them (21.16%) have a contract that says what the result is.
 Add `--files` for the modules without one.
 
-The eighty-nine proved modules cover:
+The 106 proved modules cover:
 
 - **Consensus:** the steps, the lock and the choice of each vote, the count of
   votes, the check of a commit, the turns of the proposers, the rules of
   evidence, the messages and timeouts, and the consensus log.
 - **Light client:** which headers and commits it trusts, and when trust ends.
+- **Transactions:** the decoding of a transaction and its blobs, addresses, and
+  the members of a multisig account.
 - **Signing:** the exact bytes that a validator signs, and the guard of its key.
 - **Data availability:** the layout of the square, its Reed-Solomon code and
   roots, and the commitment of a blob.
 - **State:** the state tree (IAVL), the app hash and the proofs of another chain.
 - **Coins:** exact arithmetic, fees, gas, rewards, inflation, stakes and vesting.
+- **Network:** packets between peers, the mesh of peers, and the messages
+  between the consensus and the application.
 - **Formats:** protobuf, JSON, SHA-256, Merkle trees, zlib and peer addresses.
 
 [The reference](docs/reference.md) says what is proved for each module, and what
