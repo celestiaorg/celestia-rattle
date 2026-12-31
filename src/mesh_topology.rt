@@ -2,110 +2,287 @@
 // creates connections or assigns validator power. All endpoints are pinned
 // locally, independently of what neighbors announce.
 use crate::{
-    Res,
-    maps::{BTreeMap, BTreeSet},
+    maps::{self, BTreeMap, BTreeSet},
     proto::{Msg, bytes},
 };
-use std::collections::VecDeque;
+ghost { use Rattle.app.specs.MeshTopology as spec };
+
+type Res<T> = Result<T, &'static str>;
 
 pub const CHANNEL: usize = 36;
 pub const REPAIR: usize = 37;
 pub const LIMIT: usize = 33;
 type Node = [u8; 40];
 
-fn node(id: &[u8]) -> Res<Node> {
-    if !id
-        .iter()
-        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    {
-        return Err("invalid mesh identity");
+// An identity is 40 lower-case hex digits.
+#[total]
+fn node(id: &[u8]) -> Res<Node>
+    ensures { spec.Named id.now result }
+{
+    for &c in id {
+        if !(c >= b'0' && c <= b'9' || c >= b'a' && c <= b'f') {
+            return Err("invalid mesh identity");
+        }
     }
-    id.try_into().map_err(|_| "invalid mesh ID length")
+    if id.len() != 40 {
+        return Err("invalid mesh ID length");
+    }
+    let mut node = [0u8; 40];
+    node.copy_from_slice(id);
+    Ok(node)
 }
-#[derive(Default)]
-pub struct Graph(BTreeMap<Node, BTreeSet<Node>>);
-impl Graph {
-    pub fn size(&self) -> usize {
-        self.0.len()
+
+// Put these nodes in the set. The result is whether one of them is new.
+#[total]
+fn join(all: &mut BTreeSet<Node>, more: &BTreeSet<Node>) -> bool
+    ensures all { (x : _) → spec.isin x all.new ≡ (spec.isin x all.old || spec.isin x more.now) }
+    ensures grew { result ≡ true → (x : _) × (spec.isin x all.new ≡ true) × (spec.isin x all.old ≡ false) }
+    ensures full { result ≡ false → (x : _) → spec.isin x more.now ≡ true → spec.isin x all.old ≡ true }
+{
+    let mut grew = false;
+    for id in more.iter() {
+        if all.insert(*id) {
+            grew = true;
+        }
     }
-    pub fn announce<'a>(&mut self, own: &str, neighbors: impl Iterator<Item = &'a str>) -> Res<()> {
+    grew
+}
+
+// Each node with its neighbors.
+#[derive(Default)]
+pub struct Graph {
+    rows: BTreeMap<Node, BTreeSet<Node>>,
+}
+impl Graph {
+    #[total]
+    pub fn size(&self) -> usize
+        ensures { result ≡ length self.now.rows }
+    {
+        self.rows.len()
+    }
+    #[total]
+    pub fn announce(&mut self, own: &str, neighbors: &[&str]) -> Res<()>
+        ensures { spec.Announced own.now (λ it. it.now) neighbors.now self.old.rows self.new.rows result }
+    {
         let mut peers = BTreeSet::new();
         for id in neighbors {
             peers.insert(node(id.as_bytes())?);
         }
-        self.insert(node(own.as_bytes())?, peers)
+        let own = node(own.as_bytes())?;
+        self.insert(own, peers)
     }
-    fn insert(&mut self, id: Node, peers: BTreeSet<Node>) -> Res<()> {
+    #[total]
+    fn insert(&mut self, id: Node, peers: BTreeSet<Node>) -> Res<()>
+        ensures { spec.Inserted id peers self.old.rows self.new.rows result }
+    {
         if peers.is_empty() || peers.len() >= LIMIT || peers.contains(&id) {
             return Err("invalid mesh neighbors");
         }
-        if let Some(old) = self.0.get(&id) {
-            if old != &peers {
+        if let Some(old) = self.rows.get(&id) {
+            if !maps::same(old, &peers) {
                 return Err("conflicting mesh topology");
             }
         } else {
-            if self.0.len() >= LIMIT {
+            if self.rows.len() >= LIMIT {
                 return Err("mesh exceeds node limit");
             }
-            self.0.insert(id, peers);
+            self.rows.insert(id, peers);
         }
         Ok(())
     }
-    pub fn encode(&self) -> Vec<u8> {
-        let mut raw = vec![];
-        for (id, peers) in &self.0 {
-            let mut row = vec![];
-            bytes(&mut row, 1, id);
-            for peer in peers {
+    #[total]
+    pub fn encode(&self) -> Vec<u8>
+        ensures { result ≡ spec.encoded self.now.rows }
+    {
+        let mut raw = Vec::new();
+        for entry in self.rows.iter() {
+            let mut row = Vec::new();
+            bytes(&mut row, 1, entry.0);
+            for peer in entry.1.iter() {
                 bytes(&mut row, 2, peer);
             }
             bytes(&mut raw, 1, &row);
         }
         raw
     }
-    pub fn merge(&mut self, raw: &[u8]) -> Res<()> {
+    // A failed merge can keep the rows before the bad one.
+    #[total]
+    pub fn merge(&mut self, raw: &[u8]) -> Res<()>
+        ensures { spec.Merged raw.now self.old.rows self.new.rows result }
+    {
         let graph = Msg::parse(raw)?;
         graph.check_tags(&[], &[10])?;
         for row in graph.many(1) {
-            let m = Msg::parse(row)?;
-            m.check_tags(&[10], &[18])?;
-            let mut peers = BTreeSet::new();
-            for id in m.many(2) {
-                peers.insert(node(id)?);
-            }
-            self.insert(node(m.b(1))?, peers)?;
+            self.row(row)?;
         }
         Ok(())
     }
-    // A central node may learn the whole graph before its neighbors do.
-    // Every node exchanges announcements for the full diameter.
-    pub fn diameter(&self) -> Res<Option<usize>> {
-        for (id, peers) in &self.0 {
-            for peer in peers {
-                let Some(back) = self.0.get(peer) else {
-                    return Ok(None);
+    #[total]
+    fn row(&mut self, raw: &[u8]) -> Res<()>
+        ensures { spec.Row raw.now self.old.rows self.new.rows result }
+    {
+        let m = Msg::parse(raw)?;
+        m.check_tags(&[10], &[18])?;
+        let mut peers = BTreeSet::new();
+        for id in m.many(2) {
+            peers.insert(node(id)?);
+        }
+        let own = node(m.b(1))?;
+        self.insert(own, peers)
+    }
+    // Whether each neighbor has a row that names the node too.
+    #[total]
+    fn complete(&self) -> Res<bool>
+        ensures { spec.Complete self.now.rows result }
+    {
+        for entry in self.rows.iter() {
+            for peer in entry.1.iter() {
+                let Some(back) = self.rows.get(peer) else {
+                    return Ok(false);
                 };
-                if !back.contains(id) {
+                if !back.contains(entry.0) {
                     return Err("asymmetric mesh links");
                 }
             }
         }
-        let mut span = 0;
-        for start in self.0.keys() {
-            let mut seen = BTreeSet::from([*start]);
-            let mut queue = VecDeque::from([(*start, 0usize)]);
-            while let Some((id, d)) = queue.pop_front() {
-                span = span.max(d);
-                for peer in self.0.get(&id).into_iter().flatten() {
-                    if seen.insert(*peer) {
-                        queue.push_back((*peer, d.wrapping_add(1)));
-                    }
+        Ok(true)
+    }
+    // The nodes with one step more, or nothing when there are no others.
+    #[total]
+    fn grow(&self, ball: &BTreeSet<Node>) -> Option<BTreeSet<Node>>
+        ensures { spec.Grown self.now.rows ball.now result }
+    {
+        let mut next = BTreeSet::new();
+        join(&mut next, ball);
+        let mut grew = false;
+        for id in ball.iter() {
+            if let Some(peers) = self.rows.get(id) {
+                if join(&mut next, peers) {
+                    grew = true;
                 }
             }
-            if seen.len() != self.0.len() {
+        }
+        if grew { Some(next) } else { None }
+    }
+    // The distance to the farthest node, or nothing when a node is not in reach.
+    #[total]
+    fn reach(&self, start: &Node) -> Option<usize>
+        ensures { spec.Reach self.now.rows start.now result }
+    {
+        let mut ball = BTreeSet::new();
+        ball.insert(*start);
+        let mut far = 0usize;
+        while far < self.rows.len() {
+            let Some(next) = self.grow(&ball) else {
+                break;
+            };
+            ball = next;
+            far += 1;
+        }
+        for id in self.rows.keys() {
+            if !ball.contains(id) {
+                return None;
+            }
+        }
+        Some(far)
+    }
+    // A central node may learn the whole graph before its neighbors do.
+    // Every node exchanges announcements for the full diameter.
+    #[total]
+    pub fn diameter(&self) -> Res<Option<usize>>
+        ensures { spec.Diameter self.now.rows result }
+    {
+        if !self.complete()? {
+            return Ok(None);
+        }
+        let mut span = 0usize;
+        for start in self.rows.keys() {
+            let Some(far) = self.reach(start) else {
                 return Err("disconnected mesh announcement");
+            };
+            if far > span {
+                span = far;
             }
         }
         Ok(Some(span))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(n: usize) -> String {
+        format!("{n:040x}")
+    }
+
+    // The largest distance, one step at a time over a table.
+    fn span(links: &[[bool; 4]; 4]) -> Option<usize> {
+        let mut far = [[9usize; 4]; 4];
+        for a in 0..4 {
+            far[a][a] = 0;
+        }
+        for _ in 0..4 {
+            for a in 0..4 {
+                for b in 0..4 {
+                    for c in 0..4 {
+                        if links[b][c] {
+                            far[a][c] = far[a][c].min(far[a][b] + 1);
+                        }
+                    }
+                }
+            }
+        }
+        let most = far.iter().flatten().copied().max().unwrap();
+        (most < 9).then_some(most)
+    }
+
+    #[test]
+    fn the_diameter_of_each_graph_of_four_nodes() {
+        for bits in 0..64usize {
+            let mut links = [[false; 4]; 4];
+            let mut k = 0;
+            for a in 0..4 {
+                for b in a + 1..4 {
+                    links[a][b] = bits >> k & 1 == 1;
+                    links[b][a] = links[a][b];
+                    k += 1;
+                }
+            }
+            let mut graph = Graph::default();
+            let mut alone = false;
+            for a in 0..4 {
+                let own = name(a);
+                let peers: Vec<String> = (0..4).filter(|&b| links[a][b]).map(name).collect();
+                let peers: Vec<&str> = peers.iter().map(|p| p.as_str()).collect();
+                alone |= graph.announce(&own, &peers).is_err();
+            }
+            if alone {
+                continue;
+            }
+            let mut copy = Graph::default();
+            copy.merge(&graph.encode()).unwrap();
+            assert_eq!((copy.size(), copy.encode()), (4, graph.encode()));
+            match span(&links) {
+                Some(n) => assert_eq!(copy.diameter(), Ok(Some(n))),
+                None => assert_eq!(copy.diameter(), Err("disconnected mesh announcement")),
+            }
+        }
+    }
+
+    #[test]
+    fn bad_rows_are_refused() {
+        let (a, b, c) = (name(1), name(2), name(3));
+        let mut graph = Graph::default();
+        assert_eq!(graph.announce("A", &[&b]), Err("invalid mesh identity"));
+        assert_eq!(graph.announce("a", &[&b]), Err("invalid mesh ID length"));
+        assert_eq!(graph.announce(&a, &[]), Err("invalid mesh neighbors"));
+        assert_eq!(graph.announce(&a, &[&a]), Err("invalid mesh neighbors"));
+        assert_eq!(graph.announce(&a, &[&b]), Ok(()));
+        assert_eq!(graph.announce(&a, &[&b]), Ok(()));
+        assert_eq!(graph.announce(&a, &[&c]), Err("conflicting mesh topology"));
+        assert_eq!(graph.diameter(), Ok(None));
+        assert_eq!(graph.announce(&b, &[&c]), Ok(()));
+        assert_eq!(graph.diameter(), Err("asymmetric mesh links"));
     }
 }

@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-Seventy-two modules have contracts too. Their functions do what `specs/` says.
+Eighty-nine modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -130,10 +130,13 @@ for a good tree, as its row says:
 | `pledge.rt` | What a Fibre payment promise costs, and the exact bytes that its owner signs. |
 | `loose.rt` | A field of a protobuf message is read as Go's generated code reads it: a long number loses its high bits, and a group is skipped up to its own end. |
 | `clean.rt` | A commit, evidence, vote, proposal or packet that is accepted gives the bytes that Go writes after it read the same message. The specification lists the fields of each message. That a message is refused only for a good reason is tested only. |
+| `canon.rt` | A block that is accepted gives the bytes that Go writes after it read the same block. A block whose data already has these bytes is kept without a copy: equal length means equal bytes when each field is in order and has its shortest form. |
 | `census.rt` | A block that passes the check has at most the allowed number of transactions and signatures. The counts inside evidence stay below their limits. |
 | `checked.rt` | A vote whose signature was checked. `ballots.rt` counts no other vote, and only this module makes one, from the exact bytes that the signature must cover. So whoever counts for a block has a signed vote for it, of this height, round and kind (`signed` in `proofs/Checked.antt`). That the caller gives the true result of the signature check is tested only. |
 | `ballots.rt` | The votes of one round, block by block. A validator counts at most once for a block, and only for a block that it voted for. A block has the majority as soon as its voters have more than two thirds of the power, and the majority never changes. |
 | `vote_board.rt` | The votes themselves, next to the count of `ballots.rt`. A vote that counts is in the list of its block, and no other list changes. Each validator has one vote to show; it changes only to a new vote for the same block or to a vote for the block that won. After a block wins, all votes that count for it are the ones to show, so the commit has more than two thirds of the power (`commits` in `proofs/VoteBoard.antt`). The number of blocks grows only with a claim or with the first vote of a validator. |
+| `vote_box.rt` | One vote set of the consensus. Only a vote for its height, round and type, from the validator with that index and address, goes to the check of its signature, and a second vote for the same block does not. The set tracks at most 1000 blocks more than it has validators. The commit has one entry for each validator: a vote for the block that won or for nil, else absent. |
+| `peer_limits.rt`, `peer_maps.rt` | What a peer can make a height remember: one claim for each vote set, and two rounds above the current one. Both stop at 1000 peers. |
 | `lock.rt` | The lock of a validator moves only with a majority that `ballots.rt` counted, and each change follows the rules in `specs/Agreement.antt`. No two nodes commit different blocks at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power (`no_fork` in `proofs/Lock.antt`). |
 | `guard.rt` | The guard of the validator key. It gives a permit for each vote and proposal, and a key that signs only with permits never signs two documents for one height, round and step. The signer cannot sign a vote or a proposal without a permit, because only this module can make one. |
 | `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
@@ -172,6 +175,13 @@ for a good tree, as its row says:
 | `schedule.rt` | The locked coins of a vesting account: the original coins without the free and the delegated ones, for all four kinds of accounts. A delegation uses the locked coins first, and a payout gives the free ones back first. The two parts together change by exactly the amount. |
 | `money.rt` | Sums and differences of amounts, which the store has as decimal digits. A payment keeps the sum of the two balances, takes the exact amount, and leaves the locked coins. An issue of new coins raises the supply by the amount that the receiver gets, and a burn lowers both by the same amount. A sum is never above the highest amount. The share of a slash or of a redelegation is the exact quotient, rounded down, and never overflows. |
 | `capped.rt` | The sums and differences of `limits.rt`, with the limits of the Cosmos SDK. A sum of two amounts is exact and below 2^256, and a sum of two decimals is below 2^256 with 18 places. A difference is exact, and it is refused when the result would be below zero. The coins of a fee grant, which `limits.rt` reads from protobuf, are tested only. |
+| `maps.rt` | The place of a value in a sorted list. `search` gives the place of an equal item, or nothing when no item is equal, and the place is always inside the list. `same` tells whether two sets have the same keys. |
+| `bits_wire.rt` | The text of a bit array for JSON has one letter for each bit, and `null` stands for an array without bits. The walk gives each set bit in order. |
+| `packets.rt` | The packets of a connection. A message is cut into parts of the payload limit, and only the last part has the end mark. The reader keeps the bytes of each channel apart, gives a message only after its last part, and never holds more than 128 MiB. |
+| `mesh_topology.rt` | The links that the nodes of a mesh announce. A row has 1 to 32 neighbors, and a second row of a node must be the same. The diameter is the largest number of links between two nodes: each node is in reach within it, and one pair needs all of it. An error of the diameter says only that it is not known. |
+| `abci_types.rt` | The checks of `abci-check`. A message that passes has hashes, addresses and keys of the right length, heights and rounds in range, and vote flags from 1 to 3, in each message inside it too. The name that comes back is the method of the one field in the envelope. An error does not say that the message is bad in Go. |
+| `abci_schema.rt` | The table of the ABCI messages. It has no functions. The contracts name the same table in `specs/AbciSchema.antt`, and a proof shows that both are equal. |
+| `abci_wire.rt` | Reading and rewriting ABCI messages always ends. The output has only fields of the schema, in the order of the schema. A field that is not repeated comes once at most, times are in range, and each part is a message of the schema again. The contract does not say how the values relate to the input, that a oneof has one field, or when an error comes. |
 | `bits.rt` | The bit array of the votes and block parts of a peer. An array of some size has a word for each 64 bits. `set` and `clear` change one bit below the size and no other, and `get` reads it. `add` sets the bits of another array, `missing` gives the bits that only the other one has, and `count` is the number of set bits in the words. `update` puts the bits of a peer in the place of the first bits, or in the place of our own votes when we know them, and leaves no bit past the size. Words from a peer get the size of the array or are refused. The bytes of an array are exact, and an array that is read has at most 1,000,000 bits, a word for each 64 of them, and the bits that the bytes give. |
 | `balance.rt` | A payment with many outputs is accepted only when its outputs have, for each denomination, exactly the sum that the input has. So it creates and destroys no coins. That a payment with equal sums is also accepted is tested only. |
 | `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. No function panics. Each one returns, and does not stop the process through `halt`, when its condition in `specs/IavlEnds.antt` holds: the tree is good and has room, with at most 2^32 slots, fewer than 2^32 leaves and uses of a node, and versions below 2^63 for a hash. That the code which calls these functions always keeps the conditions is not proved, and a damaged tree still stops the process. No proof says that each unused node is freed, or that the file has the right nodes. |
@@ -200,7 +210,8 @@ The proofs do not cover:
   that `prove.sh` lists are safe to call, return and do not panic. They are the
   Rust library for signatures, hashes, HTTP/2 and compression. The node hashes
   with the SHA-256 instructions of the CPU when it has them. That `sha256_blocks` then
-  gives the state that `sha256.rt` would give is an assumption too.
+  gives the state that `sha256.rt` would give is an assumption
+  too, and that `cosmos_address` keeps the length of its output.
 - The compiler, the linker, libc and the kernel. Because the node has foreign
   code, no theorem covers its executable, only its sources.
 - That a repaired square has its original bytes (`repair.rt`). The node encodes
@@ -766,6 +777,7 @@ Use `python tests/abci_socket.py` to check connection isolation and recovery.
 Run `python tests/abci_wire.py` to compare decoding and re-encoding with
 celestia-core-proto, including deterministic byte mutations. Regenerate
 the request and response message definitions with `python tests/generate_abci.py`.
+It also writes the table for the proofs, `specs/AbciSchema.antt`.
 The diagnostic `./celestia abci-wire` accepts length-delimited requests
 and `./celestia abci-response` accepts length-delimited responses. Both
 return one frame per input. Empty frames indicate decoding errors.

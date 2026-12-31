@@ -1,11 +1,16 @@
 // celestia-core-proto envelope decoding. Preserve opaque transaction and
 // query bytes. Only ABCI messages use this schema.
 use crate::{
-    Res,
     abci_schema::MESSAGES,
     proto,
     wire::{self, Reader},
 };
+ghost { use Rattle.app.specs.AbciWire as spec };
+ghost { use Rattle.app.specs.AbciSchema as schema };
+ghost { use Rattle.app.specs.Wire as wires };
+ghost { from native.List use replicate };
+
+type Res<T> = Result<T, &'static str>;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -18,40 +23,74 @@ pub enum Kind {
     Duration,
     Nested(usize),
 }
+// The number of the field, its kind, and whether it can come more than once.
+type Field = (usize, Kind, bool);
+// Whether the fields are a oneof, and the fields.
+type Row<'a> = (bool, &'a [Field]);
 
 // The outer key uses prost's strict u32 key parser. celestia-core's
 // gogoproto fields use wrapping uint64 varints and signed int32 tags.
-fn varint(r: &mut Reader) -> Res<usize> {
-    let mut n = 0;
-    for i in 0..10 {
-        let b = r.take(1)?[0];
-        n |= ((b & 127) as usize) << (7 * i);
-        if b < 128 {
-            return Ok(n);
-        }
+#[total]
+fn varint(r: &mut Reader) -> Res<usize>
+    ensures { spec.Reads r.old.rest.now r.new.rest.now result }
+{
+    // Most numbers have one byte.
+    if !r.rest.is_empty() && r.rest[0] < 128 {
+        let n = r.rest[0] as usize;
+        r.rest = &r.rest[1..];
+        return Ok(n);
     }
-    Err("invalid ABCI varint")
+    let mut size = 0usize;
+    while size < 10 && size < r.rest.len() && r.rest[size] >= 128 {
+        size += 1;
+    }
+    if size == 10 {
+        return Err("invalid ABCI varint");
+    }
+    if size == r.rest.len() {
+        return Err("truncated field");
+    }
+    let digits = &r.rest[..size + 1];
+    let mut n = 0usize;
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        n = n.wrapping_mul(128).wrapping_add((digits[i] % 128) as usize);
+    }
+    r.rest = &r.rest[size + 1..];
+    Ok(n)
 }
 
-fn key(r: &mut Reader, outer: bool) -> Res<usize> {
+#[total]
+fn key(r: &mut Reader, outer: bool) -> Res<usize>
+    ensures { spec.Passes (λ tag. spec.Key outer r.old.rest.now tag r.new.rest.now) result }
+{
     let k = if outer { r.number()? } else { varint(r)? };
-    let field = (k >> 3) as i32;
-    if (outer && k > u32::MAX as usize) || field <= 0 {
+    let field = k / 8 % 4294967296;
+    if outer && k > 4294967295 || field == 0 || field >= 2147483648 {
         return Err("invalid ABCI field number");
     }
-    Ok(((field as usize) << 3) | (k & 7))
+    Ok(field * 8 + k % 8)
 }
 
-fn data<'a>(r: &mut Reader<'a>) -> Res<&'a [u8]> {
+#[total]
+fn data<'a>(r: &mut Reader<'a>) -> Res<&'a [u8]>
+    ensures { spec.Passes (λ it. spec.Data r.old.rest.now it.now r.new.rest.now) result }
+{
     let len = varint(r)?;
     r.take(len)
 }
 
 // Unknown groups are skipped by depth in the Go codec.
-fn skip(r: &mut Reader, mut tag: usize) -> Res<()> {
+#[total]
+fn skip(r: &mut Reader, tag: usize) -> Res<()>
+    ensures shorter { spec.Passes (λ _. length r.new.rest.now ≤ length r.old.rest.now) result }
+    ensures value { spec.Passes (λ _. spec.Skipped 0 tag r.old.rest.now r.new.rest.now) result }
+{
+    let mut tag = tag;
     let mut depth = 0usize;
     loop {
-        match tag & 7 {
+        match tag % 8 {
             0 => {
                 varint(r)?;
             }
@@ -61,7 +100,7 @@ fn skip(r: &mut Reader, mut tag: usize) -> Res<()> {
             2 => {
                 data(r)?;
             }
-            3 => depth = depth.saturating_add(1),
+            3 => depth += 1,
             4 if depth > 0 => depth -= 1,
             5 => {
                 r.take(4)?;
@@ -75,154 +114,386 @@ fn skip(r: &mut Reader, mut tag: usize) -> Res<()> {
     }
 }
 
-fn time(raw: &[u8], duration: bool) -> Res<Vec<u8>> {
+// The number of 32 bits, with its sign in the bits above them.
+#[total]
+fn signed(n: usize) -> usize
+    ensures { result ≡ spec.signed n }
+{
+    let low = n % 4294967296;
+    if low < 2147483648 { low } else { low + 18446744069414584320 }
+}
+
+// A timestamp is from the year 1 to the year 9999.
+#[total]
+fn moment(seconds: usize, nanos: usize) -> bool
+    ensures { result ≡ true → spec.Moment seconds nanos }
+{
+    (seconds < 253402300800 || seconds >= 18446744011573954816) && nanos < 1000000000
+}
+// A duration fits in 64 bits as nanoseconds, and its parts have one sign.
+#[total]
+fn span(seconds: usize, nanos: usize) -> bool
+    ensures { result ≡ true → spec.Span seconds nanos }
+{
+    if nanos < 1000000000 && seconds < 9223372036854775808 {
+        return match seconds.checked_mul(1000000000) {
+            Some(n) => n < 9223372036854775808 - nanos,
+            None => false,
+        };
+    }
+    let below = seconds.wrapping_neg();
+    let less = nanos.wrapping_neg();
+    if less >= 1000000000 || below > 9223372036854775808 {
+        return false;
+    }
+    match below.checked_mul(1000000000) {
+        Some(n) => n <= 9223372036854775808 - less,
+        None => false,
+    }
+}
+
+#[total]
+fn time(raw: &[u8], duration: bool) -> Res<Vec<u8>>
+    ensures { spec.Passes (spec.Timed duration raw.now) result }
+{
     let mut r = Reader { rest: raw };
-    let (mut seconds, mut nanos) = (0i64, 0i32);
+    let mut seconds = 0usize;
+    let mut nanos = 0usize;
     while !r.rest.is_empty() {
         let tag = key(&mut r, false)?;
-        match tag {
-            8 => seconds = varint(&mut r)? as i64,
-            16 => nanos = varint(&mut r)? as i32,
-            0..=23 => return Err("invalid ABCI time field"),
-            _ => skip(&mut r, tag)?,
+        if tag == 8 {
+            seconds = varint(&mut r)?;
+        } else if tag == 16 {
+            nanos = signed(varint(&mut r)?);
+        } else if tag < 24 {
+            return Err("invalid ABCI time field");
+        } else {
+            skip(&mut r, tag)?;
         }
     }
     if duration {
-        if !(-999999999..=999999999).contains(&nanos)
-            || (seconds > 0 && nanos < 0)
-            || (seconds < 0 && nanos > 0)
-            || seconds
-                .checked_mul(1000000000)
-                .and_then(|n| n.checked_add(nanos as i64))
-                .is_none()
-        {
+        if !span(seconds, nanos) {
             return Err("invalid ABCI duration");
         }
-    } else if !(-62135596800..253402300800).contains(&seconds) || !(0..1000000000).contains(&nanos)
-    {
+    } else if !moment(seconds, nanos) {
         return Err("invalid ABCI timestamp");
     }
-    let mut result = vec![];
-    proto::integer(&mut result, 1, seconds as usize);
-    proto::integer(&mut result, 2, nanos as usize);
+    let mut result = Vec::new();
+    proto::integer(&mut result, 1, seconds);
+    proto::integer(&mut result, 2, nanos);
     Ok(result)
+}
+
+// ---- the fields of the schema
+
+#[total]
+fn row<'a>(table: &[Row<'a>], index: usize) -> Row<'a>
+    ensures { spec.Row table.now index result.0 result.1.now }
+{
+    match table.get(index) {
+        Some(row) => *row,
+        None => (false, &[]),
+    }
+}
+#[total]
+fn find(fields: &[Field], id: usize) -> Option<usize>
+    ensures { spec.Finds fields.now id result }
+{
+    let mut i = 0usize;
+    while i < fields.len() {
+        if fields[i].0 == id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+#[total]
+fn empty<T>(n: usize) -> Vec<Vec<T>>
+    ensures { result ≡ replicate n [] }
+{
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        out.push(Vec::new());
+    }
+    out
+}
+// Repeated unsigned numbers are packed in one field.
+#[total]
+fn packed(field: Field) -> bool
+    ensures { result ≡ spec.packed field }
+{
+    match field.1 {
+        Kind::Unsigned => field.2,
+        _ => false,
+    }
+}
+#[total]
+fn converted(kind: Kind, n: usize) -> usize
+    ensures { result ≡ spec.converted kind n }
+{
+    match kind {
+        Kind::Signed => signed(n),
+        Kind::Unsigned => n % 4294967296,
+        Kind::Flag => (n != 0) as usize,
+        _ => n,
+    }
+}
+
+// ResponseApplySnapshotChunk.refetch_chunks accepts both wire forms and
+// emits one packed field, including index 0.
+#[total]
+fn unpack(r: &mut Reader, out: &mut Vec<u8>, key: usize) -> Res<()>
+    ensures shorter { spec.Passes (λ _. length r.new.rest.now ≤ length r.old.rest.now) result }
+    ensures value { spec.Passes (λ _. (list : List ℕ) × (out.new ≡ out.old ++ wires.numbers list) × spec.Small list) result }
+{
+    if key % 8 == 0 {
+        wire::number(out, varint(r)? % 4294967296);
+        return Ok(());
+    }
+    if key % 8 != 2 {
+        return Err("invalid ABCI packed field");
+    }
+    let mut packed = Reader { rest: data(r)? };
+    while !packed.rest.is_empty() {
+        wire::number(out, varint(&mut packed)? % 4294967296);
+    }
+    Ok(())
+}
+
+// Read one value that is no message.
+#[total]
+fn leaf(r: &mut Reader, out: &mut Vec<u8>, field: Field, key: usize, oneof: bool) -> Res<()>
+    ensures shorter { spec.Passes (λ _. length r.new.rest.now ≤ length r.old.rest.now) result }
+    ensures value { (table : _) → spec.Stored table field out.old → (field.2 ≡ false → out.old ≡ []) → spec.Passes (λ _. spec.Stored table field out.new) result }
+{
+    let (id, kind, many) = field;
+    if packed(field) {
+        return unpack(r, out, key);
+    }
+    match kind {
+        Kind::Long | Kind::Signed | Kind::Unsigned | Kind::Flag => {
+            if key % 8 != 0 {
+                return Err("invalid ABCI integer");
+            }
+            let n = varint(r)?;
+            proto::integer(out, id, converted(kind, n));
+        }
+        _ => {
+            if key % 8 != 2 {
+                return Err("invalid ABCI field");
+            }
+            let raw = data(r)?;
+            match kind {
+                Kind::Data => {
+                    if oneof || many || !raw.is_empty() {
+                        proto::bytes(out, id, raw);
+                    }
+                }
+                Kind::Timestamp => proto::bytes(out, id, &time(raw, false)?),
+                Kind::Duration => proto::bytes(out, id, &time(raw, true)?),
+                _ => return Err("invalid ABCI type"),
+            }
+        }
+    }
+    Ok(())
 }
 
 // Decode each occurrence within its own length delimiter, merging singular
 // submessages only after checking their individual field boundaries.
-pub(crate) fn decode(index: usize, parts: &[&[u8]]) -> Res<Vec<u8>> {
-    use Kind::*;
-    let (oneof, fields) = crate::table::at(MESSAGES, index);
-    let mut output = vec![Vec::new(); fields.len()];
-    let mut children: Vec<Vec<&[u8]>> = vec![vec![]; fields.len()];
+#[total]
+fn merge(table: &[Row], index: usize, parts: &[&[u8]]) -> Res<Vec<u8>>
+    ensures { spec.Passes (spec.Written table.now index) result }
+{
+    let (oneof, fields) = row(table, index);
+    let mut output: Vec<Vec<u8>> = empty(fields.len());
+    let mut children: Vec<Vec<&[u8]>> = empty(fields.len());
+    let mut used = false;
     for part in parts {
         let mut r = Reader { rest: part };
         while !r.rest.is_empty() {
             let key = key(&mut r, index <= 1)?;
-            let id = key >> 3;
-            if oneof && fields.iter().any(|f| f.0 == id) {
-                for bucket in &mut output {
-                    bucket.clear();
-                }
-            }
-            let places = output.iter_mut().zip(&mut children);
-            let mut places = fields.iter().zip(places);
-            let Some((&(_, kind, many), (out, nested))) = places.find(|(f, _)| f.0 == id) else {
+            let id = key / 8;
+            let Some(place) = find(fields, id) else {
                 skip(&mut r, key)?;
                 continue;
             };
-            if !many {
+            let field = fields[place];
+            // Only the last field of a oneof counts.
+            if oneof && used {
+                output = empty(fields.len());
+            }
+            used = true;
+            let out = &mut output[place];
+            if !field.2 {
                 out.clear();
             }
-            match kind {
-                // ResponseApplySnapshotChunk.refetch_chunks accepts both
-                // wire forms and emits one packed field, including index 0.
-                Unsigned if many => match key & 7 {
-                    0 => wire::number(out, varint(&mut r)? as u32 as usize),
-                    2 => {
-                        let mut packed = Reader {
-                            rest: data(&mut r)?,
-                        };
-                        while !packed.rest.is_empty() {
-                            wire::number(out, varint(&mut packed)? as u32 as usize);
-                        }
-                    }
-                    _ => return Err("invalid ABCI packed field"),
-                },
-                Long | Signed | Unsigned | Flag => {
-                    if key & 7 != 0 {
-                        return Err("invalid ABCI integer");
-                    }
-                    let n = varint(&mut r)?;
-                    let v = match kind {
-                        Signed => n as i32 as usize,
-                        Unsigned => n as u32 as usize,
-                        Flag => (n != 0) as usize,
-                        _ => n,
-                    };
-                    proto::integer(out, id, v);
+            if let Kind::Nested(child) = field.1 {
+                if key % 8 != 2 {
+                    return Err("invalid ABCI field");
                 }
-                _ => {
-                    if key & 7 != 2 {
-                        return Err("invalid ABCI field");
-                    }
-                    let raw = data(&mut r)?;
-                    match kind {
-                        Data => {
-                            if oneof || many || !raw.is_empty() {
-                                proto::bytes(out, id, raw);
-                            }
-                        }
-                        Timestamp | Duration => {
-                            proto::bytes(out, id, &time(raw, matches!(kind, Duration))?)
-                        }
-                        Nested(child) => {
-                            if many || oneof {
-                                proto::bytes(out, id, &decode(child, &[raw])?);
-                            } else {
-                                nested.push(raw);
-                            }
-                        }
-                        _ => return Err("invalid ABCI type"),
-                    }
+                let raw = data(&mut r)?;
+                if field.2 || oneof {
+                    proto::bytes(out, id, &merge(table, child, &[raw])?);
+                } else {
+                    children[place].push(raw);
                 }
+            } else {
+                leaf(&mut r, out, field, key, oneof)?;
             }
         }
     }
-    let mut result = vec![];
-    let places = output.iter().zip(&children);
-    for ((id, kind, many), (out, nested)) in fields.iter().zip(places) {
-        if *many && matches!(kind, Unsigned) {
-            if !out.is_empty() {
-                proto::bytes(&mut result, *id, out);
+    let mut result = Vec::new();
+    let mut i = 0usize;
+    while i < fields.len() {
+        let field = fields[i];
+        if packed(field) {
+            if !output[i].is_empty() {
+                proto::bytes(&mut result, field.0, &output[i]);
             }
-        } else if let Nested(child) = kind
-            && !nested.is_empty()
-        {
-            proto::bytes(&mut result, *id, &decode(*child, nested)?);
+        } else if let Kind::Nested(child) = field.1 {
+            if children[i].is_empty() {
+                result.extend_from_slice(&output[i]);
+            } else {
+                proto::bytes(&mut result, field.0, &merge(table, child, &children[i])?);
+            }
         } else {
-            result.extend_from_slice(out);
+            result.extend_from_slice(&output[i]);
         }
+        i += 1;
     }
     Ok(result)
 }
 
-pub fn request(raw: &[u8]) -> Res<Vec<u8>> {
+#[total]
+fn messages() -> &'static [Row<'static>]
+    ensures { result.now ≡ schema.messages }
+{
+    MESSAGES
+}
+
+#[total]
+pub(crate) fn decode(index: usize, parts: &[&[u8]]) -> Res<Vec<u8>>
+    ensures { spec.Passes (spec.Written schema.messages index) result }
+{
+    merge(messages(), index, parts)
+}
+
+#[total]
+pub fn request(raw: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.Passes (spec.Written schema.messages 0) result }
+{
     decode(0, &[raw])
 }
 
-pub fn corpus(data: &[u8], response: bool) -> Res<Vec<u8>> {
+#[total]
+pub fn corpus(data: &[u8], response: bool) -> Res<Vec<u8>>
+    ensures { spec.Passes (λ out. spec.Listed schema.messages (cond response 1 0) data.now out []) result }
+{
+    let index = if response { 1usize } else { 0 };
     let mut r = Reader { rest: data };
-    let mut out = vec![];
+    let mut out = Vec::new();
     while !r.rest.is_empty() {
-        match decode(response as usize, &[r.bytes()?]) {
+        let raw = r.bytes()?;
+        match decode(index, &[raw]) {
             Ok(msg) => {
                 wire::number(&mut out, msg.len() + 1);
                 out.push(1);
-                out.extend(msg);
+                out.extend_from_slice(&msg);
             }
             Err(_) => wire::frame(&mut out, &[]),
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, integer, message};
+
+    const EXTRA: usize = 18446744073709551615;
+
+    fn at(seconds: usize, nanos: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        integer(&mut raw, 1, seconds);
+        integer(&mut raw, 2, nanos);
+        raw
+    }
+
+    #[test]
+    fn numbers_drop_the_bits_above_64() {
+        for (raw, n) in [
+            (&[5u8][..], Ok(5)),
+            (&[0x80, 1], Ok(128)),
+            (&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], Ok(EXTRA)),
+            (&[0x80; 9], Err("truncated field")),
+            (&[0x80; 10], Err("invalid ABCI varint")),
+            (&[], Err("truncated field")),
+        ] {
+            assert_eq!(varint(&mut Reader { rest: raw }), n);
+        }
+    }
+
+    #[test]
+    fn times_have_a_range() {
+        let year_one = 18446744011573954816;
+        for (seconds, nanos, moment, span) in [
+            (0, 0, true, true),
+            (253402300799, 999999999, true, false),
+            (253402300800, 0, false, false),
+            (year_one, 0, true, false),
+            (year_one - 1, 0, false, false),
+            (1, 1000000000, false, false),
+            (1, EXTRA, false, false),
+            (EXTRA, EXTRA, false, true),
+            (0, EXTRA, false, true),
+            (9223372036, 854775807, true, true),
+            (9223372036, 854775808, true, false),
+            (EXTRA - 9223372035, EXTRA - 854775807, false, true),
+            (EXTRA - 9223372035, EXTRA - 854775808, false, false),
+        ] {
+            let raw = at(seconds, nanos);
+            assert_eq!(time(&raw, false).is_ok(), moment, "{seconds} {nanos}");
+            assert_eq!(time(&raw, true).is_ok(), span, "{seconds} {nanos}");
+        }
+        assert_eq!(time(&[0x23, 8, 1, 0x24, 8, 7], false), Ok(vec![8, 7]));
+    }
+
+    #[test]
+    fn fields_are_merged_in_order() {
+        // An unknown group, then the fields of RequestInfo out of order and twice.
+        let mut info = vec![0x63, 8, 1, 0x64];
+        integer(&mut info, 3, 7);
+        bytes(&mut info, 1, b"old");
+        bytes(&mut info, 1, b"new");
+        integer(&mut info, 2, 0);
+        let mut want = Vec::new();
+        bytes(&mut want, 1, b"new");
+        integer(&mut want, 3, 7);
+        assert_eq!(request(&message(3, &info)), Ok(message(3, &want)));
+        // The last field of a oneof wins.
+        let mut both = message(3, &info);
+        both.extend(message(2, &[]));
+        assert_eq!(request(&both), Ok(message(2, &[])));
+        assert_eq!(request(&[0x18, 1]), Err("invalid ABCI field"));
+        // Two parts of one message inside another are one message.
+        let part = |id, n| {
+            let mut limit = Vec::new();
+            integer(&mut limit, id, n);
+            message(3, &message(1, &limit))
+        };
+        let mut init = part(1, 3);
+        init.extend(part(2, 4));
+        let want = message(3, &message(1, &at(3, 4)));
+        assert_eq!(request(&message(5, &init)), Ok(message(5, &want)));
+        // Packed and single numbers go to one field.
+        let mut chunk = vec![0x10, 5];
+        bytes(&mut chunk, 2, &[7, 0x80, 1]);
+        assert_eq!(decode(1, &[&message(16, &chunk)]), Ok(message(16, &message(2, &[5, 7, 0x80, 1]))));
+        let mut two = Vec::new();
+        wire::frame(&mut two, &message(2, &[]));
+        wire::frame(&mut two, &[0x18, 1]);
+        assert_eq!(corpus(&two, false), Ok(vec![3, 1, 18, 0, 0]));
+    }
 }
