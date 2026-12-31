@@ -1,0 +1,457 @@
+// The key tree of a LegacyAminoPubKey account, and what the signature of a
+// transaction says about its members (proofs/Multikey.antt).
+use crate::chosen::{self, Refused};
+use crate::proto::{Msg, bytes, integer};
+use crate::rules::same;
+use crate::table::tail;
+use crate::wire;
+ghost { from native.List use get_elem? };
+ghost { use Rattle.app.specs.Multikey as spec };
+
+type Res<T> = Result<T, &'static str>;
+
+// The kinds of keys. The proofs can name an array, but not a slice.
+const MULTI: [u8; 41] = *b"/cosmos.crypto.multisig.LegacyAminoPubKey";
+const ED: [u8; 29] = *b"/cosmos.crypto.ed25519.PubKey";
+const SINGLE: [u8; 31] = *b"/cosmos.crypto.secp256k1.PubKey";
+pub const URL: &[u8] = &MULTI;
+pub const ED25519: &[u8] = &ED;
+
+// A nested key keeps the encoding of its sender.
+#[total]
+fn threshold(body: &Msg) -> usize
+    ensures { result ≡ spec.threshold body.now }
+{
+    body.n(1) as u32 as usize
+}
+
+// A key that no signature selects can have any length. Its bytes still belong
+// to the address, and so does a threshold that no signatures can reach.
+#[total]
+fn encode(raw: &[u8], depth: usize, count: &mut usize) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → (n : ℕ) × spec.Coded (10 - depth) raw.now (out, n) × (count.new ≡ count.old + n) × (count.new ≤ 100) }
+{
+    if depth >= 10 || *count >= 100 {
+        return Err("multisig key limit");
+    }
+    let key = Msg::parse(raw)?;
+    let body = Msg::parse(key.b(2))?;
+    let kind = key.b(1);
+    if same(kind, &SINGLE) || same(kind, &ED) {
+        *count += 1;
+        let mut out = if same(kind, &ED) {
+            vec![0x16, 0x24, 0xde, 0x64]
+        } else {
+            vec![0xeb, 0x5a, 0xe9, 0x87]
+        };
+        wire::frame(&mut out, body.b(1));
+        return Ok(out);
+    }
+    if !same(kind, &MULTI) {
+        return Err("unsupported multisig key");
+    }
+    let children = body.many(2);
+    let mut out = vec![0x22, 0xc1, 0xf7, 0xe2];
+    integer(&mut out, 1, threshold(&body));
+    for child in &children {
+        let inner = encode(child, depth + 1, count)?;
+        bytes(&mut out, 2, &inner);
+    }
+    Ok(out)
+}
+
+#[total]
+pub fn account(key: &[u8]) -> Res<(Vec<u8>, usize)>
+    ensures { (out : _) → result ≡ Ok out → spec.Address key.now out.0 out.1 }
+{
+    let mut count = 0;
+    let encoded = encode(key, 0, &mut count)?;
+    let hash = crate::sha256::hash(encoded);
+    Ok((crate::table::head(&hash, 20).to_vec(), count))
+}
+
+pub struct Leaf<'a> {
+    pub key: &'a [u8],
+    pub signature: &'a [u8],
+    pub mode: i32,
+    pub index: usize,
+}
+
+#[total]
+fn parts(signature: &[u8]) -> Res<Vec<&[u8]>>
+    ensures { (out : _) → result ≡ Ok out → spec.Parts signature.now out }
+{
+    let signed = Msg::parse(signature)?;
+    signed.check_tags(&[], &[10])?;
+    Ok(signed.many(1))
+}
+
+// Compact bit arrays are MSB first. Signature and mode indexes advance
+// only for selected keys, including when a child is itself a multisig.
+#[total]
+pub fn collect<'a>(key: &'a [u8], mode: &[u8], signature: &'a [u8], depth: usize, index: usize, leaves: &mut Vec<Leaf<'a>>) -> Result<(), String>
+    ensures { (r : _) → result ≡ Ok r → (added : List _) × (leaves.new ≡ leaves.old ++ added) × spec.Signs (10 - depth) key.now mode.now signature.now index added }
+{
+    if depth >= 10 {
+        return Err("multisig depth exceeded".into());
+    }
+    let pk = Msg::parse(key)?;
+    let body = Msg::parse(pk.b(2))?;
+    if same(pk.b(1), &SINGLE) {
+        let info = Msg::parse(mode)?;
+        info.check_tags(&[10], &[])?;
+        let single = Msg::parse(info.b(1))?;
+        single.check_tags(&[8], &[])?;
+        leaves.push(Leaf {
+            index,
+            key: body.b(1),
+            signature,
+            mode: single.n(1) as i32,
+        });
+        return Ok(());
+    }
+    if !same(pk.b(1), &MULTI) {
+        return Err("unknown multisig key".into());
+    }
+    let info = Msg::parse(mode)?;
+    info.check_tags(&[18], &[])?;
+    let multi = Msg::parse(info.b(2))?;
+    multi.check_tags(&[10], &[18])?;
+    let array = Msg::parse(multi.b(1))?;
+    array.check_tags(&[8, 18], &[])?;
+    let keys = body.many(2);
+    let last = array.n(1) as u32 as usize;
+    let modes = multi.many(2);
+    let parts = parts(signature);
+    let count = match &parts {
+        Ok(sigs) => sigs.len(),
+        Err(_) => 0,
+    };
+    let least = threshold(&body);
+    let members = chosen::members(array.b(2), last, keys.len(), modes.len(), count, least);
+    // Go checks the size of the bit array before it reads the signatures.
+    if let Err(Refused::Size) = &members {
+        return Err(format!("bit array size is incorrect, expecting: {}", keys.len()));
+    }
+    let sigs = parts?;
+    let set = match members {
+        Ok(set) => set,
+        Err(Refused::Few(n)) => return Err(format!("not enough signatures set, have {n}, expected {least}")),
+        Err(Refused::Missing) => return Err("missing bits of a multisig".into()),
+        Err(_) => return Err(format!("signature size is incorrect {}", sigs.len())),
+    };
+    // Go does not look at a signature after those of the selected keys.
+    let mut pos = 0usize;
+    for &i in &set {
+        let Some(sig) = sigs.get(pos) else {
+            return Err("missing multisig signature".into());
+        };
+        let Some(key) = keys.get(i) else {
+            return Err("missing multisig key".into());
+        };
+        let Some(mode) = modes.get(pos) else {
+            return Err("missing multisig mode".into());
+        };
+        collect(key, mode, sig, depth + 1, i, leaves)?;
+        pos += 1;
+    }
+    Ok(())
+}
+
+// Meter selected members before threshold and document verification.
+#[total]
+pub fn selected(key: &[u8], mode: &[u8], depth: usize, leaves: &mut Vec<bool>) -> Result<(), String>
+    ensures { (r : _) → result ≡ Ok r → (added : List _) × (leaves.new ≡ leaves.old ++ added) × spec.Selects (10 - depth) key.now mode.now added }
+{
+    if depth >= 10 {
+        return Err("multisig depth exceeded".into());
+    }
+    let pk = Msg::parse(key)?;
+    if !same(pk.b(1), &MULTI) {
+        leaves.push(same(pk.b(1), &ED));
+        return Ok(());
+    }
+    let info = Msg::parse(mode)?;
+    if info.many(2).is_empty() {
+        return Err("expected *signing.MultiSignatureData, got, *signing.SingleSignatureData".into());
+    }
+    let multi = Msg::parse(info.b(2))?;
+    let array = Msg::parse(multi.b(1))?;
+    let bits = array.b(2);
+    let modes = multi.many(2);
+    let last = array.n(1) as u32 as usize;
+    let last = if last == 0 { 8 } else { last };
+    let body = Msg::parse(pk.b(2))?;
+    let keys = body.many(2);
+    let mut index = 0usize;
+    // The size of the array has no limit, but Go stops after its last byte.
+    let size = bits.len().saturating_mul(8).saturating_add(last).saturating_sub(8);
+    let mut i = 0usize;
+    while i < size {
+        if i / 8 >= bits.len() {
+            return Err(outside(i / 8, bits.len()));
+        }
+        if chosen::on(bits, i) {
+            let child = at(&keys, i)?;
+            let mode = at(&modes, index)?;
+            selected(child, mode, depth + 1, leaves)?;
+            index += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// MultiSignature uses the gogo decoder. Delay the unknown-field error
+// until every field has been consumed, and keep signatures as byte slices.
+#[total]
+fn signatures(sig: &[u8]) -> Result<Vec<&[u8]>, String>
+    ensures { (out : _) → result ≡ Ok out → spec.Listed sig.now out [] }
+{
+    let mut reader = wire::Reader { rest: sig };
+    let mut found = Vec::new();
+    let mut unknown = false;
+    while !reader.rest.is_empty() {
+        let Ok(tag) = reader.number() else {
+            return Err("unexpected EOF".into());
+        };
+        let field = (tag / 8) as i32;
+        let kind = tag % 8;
+        if kind == 4 {
+            return Err("proto: MultiSignature: wiretype end group for non-group".into());
+        }
+        if field <= 0 {
+            return Err(format!("proto: MultiSignature: illegal tag {field} (wire type {tag})"));
+        }
+        if field != 1 {
+            unknown = true;
+            if kind > 2 && kind != 5 {
+                return Err(format!("proto: illegal wireType {kind}"));
+            }
+            if reader.skip(tag).is_err() {
+                return Err("unexpected EOF".into());
+            }
+        } else if kind != 2 {
+            return Err(format!("proto: wrong wireType = {kind} for field Signatures"));
+        } else {
+            let Ok(bytes) = reader.bytes() else {
+                return Err("unexpected EOF".into());
+            };
+            found.push(bytes);
+        }
+    }
+    if unknown {
+        return Err("rejecting unrecognized fields found in MultiSignature".into());
+    }
+    Ok(found)
+}
+
+#[total]
+pub fn signature_error(sig: &[u8]) -> Option<String>
+    ensures { result ≡ None → (found : List _) × spec.Listed sig.now found [] }
+{
+    match signatures(sig) {
+        Ok(_) => None,
+        Err(why) => Some(why),
+    }
+}
+
+#[total]
+fn outside(i: usize, len: usize) -> String {
+    format!("recovered: runtime error: index out of range [{i}] with length {len}: panic")
+}
+
+#[total]
+fn at<'a>(values: &[&'a [u8]], i: usize) -> Result<&'a [u8], String>
+    ensures { (out : _) → result ≡ Ok out → get_elem? values.now i ≡ Some out }
+{
+    match values.get(i) {
+        Some(value) => Ok(*value),
+        None => Err(outside(i, values.len())),
+    }
+}
+
+// Whether a signature of the tree is missing.
+#[total]
+pub fn incomplete(mode: &[u8], sig: &[u8], depth: usize) -> Result<bool, String>
+    ensures { (out : _) → result ≡ Ok out → spec.Lacks (100 - depth) mode.now sig.now out }
+{
+    if depth >= 100 {
+        return Err("multisig depth exceeded".into());
+    }
+    let info = Msg::parse(mode)?;
+    let Some((id, inner)) = info.last_message(&[1, 2]) else {
+        return Err("recovered: unexpected ModeInfo data type <nil>: panic".into());
+    };
+    if id == 1 {
+        return Ok(sig.is_empty());
+    }
+    let entries = signatures(sig)?;
+    let multi = Msg::parse(inner)?;
+    let modes = multi.many(2);
+    let mut missing = entries.is_empty() || modes.len() < entries.len();
+    let mut pos = 0usize;
+    for child in &modes {
+        let entry = at(&entries, pos)?;
+        if incomplete(child, entry, depth + 1)? {
+            missing = true;
+        }
+        pos += 1;
+    }
+    Ok(missing)
+}
+
+// Simulation constructs the complete SignatureV2 list before charging
+// for missing signatures. A malformed nested signature can fail first.
+#[total]
+pub fn incomplete_keys<'a>(raw: &Msg, auth: &Msg<'a>) -> Result<Vec<&'a [u8]>, String>
+    ensures { (out : _) → result ≡ Ok out → spec.LackingKeys raw.now auth.now out }
+{
+    let sigs = raw.many(3);
+    let infos = auth.many(1);
+    let mut keys = vec![];
+    let mut pos = 0usize;
+    for info in &infos {
+        let signer = Msg::parse(info)?;
+        let mut missing = signer.many(2).is_empty();
+        if !missing {
+            missing = incomplete(signer.b(2), at(&sigs, pos)?, 0)?;
+        }
+        if missing {
+            keys.push(signer.b(1));
+        }
+        pos += 1;
+    }
+    Ok(keys)
+}
+
+// The bytes of the account that the gas of a missing signature pays for.
+#[total]
+pub fn incomplete_cost(pk: &[u8], limit: usize) -> Res<usize>
+    ensures { (out : _) → result ≡ Ok out → spec.Costs pk.now limit out }
+{
+    if !pk.is_empty() {
+        let key = Msg::parse(pk)?;
+        if same(key.b(1), &MULTI) {
+            let mut count = 0;
+            let encoded = encode(pk, 0, &mut count)?;
+            let mut framed = vec![];
+            wire::frame(&mut framed, &encoded);
+            return Ok(framed.len().saturating_add(1 + 66 + 6).saturating_mul(limit));
+        }
+    }
+    Ok(38 + 2 + 66 + 6)
+}
+
+// Nested signature events precede the aggregate of their multisig. SDK
+// v0.52.12 aggregates every earlier event. SDK v0.52.19 (app v11) aggregates
+// only the direct children and emits nothing beyond four levels.
+#[total]
+pub fn events(mode: &[u8], sig: &[u8], bounded: bool) -> Res<Vec<Vec<u8>>>
+    ensures { (out : _) → result ≡ Ok out → spec.AllEvents bounded mode.now sig.now out }
+{
+    let mut deepest = 0;
+    let out = signature_events(mode, sig, bounded, 0, &mut deepest)?;
+    if bounded && deepest > 4 {
+        return Ok(vec![]);
+    }
+    Ok(out)
+}
+
+#[total]
+fn signature_events(mode: &[u8], sig: &[u8], bounded: bool, depth: usize, deepest: &mut usize) -> Res<Vec<Vec<u8>>>
+    ensures { (out : _) → result ≡ Ok out → (levels : ℕ) × spec.Emits (10 - depth) bounded mode.now sig.now (out, levels) × (deepest.new ≡ spec.most deepest.old (depth + levels)) }
+{
+    if depth >= 10 {
+        return Err("multisig depth exceeded");
+    }
+    if *deepest < depth {
+        *deepest = depth;
+    }
+    let info = Msg::parse(mode)?;
+    let inner = info.b(2);
+    if inner.is_empty() {
+        let mut out = Vec::new();
+        out.push(sig.to_vec());
+        return Ok(out);
+    }
+    let multi = Msg::parse(inner)?;
+    let modes = multi.many(2);
+    let signed = Msg::parse(sig)?;
+    let sigs = signed.many(1);
+    if sigs.len() != modes.len() {
+        return Err("multisig mode count mismatch");
+    }
+    let mut out = Vec::new();
+    let mut aggregate = Vec::new();
+    let mut pos = 0usize;
+    for child in &modes {
+        let Some(entry) = sigs.get(pos) else {
+            return Err("multisig mode count mismatch");
+        };
+        let mut nested = signature_events(child, entry, bounded, depth + 1, deepest)?;
+        let from = if bounded { nested.len().saturating_sub(1) } else { 0 };
+        for event in tail(&nested, from) {
+            bytes(&mut aggregate, 1, event);
+        }
+        out.append(&mut nested);
+        pos += 1;
+    }
+    out.push(aggregate);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::message;
+
+    fn any(kind: &[u8], body: &[u8]) -> Vec<u8> {
+        [message(1, kind), message(2, body)].concat()
+    }
+    fn group(threshold: u8, keys: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = vec![8, threshold];
+        for key in keys {
+            bytes(&mut body, 2, key);
+        }
+        any(URL, &body)
+    }
+    // The mode of a multisig with these bits, and the mode of a single key.
+    fn modes(bits: u8, last: u8, modes: &[Vec<u8>]) -> Vec<u8> {
+        let mut multi = message(1, &[8, last, 18, 1, bits]);
+        for mode in modes {
+            bytes(&mut multi, 2, mode);
+        }
+        message(2, &multi)
+    }
+    fn signatures_of(list: &[&[u8]]) -> Vec<u8> {
+        list.iter().flat_map(|s| message(1, s)).collect()
+    }
+
+    #[test]
+    fn each_member_has_its_own_signature() {
+        let one = |n: u8| any(&SINGLE, &message(1, &[n; 33]));
+        let inner = group(1, &[one(4), one(5)]);
+        let key = group(2, &[one(1), one(2), inner]);
+        let (direct, amino) = (message(1, &[8, 1]), message(1, &[8, 127]));
+        // The first key signs, and the second key of the inner multisig.
+        let mode = modes(0b1010_0000, 3, &[direct, modes(0b0100_0000, 2, &[amino])]);
+        let nested = signatures_of(&[b"b"]);
+        let sig = signatures_of(&[b"a", &nested]);
+        let mut leaves = vec![];
+        assert_eq!(collect(&key, &mode, &sig, 0, 0, &mut leaves), Ok(()));
+        let seen: Vec<_> = leaves.iter().map(|l| (l.key[0], l.signature, l.mode, l.index)).collect();
+        assert_eq!(seen, [(1, &b"a"[..], 1, 0), (5, &b"b"[..], 127, 1)]);
+        let mut kinds = vec![];
+        assert_eq!(selected(&key, &mode, 0, &mut kinds), Ok(()));
+        assert_eq!(kinds, [false, false]);
+        assert_eq!(account(&key).unwrap().1, 4);
+        assert_eq!(incomplete(&mode, &sig, 0), Ok(false));
+        assert_eq!(incomplete(&mode, &signatures_of(&[b"", &nested]), 0), Ok(true));
+        let all = vec![b"a".to_vec(), b"b".to_vec(), nested.clone(), signatures_of(&[b"a", b"b", &nested])];
+        assert_eq!(events(&mode, &sig, false), Ok(all));
+        // One signature is not enough for two of three.
+        let few = modes(0b1000_0000, 3, &[message(1, &[8, 1])]);
+        assert!(collect(&key, &few, &signatures_of(&[b"a"]), 0, 0, &mut leaves).is_err());
+    }
+}
