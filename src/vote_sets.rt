@@ -1,0 +1,295 @@
+// The vote sets of the consensus, with what the check of a signature needs. They
+// follow types/vote_set.go and consensus/types/height_vote_set.go of
+// celestia-core. `bft_votes.rt` checks the signatures between these steps.
+use crate::checked::{self, Checked, Claim};
+use crate::electors::{Member, Validators};
+use crate::messages::{BlockId, PRECOMMIT, Vote};
+use crate::proto::Msg;
+use crate::times::stamp;
+use crate::validator;
+use crate::vote_box::{Extension, Screen, VoteBox, commit_votes, extension};
+use crate::vote_rounds::{Entry, VoteRounds};
+use std::sync::Arc;
+ghost { use Rattle.app.specs.VoteSets as spec };
+ghost { use Rattle.app.specs.VoteBox as boxes };
+ghost { use Rattle.app.specs.VoteBoard as boards };
+ghost { use Rattle.app.specs.VoteRounds as rounds };
+ghost { from native.Bool use eqb };
+ghost { from native.List use length };
+ghost { from Rattle.std.specs.Collections.BTree use lookup };
+
+type Res<T> = Result<T, &'static str>;
+
+pub enum VoteError {
+    // The signature is wrong. An honest peer never relays such a vote.
+    Signature,
+    Extension,
+    // The peer already opened its two catch-up rounds.
+    Unwanted,
+    Other(&'static str),
+    // The validator voted for two blocks. This is the earlier vote.
+    Conflict(Arc<Vote>),
+}
+// Whether the vote was counted. A conflicting vote can be counted when a
+// peer claimed a majority for its block.
+pub type Added = (bool, Option<VoteError>);
+
+#[total]
+fn refused(why: &'static str) -> Added
+    ensures { spec.Refused result }
+{
+    (false, Some(VoteError::Other(why)))
+}
+
+#[total]
+fn counted(good: bool, earlier: Option<Arc<Vote>>) -> Added
+    ensures { spec.Told good earlier result }
+{
+    match earlier {
+        Some(earlier) => (good, Some(VoteError::Conflict(earlier))),
+        None => (good, None),
+    }
+}
+
+// What the signature of a vote must cover. None when the hashes of its block
+// have a wrong size.
+#[total]
+pub fn claim<'a>(vote: &'a Vote, chain: &[u8]) -> Option<Claim<'a>>
+    ensures { (c : _) → result ≡ Some c → spec.Claims vote.now c }
+{
+    let id = &vote.id;
+    let whole = (id.hash.len() == 0 || id.hash.len() == 32)
+        && (id.parts.root.len() == 0 || id.parts.root.len() == 32)
+        && id.parts.total <= u32::MAX as usize;
+    if !whole {
+        return None;
+    }
+    let place = (vote.kind, vote.height as usize, vote.round as usize);
+    checked::claim(chain, vote.index as usize, place, id, stamp(vote.time))
+}
+
+// What the signature of the extension of a vote must cover.
+#[total]
+pub fn extended(vote: &Vote, chain: &[u8]) -> Option<Vec<u8>>
+    ensures { (doc : _) → result ≡ Some doc → spec.Covered vote.now chain.now doc }
+{
+    match validator::canonical(&vote.encode(), chain, true) {
+        Ok(doc) => Some(doc),
+        Err(_) => None,
+    }
+}
+
+// The steps before the check of the signature. They give the validator of the
+// vote and what it must have signed.
+#[inline(always)]
+#[total]
+pub fn look<'a, 'b>(votes: &VoteBox, chain: &[u8], validators: &'b Validators, vote: &'a Vote) -> Result<(&'b Member, Claim<'a>), Added>
+    ensures { spec.Looked votes.now validators.now.members vote.now result }
+{
+    let index = vote.index as usize;
+    let member = if index < validators.members.len() { Some(&validators.members[index]) } else { None };
+    let address: Option<&[u8]> = match member {
+        Some(member) => Some(&member.address),
+        None => None,
+    };
+    match votes.screen(vote, address) {
+        Screen::New => {}
+        Screen::Same => return Err((false, None)),
+        Screen::Step => return Err(refused("unexpected step")),
+        Screen::Index => return Err(refused("invalid validator index")),
+        Screen::Address => return Err(refused("invalid validator address")),
+        Screen::Signature => return Err(refused("non-deterministic signature")),
+    }
+    let Some(member) = member else {
+        return Err(refused("invalid validator index"));
+    };
+    match claim(vote, chain) {
+        Some(claim) => Ok((member, claim)),
+        None => Err((false, Some(VoteError::Signature))),
+    }
+}
+
+// What the second signature of a vote must cover, if the vote needs one.
+#[total]
+pub fn second(wanted: bool, vote: &Vote, chain: &[u8]) -> Result<Option<Vec<u8>>, Added>
+    ensures { spec.Second (wanted && eqb vote.now.kind 2) vote.now chain.now result }
+{
+    match extension(wanted && vote.kind == PRECOMMIT, vote) {
+        Extension::Skip => Ok(None),
+        Extension::Check => match extended(vote, chain) {
+            Some(doc) => Ok(Some(doc)),
+            None => Err((false, Some(VoteError::Extension))),
+        },
+        Extension::Refuse => Err(refused("unexpected vote extension")),
+    }
+}
+
+// The votes of one height, round and type. `vote_box.rt` holds and counts them.
+pub struct VoteSet {
+    pub chain: Arc<Vec<u8>>,
+    pub extended: bool,
+    pub validators: Arc<Validators>,
+    pub votes: VoteBox,
+}
+
+impl VoteSet {
+    // An extended set demands a signed extension on each precommit for a block.
+    #[total]
+    pub fn new(chain: &Arc<Vec<u8>>, height: i64, round: i32, kind: usize, extended: bool, validators: &Arc<Validators>) -> Self
+        ensures { spec.Fresh chain.now extended validators.now (height, round, kind) result }
+    {
+        Self {
+            chain: chain.clone(),
+            extended,
+            validators: validators.clone(),
+            votes: VoteBox::new(height, round, kind, &validators.tally),
+        }
+    }
+    // Count a vote after the check of its signatures.
+    #[total]
+    pub fn count(&mut self, vote: &Arc<Vote>, checked: &Checked) -> Added
+        ensures rest { spec.SameRules self.old self.new }
+        ensures place { boxes.SamePlace self.old.votes self.new.votes }
+        ensures earlier { spec.Told result.0 (boards.shown (boards.at self.old.votes.board.slots checked.now.index)) result }
+        ensures step { result.0 ≡ true → boards.Stepped checked.now.id.now checked.now.index vote.now self.old.votes.board self.new.votes.board }
+        ensures refused { result.0 ≡ false → self.new.votes.board.groups ≡ self.old.votes.board.groups }
+    {
+        let (good, earlier) = self.votes.count(vote, checked);
+        counted(good, earlier)
+    }
+    // An empty set for a stored commit, and the votes to add to it.
+    #[total]
+    pub fn stored(chain: &Arc<Vec<u8>>, commit: &[u8], extended: bool, validators: &Arc<Validators>) -> Res<(Self, Vec<Vote>)>
+        ensures { spec.Restored chain.now commit.now extended validators.now result }
+    {
+        let votes = commit_votes(commit, extended)?;
+        let m = Msg::parse(commit)?;
+        let (height, round) = (m.n(1) as i64, m.n(2) as i32);
+        Ok((Self::new(chain, height, round, PRECOMMIT, extended, validators), votes))
+    }
+    // Whether a block won.
+    #[total]
+    pub fn won(&self) -> bool
+        ensures { result ≡ true → spec.Won self.now.votes }
+    {
+        match self.votes.majority() {
+            Some(id) => !id.nil(),
+            None => false,
+        }
+    }
+}
+
+// All votes of one height. `vote_rounds.rt` holds the sets.
+pub struct HeightVotes {
+    pub chain: Arc<Vec<u8>>,
+    pub extended: bool,
+    pub rounds: VoteRounds,
+}
+
+impl HeightVotes {
+    #[total]
+    pub fn new(chain: &Arc<Vec<u8>>, height: i64, extended: bool, validators: &Arc<Validators>) -> Self
+        ensures rules { (result.chain ≡ chain.now) × (result.extended ≡ extended) }
+        ensures empty { (result.rounds.height ≡ height) × (result.rounds.sets ≡ []) }
+    {
+        Self { chain: chain.clone(), extended, rounds: VoteRounds::new(height, validators) }
+    }
+    #[total]
+    pub fn advance(&mut self, round: i32)
+        ensures { (self.new.rounds.round ≡ round) × (self.new.rounds.sets ≡ self.old.rounds.sets) × (self.new.rounds.height ≡ self.old.rounds.height) }
+    {
+        self.rounds.advance(round);
+    }
+    // An empty set, which this struct does not hold.
+    #[total]
+    pub fn fresh(&self, round: i32, kind: usize) -> VoteSet
+        ensures { spec.Fresh self.now.chain self.now.extended self.now.rounds.validators (self.now.rounds.height, round, kind) result }
+    {
+        VoteSet::new(&self.chain, self.rounds.height(), round, kind, self.extended, self.rounds.validators())
+    }
+    // Make the set for a vote that has none. The error is the answer to the vote.
+    #[total]
+    pub fn open(&mut self, vote: &Vote, peer: &str) -> Result<(), Added>
+        ensures ready { (it : _) → result ≡ Ok it → rounds.There (vote.now.round, vote.now.kind) self.new.rounds.sets }
+        ensures kept { rounds.Kept self.old.rounds.sets self.new.rounds.sets }
+        ensures refused { (why : _) → result ≡ Err why → (why.0 ≡ false) × (self.new ≡ self.old) }
+    {
+        match self.rounds.admit(vote, peer) {
+            Entry::Skip => Err((false, None)),
+            Entry::Unwanted => Err((false, Some(VoteError::Unwanted))),
+            Entry::Open => Ok(()),
+        }
+    }
+    // Count a vote after the check of its signatures.
+    #[total]
+    pub fn count(&mut self, vote: &Arc<Vote>, checked: &Checked) -> Added
+        ensures others { rounds.Others (vote.now.round, vote.now.kind) self.old.rounds.sets self.new.rounds.sets }
+        ensures step { result.0 ≡ true → rounds.Counted vote.now checked.now self.old.rounds.sets self.new.rounds.sets }
+    {
+        let (good, earlier) = self.rounds.count(vote, checked);
+        counted(good, earlier)
+    }
+    #[total]
+    pub fn claim(&mut self, round: i32, kind: usize, peer: &str, id: &BlockId) -> Res<()>
+        ensures votes { rounds.SameVotes self.old.rounds.sets self.new.rounds.sets }
+    {
+        self.rounds.claim(round, kind, peer, id)
+    }
+    // The set leaves, to grow on its own.
+    #[total]
+    pub fn take(&mut self, round: i32, kind: usize) -> Option<VoteSet>
+        ensures taken { spec.Taken self.old (round, kind) result }
+        ensures others { rounds.Others (round, kind) self.old.rounds.sets self.new.rounds.sets }
+        ensures gone { lookup (rounds.order (round, kind)) self.new.rounds.sets ≡ None }
+    {
+        let validators = self.rounds.validators().clone();
+        let votes = self.rounds.take(round, kind)?;
+        Some(VoteSet { chain: self.chain.clone(), extended: self.extended, validators, votes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{PREVOTE, PartHeader};
+
+    fn vote(hash: usize, root: usize, kind: usize) -> Vote {
+        let parts = PartHeader { total: hash.min(1), root: vec![2; root] };
+        Vote { kind, height: 7, round: 1, index: 3, id: BlockId { hash: vec![1; hash], parts }, ..Vote::default() }
+    }
+
+    #[test]
+    fn a_claim_needs_whole_hashes() {
+        let good = vote(32, 32, PRECOMMIT);
+        assert!(claim(&good, b"chain").is_some_and(|c| !c.doc().is_empty()));
+        assert!(claim(&vote(0, 0, PREVOTE), b"chain").is_some());
+        for (hash, root) in [(31, 32), (32, 1), (64, 32)] {
+            assert!(claim(&vote(hash, root, PRECOMMIT), b"chain").is_none());
+        }
+        assert!(claim(&vote(32, 32, 32), b"chain").is_none());
+    }
+
+    #[test]
+    fn only_a_wanted_extension_is_checked() {
+        let mut precommit = vote(32, 32, PRECOMMIT);
+        assert!(matches!(second(true, &precommit, b"chain"), Ok(Some(_))));
+        assert!(matches!(second(false, &precommit, b"chain"), Ok(None)));
+        precommit.extension = vec![1];
+        assert!(matches!(second(false, &precommit, b"chain"), Err((false, Some(VoteError::Other(_))))));
+        assert!(matches!(second(true, &vote(32, 32, PREVOTE), b"chain"), Ok(None)));
+        assert!(matches!(second(true, &vote(0, 0, PRECOMMIT), b"chain"), Ok(None)));
+    }
+
+    #[test]
+    fn an_empty_set_has_no_majority() {
+        let chain = Arc::new(b"chain".to_vec());
+        let members = Arc::new(Validators::decode(&[]).unwrap());
+        let mut all = HeightVotes::new(&chain, 7, false, &members);
+        assert!(all.take(1, PRECOMMIT).is_none());
+        assert!(all.open(&vote(32, 32, PRECOMMIT), "a").is_ok());
+        assert!(matches!(all.open(&vote(32, 32, 32), "a"), Err((false, None))));
+        let set = all.take(1, PRECOMMIT).unwrap();
+        assert!(!set.won() && set.votes.height() == 7);
+        assert!(matches!(look(&set.votes, b"chain", &members, &vote(32, 32, PRECOMMIT)), Err((false, Some(_)))));
+    }
+}

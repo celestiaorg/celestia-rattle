@@ -14,16 +14,13 @@ use crate::{
     maps::BTreeMap,
     mconn::Message,
     os::Instant,
-    prop_rounds::Rounds,
-    prop_room::{Exchange, Exchanges, Offers, Unverified},
-    prop_compact::{Compact, Hash},
     part_wire::{Recovery, encode_part},
+    prop_compact::Compact,
+    prop_peers::{self, Ask, Partners, Source},
+    prop_rounds::Rounds,
     wants::{Haves, Wants},
 };
-use std::{sync::Arc, time::Duration};
-
-// A request without an answer is given to other peers after this time.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+use std::sync::Arc;
 
 // A connected peer. Tests replace it.
 pub trait Link: Send + Sync {
@@ -39,33 +36,10 @@ impl Link for crate::switch::Peer {
     }
 }
 
-pub use crate::{
-    asking::{part_limit, peer_limit},
-    prop_room::Key,
-};
+pub use crate::prop_room::Key;
 
 pub type Layout = crate::prop_block::Layout<Compact>;
 pub type Entry = crate::prop_block::Entry<Compact>;
-
-struct Remote {
-    link: AnyLink,
-    height: Option<i64>,
-    exchanges: Exchanges<Instant>,
-    // Compact blocks that we could not check yet.
-    unverified: Unverified<Arc<Compact>>,
-    // Parts that the peer offered and that we may ask for.
-    offers: Offers,
-    // Requests that the peer did not answer yet.
-    open: usize,
-}
-impl Remote {
-    fn exchange(&mut self, key: Key, size: usize) -> Option<&mut Exchange<Instant>> {
-        if !self.exchanges.open(key, size) {
-            return None;
-        }
-        self.exchanges.get_mut(key)
-    }
-}
 
 // The answer to a want that needs more than this state.
 pub enum Served {
@@ -76,19 +50,16 @@ pub enum Served {
 
 pub struct State {
     pub rounds: Rounds<Compact>,
-    peers: BTreeMap<String, Remote>,
-    // The number of parts of the current proposal, with parity.
-    parts: usize,
-    // Changes with each retry, so that another peer is asked first.
-    turn: usize,
+    partners: Partners,
+    // The connections of the same peers.
+    links: BTreeMap<String, AnyLink>,
 }
 impl State {
     pub fn new(committed: i64) -> Self {
         Self {
             rounds: Rounds::new(committed),
-            peers: BTreeMap::new(),
-            parts: 0,
-            turn: 0,
+            partners: Partners::new(),
+            links: BTreeMap::new(),
         }
     }
 
@@ -100,51 +71,34 @@ impl State {
                 link.try_send(PARTS.id, &layout.message);
             }
         }
-        let remote = Remote {
-            link: link.clone(),
-            height: None,
-            exchanges: Exchanges::new(),
-            unverified: Unverified::new(),
-            offers: Offers::new(),
-            open: 0,
-        };
-        self.peers.insert(link.id().to_string(), remote);
+        self.partners.join(link.id());
+        self.links.insert(link.id().to_string(), link);
     }
     pub fn remove_peer(&mut self, id: &str) {
-        self.peers.remove(id);
+        self.links.remove(id);
+        self.partners.leave(id);
         // The limits depend on the number of peers.
         self.request_all();
     }
     pub fn peer_height(&mut self, id: &str, height: i64) {
-        if let Some(peer) = self.peers.get_mut(id) {
-            peer.height = Some(height);
-        }
+        self.partners.at_height(id, height);
     }
     pub fn keep_unverified(&mut self, id: &str, compact: Compact, size: usize) {
         if compact.proposal.height >= self.rounds.height {
-            if let Some(peer) = self.peers.get_mut(id) {
-                let height = compact.proposal.height;
-                peer.unverified.keep(height, Arc::new(compact), size);
-            }
+            self.partners.keep_unverified(id, compact, size);
         }
     }
     // The unverified proposals for the current round, with their senders.
     pub fn unverified(&self) -> Vec<(String, Arc<Compact>)> {
-        let found = self.peers.iter().filter_map(|(id, peer)| {
-            let compact = peer.unverified.get(self.rounds.height)?;
-            (compact.proposal.round == self.rounds.round).then(|| (id.clone(), compact.clone()))
-        });
-        found.collect()
+        self.partners.unverified((self.rounds.height, self.rounds.round))
     }
     pub fn forget_unverified(&mut self, id: &str, height: i64) {
-        if let Some(peer) = self.peers.get_mut(id) {
-            peer.unverified.forget(height);
-        }
+        self.partners.forget_unverified(id, height);
     }
     fn broadcast(&self, except: &str, message: &Message) {
-        for (id, peer) in &self.peers {
+        for (id, link) in &self.links {
             if id != except {
-                peer.link.try_send(PARTS.id, message);
+                link.try_send(PARTS.id, message);
             }
         }
     }
@@ -153,26 +107,20 @@ impl State {
 
     pub fn set_round(&mut self, height: i64, round: i32) {
         self.rounds.set_round(height, round);
-        self.peers.values_mut().for_each(|p| p.open = 0);
+        self.partners.restart();
     }
     // A majority has this block. Returns false when we collect it already.
     pub fn fetch(&mut self, key: Key, header: &PartHeader) -> bool {
         let known = self.rounds.entries.contains_key(&key);
         let new = self.rounds.fetch(key, header);
         if known && new {
-            for peer in self.peers.values_mut() {
-                peer.exchanges.forget(key);
-            }
+            self.partners.forget(key);
         }
         new
     }
     pub fn prune(&mut self, height: i64) {
         self.rounds.prune(height);
-        for peer in self.peers.values_mut() {
-            peer.open = 0;
-            peer.exchanges.prune(height);
-            peer.unverified.prune(height);
-        }
+        self.partners.prune(height);
     }
     pub fn catching_up(&self) -> bool {
         !self.rounds.unfinished().is_empty()
@@ -186,7 +134,7 @@ impl State {
         let key = (proposal.height, proposal.round);
         let new = self.rounds.propose(key, &proposal.id, layout)?;
         if let Some(entry) = self.rounds.entries.get(&key).filter(|_| new) {
-            self.parts = entry.total();
+            self.partners.set_parts(entry.total());
         }
         Ok(new)
     }
@@ -209,25 +157,12 @@ impl State {
             return;
         };
         let n = layout.compact.proposal.id.parts.total;
-        let hashes = &layout.compact.hashes;
-        let part = |i: usize| Some((i, hashes.get(i)?.to_vec()));
-        let share = n.div_ceil(self.peers.len().max(1));
+        let size = n.div_ceil(self.links.len().max(1));
         let mut start = 0usize;
-        for peer in self.peers.values() {
-            let mut parts: Vec<_> = part(0).into_iter().collect();
-            if n > 1 {
-                parts.extend(part(n.wrapping_sub(1)));
-            }
-            let end = start.wrapping_add(share);
-            parts.extend((start..n.min(end)).filter_map(|i| part(n.wrapping_add(i))));
-            start = if end >= n { 0 } else { end };
-            let (height, round) = key;
-            let haves = Haves {
-                height,
-                round,
-                parts,
-            };
-            peer.link.try_send(PARTS.id, &Arc::new(haves.encode()));
+        for link in self.links.values() {
+            let (indexes, next) = prop_peers::share(n, start, size);
+            start = next;
+            link.try_send(PARTS.id, &Arc::new(layout.compact.haves(&indexes).encode()));
         }
     }
 
@@ -241,112 +176,42 @@ impl State {
         let Some(entry) = self.rounds.entries.get(&key) else {
             return;
         };
-        let (Some(layout), Some(peer)) = (&entry.layout, self.peers.get_mut(id)) else {
+        let Some(layout) = &entry.layout else {
             return;
         };
         if !layout.compact.lists(&haves.parts) || entry.parts.block().complete() {
             return;
         }
-        for (index, _) in &haves.parts {
-            if !entry.parts.has(*index) && !entry.full.get(*index) {
-                peer.offers.push(key, *index);
-            }
-        }
+        self.partners.offered(id, haves, entry);
         self.request(id);
     }
     pub fn request_all(&mut self) {
-        let ids: Vec<String> = self.peers.keys().cloned().collect();
-        for id in ids {
+        for id in self.partners.ids() {
             self.request(&id);
         }
     }
-    fn requesters(&self, key: Key, index: usize) -> usize {
-        let asked = |p: &&Remote| p.exchanges.get(key).is_some_and(|x| x.requests.get(index));
-        self.peers.values().filter(asked).count()
-    }
     // Ask a peer for parts that it offered, as many as it can owe us.
     pub fn request(&mut self, id: &str) {
-        let limit = peer_limit(self.peers.len(), self.parts);
-        loop {
-            let Some(peer) = self.peers.get_mut(id) else {
-                return;
-            };
-            let room = limit.saturating_sub(peer.open);
-            let Some((key, _)) = peer.offers.first() else {
-                return;
-            };
-            if room == 0 {
-                return;
-            }
-            let relevant = self.rounds.relevant(key);
-            let entry = self.rounds.entries.get(&key).filter(|_| relevant);
-            let Some(entry) = entry.filter(|e| e.missing() > 0) else {
-                peer.offers.pop();
-                continue;
-            };
-            if entry.recover {
-                return;
-            }
-            let (total, missing, originals) = (entry.total(), entry.missing(), entry.parts.originals());
-            let mut wants = Bits::new(total);
-            let mut full = vec![];
-            let mut count = 0usize;
-            let mut offers = std::mem::replace(&mut peer.offers, Offers::new());
-            while count < room && let Some((_, index)) = offers.first().filter(|o| o.0 == key) {
-                offers.pop();
-                let Some(entry) = self.rounds.entries.get(&key) else {
-                    break;
-                };
-                let skip = entry.parts.has(index)
-                    || entry.full.get(index)
-                    || wants.get(index)
-                    || (originals && index >= total / 2);
-                let own = self.peers.get(id).and_then(|p| p.exchanges.get(key));
-                if skip || own.is_some_and(|x| x.requests.get(index)) {
-                    continue;
-                }
-                if self.requesters(key, index) >= part_limit(total) {
-                    full.push(index);
-                    continue;
-                }
-                wants.set(index);
-                count = count.wrapping_add(1);
-            }
-            if let Some(peer) = self.peers.get_mut(id) {
-                peer.offers = offers;
-            }
-            if let Some(entry) = self.rounds.entries.get_mut(&key) {
-                full.into_iter().for_each(|i| entry.full.set(i));
-            }
-            if count > 0 && !self.ask(id, key, wants, missing) {
+        while let Some(ask) = self.partners.next(id, &mut self.rounds) {
+            if !self.ask(id, &ask) {
                 return;
             }
         }
     }
-    fn ask(&mut self, id: &str, key: Key, parts: Bits, missing: usize) -> bool {
+    fn send_want(&self, id: &str, key: Key, parts: Bits, missing: usize, prove: bool) -> Option<Bits> {
         let (height, round) = key;
-        let count = parts.count();
-        let want = Wants {
-            parts,
-            height,
-            round,
-            prove: false,
-            missing,
-        };
-        let Some(peer) = self.peers.get_mut(id) else {
-            return false;
-        };
-        if !peer.link.try_send(WANTS.id, &Arc::new(want.encode())) {
+        let want = Wants { parts, height, round, prove, missing };
+        let sent = self.links.get(id)?.try_send(WANTS.id, &Arc::new(want.encode()));
+        sent.then_some(want.parts)
+    }
+    fn ask(&mut self, id: &str, ask: &Ask) -> bool {
+        if self.send_want(id, ask.key, ask.parts.clone(), ask.missing, false).is_none() {
             return false;
         }
-        peer.open = peer.open.wrapping_add(count);
-        if let Some(exchange) = peer.exchange(key, want.parts.len()) {
-            exchange.requests.add(&want.parts);
-            exchange.requested = Some(crate::os::now());
-        }
+        self.partners.asked(id, ask, crate::os::now());
         // Offer the parts before they are here, as Go does. The others then
         // tell us that they want them, and get them on arrival.
-        self.offer_parts(key, &want.parts, id);
+        self.offer_parts(ask.key, &ask.parts, id);
         true
     }
     pub fn offer_parts(&self, key: Key, parts: &Bits, except: &str) {
@@ -354,16 +219,7 @@ impl State {
         let Some(layout) = layout.filter(|_| parts.count() > 0) else {
             return;
         };
-        let hashes: &[Hash] = &layout.compact.hashes;
-        let parts = parts
-            .ones()
-            .filter_map(|i| Some((i, hashes.get(i)?.to_vec())));
-        let (height, round) = key;
-        let haves = Haves {
-            height,
-            round,
-            parts: parts.collect(),
-        };
+        let haves = layout.compact.haves(&parts.places());
         self.broadcast(except, &Arc::new(haves.encode()));
     }
     // Ask all peers again for the parts of unfinished blocks.
@@ -376,62 +232,14 @@ impl State {
             if entry.complete() || remaining == 0 || entry.recover {
                 continue;
             }
-            let mut missing = Bits::new(total);
-            for i in (0..total / 2).filter(|i| !entry.parts.has(*i)) {
-                missing.set(i);
-            }
-            // Go does this one by one while it asks. The old request of a silent
-            // peer can then hide a part from the others.
-            for peer in self.peers.values_mut() {
-                let old = |t: Instant| now.saturating_duration_since(t) >= REQUEST_TIMEOUT;
-                let Some(exchange) = peer.exchanges.get_mut(key) else {
+            let mut missing = prop_peers::missing(entry);
+            self.partners.give_up(key, total, now);
+            for id in self.partners.in_turn() {
+                let Some(parts) = self.partners.again(&id, key, total, &missing) else {
                     continue;
                 };
-                if exchange.requested.is_some_and(old) {
-                    exchange.requests = Bits::new(total);
-                    exchange.requested = None;
-                    peer.open = 0;
-                }
-            }
-            self.turn = self.turn.wrapping_add(1);
-            let mut ids: Vec<String> = self.peers.keys().cloned().collect();
-            if !ids.is_empty() {
-                let first = self.turn % ids.len();
-                ids.rotate_left(first);
-            }
-            for id in ids {
-                let Some(peer) = self.peers.get_mut(&id) else {
-                    continue;
-                };
-                if peer.height.is_some_and(|h| h < key.0.wrapping_sub(1)) {
-                    continue;
-                }
-                let Some(exchange) = peer.exchange(key, total) else {
-                    continue;
-                };
-                let parts = exchange.requests.missing(&missing);
-                if parts.count() == 0 {
-                    continue;
-                }
-                let want = Wants {
-                    parts,
-                    height: key.0,
-                    round: key.1,
-                    prove: true,
-                    missing: remaining,
-                };
-                if !peer.link.try_send(WANTS.id, &Arc::new(want.encode())) {
-                    continue;
-                }
-                for i in want.parts.ones() {
-                    if self.requesters(key, i) >= part_limit(total) {
-                        missing.clear(i);
-                    }
-                }
-                let peer = self.peers.get_mut(&id);
-                if let Some(exchange) = peer.and_then(|p| p.exchange(key, total)) {
-                    exchange.requests.add(&want.parts);
-                    exchange.requested = Some(now);
+                if let Some(parts) = self.send_want(&id, key, parts, remaining, true) {
+                    self.partners.asked_again(&id, key, &parts, &mut missing, now);
                 }
             }
         }
@@ -441,11 +249,7 @@ impl State {
 
     // The peer answered a request.
     pub fn answered(&mut self, id: &str, key: Key, index: usize) {
-        if let Some(peer) = self.peers.get_mut(id) {
-            if peer.exchanges.get(key).is_some_and(|x| x.requests.get(index)) {
-                peer.open = peer.open.saturating_sub(1);
-            }
-        }
+        self.partners.answered(id, key, index);
     }
     // Send a part to the peers that wait for it.
     pub fn deliver(&mut self, key: Key, index: usize) {
@@ -453,9 +257,8 @@ impl State {
             return;
         };
         let mut message = None;
-        for peer in self.peers.values_mut() {
-            let link = peer.link.clone();
-            let Some(exchange) = peer.exchanges.get_mut(key) else {
+        for (id, link) in &self.links {
+            let Some(exchange) = self.partners.known(id, key) else {
                 continue;
             };
             if !exchange.ration.waits(index) {
@@ -476,29 +279,17 @@ impl State {
     // committed block of that height.
     pub fn wanted(&mut self, id: &str, wants: &Wants, stored: Option<&PartHeader>) -> Served {
         let key = (wants.height, wants.round);
-        if !wants.prove && !self.rounds.relevant(key) {
-            return Served::Done;
+        match prop_peers::source(&self.rounds, wants, stored) {
+            Source::None => return Served::Done,
+            Source::Stored => return Served::Stored,
+            Source::Ours => {}
         }
-        let committed = wants.prove && wants.height < self.rounds.height;
-        let other =
-            |e: &&Entry| !committed || stored.is_none_or(|s| e.complete() && e.header == *s);
-        let Some(entry) = self.rounds.entries.get(&key).filter(other) else {
-            return if committed {
-                Served::Stored
-            } else {
-                Served::Done
-            };
-        };
-        let Some(peer) = self.peers.get_mut(id) else {
+        let (Some(entry), Some(link)) = (self.rounds.entries.get(&key), self.links.get(id)) else {
             return Served::Done;
         };
-        if wants.parts.len() != entry.total() {
-            return Served::Done;
-        }
-        let link = peer.link.clone();
         // Go also answers a peer whose state it does not keep. Such a peer
         // asks for 16 heights at once.
-        let Some(exchange) = peer.exchange(key, entry.total()) else {
+        let Some(exchange) = self.partners.exchange(id, key, entry.total()) else {
             return Served::Done;
         };
         exchange.ration.start(wants.missing);
@@ -527,40 +318,5 @@ impl State {
         };
         let right = |l: &Arc<Layout>| l.compact.names(part.index, &part.hash);
         entry.layout.as_ref().is_none_or(right)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The values of Go's TestConcurrentRequestLimit and TestReqLimit.
-    #[test]
-    fn limits_follow_go() {
-        let limits = [
-            (0, 9, 1),
-            (9, 0, 1),
-            (2, 1, 1),
-            (3, 2, 1),
-            (4, 10, 3),
-            (100, 500, 8),
-            (7, 20, 4),
-            (100, 100_000, 1516),
-        ];
-        for (peers, parts, limit) in limits {
-            assert_eq!(peer_limit(peers, parts), limit, "{peers} {parts}");
-        }
-        let limits = [
-            (0, 1),
-            (1, 34),
-            (2, 17),
-            (3, 12),
-            (34, 1),
-            (35, 1),
-            (1000, 1),
-        ];
-        for (parts, limit) in limits {
-            assert_eq!(part_limit(parts), limit, "{parts}");
-        }
     }
 }

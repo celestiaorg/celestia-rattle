@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-304 modules have contracts too. Their functions do what `specs/` says.
+326 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -161,7 +161,14 @@ for a good tree, as its row says:
 | `remit.rt` | The gas of a transfer: the lengths that the bank reads and writes for each coin, in its order. An account keeps at least its locked part (`specs/Remit.antt`). |
 | `admit.rt` | The checks of a transaction that need no store: the coins of the fee, the search for utia, the size of the record of a signer, and the shares that the blobs need (`specs/Admit.antt`). That `gas.rt` refuses a transaction on their result is tested only. |
 | `intake.rt` | What a peer sends on a connection. A length has five bytes at most and is never above its limit. A packet has the fields that its bytes give. A complete message has all bytes of its packets, and a channel never keeps more bytes than the limit of its message and its own capacity (`specs/Intake.antt`). The sockets, the threads and the rates of `mconn.rt` are tested only. |
-| `outgoing.rt` | The messages that wait for a peer. A queue takes a message only while it has room, its packets have the bytes of the first message in order, and the channel with the least recent traffic for its priority sends next (`specs/Outgoing.antt`). The sockets and the threads of `mconn.rt` are tested only. |
+| `home_rows.rt` | The small files of a node: the ID and the key file, the checkpoint of a state sync, and the trust period with its units (`specs/HomeRows.antt`). |
+| `http_rows.rt` | The text of HTTP for the RPC server: the status, the head of an answer, the size of a chunk, and the address with the fields of a form. The sockets and the headers of a request are tested only (`specs/HttpRows.antt`). |
+| `frames.rt` | The frames of a WebSocket: the head, the sizes, the mask, the order of the frames of a message, and the codes that close a connection. The sockets and the upgrade are tested only (`specs/Frames.antt`). |
+| `wal_rows.rt` | The events of the consensus write-ahead log: the fields of each kind, and the kind that the reader finds. The files of the log and the fast checksum are tested only (`specs/WalRows.antt`). |
+| `peer_rows.rt` | The state of a peer as a message, and the way of a message on a consensus channel. A message that is refused, or that comes on a wrong channel, changes nothing (`specs/PeerRows.antt`). |
+| `peer_facts.rt` | What a peer says about itself: the first wrong fact in the order of Go, whether two nodes have the same block protocol, network and a common channel, and the cut of a long list of addresses. The check of the listen address is tested only (`specs/PeerFacts.antt`). |
+| `block_rows.rt` | The rows of the block store: the keys, the metadata of a block, the result of a transaction for the index, and the first and last height. A status is good only when its first height is not above the last one and both are zero or neither is. The store itself is tested only (`specs/BlockRows.antt`). |
+| `outgoing.rt` | The messages that wait for a peer. A queue takes a message only while it has room, its packets have the bytes of the first message in order, and the channel with the least recent traffic for its priority sends next (`specs/Outgoing.antt`). This choice compares exact products, where Go compares ratios in `float32`, so it can differ when two ratios are almost equal. The sockets and the threads of `mconn.rt` are tested only. |
 | `peer_pace.rt` | The limits of the peers: the bytes of a sample of a connection, the time before a lost peer is dialed again, and the places of addresses in the book. One source of addresses reaches at most 32 of the 256 new buckets, and one group at most 4 of the 64 old ones. An answer with addresses has the most records that fit. The book itself is tested only (`specs/PeerPace.antt`). |
 | `snapshot_sums.rt` | The hashes of a snapshot and the heights that have one. The metadata has the hash of each chunk and of the whole stream, and only the last chunk can be short. A good offer has one hash of 32 bytes for each of at most 1024 chunks. The compression and the files are tested only (`specs/SnapshotSums.antt`). |
 | `stored.rt` | The records that a node writes to its own disk: the versions and the checkpoints of the state, the journal, the last signature of a validator, the log of its signer and the marks of its snapshots. Each record has exact bytes. An accepted record of the journal ends with a hash that covers all records before it, and the state of a validator counts only for its own chain and key. The files are tested only (`specs/Stored.antt`). |
@@ -199,6 +206,13 @@ for a good tree, as its row says:
 | `pool_book.rt` | The transactions of the local pool, and the last ones that were refused or let go. A transaction is in one place. A block takes its transactions and the ones that waited too long. Peers get only the new transactions whose signer has 1 to 64 bytes. |
 | `evidence_table.rt` | The evidence that waits for a block, and the evidence in blocks. At most 10,000 items with 32 MiB wait, and the number of bytes is exact. Evidence in a block never waits again. What is expired is forgotten, and nothing else. A proposal gets the first items that fit its limit. |
 | `vote_rounds.rt` | The vote sets of one height, by round and type. Each set has the height, the round and the type of its place, and its round is open, so peers cannot make more sets than they can open rounds. A vote changes only its own set. The majority round is the latest one that has a prevote majority. |
+| `vote_sets.rt` | The steps around the check of a vote. Only a vote from the validator with its index and address, and that the set does not have, goes to the check. The claim that the signature must cover has the validator, the block, the type, the height and the round of the vote. A vote that is refused changes no set. |
+| `evidence_asks.rt` | the records of the evidence pool, and what it asks and says about evidence |
+| `vote_entries.rt` | the names of blocks and the entries of a commit in the vote sets of the tools |
+| `assembly.rt` | the parts of a block that the tools put together, and the parts that the pieces of a block cover |
+| `pool_answers.rt` | the answers of the local pool, and what the application says of a transaction |
+| `vote_view.rt` | The votes that the node shows to its peers. Each vote and each bit is the one of the vote set or of the stored commit. A random choice gives a part or a vote that the peer lacks. The node keeps stored commits and blocks for only a few heights. |
+| `peer_lines.rt` | The messages that wait for the consensus, in one line for each sender. The line whose turn it is gives its first message, and then it waits for the other lines. A message goes to the end of its own line and changes no other line. |
 | `guard.rt` | The guard of the validator key. It gives a permit for each vote and proposal, and a key that signs only with permits never signs two documents for one height, round and step. The signer cannot sign a vote or a proposal without a permit, because only this module can make one. |
 | `tally.rt` | A count of votes is the total power of the validators in it, each counted once. It never overflows. |
 | `signers.rt` | The signers of a commit, for the light client and for each commit that the node checks. An accepted commit has members with more than the needed power, each counted once and each with a signature that was found valid. When at most a third of the power is bad, a commit at a trust level of one third or more has a signer that is not bad, and two commits with two thirds of one set share one. |
@@ -402,6 +416,13 @@ for a good tree, as its row says:
 | `block_json.rt` | The JSON texts of blocks, headers, commits, votes, validators and evidence in the RPC. Each has the fields of the decoded message in the order of Go. |
 | `state_json.rt` | The same for block results, transaction results, events, consensus parameters, validator updates, timeouts, `abci_info` and `abci_query`. |
 | `reply_json.rt` | The JSON texts of the event for a block and for a transaction, which leave out empty fields, and of the reply to `status`. |
+| `json_read.rt` | The numbers, hexadecimal digits, base64 bytes and times in the fields of a JSON request, and the writing of each one as a field of a message. A field that is missing or null gives nothing. |
+| `evidence_json.rt` | The evidence of a duplicate vote in the JSON of CometBFT, as the message that a block has. |
+| `genesis_fields.rt` | The fields of a genesis file, where the last entry with a name counts, the consensus parameters in it with their defaults, and time zones. |
+| `checkpoint_json.rt` | A `signed_block` reply in JSON as the light block that a checkpoint has, and the comparison of the signed headers of two checkpoints. |
+| `rpc_args.rt` | The arguments of an RPC call as Go reads them: the escapes of a URI, numbers, flags, bytes and hashes, the request of `abci_query`, and the text of a reply that is an error. |
+| `request_json.rt` | The checks of the escapes in a JSON-RPC request, and the names that Go gives to the types of its values. |
+| `paging.rt` | The rows of a page, and the heights that a call can ask for. |
 | `share_json.rt` | The JSON text of the proof that shares are in a block. It has the fields of the decoded messages in the order of Go, numbers and bytes in the form of Go, and no field that Go leaves out. |
 
 The proofs do not cover:

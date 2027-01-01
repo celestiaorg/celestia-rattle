@@ -13,7 +13,8 @@ use crate::{
     },
     bits::Bits,
     channels::{PARTS, WANTS},
-    prop_compact::{Compact, Hash, Packet, TxRange, layout, ranges},
+    prop_compact::{Compact, Hash, Packet, TxRange, honest, layout, ranges},
+    prop_peers::stored_parts,
     hosts::{AnyBlocks, AnyLink},
     mconn::Channel,
     mempool::View,
@@ -24,9 +25,8 @@ use crate::{
     propagation,
     proto::Msg,
     queue::{Receiver, Sender, channel},
-    square::digest,
     switch::{Peer, Reactor, Switch},
-    table::{at, copy, head, range, tail},
+    table::{copy, head, tail},
     wants::Wants,
 };
 use std::{
@@ -225,8 +225,7 @@ impl Propagation {
             }
             entry.pending = None;
         }
-        let new: Vec<usize> = entry.sent.missing(&entry.parts.block().bits()).ones().collect();
-        for i in new {
+        for i in entry.unsent() {
             let Some(part) = entry.parts.block().part(i) else {
                 continue;
             };
@@ -275,12 +274,8 @@ impl Propagation {
             inner.state.announce(layout, id);
         }
         if let Some(entry) = inner.state.rounds.entries.get_mut(&key) {
-            entry.catchup |= late;
             entry.recover |= new && !layout.compact.txs.is_empty();
-            if !entry.forwarded {
-                entry.forwarded = true;
-                entry.pending = Some((id.to_string(), Arc::new(proposal.clone())));
-            }
+            entry.accept(id, proposal, late);
         }
         if late {
             inner.retry = crate::os::now();
@@ -340,11 +335,7 @@ impl Propagation {
         let (Served::Stored, Some(header)) = (served, stored) else {
             return;
         };
-        if wants.parts.len() != header.total.wrapping_mul(2) {
-            return;
-        }
-        let parts = wants.parts.ones().take_while(|i| *i < header.total);
-        for index in parts.take(wants.missing) {
+        for index in stored_parts(wants, header.total) {
             if !lock(&self.budget).take(crate::os::now()) {
                 return;
             }
@@ -388,12 +379,11 @@ impl Propagation {
                 if std::mem::take(&mut inner.apply) {
                     return Work::Apply;
                 }
-                let entries = &inner.state.rounds.entries;
-                if let Some((key, _)) = entries.iter().rev().find(|e| e.1.recover) {
-                    return Work::Recover(*key);
+                if let Some(key) = inner.state.rounds.to_recover() {
+                    return Work::Recover(key);
                 }
-                if let Some((key, _)) = entries.iter().rev().find(|e| e.1.decodable()) {
-                    return Work::Decode(*key);
+                if let Some(key) = inner.state.rounds.to_decode() {
+                    return Work::Decode(key);
                 }
                 if now >= inner.retry {
                     inner.retry = crate::os::later(now, RETRY);
@@ -475,23 +465,14 @@ impl Propagation {
                     .then(|| (tx.start, tx.end, crate::proto::message(1, &raw)))
             };
             let found: Vec<_> = compact.txs.iter().filter_map(find).collect();
-            // One wrong length means that the proposer lies about the ranges.
-            let honest = found
-                .iter()
-                .all(|(start, end, raw)| end.wrapping_sub(*start) == raw.len());
-            let pieces = found.into_iter().map(|(start, _, raw)| (start, raw));
-            let length = compact.size();
-            let parts = if honest {
-                propagation::fill(pieces.collect(), length).unwrap_or_default()
+            let parts = if honest(&found) {
+                let pieces = found.into_iter().map(|(start, _, raw)| (start, raw));
+                propagation::fill(pieces.collect(), compact.size()).unwrap_or_default()
             } else {
                 vec![]
             };
             for (index, data) in parts {
-                if compact
-                    .hashes
-                    .get(index)
-                    .is_none_or(|h| digest(0, &data, &[]) != *h)
-                {
+                if !compact.is_part(index, &data) {
                     continue;
                 }
                 let mut inner = lock(&self.inner);
@@ -530,30 +511,8 @@ impl Propagation {
         let flags: Vec<u8> = held.iter().map(|p| p.is_some() as u8).collect();
         let compact = &layout.compact;
         let n = compact.proposal.id.parts.total;
-        let end = compact.size();
-        let block = n.wrapping_mul(PART_BYTES);
-        let restored = propagation::restore(&mut data, &flags).is_ok();
-        let mut right = restored && range(&data, end, block).iter().all(|b| *b == 0);
-        if let Some(rest) = data.get_mut(end..block) {
-            rest.fill(0);
-        }
-        let mut parts = vec![];
-        for (i, room) in data.chunks(PART_BYTES).enumerate() {
-            if at(&flags, i) != 0 || !restored {
-                continue;
-            }
-            let last = i.wrapping_add(1) == n;
-            let part = head(room, if last { compact.last } else { PART_BYTES });
-            if compact
-                .hashes
-                .get(i)
-                .is_some_and(|h| digest(0, part, &[]) == *h)
-            {
-                parts.push((i, part.to_vec()));
-            } else {
-                right = false;
-            }
-        }
+        let done = propagation::restore(&mut data, &flags).is_ok();
+        let (mut parts, right) = compact.restored(&data, &flags, done);
         drop(data);
         // Other threads get the lock between the parts.
         if !right {
@@ -721,13 +680,14 @@ impl Propagator for Consensus {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::square::digest;
     use crate::maps::BTreeMap;
     use crate::queue::Received;
     use crate::{
         bft_types::{BlockId, Message as Core},
         mconn::Message,
         node_key,
-        prop_state::REQUEST_TIMEOUT,
+        prop_peers::REQUEST_TIMEOUT_NANOS,
         wants::Haves,
         proto::{bytes, message},
         switch::tests::{Recorder, address, config, wait},
@@ -1089,11 +1049,11 @@ pub mod tests {
         assert!(want.parts.ones().eq(0..n) && want.prove && want.missing == n);
         retry(Duration::ZERO);
         assert!(good.wants().is_empty() && slow.wants().is_empty());
-        retry(REQUEST_TIMEOUT);
+        retry(Duration::from_nanos(REQUEST_TIMEOUT_NANOS as u64));
         assert_eq!((good.wants().len(), slow.wants().len()), (1, 1));
         // A peer that is far behind cannot have the block.
         node.net.peer_height("good", 3);
-        retry(REQUEST_TIMEOUT * 2);
+        retry(Duration::from_nanos(REQUEST_TIMEOUT_NANOS as u64) * 2);
         assert_eq!((good.wants().len(), slow.wants().len()), (0, 1));
         for i in 0..n {
             node.get(&good, &offer.proven(i)).unwrap();
