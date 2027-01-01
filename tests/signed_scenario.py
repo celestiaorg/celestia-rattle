@@ -39,6 +39,7 @@ RECORDED = [
     "localhost_packets",
     "packet_ack",
     "packet_noop",
+    "refund_hash",
     "safe_clients",
     "safe_queries",
     "safe_staking",
