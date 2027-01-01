@@ -6,25 +6,42 @@
 // leave in order, always as a pair, because the second block's LastCommit
 // proves the first one.
 use crate::{
-    Res,
     asking::scale,
     maps::{BTreeMap, BTreeSet},
-    os::Instant,
+    rules::same,
 };
-use std::{cmp::Reverse, collections::VecDeque, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Instant};
+ghost { use Rattle.app.specs.SyncPool as spec };
+ghost { from Rattle.app.specs.CatState use order };
+ghost { from Rattle.std.specs.Collections.BTree use keys as keys_of, lookup };
+ghost { from Rattle.core.specs.Traits.Cmp use nat_cmp };
+ghost { from native.List use length };
+ghost { from std.Option use none };
+
+type Res<T> = Result<T, &'static str>;
 
 const SLOTS: usize = 40;
 // Blocks can have 128 MiB, so also limit the bytes that arrive and wait. A
 // block in flight counts as the largest recent one, and before the first one
 // as the largest possible.
 const WAITING_BYTES: usize = 256 << 20;
-const UNKNOWN: usize = crate::channels::BLOCKSYNC.capacity;
+// The capacity of the block sync channel.
+const UNKNOWN: usize = 134_217_733;
 const SIZES: usize = 70;
-const BAN: Duration = Duration::from_secs(60);
-const SILENT: Duration = Duration::from_secs(120);
+// These times are in nanoseconds.
+const SECOND: u128 = 1_000_000_000;
+const BAN: u128 = 60_000_000_000;
+const SILENT: u128 = 120_000_000_000;
 // Before a peer that just failed is asked for the same block again.
-const PAUSE: Duration = Duration::from_secs(1);
+const PAUSE: u128 = 1_000_000_000;
 const STRIKES: u32 = 4;
+
+#[total]
+fn passed(now: Instant, since: Instant) -> u128
+    ensures { result ≡ spec.passed now since }
+{
+    now.saturating_duration_since(since).as_nanos()
+}
 
 struct Peer {
     base: usize,
@@ -41,12 +58,61 @@ struct Peer {
     last: usize,
 }
 impl Peer {
-    fn strike(&mut self) {
+    #[total]
+    fn strike(&mut self)
+        ensures { self.new ≡ spec.struck self.old }
+    {
         self.rate /= 2;
         self.strikes = (self.strikes.wrapping_add(1)).min(STRIKES);
     }
+    #[total]
+    fn has(&self, height: usize) -> bool
+        ensures { result ≡ spec.has_height height self.now }
+    {
+        self.base <= height && height <= self.height
+    }
+    #[total]
+    fn is_silent(&self, now: Instant) -> bool
+        ensures { result ≡ spec.is_silent now self.now }
+    {
+        match self.waiting {
+            Some(at) => passed(now, at) > SILENT,
+            None => false,
+        }
+    }
+    // A request ends without a block.
+    #[total]
+    fn miss(&mut self, height: usize)
+        ensures { self.new ≡ spec.misses height self.old }
+    {
+        self.strike();
+        self.pending.remove(&height);
+        if self.pending.is_empty() {
+            self.waiting = None;
+        }
+    }
+    #[total]
+    fn deliver(&mut self, height: usize, size: usize, now: Instant)
+        ensures { spec.Delivers height now self.old self.new }
+    {
+        self.pending.remove(&height);
+        self.strikes = self.strikes.saturating_sub(1);
+        if let Some(since) = self.waiting {
+            let ms = (passed(now, since) / 1_000_000) as usize;
+            let rate = size.saturating_mul(1000) / ms.max(1);
+            self.rate = if self.rate == 0 {
+                rate
+            } else {
+                (self.rate.wrapping_mul(3).wrapping_add(rate)) / 4
+            };
+        }
+        self.waiting = if self.pending.is_empty() {
+            None
+        } else {
+            Some(now)
+        };
+    }
 }
-#[derive(Default)]
 struct Slot {
     asking: Option<(String, Instant)>,
     asked: BTreeSet<String>,
@@ -56,13 +122,64 @@ struct Slot {
     block: Option<(String, Arc<Vec<u8>>)>,
 }
 impl Slot {
-    fn fail(&mut self, id: String, now: Instant) {
+    #[total]
+    fn new() -> Self
+        ensures { result ≡ spec.fresh }
+    {
+        Self {
+            asking: None,
+            asked: BTreeSet::new(),
+            failed: BTreeSet::new(),
+            paused: None,
+            block: None,
+        }
+    }
+    #[total]
+    fn fail(&mut self, id: &str, now: Instant)
+        ensures { self.new ≡ spec.fails id.now now self.old }
+    {
         self.asking = None;
-        self.failed.insert(id);
+        self.failed.insert(String::from(id));
         self.paused = Some(now);
     }
-    fn is_asking(&self, id: &str) -> bool {
-        self.asking.as_ref().is_some_and(|(from, _)| from == id)
+    #[total]
+    fn is_asking(&self, id: &str) -> bool
+        ensures { result ≡ spec.from_peer id.now self.now.asking }
+    {
+        match &self.asking {
+            Some(asking) => same(asking.0.as_bytes(), id.as_bytes()),
+            None => false,
+        }
+    }
+    // Forget what a peer sent, and that it was asked.
+    #[total]
+    fn forget(&mut self, id: &str, now: Instant)
+        ensures { self.new ≡ spec.forgets id.now now self.old }
+    {
+        let sent = match &self.block {
+            Some(block) => same(block.0.as_bytes(), id.as_bytes()),
+            None => false,
+        };
+        if sent {
+            self.block = None;
+        }
+        if self.is_asking(id) {
+            self.fail(id, now);
+        }
+        self.asked.remove(id);
+    }
+    // The peer that sent the block, or else the one that is asked for it.
+    #[total]
+    fn source(&self) -> Option<String>
+        ensures { result ≡ spec.source self.now }
+    {
+        if let Some(block) = &self.block {
+            return Some(block.0.clone());
+        }
+        match &self.asking {
+            Some(asking) => Some(asking.0.clone()),
+            None => None,
+        }
     }
 }
 pub struct Pool {
@@ -74,7 +191,8 @@ pub struct Pool {
     peers: BTreeMap<String, Peer>,
     banned: BTreeMap<String, Instant>,
     slots: BTreeMap<usize, Slot>,
-    sizes: VecDeque<usize>,
+    // The sizes of the latest blocks.
+    sizes: Vec<usize>,
 }
 
 pub struct Pair {
@@ -84,7 +202,10 @@ pub struct Pair {
 }
 
 impl Pool {
-    pub fn new(height: usize) -> Self {
+    #[total]
+    pub fn new(height: usize) -> Self
+        ensures { result ≡ spec.start false height }
+    {
         Self {
             idle: false,
             count: 0,
@@ -93,65 +214,125 @@ impl Pool {
             peers: BTreeMap::new(),
             banned: BTreeMap::new(),
             slots: BTreeMap::new(),
-            sizes: VecDeque::new(),
+            sizes: Vec::new(),
         }
     }
     // Requests nothing until `begin` sets the height.
-    pub fn idle() -> Self {
-        Self {
-            idle: true,
-            ..Self::new(0)
-        }
+    #[total]
+    pub fn idle() -> Self
+        ensures { result ≡ spec.start true 0 }
+    {
+        let mut pool = Self::new(0);
+        pool.idle = true;
+        pool
     }
-    pub fn begin(&mut self, height: usize) {
-        (self.height, self.start) = (height, height);
+    #[total]
+    pub fn begin(&mut self, height: usize)
+        ensures { self.new ≡ spec.begins height self.old }
+    {
+        self.height = height;
+        self.start = height;
         self.idle = false;
-        self.slots.clear();
-        self.sizes.clear();
+        self.slots = BTreeMap::new();
+        self.sizes = Vec::new();
     }
-    pub fn end(&mut self) {
+    #[total]
+    pub fn end(&mut self)
+        ensures { self.new ≡ spec.ends self.old }
+    {
         self.idle = true;
-        self.slots.clear();
-        self.sizes.clear();
+        self.slots = BTreeMap::new();
+        self.sizes = Vec::new();
     }
-    pub fn height(&self) -> usize {
+    #[total]
+    pub fn height(&self) -> usize
+        ensures { result ≡ self.now.height }
+    {
         self.height
     }
-    pub fn peers(&self) -> usize {
+    #[total]
+    pub fn peers(&self) -> usize
+        ensures { result ≡ length self.now.peers }
+    {
         self.peers.len()
     }
     // The highest block of the peers that also have our next one.
-    pub fn best(&self) -> usize {
-        let useful = self.peers.values().filter(|p| p.base <= self.height);
-        useful.fold(0, |best, p| best.max(p.height))
+    #[total]
+    pub fn best(&self) -> usize
+        ensures { result ≡ spec.best self.now.height self.now.peers }
+    {
+        let mut best = 0usize;
+        for entry in self.peers.iter() {
+            if entry.1.base <= self.height && entry.1.height > best {
+                best = entry.1.height;
+            }
+        }
+        best
     }
     // Only a later block proves the last one, so stop one block early.
-    pub fn is_caught_up(&self) -> bool {
+    #[total]
+    pub fn is_caught_up(&self) -> bool
+        ensures { result ≡ spec.caught_up self.now }
+    {
         !self.idle && !self.peers.is_empty() && self.height.wrapping_add(1) >= self.best()
     }
-    fn largest(&self) -> Option<usize> {
-        let first = self.sizes.iter().next().copied()?;
-        Some(self.sizes.iter().fold(first, |most, size| most.max(*size)))
+    #[total]
+    fn largest(&self) -> Option<usize>
+        ensures { result ≡ spec.largest self.now.sizes }
+    {
+        if self.sizes.is_empty() {
+            return None;
+        }
+        let mut most = 0usize;
+        for size in self.sizes.iter() {
+            if *size > most {
+                most = *size;
+            }
+        }
+        Some(most)
     }
-    fn per_peer(&self) -> usize {
-        self.largest().map_or(5, |size| scale(size, 10, 2))
+    #[total]
+    fn per_peer(&self) -> usize
+        ensures { (2 ≤ result) × (result ≤ 10) }
+    {
+        match self.largest() {
+            Some(size) => scale(size, 10, 2),
+            None => 5,
+        }
     }
-    fn patience(&self) -> Duration {
-        let seconds = self.largest().map_or(30, |size| scale(size, 5, 60));
-        Duration::from_secs(seconds as u64)
+    // How long to wait for a block, in seconds.
+    #[total]
+    fn patience(&self) -> usize
+        ensures { (5 ≤ result) × (result ≤ 60) }
+    {
+        match self.largest() {
+            Some(size) => scale(size, 5, 60),
+            None => 30,
+        }
     }
 
     // A peer reported its blocks. An error means that it contradicts itself.
-    pub fn set_range(&mut self, id: &str, base: usize, height: usize, now: Instant) -> Res<()> {
-        let prior = self.peers.get(id);
-        if base > height || prior.is_some_and(|p| base < p.base || height < p.height) {
+    #[total]
+    pub fn set_range(&mut self, id: &str, base: usize, height: usize, now: Instant) -> Res<()>
+        ensures { spec.Ranges id.now base height now self.old result self.new }
+    {
+        let lower = match self.peers.get(id) {
+            Some(peer) => base < peer.base || height < peer.height,
+            None => false,
+        };
+        if base > height || lower {
             self.ban(id, now);
             return Err("peer reported a lower block range");
         }
         if self.is_banned(id, now) {
             return Ok(());
         }
-        let peer = self.peers.entry(id.into()).or_insert(Peer {
+        if let Some(peer) = self.peers.get_mut(id) {
+            peer.base = base;
+            peer.height = height;
+            return Ok(());
+        }
+        let peer = Peer {
             base,
             height,
             pending: BTreeSet::new(),
@@ -159,66 +340,90 @@ impl Pool {
             rate: 0,
             strikes: 0,
             last: 0,
-        });
-        (peer.base, peer.height) = (base, height);
+        };
+        self.peers.insert(String::from(id), peer);
         Ok(())
     }
-    fn is_banned(&self, id: &str, now: Instant) -> bool {
-        let since = self.banned.get(id);
-        since.is_some_and(|at| now.saturating_duration_since(*at) < BAN)
+    #[total]
+    fn is_banned(&self, id: &str, now: Instant) -> bool
+        ensures { result ≡ spec.is_banned id.now now self.now }
+    {
+        match self.banned.get(id) {
+            Some(at) => passed(now, *at) < BAN,
+            None => false,
+        }
     }
-    fn ban(&mut self, id: &str, now: Instant) {
+    // The bans that are over at this time are dropped too.
+    #[total]
+    fn ban(&mut self, id: &str, now: Instant)
+        ensures { spec.Bans id.now now self.old self.new }
+    {
         self.remove(id, now);
-        self.banned
-            .retain(|_, at| now.saturating_duration_since(*at) < BAN);
-        self.banned.insert(id.into(), now);
+        let mut over: Vec<String> = Vec::new();
+        for entry in self.banned.iter() {
+            if passed(now, *entry.1) >= BAN {
+                over.push(entry.0.clone());
+            }
+        }
+        for name in over {
+            self.banned.remove(name.as_str());
+        }
+        self.banned.insert(String::from(id), now);
     }
     // Forget a peer and everything that it sent.
-    pub fn remove(&mut self, id: &str, now: Instant) {
+    #[total]
+    pub fn remove(&mut self, id: &str, now: Instant)
+        ensures row { self.new ≡ spec.removes id.now now self.old }
+        ensures gone { lookup (order id.now) self.new.peers ≡ none }
+        ensures others { spec.OtherPeers id.now self.old.peers self.new.peers }
+    {
         self.peers.remove(id);
-        for slot in self.slots.values_mut() {
-            if slot.block.as_ref().is_some_and(|(from, _)| from == id) {
-                slot.block = None;
-            }
-            if slot.is_asking(id) {
-                slot.fail(id.into(), now);
-            }
-            slot.asked.remove(id);
+        for entry in self.slots.iter_mut() {
+            entry.1.forget(id, now);
         }
     }
 
     // Whether a large message from this peer can be a block that we want.
-    pub fn awaits(&self, id: &str) -> bool {
-        let mut slots = self.slots.values();
-        self.peers.get(id).is_some_and(|p| !p.pending.is_empty())
-            || slots.any(|s| s.block.is_none() && s.asked.contains(id))
+    #[total]
+    pub fn awaits(&self, id: &str) -> bool
+        ensures { result ≡ spec.awaits id.now self.now }
+    {
+        if let Some(peer) = self.peers.get(id) {
+            if !peer.pending.is_empty() {
+                return true;
+            }
+        }
+        for entry in self.slots.iter() {
+            if entry.1.block.is_none() && entry.1.asked.contains(id) {
+                return true;
+            }
+        }
+        false
     }
-    pub fn add(&mut self, id: &str, height: usize, block: Vec<u8>, now: Instant) -> Res<()> {
-        let size = block.len();
-        let requested = match self.slots.get(&height) {
+    // Whether we asked this peer for the block. An answer to an old request
+    // may arrive after another peer's.
+    #[total]
+    fn is_requested(&self, id: &str, height: usize) -> bool
+        ensures { result ≡ spec.requested id.now height self.now }
+    {
+        match self.slots.get(&height) {
             Some(slot) => slot.asked.contains(id),
-            // An answer to an old request may arrive after another peer's.
-            None => (self.start..self.height).contains(&height),
-        };
-        if !requested {
+            None => self.start <= height && height < self.height,
+        }
+    }
+    #[total]
+    pub fn add(&mut self, id: &str, height: usize, block: Vec<u8>, now: Instant) -> Res<()>
+        ensures { spec.Accepts id.now height block now self.old result self.new }
+    {
+        if !self.is_requested(id, height) {
             if self.is_banned(id, now) {
                 return Ok(());
             }
             return Err("peer sent a block that we did not request");
         }
+        let size = block.len();
         if let Some(peer) = self.peers.get_mut(id) {
-            peer.pending.remove(&height);
-            peer.strikes = peer.strikes.saturating_sub(1);
-            if let Some(since) = peer.waiting {
-                let ms = now.saturating_duration_since(since).as_millis() as usize;
-                let rate = size.saturating_mul(1000) / ms.max(1);
-                peer.rate = if peer.rate == 0 {
-                    rate
-                } else {
-                    (peer.rate.wrapping_mul(3).wrapping_add(rate)) / 4
-                };
-            }
-            peer.waiting = (!peer.pending.is_empty()).then_some(now);
+            peer.deliver(height, size, now);
         }
         let Some(slot) = self.slots.get_mut(&height) else {
             return Ok(());
@@ -227,185 +432,367 @@ impl Pool {
             slot.asking = None;
         }
         if slot.block.is_none() {
-            slot.block = Some((id.into(), Arc::new(block)));
-            if self.sizes.len() == SIZES {
-                self.sizes.pop_front();
+            slot.block = Some((String::from(id), Arc::new(block)));
+            if self.sizes.len() >= SIZES {
+                self.sizes.remove(0);
             }
-            self.sizes.push_back(size);
+            self.sizes.push(size);
         }
         Ok(())
     }
     // The peer answered that it does not have the block.
-    pub fn missing(&mut self, id: &str, height: usize, now: Instant) {
+    #[total]
+    pub fn missing(&mut self, id: &str, height: usize, now: Instant)
+        ensures { spec.Misses id.now height now self.old self.new }
+    {
         if let Some(slot) = self.slots.get_mut(&height) {
             if slot.is_asking(id) {
-                slot.fail(id.into(), now);
+                slot.fail(id, now);
             }
         }
         if let Some(peer) = self.peers.get_mut(id) {
-            peer.strike();
-            peer.pending.remove(&height);
-            peer.waiting = peer.waiting.filter(|_| !peer.pending.is_empty());
+            peer.miss(height);
         }
     }
 
     // The peers that sent nothing for too long. The caller disconnects them.
-    pub fn silent(&mut self, now: Instant) -> Vec<String> {
-        let late = |p: &Peer| {
-            let since = p.waiting;
-            since.is_some_and(|at| now.saturating_duration_since(at) > SILENT)
-        };
-        let ids = self.peers.iter().filter(|(_, p)| late(p));
-        let ids = ids.map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        for id in &ids {
-            self.remove(id, now);
+    #[total]
+    pub fn silent(&mut self, now: Instant) -> Vec<String>
+        ensures late { spec.Each (spec.GoneAt (spec.is_silent now) self.old.peers) result }
+        ensures gone { (id : List ℕ) → lookup (order id) self.new.peers ≡ spec.sift (spec.is_silent now) (lookup (order id) self.old.peers) }
+        ensures same { spec.SameWindow self.old self.new }
+    {
+        let mut ids: Vec<String> = Vec::new();
+        for entry in self.peers.iter() {
+            if entry.1.is_silent(now) {
+                ids.push(entry.0.clone());
+            }
+        }
+        for id in ids.iter() {
+            self.remove(id.as_str(), now);
         }
         ids
     }
     // The requests to send now, as a peer and a height.
-    pub fn requests(&mut self, now: Instant) -> Vec<(String, usize)> {
+    #[total]
+    pub fn requests(&mut self, now: Instant) -> Vec<(String, usize)>
+        ensures idle { self.old.idle ≡ true → (result ≡ []) × (self.new ≡ self.old) }
+        ensures same { (self.new.height ≡ self.old.height) × (self.new.start ≡ self.old.start) × (self.new.banned ≡ self.old.banned) × (self.new.sizes ≡ self.old.sizes) }
+        ensures window { self.old.height + 40 < 2 ^ 64 → spec.Window self.old → spec.Window self.new }
+        ensures asked { self.old.height + 40 < 2 ^ 64 → spec.Window self.old → spec.Each (spec.Asked now self.new) result }
+    {
         if self.idle {
-            return vec![];
+            return Vec::new();
         }
-        let patience = self.patience();
-        let mut waiting = 0usize;
-        for slot in self.slots.values_mut() {
-            waiting = waiting.wrapping_add(slot.block.as_ref().map_or(0, |(_, b)| b.len()));
-            // The slow peer may still answer, and keeps the request on its
-            // own account until it does.
-            let late = slot
-                .asking
-                .take_if(|(_, at)| now.saturating_duration_since(*at) > patience);
-            if let Some((id, _)) = late {
-                if let Some(peer) = self.peers.get_mut(&id) {
-                    peer.strike();
-                }
-                slot.fail(id, now);
-            }
-        }
-        let expected = self.largest().unwrap_or(UNKNOWN);
-        let asking = self.slots.values().filter(|s| s.asking.is_some());
-        waiting = waiting.wrapping_add(expected.wrapping_mul(asking.count()));
-        let best = self.best();
-        let mut next = self.height.wrapping_add(self.slots.len());
-        while next <= best && self.slots.len() < SLOTS {
-            self.slots.insert(next, Slot::default());
-            next = next.wrapping_add(1);
-        }
-        let mut out = vec![];
+        let mut waiting = self.expire(now);
+        let expected = match self.largest() {
+            Some(size) => size,
+            None => UNKNOWN,
+        };
+        waiting = waiting.wrapping_add(expected.wrapping_mul(self.in_flight()));
+        self.widen();
+        let mut out: Vec<(String, usize)> = Vec::new();
         let mut previous: Option<String> = None;
-        for height in self.slots.keys().copied().collect::<Vec<_>>() {
+        for height in self.heights() {
             self.forgive(height, now);
-            let Some(slot) = self.slots.get(&height) else {
-                continue;
-            };
             // Two blocks are always needed to make progress.
             let room = waiting < WAITING_BYTES || height < self.height.wrapping_add(2);
-            if room && slot.block.is_none() && slot.asking.is_none() {
-                if let Some(id) = self.pick(height, slot, previous.as_deref()) {
+            if room {
+                if let Some(id) = self.choose(height, &previous) {
                     self.assign(&id, height, now);
                     waiting = waiting.wrapping_add(expected);
                     out.push((id, height));
                 }
             }
-            previous = self.slots.get(&height).and_then(|slot| {
-                let sender = slot.block.as_ref().map(|(id, _)| id);
-                sender.or(slot.asking.as_ref().map(|(id, _)| id)).cloned()
-            });
+            previous = self.source(height);
         }
         out
     }
+    // Take back the requests that are too old. The slow peer may still
+    // answer, and keeps the request on its own account until it does. The
+    // result is the number of bytes that wait.
+    #[total]
+    fn expire(&mut self, now: Instant) -> usize
+        ensures same { spec.SameRest self.old self.new }
+        ensures slots { spec.Kept self.old.slots self.new.slots }
+    {
+        let patience = (self.patience() as u128).wrapping_mul(SECOND);
+        let mut waiting = 0usize;
+        for height in self.heights() {
+            if let Some(slot) = self.slots.get_mut(&height) {
+                if let Some(block) = &slot.block {
+                    waiting = waiting.wrapping_add(block.1.len());
+                }
+                let late = match &slot.asking {
+                    Some(asking) if passed(now, asking.1) > patience => Some(asking.0.clone()),
+                    _ => None,
+                };
+                if let Some(id) = late {
+                    if let Some(peer) = self.peers.get_mut(id.as_str()) {
+                        peer.strike();
+                    }
+                    slot.fail(id.as_str(), now);
+                }
+            }
+        }
+        waiting
+    }
+    #[total]
+    fn heights(&self) -> Vec<usize>
+        ensures { result ≡ keys_of self.now.slots }
+    {
+        let mut out = Vec::with_capacity(self.slots.len());
+        for entry in self.slots.iter() {
+            out.push(*entry.0);
+        }
+        out
+    }
+    // How many blocks are requested now.
+    #[total]
+    fn in_flight(&self) -> usize
+        ensures { result ≡ spec.in_flight self.now.slots }
+    {
+        let mut count = 0usize;
+        for entry in self.slots.iter() {
+            if entry.1.asking.is_some() {
+                count = count.wrapping_add(1);
+            }
+        }
+        count
+    }
+    // Add slots up to the best height, as many as the window has.
+    #[total]
+    fn widen(&mut self)
+        ensures same { spec.SameButSlots self.old self.new }
+        ensures window { self.old.height + 40 < 2 ^ 64 → spec.Window self.old → spec.Window self.new }
+    {
+        let best = self.best();
+        let mut next = self.height.wrapping_add(self.slots.len());
+        let mut left = SLOTS.saturating_sub(self.slots.len());
+        while next <= best && left > 0 {
+            self.slots.insert(next, Slot::new());
+            next = next.wrapping_add(1);
+            left -= 1;
+        }
+    }
     // Start again when all peers that should have the block failed.
-    fn forgive(&mut self, height: usize, now: Instant) {
+    #[total]
+    fn forgive(&mut self, height: usize, now: Instant)
+        ensures same { spec.SameButSlots self.old self.new }
+        ensures others { spec.OtherRows height self.old.slots self.new.slots }
+        ensures row { spec.Forgives height now self.old.peers (lookup (nat_cmp height) self.old.slots) (lookup (nat_cmp height) self.new.slots) }
+        ensures keys { keys_of self.new.slots ≡ keys_of self.old.slots }
+    {
         let Some(slot) = self.slots.get_mut(&height) else {
             return;
         };
-        let mut able = self
-            .peers
-            .iter()
-            .filter(|(_, p)| (p.base..=p.height).contains(&height));
-        let since = |at: Instant| now.saturating_duration_since(at);
-        if slot.paused.is_some_and(|at| since(at) >= PAUSE)
-            && able.all(|(id, _)| slot.failed.contains(id))
-        {
-            slot.failed.clear();
+        let Some(at) = slot.paused else {
+            return;
+        };
+        if passed(now, at) < PAUSE {
+            return;
         }
+        for entry in self.peers.iter() {
+            if entry.1.has(height) && !slot.failed.contains(entry.0.as_str()) {
+                return;
+            }
+        }
+        slot.failed = BTreeSet::new();
     }
-    fn assign(&mut self, id: &str, height: usize, now: Instant) {
+    #[total]
+    fn assign(&mut self, id: &str, height: usize, now: Instant)
+        ensures same { spec.SameRest self.old self.new }
+        ensures asked { spec.Assigns id.now height now self.old self.new }
+        ensures others { (r : List ℕ × ℕ) → (r.1 ≡ height → ⊥) → spec.Asked now self.old r → spec.Asked now self.new r }
+        ensures keys { keys_of self.new.slots ≡ keys_of self.old.slots }
+    {
         self.count = self.count.wrapping_add(1);
         if let Some(peer) = self.peers.get_mut(id) {
             peer.last = self.count;
             peer.pending.insert(height);
-            peer.waiting.get_or_insert(now);
+            if peer.waiting.is_none() {
+                peer.waiting = Some(now);
+            }
         }
         if let Some(slot) = self.slots.get_mut(&height) {
-            slot.asking = Some((id.into(), now));
-            slot.asked.insert(id.into());
+            slot.asking = Some((String::from(id), now));
+            slot.asked.insert(String::from(id));
         }
+    }
+    // The peer that has or gets the block of a height.
+    #[total]
+    fn source(&self, height: usize) -> Option<String>
+        ensures { result ≡ spec.source_of (lookup (nat_cmp height) self.now.slots) }
+    {
+        self.slots.get(&height)?.source()
+    }
+    // The peer to ask for a block that nobody was asked for, if one is free.
+    #[total]
+    fn choose(&self, height: usize, before: &Option<String>) -> Option<String>
+        ensures { spec.Chooses height self.now result }
+    {
+        let slot = self.slots.get(&height)?;
+        if slot.block.is_some() || slot.asking.is_some() {
+            return None;
+        }
+        self.pick(height, slot, before)
     }
     // Prefer the fastest peer, but another one than for the block before:
     // then one peer cannot supply both halves of a bad pair. Never decide by
     // the ID, because a peer can choose its own.
-    fn pick(&self, height: usize, slot: &Slot, before: Option<&str>) -> Option<String> {
+    #[total]
+    fn pick(&self, height: usize, slot: &Slot, before: &Option<String>) -> Option<String>
+        ensures { spec.Picks height slot.now self.now.peers result }
+    {
         let most = self.per_peer();
-        let able = self.peers.iter().filter(|(id, p)| {
-            p.pending.len() < most.checked_shr(p.strikes as u32).unwrap_or(0).max(1)
-                && (p.base..=p.height).contains(&height)
-                && !slot.failed.contains(*id)
-        });
-        let mut best = None;
-        for (id, p) in able {
-            let other = Some(id.as_str()) != before;
-            let rank = (p.strikes == 0, other, p.rate);
-            // The last of the equal ones, as an order of the peers would give.
-            let better = |(_, most, last): &(&String, (bool, bool, _), usize)| {
-                rank > *most || rank == *most && p.last <= *last
+        let mut best: Option<(&str, Rank)> = None;
+        for entry in self.peers.iter() {
+            let id = entry.0.as_str();
+            let peer = entry.1;
+            if !is_able(id, peer, height, slot, most) {
+                continue;
+            }
+            let other = match before {
+                Some(before) => !same(before.as_bytes(), id.as_bytes()),
+                None => true,
             };
-            if best.as_ref().is_none_or(better) {
-                best = Some((id, rank, p.last));
+            let rank = Rank {
+                good: peer.strikes == 0,
+                other,
+                rate: peer.rate,
+                last: peer.last,
+            };
+            let better = match &best {
+                Some(best) => rank.is_better(&best.1),
+                None => true,
+            };
+            if better {
+                best = Some((id, rank));
             }
         }
-        best.map(|(id, _, _)| id.clone())
+        match best {
+            Some(best) => Some(String::from(best.0)),
+            None => None,
+        }
     }
 
     // The next two blocks, when both have arrived.
-    pub fn pair(&self) -> Option<Pair> {
-        let block = |h| self.slots.get(&h)?.block.as_ref().map(|(_, b)| b.clone());
+    #[total]
+    pub fn pair(&self) -> Option<Pair>
+        ensures { result ≡ spec.pair self.now }
+    {
         Some(Pair {
             height: self.height,
-            first: block(self.height)?,
-            second: block(self.height.wrapping_add(1))?,
+            first: self.block(self.height)?,
+            second: self.block(self.height.wrapping_add(1))?,
         })
     }
+    #[total]
+    fn block(&self, height: usize) -> Option<Arc<Vec<u8>>>
+        ensures { result ≡ spec.block_at height self.now.slots }
+    {
+        match &self.slots.get(&height)?.block {
+            Some(block) => Some(block.1.clone()),
+            None => None,
+        }
+    }
     // The first block of the pair is applied.
-    pub fn applied(&mut self) {
+    #[total]
+    pub fn applied(&mut self)
+        ensures { self.new ≡ spec.applies self.old }
+        ensures window { self.old.height + 1 < 2 ^ 64 → spec.Window self.old → spec.Window self.new }
+    {
         self.slots.remove(&self.height);
         self.height = self.height.wrapping_add(1);
     }
     // The pair does not verify. Either sender can be at fault, so ban both.
-    pub fn reject(&mut self, now: Instant) -> Vec<String> {
-        let mut ids = vec![];
-        for height in [self.height, self.height.wrapping_add(1)] {
-            let slot = self.slots.get(&height);
-            if let Some((id, _)) = slot.and_then(|s| s.block.as_ref()) {
-                if !ids.contains(id) {
-                    ids.push(id.clone());
-                }
-            }
+    #[total]
+    pub fn reject(&mut self, now: Instant) -> Vec<String>
+        ensures senders { result ≡ spec.senders self.old }
+        ensures banned { spec.Each (spec.Banned now self.new) result }
+        ensures same { spec.SameWindow self.old self.new }
+    {
+        let first = self.sender(self.height);
+        let second = self.sender(self.height.wrapping_add(1));
+        let again = match (&first, &second) {
+            (Some(a), Some(b)) => same(a.as_bytes(), b.as_bytes()),
+            _ => false,
+        };
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(id) = first {
+            self.ban(id.as_str(), now);
+            ids.push(id);
         }
-        for id in &ids {
-            self.ban(id, now);
+        if let Some(id) = second {
+            if !again {
+                self.ban(id.as_str(), now);
+                ids.push(id);
+            }
         }
         ids
     }
+    #[total]
+    fn sender(&self, height: usize) -> Option<String>
+        ensures { result ≡ spec.sender height self.now.slots }
+    {
+        match &self.slots.get(&height)?.block {
+            Some(block) => Some(block.0.clone()),
+            None => None,
+        }
+    }
+}
+
+struct Rank {
+    good: bool,
+    other: bool,
+    rate: usize,
+    last: usize,
+}
+impl Rank {
+    // The later one of two equal ones is better, as an order of the peers
+    // would give.
+    #[total]
+    fn is_better(&self, most: &Self) -> bool
+        ensures { result ≡ spec.is_better self.now most.now }
+    {
+        if self.good != most.good {
+            return self.good;
+        }
+        if self.other != most.other {
+            return self.other;
+        }
+        if self.rate != most.rate {
+            return self.rate > most.rate;
+        }
+        self.last <= most.last
+    }
+}
+
+// Whether a peer has room for a request and may have the block. Each strike
+// halves the room, but one request is always possible.
+#[total]
+fn is_able(id: &str, peer: &Peer, height: usize, slot: &Slot, most: usize) -> bool
+    ensures { result ≡ spec.is_able id.now peer.now height slot.now most }
+{
+    let room = if peer.strikes < 8 {
+        (most >> peer.strikes).max(1)
+    } else {
+        1
+    };
+    peer.pending.len() < room && peer.has(height) && !slot.failed.contains(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn after(start: Instant, seconds: u64) -> Instant {
         start + Duration::from_secs(seconds)
+    }
+    #[test]
+    fn an_unknown_block_is_as_large_as_the_channel_allows() {
+        assert_eq!(UNKNOWN, crate::channels::BLOCKSYNC.capacity);
     }
     fn block(h: usize) -> Vec<u8> {
         vec![h as u8; 2000]
@@ -543,7 +930,7 @@ mod tests {
             more = pool.requests(now);
         }
         assert_eq!(heights, WAITING_BYTES >> 25);
-        assert_eq!((pool.per_peer(), pool.patience().as_secs()), (2, 60));
+        assert_eq!((pool.per_peer(), pool.patience()), (2, 60));
         // Only the missing block itself may still be requested.
         assert_eq!(pool.requests(now).len(), 0);
         let retry = pool.requests(after(now, 61));
@@ -579,7 +966,7 @@ mod tests {
             }
             assert_eq!(asked.len(), 5);
             assert!(pool.requests(now).is_empty());
-            now += PAUSE;
+            now += Duration::from_nanos(PAUSE as u64);
         }
     }
 
@@ -590,7 +977,7 @@ mod tests {
         for id in ["a", "b", "c", "d"] {
             pool.set_range(id, 1, 2000, now).unwrap();
         }
-        pool.sizes.push_back(2000);
+        pool.sizes.push(2000);
         let mut count = BTreeMap::new();
         for (id, _) in pool.requests(now) {
             *count.entry(id).or_insert(0) += 1;

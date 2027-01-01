@@ -1,0 +1,271 @@
+// The accounts of the auth store: a record for each address, the address for each
+// account number, and the number that the next account gets.
+use crate::overlay::Cache;
+use crate::proto::{Msg, bytes, message};
+use crate::rules::same;
+use crate::state::Tree;
+use crate::table::head;
+use crate::wire::Reader;
+use crate::{address, nonce};
+ghost { use Rattle.app.specs.Accounts as spec };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+ghost { from native.List use length };
+ghost { from std.List use [] };
+
+type Res<T> = Result<T, &'static str>;
+
+const PLAIN: &[u8] = b"/cosmos.auth.v1beta1.BaseAccount";
+const MODULE: &[u8] = b"/cosmos.auth.v1beta1.ModuleAccount";
+pub const ICA: &[u8] = b"/ibc.applications.interchain_accounts.v1.InterchainAccount";
+
+#[total]
+pub fn account_key(addr: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.account_key addr.now }
+{
+    let mut key = vec![1u8];
+    key.extend_from_slice(addr);
+    key
+}
+
+#[total]
+pub fn number_key(n: usize) -> Vec<u8>
+    ensures { result ≡ spec.number_key n }
+{
+    let mut key = b"accountNumber".to_vec();
+    key.extend_from_slice(&n.to_be_bytes());
+    key
+}
+
+// The base record is in the account, in its module or interchain record, or in
+// the vesting record of a vesting account.
+#[total]
+pub fn base(raw: &[u8]) -> Res<&[u8]>
+    ensures { (b : _) → result ≡ Ok b → spec.Base raw.now b.now }
+{
+    let any = Msg::parse(raw)?;
+    let url = any.b(1);
+    if same(url, PLAIN) {
+        return Ok(any.b(2));
+    }
+    if same(url, MODULE) || same(url, ICA) {
+        return Ok(Msg::parse(any.b(2))?.b(1));
+    }
+    if same(head(url, 24), b"/cosmos.vesting.v1beta1.") {
+        return Ok(Msg::parse(Msg::parse(any.b(2))?.b(1))?.b(1));
+    }
+    Err("unsupported account type")
+}
+
+// Replace the leading nested field in a canonical keeper record. The tail
+// contains the immutable schedule or the original and delegated amounts.
+#[total]
+pub(crate) fn replace(raw: &[u8], value: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Replaced raw.now value.now out }
+{
+    let mut r = Reader { rest: raw };
+    if r.number()? != 10 {
+        return Err("missing base account");
+    }
+    r.bytes()?;
+    let mut next = message(1, value);
+    next.extend_from_slice(r.rest);
+    Ok(next)
+}
+
+// A vesting record with another base record.
+#[total]
+pub fn update(raw: &[u8], base: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Updated raw.now base.now out }
+{
+    let any = Msg::parse(raw)?;
+    let body = any.b(2);
+    let schedule = replace(body, &replace(Msg::parse(body)?.b(1), base)?)?;
+    let mut out = message(1, any.b(1));
+    bytes(&mut out, 2, &schedule);
+    Ok(out)
+}
+
+// The number that the next account gets.
+#[never_panics]
+pub fn next(cache: &Cache, tree: &Tree) -> Res<usize>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → (n : _) → result ≡ Ok n → spec.Next (spec.view cache.now m spec.counter) n }
+{
+    match cache.read(tree, &[2]) {
+        Some(raw) => crate::delivery::sequence(raw).ok_or("bad account number"),
+        None => Ok(0),
+    }
+}
+
+// Write an account. No other account has its number.
+#[never_panics]
+pub fn write(
+    cache: &mut Cache,
+    tree: &Tree,
+    addr: &[u8],
+    n: usize,
+    seq: usize,
+    module: &[u8],
+    pubkey: &[u8],
+) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures free { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok tt → spec.Free (spec.view cache.old m (spec.number_key n)) addr.now }
+    ensures own { (m : _) → result ≡ Ok tt → module.now ≡ [] → spec.Holds (spec.view cache.new m (spec.account_key addr.now)) seq }
+    ensures others { (m : _) → result ≡ Ok tt → spec.Others addr.now n cache.old cache.new m }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let index = number_key(n);
+    if let Some(old) = cache.read(tree, &index) {
+        if !same(old, addr) {
+            return Err("duplicate account number");
+        }
+    }
+    let base = nonce::base(&address::encode(addr), pubkey, n, seq);
+    let any = if module.is_empty() {
+        let mut any = message(1, PLAIN);
+        bytes(&mut any, 2, &base);
+        any
+    } else {
+        module_account(&base, module)
+    };
+    cache.set(account_key(addr), Some(any));
+    cache.set(index, Some(addr.to_vec()));
+    if n >= next(cache, tree)? {
+        let after = n.checked_add(1).ok_or("account overflow")?;
+        cache.set(vec![2], Some(after.to_be_bytes().to_vec()));
+    }
+    Ok(())
+}
+
+// The permissions of a module account follow from its name.
+#[total]
+fn module_account(base: &[u8], module: &[u8]) -> Vec<u8>
+    ensures { spec.OfModule base.now module.now result }
+{
+    let mut m = message(1, base);
+    bytes(&mut m, 2, module);
+    let both = same(module, b"warp") || same(module, b"transfer");
+    if both || same(module, b"mint") {
+        bytes(&mut m, 3, b"minter");
+    }
+    if both || same(module, b"gov") {
+        bytes(&mut m, 3, b"burner");
+    }
+    if same(module, b"bonded_tokens_pool") || same(module, b"not_bonded_tokens_pool") {
+        bytes(&mut m, 3, b"burner");
+        bytes(&mut m, 3, b"staking");
+    }
+    let mut any = message(1, MODULE);
+    bytes(&mut any, 2, &m);
+    any
+}
+
+// The first coins of an address make its account.
+#[never_panics]
+pub fn receive(cache: &mut Cache, tree: &Tree, addr: &[u8]) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok tt → spec.Receives (spec.view cache.old m (spec.account_key addr.now)) (spec.view cache.new m (spec.account_key addr.now)) }
+    ensures others { (m : _) → result ≡ Ok tt → spec.OtherAccounts addr.now cache.old cache.new m }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    if cache.read(tree, &account_key(addr)).is_none() {
+        let n = next(cache, tree)?;
+        write(cache, tree, addr, n, 0, &[], &[])?;
+    }
+    Ok(())
+}
+
+// The next number that the account signs.
+#[never_panics]
+pub fn sequence(cache: &Cache, tree: &Tree, addr: &[u8]) -> Res<usize>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → (n : _) → result ≡ Ok n → spec.Says (spec.view cache.now m (spec.account_key addr.now)) n }
+{
+    let Some(raw) = cache.read(tree, &account_key(addr)) else {
+        return Ok(0);
+    };
+    Ok(Msg::parse(base(raw)?)?.n(4))
+}
+
+#[never_panics]
+pub fn signer_record<'a>(cache: &'a Cache, tree: &'a Tree, addr: &[u8]) -> Res<&'a [u8]>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → (raw : _) → result ≡ Ok raw → spec.view cache.now m (spec.account_key addr.now) ≡ Some raw.now }
+{
+    cache.read(tree, &account_key(addr)).ok_or("unknown signer")
+}
+
+// Store the number after the one that a transaction signed.
+#[never_panics]
+pub fn advance(cache: &mut Cache, tree: &Tree, addr: &[u8], seq: usize, pk: &[u8]) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures own { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok tt → spec.Advances (spec.view cache.old m (spec.account_key addr.now)) (spec.view cache.new m (spec.account_key addr.now)) seq }
+    ensures others { (m : _) → result ≡ Ok tt → spec.OtherAccounts addr.now cache.old cache.new m }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let value = signer_record(cache, tree, addr)?;
+    let any = Msg::parse(value)?;
+    let old = Msg::parse(base(value)?)?;
+    let n = old.n(3);
+    if same(any.b(1), PLAIN) {
+        return write(cache, tree, addr, n, seq, &[], pk);
+    }
+    let account = update(value, &nonce::base(old.b(1), pk, n, seq))?;
+    cache.set(account_key(addr), Some(account));
+    cache.set(number_key(n), Some(addr.to_vec()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_signs_each_number_once() {
+        let (mut cache, tree) = (Cache::new(), Tree::new());
+        let (a, b) = ([7u8; 20], [8u8; 20]);
+        assert_eq!(advance(&mut cache, &tree, &a, 1, b""), Err("unknown signer"));
+        receive(&mut cache, &tree, &a).unwrap();
+        receive(&mut cache, &tree, &b).unwrap();
+        receive(&mut cache, &tree, &a).unwrap();
+        assert_eq!(next(&cache, &tree), Ok(2));
+        assert_eq!(cache.read(&tree, &number_key(1)), Some(&b[..]));
+        for signed in 0..3 {
+            assert_eq!(sequence(&cache, &tree, &a), Ok(signed));
+            advance(&mut cache, &tree, &a, nonce::after(signed).unwrap(), b"key").unwrap();
+        }
+        assert_eq!(sequence(&cache, &tree, &a), Ok(3));
+        assert_eq!(sequence(&cache, &tree, &b), Ok(0));
+        assert_eq!(sequence(&cache, &tree, &[9; 20]), Ok(0));
+        assert_eq!(write(&mut cache, &tree, &b, 0, 0, b"", b""), Err("duplicate account number"));
+    }
+
+    #[test]
+    fn a_vesting_account_keeps_its_schedule() {
+        let inner = |url: &[u8], body: Vec<u8>| {
+            let mut any = message(1, url);
+            bytes(&mut any, 2, &body);
+            any
+        };
+        let mut vesting = message(1, &nonce::base(b"address", b"", 5, 6));
+        bytes(&mut vesting, 2, b"coins");
+        let mut schedule = message(1, &vesting);
+        bytes(&mut schedule, 2, b"start");
+        let raw = inner(b"/cosmos.vesting.v1beta1.ContinuousVestingAccount", schedule);
+        let (mut cache, tree) = (Cache::new(), Tree::new());
+        cache.set(account_key(b"a"), Some(raw.clone()));
+        advance(&mut cache, &tree, b"a", 7, b"key").unwrap();
+        assert_eq!(sequence(&cache, &tree, b"a"), Ok(7));
+        let new = signer_record(&cache, &tree, b"a").unwrap();
+        let old = Msg::parse(&raw).unwrap();
+        let (old, new) = (Msg::parse(old.b(2)).unwrap(), Msg::parse(Msg::parse(new).unwrap().b(2)).unwrap());
+        assert_eq!(old.b(2), new.b(2));
+        assert_eq!(Msg::parse(new.b(1)).unwrap().b(2), b"coins");
+        // A module account has its base record one level higher.
+        write(&mut cache, &tree, b"m", 9, 4, b"mint", b"").unwrap();
+        assert_eq!(sequence(&cache, &tree, b"m"), Ok(4));
+        assert_eq!(base(&message(1, b"/other")), Err("unsupported account type"));
+    }
+}

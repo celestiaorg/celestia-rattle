@@ -1,391 +1,102 @@
 // Deterministic light client over a supplied set of provider responses.
-// Each transcript owns its provider and trusted store state.
+// Each transcript owns its provider and trusted store state. The decisions are
+// in session.rt, walk.rt and dispute.rt, and here is the check of the
+// signatures between them.
 use crate::{
-    Res, consensus, light_verify as check,
-    proto::{Msg, bytes, integer, message},
+    Res,
+    consensus::check,
+    dispute::{Verdict, compare},
+    proto::{Msg, bytes},
+    session::{self, Order, Settings, Start, anchor, order, outcome, resume, start, stored},
+    trail::{Block, save},
+    walk::{Go, descend, route},
+    witness::Sources,
 };
 
 pub use crate::{accuse::evidence, trail::evidence_hash};
-use crate::trail::{Block, Provider, before, find, header, height, pivot, priorities, remove, root, save};
-use crate::witness::Sources;
 
 struct Client<'a> {
     sources: Sources<'a>,
     store: Vec<(usize, Block<'a>)>,
-    config: Msg<'a>,
+    set: Settings<'a>,
 }
 impl<'a> Client<'a> {
-    fn provider(&mut self, index: usize) -> Res<&mut Provider<'a>> {
-        self.sources.all.get_mut(index).ok_or("unknown provider")
-    }
-    // After each successful pivot, retry the final target before reusing
-    // cached intermediate heights. Validator overlap can change at every step.
-    fn trace(
-        &mut self,
-        source: usize,
-        old: Block<'a>,
-        target: Block<'a>,
-        now: &[u8],
-    ) -> Result<Vec<Block<'a>>, (usize, &'static str)> {
-        let mut current = old;
-        let mut trace = vec![old];
-        let mut cache = vec![target];
-        let mut depth = 0usize;
-        loop {
-            let next = *cache.get(depth).ok_or((0, "no trusted block"))?;
-            let high = height(next);
-            let low = height(current);
-            match self.step(current, next, now) {
-                Ok(()) => {
-                    trace.push(next);
-                    if depth == 0 {
-                        return Ok(trace);
-                    }
-                    current = next;
-                    cache.truncate(depth);
-                    depth = 0;
-                }
-                Err("insufficient overlap") if high > low.wrapping_add(1) => {
-                    if depth.wrapping_add(1) == cache.len() {
-                        let pivot = pivot(low, high);
-                        let provider = self.provider(source).map_err(|e| (pivot, e))?;
-                        let mid = provider.fetch(pivot).ok_or((pivot, "unavailable pivot"))?;
-                        if height(mid) != pivot {
-                            return Err((pivot, "incorrect pivot height"));
-                        }
-                        cache.push(mid);
-                    }
-                    depth = depth.wrapping_add(1);
-                }
-                Err(e) => return Err((high, e)),
-            }
-        }
-    }
-
-    fn examine(
-        &mut self,
-        trace: &[Block<'a>],
-        target: Block<'a>,
-        source: usize,
-        now: &[u8],
-    ) -> Res<(Vec<Block<'a>>, Block<'a>)> {
-        let mut prev = None;
-        for &b in trace {
-            let h = height(b);
-            let other = if h == height(target) {
-                target
-            } else {
-                self.provider(source)?
-                    .fetch(h)
-                    .ok_or("missing witness block")?
-            };
-            if height(other) != h {
-                return Err("unexpected witness height");
-            }
-            if let Some(prior) = prev {
-                let path = self.trace(source, prior, other, now).map_err(|e| e.1)?;
-                if root(b)? != root(other)? {
-                    return Ok((path, b));
-                }
-            } else if root(b)? != root(other)? {
-                return Err("unrelated witness");
-            }
-            prev = Some(other);
-        }
-        Err("no divergence")
-    }
-    fn compare(&mut self, b: Block<'a>, first: bool, trace: &[Block<'a>], now: &[u8]) -> Res<()> {
-        let h = height(b);
-        let wanted = root(b)?;
-        let mut ok = false;
-        let mut conflicts = vec![];
-        let mut mismatch = false;
-        for &w in &self.sources.witnesses {
-            let p = self.sources.all.get_mut(w).ok_or("unknown provider")?;
-            if let Some(other) = p.fetch(h) {
-                if root(other)? != wanted {
-                    conflicts.push((w, other));
-                } else if priorities(b)? != priorities(other)? {
-                    mismatch = true;
-                } else {
-                    ok = true;
-                }
-            } else if !p.dead && p.blocks.last().is_some_and(|x| x.0 < h) {
-                p.fetch(0);
-                p.fetch(0);
-            }
-        }
-        for (w, other) in conflicts {
-            if first {
-                return Err("conflicting headers");
-            }
-            match self.examine(trace, other, w, now) {
-                Ok((path, block)) => {
-                    let proof = evidence(block, &path)?;
-                    self.provider(w)?.evidence.push(proof);
-                    if let Ok((reverse, opposing)) = self.examine(&path, block, self.sources.primary, now) {
-                        let proof = evidence(opposing, &reverse)?;
-                        self.provider(self.sources.primary)?.evidence.push(proof);
-                    }
-                    return Err("conflicting headers");
-                }
-                Err(_) => {
-                    if self.sources.witnesses.len() <= 1 {
-                        return Err("no witnesses");
-                    }
-                    if let Some(i) = self.sources.witnesses.iter().position(|index| *index == w) {
-                        remove(&mut self.sources.witnesses, i);
-                    }
-                }
-            }
-        }
-        if mismatch {
-            return Err("proposer priorities diverge");
-        }
-        if !first && !ok {
-            return Err("no confirming witnesses");
+    fn compare(&mut self, b: Block<'a>, first: bool, trace: Vec<Block<'a>>, now: &'a [u8]) -> Res<()> {
+        let mut verdict = compare(self.set.rules(now), b, first, trace, &mut self.sources)?;
+        while let Verdict::More(inquiry) = verdict {
+            let valid = check(&inquiry.asks()?)?;
+            verdict = inquiry.answer(&valid, &mut self.sources)?;
         }
         Ok(())
     }
     fn init(&mut self) -> Res<()> {
-        if self.sources.all.len() < 2
-            || !check::level(self.config.n(6), self.config.n(7))
-            || self.config.n(7) > i64::MAX as usize
-        {
-            return Err("invalid client configuration");
-        }
-        for b in self.config.many(11) {
-            self.store.push((height(b), b));
-        }
-        self.store.sort();
-        if self.config.n(12) != 0 {
+        if resume(&mut self.store, &self.set, &mut self.sources)? {
             return Ok(());
         }
-        let h = self.config.n(2);
-        let pinned = self.config.b(3);
-        if h == 0 || pinned.len() != 32 || self.config.n(4) == 0 {
-            return Err("invalid trust options");
-        }
-        if let Some(&(last, b)) = self.store.last() {
-            if h > last {
-                if root(self.sources.fetch(last)?)? != root(b)? {
-                    self.store.clear();
-                }
-            } else {
-                self.store.retain(|x| x.0 <= h);
-                if let Some(&(i, b)) = self.store.last() {
-                    if i == h && root(b)? == pinned {
-                        return Ok(());
-                    }
-                }
-                self.store.clear();
-            }
-        }
-        let b = self.sources.fetch(h)?;
-        let hdr = header(b)?;
-        let block = Msg::parse(b)?;
-        let vals = Msg::parse(block.b(2))?;
-        crate::heads::anchor(&hdr, &vals, self.config.b(1), pinned)?;
-        let c = Msg::parse(Msg::parse(block.b(1))?.b(2))?;
-        consensus::commit(&c)?;
-        if c.n(1) != h || Msg::parse(c.b(3))?.b(1) != pinned {
-            return Err("incorrect anchor commit");
-        }
-        consensus::quorum(&vals, &c, hdr.b(2), None, false, false)?;
-        self.compare(b, true, &[], &[])?;
-        save(&mut self.store, b, self.config.n(8));
+        let anchor = anchor(&self.set, &mut self.sources)?;
+        let valid = check(&anchor.asks()?)?;
+        let b = anchor.answer(&valid)?;
+        self.compare(b, true, vec![], &[])?;
+        save(&mut self.store, b, self.set.max);
         Ok(())
     }
-    fn step(&self, old: Block, new: Block, now: &[u8]) -> Res<()> {
-        let mut req = message(2, old);
-        bytes(&mut req, 3, new);
-        bytes(&mut req, 4, Msg::parse(old)?.b(2));
-        integer(&mut req, 5, self.config.n(4));
-        bytes(&mut req, 6, now);
-        integer(&mut req, 7, self.config.n(9));
-        integer(&mut req, 8, self.config.n(6));
-        integer(&mut req, 9, self.config.n(7));
-        check::verify(&Msg::parse(&req)?, Some(&root(old)?))?;
-        Ok(())
-    }
-    fn advance(&mut self, target: Block<'a>, now: &[u8]) -> Res<()> {
-        let h = height(target);
-        let first = self.store.first().ok_or("empty trusted store")?.1;
-        if h < height(first) {
-            let mut current = first;
-            while height(current) > h {
-                let next = self.sources.fetch(height(current).wrapping_sub(1))?;
-                if check::backwards(&header(current)?, &header(next)?).is_err() {
-                    self.sources.replace(height(next), true)?;
-                    return Err("invalid backwards link");
-                }
-                current = next;
-            }
-            if root(current)? != root(target)? {
-                return Err("inconsistent backwards target");
-            }
-        } else {
-            let mut current = before(&self.store, h).ok_or("no earlier trusted header")?;
-            let mut trace = vec![current];
-            if self.config.n(5) != 0 {
-                while height(current) < h {
-                    let next = if height(current).wrapping_add(1) == h {
-                        target
-                    } else {
-                        self.sources.fetch(height(current).wrapping_add(1))?
+    fn advance(&mut self, target: Block<'a>, now: &'a [u8]) -> Res<()> {
+        match start(&self.store, target)? {
+            Start::Down(first) => descend(first, target, &mut self.sources)?,
+            Start::Up(old) => {
+                let mut go = route(self.set.rules(now), self.set.each, old, target, &mut self.sources)?;
+                let trace = loop {
+                    go = match go {
+                        Go::Done(trace) => break trace,
+                        Go::More(route) => {
+                            let valid = check(&route.asks()?)?;
+                            route.answer(&valid, &mut self.sources)?
+                        }
                     };
-                    if let Err(e) = self.step(current, next, now) {
-                        if height(next) == h
-                            || e == "expired trust anchor"
-                            || e == "validator set discontinuity"
-                        {
-                            return Err(e);
-                        }
-                        if root(self.sources.replace(h, true)?)? != root(target)? {
-                            return Err("replacement target mismatch");
-                        }
-                        continue;
-                    }
-                    current = next;
-                    trace.push(next);
-                }
-            } else {
-                loop {
-                    match self.trace(self.sources.primary, current, target, now) {
-                        Ok(path) => {
-                            trace = path;
-                            break;
-                        }
-                        Err((high, e)) => {
-                            if high == h
-                                || !matches!(
-                                    e,
-                                    "insufficient voting power"
-                                        | "invalid new header"
-                                        | "header from the future"
-                                        | "validator root mismatch"
-                                        | "commit target mismatch"
-                                )
-                            {
-                                return Err(e);
-                            }
-                            if root(self.sources.replace(h, true)?)? != root(target)? {
-                                return Err("replacement target mismatch");
-                            }
-                        }
-                    }
-                }
+                };
+                self.compare(target, false, trace, now)?;
             }
-            self.compare(target, false, &trace, now)?;
         }
-        save(&mut self.store, target, self.config.n(8));
+        save(&mut self.store, target, self.set.max);
         Ok(())
     }
-    fn operation(&mut self, op: &Msg) -> Res<Option<Block<'a>>> {
-        let kind = op.n(1);
-        let h = op.n(2);
-        if kind == 2 {
-            let latest = self.store.last().map(|x| x.0).unwrap_or(0);
-            if latest == 0 {
-                return Ok(None);
-            }
-            let b = self.sources.fetch(0)?;
-            if height(b) <= latest {
-                return Ok(None);
-            }
-            self.advance(b, op.b(3))?;
-            return Ok(Some(b));
-        }
-        if kind == 3 && h == 0 {
-            return self.store.last().map(|x| Some(x.1)).ok_or("empty store");
-        }
-        if h == 0 || h > i64::MAX as usize {
-            return Err("invalid height");
-        }
-        let cached = find(&self.store, h);
-        let b = match cached {
-            Some(b) => b,
-            None if kind == 3 => return Err("missing trusted block"),
-            None => self.sources.fetch(h)?,
+    fn operation(&mut self, op: &Msg<'a>) -> Res<Option<Block<'a>>> {
+        let (b, shown) = match order(op, &self.store, &mut self.sources)? {
+            Order::Nothing => return Ok(None),
+            Order::Give(b) => return Ok(Some(b)),
+            Order::Adopt(b) => (b, true),
+            Order::Confirm(b) => (b, false),
         };
-        if kind == 4 && root(b)? != root(op.b(4))? {
-            return Err("unexpected header");
-        }
-        if cached.is_none() {
-            self.advance(b, op.b(3))?;
-        }
-        Ok(if kind == 4 { None } else { Some(b) })
+        self.advance(b, op.b(3))?;
+        Ok(shown.then_some(b))
     }
 }
 
 pub fn run<'a>(req: Msg<'a>) -> Res<Vec<u8>> {
-    let mut providers = vec![];
-    for raw in req.many(10) {
-        let p = Msg::parse(raw)?;
-        let mut blocks = vec![];
-        for item in p.many(2) {
-            let entry = Msg::parse(item)?;
-            blocks.push((entry.n(1), entry.b(2)));
-        }
-        blocks.sort();
-        providers.push(Provider {
-            dead: p.n(1) != 0,
-            blocks,
-            calls: vec![],
-            evidence: vec![],
-        });
-    }
-    let mut client = Client {
-        sources: Sources { primary: 0, witnesses: (1..providers.len()).collect(), all: providers },
-        store: vec![],
-        config: req,
-    };
+    let sources = session::sources(&req)?;
     let mut out = vec![];
+    let mut client = match session::settings(&req, sources.all.len()) {
+        Ok(set) => Client { store: stored(&req), sources, set },
+        Err(e) => {
+            bytes(&mut out, 1, e.as_bytes());
+            return providers(out, &sources);
+        }
+    };
     if let Err(e) = client.init() {
         bytes(&mut out, 1, e.as_bytes());
-    } else {
-        for raw in client.config.many(13) {
-            let mut result = vec![];
-            match client.operation(&Msg::parse(raw)?) {
-                Ok(Some(b)) => {
-                    integer(&mut result, 2, height(b));
-                    bytes(&mut result, 3, &root(b)?);
-                }
-                Ok(None) => {}
-                Err(e) => bytes(&mut result, 1, e.as_bytes()),
-            }
-            bytes(&mut out, 2, &result);
-        }
-        for (h, b) in client.store {
-            let mut entry = vec![];
-            integer(&mut entry, 1, h);
-            bytes(&mut entry, 2, &root(b)?);
-            bytes(&mut out, 3, &entry);
-        }
-        integer(&mut out, 4, client.sources.primary.wrapping_add(1));
-        for w in client.sources.witnesses {
-            integer(&mut out, 5, w.wrapping_add(1));
-        }
+        return providers(out, &client.sources);
     }
-    for p in client.sources.all {
-        let mut calls = vec![];
-        for h in p.calls {
-            crate::wire::number(&mut calls, h);
-        }
-        bytes(&mut out, 6, &calls);
-        let mut reported = vec![];
-        let mut unique: Vec<(Vec<u8>, Vec<u8>)> = vec![];
-        for ev in p.evidence {
-            let value = Msg::parse(Msg::parse(&ev)?.b(2))?;
-            let id = evidence_hash(value.b(1), value.n(2))?;
-            unique.retain(|x| x.0 != id);
-            unique.push((id, ev));
-        }
-        unique.sort();
-        for (_, ev) in unique {
-            bytes(&mut reported, 1, &ev);
-        }
-        bytes(&mut out, 7, &reported);
+    for raw in req.many(13) {
+        let result = client.operation(&Msg::parse(raw)?);
+        bytes(&mut out, 2, &outcome(result)?);
+    }
+    out.extend_from_slice(&session::state(&client.store, &client.sources)?);
+    providers(out, &client.sources)
+}
+
+fn providers(mut out: Vec<u8>, sources: &Sources) -> Res<Vec<u8>> {
+    for p in &sources.all {
+        out.extend_from_slice(&session::told(p)?);
     }
     Ok(out)
 }

@@ -1,0 +1,143 @@
+// The gas of the writes that the staking store makes when coins start to unbond
+// and when an unbonding is cancelled. All reads of the records come before the
+// first charge, so a charge fails only when the gas is out.
+use crate::delivery::sequence;
+use crate::fee::DELETE;
+use crate::meter::Meter;
+use crate::overlay::Cache;
+use crate::queue_keys::{date_key, id_key, pair_key};
+use crate::state::Tree;
+use crate::unbonding::time_of;
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+ghost { use Rattle.app.specs.UnbondGas as spec };
+
+type Res<T> = Result<T, &'static str>;
+
+// The length of a value, which is zero if there is none.
+#[never_panics]
+fn size(cache: &Cache, tree: &Tree, key: &[u8]) -> usize
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → result ≡ spec.size (spec.view cache.now m key.now) }
+{
+    match cache.read(tree, key) {
+        Some(raw) => raw.len(),
+        None => 0,
+    }
+}
+
+// The counter of the ids, and the record of the pair with its index.
+#[total]
+fn write_record(meter: &mut Meter, last: usize, key: usize, prior: usize, next: usize) -> Res<()>
+    ensures { key < 131072 → spec.Pays (spec.record_costs last key prior next) meter.old meter.new result }
+{
+    meter.read(1, last)?;
+    meter.write(1, 8)?;
+    meter.read(key, prior)?;
+    meter.write(key, next)?;
+    meter.write(key, 0)
+}
+
+// A new entry has an id. An entry that grows keeps the one that it has.
+#[total]
+fn write_id(meter: &mut Meter, fresh: bool, key: usize) -> Res<()>
+    ensures { spec.Pays (spec.id_costs fresh key) meter.old meter.new result }
+{
+    if !fresh {
+        return Ok(());
+    }
+    meter.write(9, key)?;
+    meter.write(9, 8)
+}
+
+#[total]
+fn write_list(meter: &mut Meter, key: usize, prior: usize, next: usize) -> Res<()>
+    ensures { key < 131072 → spec.Pays (spec.list_costs key prior next) meter.old meter.new result }
+{
+    meter.read(key, prior)?;
+    meter.write(key, next)
+}
+
+// Coins start to unbond. Both the limit of the entries and the write of the
+// entry read the pair.
+#[never_panics]
+pub fn enter(meter: &mut Meter, old: &Cache, new: &Cache, tree: &Tree, addr: &[u8], op: &[u8], time: &[u8]) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root old.now tree.now) × ends.CanRead tree.now.nodes (overlay.root new.now tree.now) }
+    ensures { (m n : _) → state.Map tree.now.nodes (overlay.root old.now tree.now) m → state.Map tree.now.nodes (overlay.root new.now tree.now) n → length addr.now < 256 → length op.now < 256 → spec.Enters (spec.view old.now m) (spec.view new.now n) addr.now op.now time.now meter.old meter.new result }
+{
+    let q = date_key(time_of(time)?)?;
+    let k = pair_key(0x32, addr, op);
+    let id = sequence(new.read(tree, &[0x37]).ok_or("missing ID")?).ok_or("invalid ID")?;
+    let next = new.read(tree, &k).ok_or("missing unbond")?.len();
+    let list = new.read(tree, &q).ok_or("missing queue")?.len();
+    let fresh = new.read(tree, &id_key(0x38, id)).is_some();
+    let last = size(old, tree, &[0x37]);
+    let prior = size(old, tree, &k);
+    let before = size(old, tree, &q);
+    write_record(meter, last, k.len(), prior, next)?;
+    write_id(meter, fresh, k.len())?;
+    write_list(meter, q.len(), before, list)
+}
+
+// The SDK writes the entries that are left only after the hooks of a delegation.
+#[never_panics]
+pub fn cancel(meter: &mut Meter, cache: &Cache, tree: &Tree, addr: &[u8], op: &[u8]) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → spec.Pays (spec.cancel_costs (length (spec.unbonding addr.now op.now)) (spec.view cache.now m (spec.unbonding addr.now op.now))) meter.old meter.new result }
+{
+    let k = pair_key(0x32, addr, op);
+    match cache.read(tree, &k) {
+        Some(record) => {
+            meter.write(k.len(), record.len())?;
+            meter.write(k.len(), 0)
+        }
+        None => {
+            meter.charge(DELETE, "Delete")?;
+            meter.charge(DELETE, "Delete")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paid(run: impl FnOnce(&mut Meter) -> Res<()>) -> (Res<()>, usize) {
+        let mut failure = None;
+        let mut meter = Meter { used: 0, limit: 1_000_000, failure: &mut failure };
+        let done = run(&mut meter);
+        (done, meter.used)
+    }
+
+    #[test]
+    fn a_new_entry_pays_for_its_id() {
+        let tree = Tree::new();
+        let (addr, op) = ([1; 20], [2; 20]);
+        let old = Cache::new();
+        let mut new = Cache::new();
+        assert_eq!(paid(|m| enter(m, &old, &new, &tree, &addr, &op, &[8, 100])), (Err("missing ID"), 0));
+        new.set(vec![0x37], Some(7usize.to_be_bytes().to_vec()));
+        new.set(pair_key(0x32, &addr, &op), Some(vec![0; 50]));
+        new.set(date_key((100, 0)).unwrap(), Some(vec![0; 60]));
+        let reads = 1000 + 3 + 1000 + 3 * 43 + 1000 + 3 * 30;
+        let writes = 2000 + 30 * 9 + 2000 + 30 * 93 + 2000 + 30 * 43 + 2000 + 30 * 90;
+        let grown = paid(|m| enter(m, &old, &new, &tree, &addr, &op, &[8, 100]));
+        assert_eq!(grown, (Ok(()), reads + writes));
+        new.set(id_key(0x38, 7), Some(vec![1]));
+        let fresh = paid(|m| enter(m, &old, &new, &tree, &addr, &op, &[8, 100]));
+        assert_eq!(fresh, (Ok(()), reads + writes + 2000 + 30 * 52 + 2000 + 30 * 17));
+    }
+
+    #[test]
+    fn a_cancellation_pays_for_a_write_or_two_deletes() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let (addr, op) = ([1; 20], [2; 20]);
+        assert_eq!(paid(|m| cancel(m, &cache, &tree, &addr, &op)), (Ok(()), 2000));
+        cache.set(pair_key(0x32, &addr, &op), Some(vec![0; 50]));
+        assert_eq!(paid(|m| cancel(m, &cache, &tree, &addr, &op)), (Ok(()), 4000 + 30 * (93 + 43)));
+    }
+}

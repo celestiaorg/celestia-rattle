@@ -1,0 +1,250 @@
+// Tokens that leave a validator before app version 4: x/staking/keeper/delegation.go of
+// cosmos-sdk v0.46. They wait in the pool for free tokens, and a record with a time
+// tells to whom they go. A redelegation has such a record too, but it has no coins.
+use crate::{
+    fixed::Value,
+    rules::same,
+    v046_accounts::parse,
+    v046_bonds::{delegate, unbond},
+    v046_grants::{now, time_text},
+    v046_moving::Moving,
+    v046_pools as pools,
+    v046_purse::{Coin, named},
+    v046_records::{Entry, mature},
+    v046_shares as shares,
+    v046_store::{Ctx, Go, Stop},
+    v046_subspaces as params,
+    v046_sums::add,
+    v046_validators::{BONDED, UNBONDED, UNBONDING, Validator, delegation, error, get, key2, priced},
+};
+ghost { use Rattle.app.specs.QueueKeys as queue };
+ghost { use Rattle.app.specs.V046Shares as rules };
+ghost { use Rattle.app.specs.V046Store as store };
+ghost { use Rattle.app.specs.V046Unbonding as spec };
+ghost { use Rattle.app.specs.V046Validators as rows };
+
+const STORE: &[u8] = b"staking";
+const SPACE: &str = "staking";
+
+pub struct Params {
+    pub unbonding: i128,
+    pub validators: usize,
+    pub denom: Vec<u8>,
+}
+#[never_panics]
+pub fn get_params(ctx: &mut Ctx) -> Go<Params>
+    total_if { store.Ready ctx.old }
+    ensures { (p : _) → result ≡ Ok p → spec.Lasts ctx.old p.unbonding × spec.Most ctx.old spec.max_validators p.validators }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    let unbonding = unbonding_time(ctx)?;
+    let validators = params::get_u32(ctx, SPACE, "MaxValidators")?;
+    params::get_u32(ctx, SPACE, "MaxEntries")?;
+    params::get_u32(ctx, SPACE, "HistoricalEntries")?;
+    let denom = pools::bond_denom(ctx)?;
+    params::get_dec(ctx, SPACE, "MinCommissionRate")?;
+    Ok(Params { unbonding, validators, denom })
+}
+#[never_panics]
+pub fn unbonding_time(ctx: &mut Ctx) -> Go<i128>
+    total_if { store.Ready ctx.old }
+    ensures { (n : _) → result ≡ Ok n → spec.Lasts ctx.old n }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    Ok(params::get_i64(ctx, SPACE, "UnbondingTime")? as i128)
+}
+// Whether the record has no place for one more entry.
+#[never_panics]
+fn full(ctx: &mut Ctx, row: &Moving) -> Go<bool>
+    total_if { store.Ready ctx.old }
+    ensures { (no' : _) → result ≡ Ok no' → spec.Full ctx.old row.now no' }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    match row.load(ctx)? {
+        Some(found) => {
+            let most = params::get_u32(ctx, SPACE, "MaxEntries")?;
+            Ok(found.entries.len() >= most)
+        }
+        None => Ok(false),
+    }
+}
+// Take the queue entries up to now.
+#[never_panics]
+pub fn dequeue(ctx: &mut Ctx, prefix: u8, two: bool) -> Go<Vec<Moving>>
+    total_if { store.Ready ctx.old }
+    ensures { rows.Keeps ctx.old ctx.new }
+{
+    let mut end = vec![prefix];
+    end.extend_from_slice(&time_text(now(ctx))?);
+    end.push(0);
+    let mut iter = ctx.range(STORE, &[prefix], Some(&end), false)?;
+    let mut out = Vec::new();
+    while let Some((key, raw)) = iter.next(ctx)? {
+        let m = parse(&raw)?;
+        let list = m.many(1);
+        let mut i = 0usize;
+        while i < list.len() {
+            out.push(Moving::decode(list[i], two)?);
+            i += 1;
+        }
+        ctx.delete(STORE, &key)?;
+    }
+    Ok(out)
+}
+// The end and the height of an entry that starts at this block.
+#[never_panics]
+fn fresh(ctx: &mut Ctx) -> Go<(i128, i64)>
+    total_if { store.Ready ctx.old }
+    ensures { (t : _) → result ≡ Ok t → spec.Until ctx.old t.0 × (t.1 ≡ spec.height_of ctx.old) }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    let start = now(ctx);
+    let length = unbonding_time(ctx)?;
+    Ok((start.saturating_add(length), ctx.header.height as i64))
+}
+// The time and the height for a new entry, or none if the tokens are free at once.
+#[never_panics]
+fn term(ctx: &mut Ctx, found: &Option<Validator>) -> Go<Option<(i128, i64)>>
+    total_if { store.Ready ctx.old }
+    ensures { (t : _) → result ≡ Ok t → spec.Term ctx.old found.now t }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    if let Some(v) = found {
+        if v.status == UNBONDED {
+            return Ok(None);
+        }
+        if v.status == UNBONDING {
+            return Ok(Some((v.time, v.height)));
+        }
+    }
+    Ok(Some(fresh(ctx)?))
+}
+#[never_panics]
+pub fn undelegate(ctx: &mut Ctx, del: &[u8], op: &[u8], shares: &Value) -> Go<i128>
+    total_if { store.Ready ctx.old }
+    ensures { (time : _) → result ≡ Ok time → spec.Undelegates ctx.old ctx.new del.now op.now shares.now time }
+{
+    let Some(v) = get(ctx, op)? else {
+        return error(21);
+    };
+    if full(ctx, &Moving::new(del, op, None))? {
+        return error(27);
+    }
+    let amount = unbond(ctx, del, op, shares)?;
+    if v.status == BONDED {
+        pools::move_pool(ctx, false, &amount)?;
+    }
+    let (time, height) = fresh(ctx)?;
+    let entry = Entry { height, time, initial: amount.clone(), rest: amount };
+    Moving::new(del, op, None).push(ctx, entry)?;
+    Ok(time)
+}
+// The time at which a redelegation ends, or no time if it is over at once.
+#[never_panics]
+pub fn redelegate(ctx: &mut Ctx, del: &[u8], src: &[u8], dst: &[u8], shares: &Value) -> Go<Option<i128>>
+    total_if { store.Ready ctx.old }
+    ensures { (time : _) → result ≡ Ok time → spec.Redelegates ctx.old ctx.new del.now src.now dst.now shares.now time }
+{
+    if same(src, dst) {
+        return error(29);
+    }
+    let Some(to) = get(ctx, dst)? else {
+        return error(31);
+    };
+    let Some(from) = get(ctx, src)? else {
+        return error(31);
+    };
+    if ctx.iter(STORE, &key2(0x36, src, del))?.valid() {
+        return error(32);
+    }
+    if full(ctx, &Moving::new(del, src, Some(dst)))? {
+        return error(33);
+    }
+    let amount = unbond(ctx, del, src, shares)?;
+    if amount.zero() {
+        return error(30);
+    }
+    let created = delegate(ctx, del, &amount, from.status, &to, false)?;
+    let found = get(ctx, src)?;
+    match term(ctx, &found)? {
+        Some((time, height)) => {
+            let entry = Entry { height, time, initial: amount, rest: created };
+            Moving::new(del, src, Some(dst)).push(ctx, entry)?;
+            Ok(Some(time))
+        }
+        None => Ok(None),
+    }
+}
+// Pay the entries that are over.
+#[never_panics]
+fn pay_all(ctx: &mut Ctx, del: &[u8], denom: &[u8], due: &[Entry]) -> Go<Vec<Coin>>
+    total_if { store.Ready ctx.old }
+    ensures { (total : _) → result ≡ Ok total → spec.Pays ctx.old ctx.new del.now }
+{
+    let mut total = Vec::new();
+    let mut i = 0usize;
+    while i < due.len() {
+        if !due[i].rest.zero() {
+            let amount = pools::coin(denom, due[i].rest.clone())?;
+            pools::pay_back(ctx, del, &amount)?;
+            total = add(&total, &amount)?;
+        }
+        i += 1;
+    }
+    Ok(total)
+}
+#[never_panics]
+pub fn complete_unbonding(ctx: &mut Ctx, row: Moving) -> Go<Vec<Coin>>
+    total_if { store.Ready ctx.old }
+    ensures { (total : _) → result ≡ Ok total → spec.Completes ctx.old ctx.new row }
+{
+    let Some(mut record) = row.load(ctx)? else {
+        return error(26);
+    };
+    let denom = get_params(ctx)?.denom;
+    let (due, kept) = mature(&record.entries, now(ctx));
+    record.entries = kept;
+    let total = pay_all(ctx, &record.delegator, &denom, &due)?;
+    record.settle(ctx)?;
+    Ok(total)
+}
+#[never_panics]
+pub fn complete_redelegation(ctx: &mut Ctx, row: Moving) -> Go<Vec<Coin>>
+    total_if { store.Ready ctx.old }
+    ensures { (total : _) → result ≡ Ok total → spec.Ends ctx.old ctx.new row }
+{
+    let Some(mut record) = row.load(ctx)? else {
+        return error(28);
+    };
+    let denom = get_params(ctx)?.denom;
+    let (due, kept) = mature(&record.entries, now(ctx));
+    record.entries = kept;
+    let mut total = Vec::new();
+    let mut i = 0usize;
+    while i < due.len() {
+        if !due[i].initial.zero() {
+            total = add(&total, &[named(&denom, due[i].initial.clone())])?;
+        }
+        i += 1;
+    }
+    record.settle(ctx)?;
+    Ok(total)
+}
+// The shares of a delegation for an amount of tokens.
+#[never_panics]
+pub fn unbond_shares(ctx: &mut Ctx, del: &[u8], op: &[u8], amount: &Value) -> Go<Value>
+    total_if { store.Ready ctx.old }
+    ensures { (moved : _) → result ≡ Ok moved → spec.Shared ctx.old del.now op.now amount.now moved }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    let Some(v) = get(ctx, op)? else {
+        return error(3);
+    };
+    let Some(d) = delegation(ctx, del, op)? else {
+        return error(19);
+    };
+    match priced(shares::asked(&v.tokens, &v.shares, &d.shares, amount))? {
+        Some(shares) => Ok(shares),
+        None => Err(Stop::Error(18, b"sdk", String::from("invalid shares amount: invalid request"))),
+    }
+}

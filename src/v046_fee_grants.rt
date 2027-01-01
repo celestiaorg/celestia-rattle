@@ -1,0 +1,706 @@
+// The fee allowances of x/feegrant in cosmos-sdk v0.46: their records, their
+// limits and their use. A fee never takes more from an allowance than its limit
+// has. v046_feegrant.rt has the messages, and the queue of the old allowances.
+use crate::{
+    address,
+    proto::{Msg, bytes, message},
+    rules::same,
+    times::stamp,
+    tx_form::unpacked,
+    tx_schema::Rules,
+    v046_accounts::{any, each, moment, parse, texts, write},
+    v046_allowance::{expired, next, short},
+    v046_grants::time_text,
+    v046_keys::{key1, sized},
+    v046_purse::{Coin, amount_of, valid},
+    v046_store::{Ctx, Go, Stop},
+    v046_sums::{difference, sanitize},
+    v046_vault::{int, number, text},
+};
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from RattleIntegers.Integer use pos, ◌≤ℤ◌ };
+ghost { from native.List use get_elem?, length };
+ghost { from std.List use [], ◌++◌ };
+ghost { from std.Logic use ◌≢◌ };
+ghost { use Rattle.app.specs.V046Accounts as accounts };
+ghost { use Rattle.app.specs.V046FeeGrants as spec };
+ghost { use Rattle.app.specs.V046Purse as purse };
+ghost { use Rattle.app.specs.V046Store as store };
+
+const STORE: &[u8] = b"feegrant";
+const BASIC: &[u8] = b"/cosmos.feegrant.v1beta1.BasicAllowance";
+const PERIODIC: &[u8] = b"/cosmos.feegrant.v1beta1.PeriodicAllowance";
+const FILTERED: &[u8] = b"/cosmos.feegrant.v1beta1.AllowedMsgAllowance";
+const SECOND: i128 = 1_000_000_000;
+// 0001-01-01, in nanoseconds since 1970.
+const ZERO_TIME: i128 = -62_135_596_800 * SECOND;
+
+#[total]
+pub fn error<T>(code: usize, text: &str) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    let name = match code {
+        2 => "fee limit exceeded",
+        3 => "fee allowance expired",
+        4 => "invalid duration",
+        5 => "no allowance",
+        6 => "allowed messages are empty",
+        _ => "message not allowed",
+    };
+    Err(Stop::Error(code, STORE, format!("{text}: {name}")))
+}
+#[total]
+fn refused<T>(code: usize, log: String) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    Err(Stop::Error(code, b"sdk", log))
+}
+#[total]
+fn nil<T>() -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    let log = "runtime error: invalid memory address or nil pointer dereference";
+    Err(Stop::Panic(String::from(log)))
+}
+
+// The coin of a message. A missing amount is a nil integer in Go.
+#[total]
+pub fn single(raw: &[u8]) -> Go<Coin>
+    ensures { (c : _) → result ≡ Ok c → spec.Read raw.now c }
+{
+    let m = parse(raw)?;
+    if m.b(2).is_empty() {
+        return nil();
+    }
+    Ok(Coin { denom: m.b(1).to_vec(), amount: number(m.b(2))? })
+}
+#[total]
+pub fn sent(list: &[&[u8]]) -> Go<Vec<Coin>>
+    ensures { (out : _) → result ≡ Ok out → spec.Sent list.now out }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < list.len() {
+        out.push(single(list[i])?);
+        i += 1;
+    }
+    Ok(out)
+}
+// What a limit has after a fee.
+#[total]
+fn spend(limit: &[Coin], fee: &[Coin], what: &str) -> Go<Vec<Coin>>
+    ensures { (left : _) → result ≡ Ok left → spec.Spends limit.now fee.now left }
+{
+    let fee = sanitize(fee)?;
+    let (left, below) = difference(limit, &fee)?;
+    if below {
+        return error(2, what);
+    }
+    Ok(left)
+}
+
+pub struct Basic {
+    // Go tells an absent limit from a used one only by its length.
+    pub limit: Vec<Coin>,
+    pub expires: Option<i128>,
+}
+pub struct Periodic {
+    pub basic: Basic,
+    pub period: i128,
+    pub limit: Vec<Coin>,
+    pub left: Vec<Coin>,
+    pub reset: i128,
+}
+pub enum Base {
+    Basic(Basic),
+    Periodic(Periodic),
+    // An Any without a known type.
+    Empty,
+    // No Any at all.
+    Missing,
+}
+// The filters are around the base, with the outer one first.
+pub struct Allowance {
+    pub filters: Vec<Vec<Vec<u8>>>,
+    pub base: Base,
+}
+
+impl Basic {
+    #[total]
+    fn decode(raw: &[u8]) -> Go<Self>
+        ensures { (v : _) → result ≡ Ok v → (m : _) × accounts.Reads raw.now m }
+    {
+        let m = parse(raw)?;
+        let limit = sent(&m.many(1))?;
+        let expires = match m.last_message(&[2]) {
+            Some((_, raw)) => Some(moment(raw)?),
+            None => None,
+        };
+        Ok(Self { limit, expires })
+    }
+    #[total]
+    fn encode(&self) -> Vec<u8>
+        ensures { spec.BasicBytes self.now result }
+    {
+        let mut out = Vec::new();
+        write(&mut out, 1, &self.limit);
+        if let Some(time) = self.expires {
+            bytes(&mut out, 2, &stamp(time));
+        }
+        out
+    }
+    #[total]
+    fn validate(&self) -> Go<()>
+        ensures { result ≡ Ok tt → spec.BasicSound self.now }
+    {
+        if !self.limit.is_empty() && !valid(&self.limit) {
+            let log = format!("send amount is invalid: {}: invalid coins", text(&self.limit));
+            return refused(10, log);
+        }
+        if let Some(time) = self.expires {
+            if time < 0 {
+                return error(4, "expiration time cannot be negative");
+            }
+        }
+        Ok(())
+    }
+    // Pay a fee. True means that nothing is left.
+    #[total]
+    fn accept(&mut self, fee: &[Coin], what: &str) -> Go<bool>
+        ensures { (used : _) → result ≡ Ok used → spec.Uses self.old.limit fee.now self.new.limit × (self.new.expires ≡ self.old.expires) }
+    {
+        if self.limit.is_empty() {
+            return Ok(false);
+        }
+        self.limit = spend(&self.limit, fee, what)?;
+        Ok(self.limit.is_empty())
+    }
+}
+
+// Whether each coin of the limit has an amount in the whole allowance.
+#[total]
+fn covered(limit: &[Coin], all: &[Coin]) -> bool
+    ensures { result ≡ true → spec.Covered (length limit.now) limit.now all.now }
+{
+    let mut i = 0usize;
+    while i < limit.len() {
+        if amount_of(all, &limit[i].denom).zero() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[total]
+fn bad_amount(what: &str, list: &[Coin]) -> Go<()>
+    ensures { result ≡ Ok tt → ⊥ }
+{
+    refused(10, format!("{what} amount is invalid: {}: invalid coins", text(list)))
+}
+// The end of the current period. Go has its zero time for an absent one.
+#[total]
+fn renewal(m: &Msg) -> Go<i128>
+    ensures { (t : _) → result ≡ Ok t → spec.Resets m.now.fields t }
+{
+    if m.many(5).is_empty() {
+        return Ok(ZERO_TIME);
+    }
+    moment(m.b(5))
+}
+impl Periodic {
+    #[total]
+    fn decode(raw: &[u8]) -> Go<Self>
+        ensures { (v : _) → result ≡ Ok v → spec.PeriodicOf raw.now v }
+    {
+        let m = parse(raw)?;
+        let period = moment(m.b(2))?;
+        let basic = Basic::decode(m.b(1))?;
+        let limit = sent(&m.many(3))?;
+        let left = sent(&m.many(4))?;
+        let reset = renewal(&m)?;
+        Ok(Self { basic, period, limit, left, reset })
+    }
+    #[total]
+    fn encode(&self) -> Vec<u8>
+        ensures { spec.PeriodicBytes self.now result }
+    {
+        let mut out = message(1, &self.basic.encode());
+        bytes(&mut out, 2, &stamp(self.period));
+        write(&mut out, 3, &self.limit);
+        write(&mut out, 4, &self.left);
+        bytes(&mut out, 5, &stamp(self.reset));
+        out
+    }
+    #[total]
+    fn validate(&self) -> Go<()>
+        ensures { result ≡ Ok tt → spec.PeriodicSound self.now }
+    {
+        self.basic.validate()?;
+        if !valid(&self.limit) {
+            return bad_amount("spend", &self.limit);
+        }
+        if self.limit.is_empty() {
+            return refused(10, String::from("spend limit must be positive: invalid coins"));
+        }
+        if !valid(&self.left) {
+            return bad_amount("can spend", &self.left);
+        }
+        let all = &self.basic.limit;
+        if !all.is_empty() && (self.limit.len() > all.len() || !covered(&self.limit, all)) {
+            let log = "period spend limit has different currency than basic spend limit: invalid coins";
+            return refused(10, String::from(log));
+        }
+        if self.period < 0 {
+            return error(4, "negative clock step");
+        }
+        Ok(())
+    }
+    // A new period starts when the old one is over.
+    #[total]
+    fn renew(&mut self, now: i128) -> Go<()>
+        ensures { result ≡ Ok tt → spec.Renews self.old self.new }
+    {
+        if let Some(end) = next(self.reset, self.period, now) {
+            let most = sanitize(&self.limit)?;
+            if int(short(&self.basic.limit, &most))? {
+                self.left = self.basic.limit.clone();
+            } else {
+                self.left = self.limit.clone();
+            }
+            self.reset = end;
+        }
+        Ok(())
+    }
+    #[total]
+    fn accept(&mut self, now: i128, fee: &[Coin]) -> Go<bool>
+        ensures { (used : _) → result ≡ Ok used → spec.Pays self.old fee.now self.new }
+    {
+        self.renew(now)?;
+        self.left = spend(&self.left, fee, "period limit")?;
+        self.basic.accept(fee, "absolute limit")
+    }
+}
+
+#[total]
+fn contains(list: &[Vec<u8>], url: &[u8]) -> bool
+    ensures { result ≡ true → spec.In url.now list.now }
+{
+    let mut i = 0usize;
+    while i < list.len() {
+        if same(&list[i], url) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+// A filter looks at each of its types once, and then at each message.
+#[total]
+fn permit(ctx: &mut Ctx, list: &[Vec<u8>], urls: &[Vec<u8>]) -> Go<()>
+    ensures { result ≡ Ok tt → spec.Permits list.now urls.now (length urls.now) }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    let mut i = 0usize;
+    while i < list.len() {
+        ctx.gas.charge(10, "check msg")?;
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < urls.len() {
+        ctx.gas.charge(10, "check msg")?;
+        if !contains(list, &urls[k]) {
+            return error(7, "message does not exist in allowed messages");
+        }
+        k += 1;
+    }
+    Ok(())
+}
+#[total]
+fn permit_all(ctx: &mut Ctx, filters: &[Vec<Vec<u8>>], urls: &[Vec<u8>]) -> Go<()>
+    ensures { result ≡ Ok tt → spec.PermitsAll filters.now urls.now (length filters.now) }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    let mut i = 0usize;
+    while i < filters.len() {
+        permit(ctx, &filters[i], urls)?;
+        i += 1;
+    }
+    Ok(())
+}
+#[total]
+fn base(url: &[u8], raw: &[u8]) -> Go<Base>
+    ensures { (v : _) → result ≡ Ok v → v ≢ spec.missing }
+    ensures typed { (v : _) → result ≡ Ok v → spec.BaseOf url.now raw.now v }
+{
+    if same(url, BASIC) {
+        return Ok(Base::Basic(Basic::decode(raw)?));
+    }
+    if same(url, PERIODIC) {
+        return Ok(Base::Periodic(Periodic::decode(raw)?));
+    }
+    Ok(Base::Empty)
+}
+impl Allowance {
+    // A filter has an allowance inside, which is shorter than the filter.
+    #[total]
+    pub fn decode(raw: Option<&[u8]>) -> Go<Self>
+        ensures { (v : _) → result ≡ Ok v → raw ≡ None → (v.base ≡ spec.missing) × (v.filters ≡ []) }
+        ensures typed { (v : _) → result ≡ Ok v → (any : _) → raw ≡ Some any → v.filters ≡ [] → v.base ≢ spec.unknown → spec.AllowanceOf any.now v.base }
+    {
+        let mut filters = Vec::new();
+        let mut raw = match raw {
+            Some(raw) => raw,
+            None => return Ok(Self { filters, base: Base::Missing }),
+        };
+        let mut left = raw.len();
+        while left > 0 {
+            left -= 1;
+            let outer = parse(raw)?;
+            let m = parse(outer.b(2))?;
+            if !same(outer.b(1), FILTERED) {
+                return Ok(Self { filters, base: base(outer.b(1), outer.b(2))? });
+            }
+            filters.push(texts(&m.many(2)));
+            raw = match m.last_message(&[1]) {
+                Some((_, inner)) => inner,
+                None => return Ok(Self { filters, base: Base::Missing }),
+            };
+        }
+        Ok(Self { filters, base: Base::Empty })
+    }
+    #[total]
+    pub fn encode(&self) -> Vec<u8>
+        ensures { (inner : _) × spec.BaseBytes self.now.base inner × (result ≡ spec.around self.now.filters inner) }
+    {
+        let mut out = match &self.base {
+            Base::Basic(b) => any(BASIC, &b.encode()),
+            Base::Periodic(p) => any(PERIODIC, &p.encode()),
+            _ => Vec::new(),
+        };
+        let mut i = self.filters.len();
+        while i > 0 {
+            i -= 1;
+            let mut filter = message(1, &out);
+            each(&mut filter, 2, &self.filters[i]);
+            out = any(FILTERED, &filter);
+        }
+        out
+    }
+    #[total]
+    pub fn validate(&self) -> Go<()>
+        ensures { result ≡ Ok tt → spec.Sound self.now.base }
+    {
+        let mut i = 0usize;
+        while i < self.filters.len() {
+            if i + 1 == self.filters.len() && matches!(self.base, Base::Missing) {
+                return error(5, "allowance should not be empty");
+            }
+            if self.filters[i].is_empty() {
+                return error(6, "allowed messages shouldn't be empty");
+            }
+            i += 1;
+        }
+        match &self.base {
+            Base::Basic(b) => b.validate(),
+            Base::Periodic(p) => p.validate(),
+            Base::Missing => nil(),
+            Base::Empty => error(5, "failed to get allowance"),
+        }
+    }
+    #[total]
+    pub fn expires(&self) -> Go<Option<i128>>
+        ensures { (v : _) → result ≡ Ok v → spec.Ends self.now.base v }
+    {
+        match &self.base {
+            Base::Basic(b) => Ok(b.expires),
+            Base::Periodic(p) => Ok(p.basic.expires),
+            Base::Missing => nil(),
+            Base::Empty => error(5, "failed to get allowance"),
+        }
+    }
+    // Whether the allowance is over, and an error or nothing.
+    #[total]
+    pub fn accept(&mut self, ctx: &mut Ctx, fee: &[Coin], urls: &[Vec<u8>]) -> (bool, Go<()>)
+        ensures { result.1 ≡ Ok tt → spec.Accepts self.old.base fee.now self.new.base × spec.PermitsAll self.old.filters urls.now (length self.old.filters) }
+        ensures quiet { store.Quiet ctx.old ctx.new }
+    {
+        if let Err(why) = permit_all(ctx, &self.filters, urls) {
+            return (false, Err(why));
+        }
+        let now = ctx.header.seconds as i128 * SECOND + ctx.header.nanos as i128;
+        let done = match &mut self.base {
+            Base::Basic(b) => {
+                if expired(b.expires, now) {
+                    return (true, error(3, "basic allowance"));
+                }
+                b.accept(fee, "basic allowance")
+            }
+            Base::Periodic(p) => {
+                if expired(p.basic.expires, now) {
+                    return (true, error(3, "absolute limit"));
+                }
+                p.accept(now, fee)
+            }
+            Base::Missing => nil(),
+            Base::Empty => error(5, "failed to get allowance"),
+        };
+        match done {
+            Ok(used) => (used, Ok(())),
+            Err(why) => (false, Err(why)),
+        }
+    }
+}
+
+// The key of a grant, which also ends the key in the queue.
+#[total]
+pub fn pair(granter: &[u8], grantee: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.key granter.now grantee.now }
+{
+    let mut key = key1(0, grantee);
+    key.extend_from_slice(&sized(granter));
+    key
+}
+#[total]
+fn queue_key(time: i128, pair: &[u8]) -> Go<Vec<u8>>
+    ensures { (key : _) → result ≡ Ok key → spec.Queues time pair.now key }
+{
+    let mut key = vec![1u8];
+    key.extend_from_slice(&time_text(time)?);
+    if !pair.is_empty() {
+        key.extend_from_slice(&pair[1..]);
+    }
+    Ok(key)
+}
+// The allowance of a stored grant. Go decodes it with its known fields only.
+#[total]
+fn stored(rules: &Rules, raw: &[u8]) -> Go<Allowance>
+    ensures { (v : _) → result ≡ Ok v → spec.Stored rules.now raw.now v }
+{
+    let m = parse(raw)?;
+    let Some((_, inner)) = m.last_message(&[3]) else {
+        return Allowance::decode(None);
+    };
+    match unpacked(rules, inner, true) {
+        Ok(any) => Allowance::decode(Some(&any)),
+        Err(why) => Err(Stop::Broken(why)),
+    }
+}
+#[never_panics]
+pub fn load(rules: &Rules, ctx: &mut Ctx, granter: &[u8], grantee: &[u8]) -> Go<Option<Allowance>>
+    total_if { store.Ready ctx.old }
+    ensures { (v : _) → result ≡ Ok (Some v) → spec.Loads rules.now ctx.old (spec.key granter.now grantee.now) v }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    let raw = match ctx.get(STORE, &pair(granter, grantee))? {
+        Some(raw) => raw,
+        None => return Ok(None),
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(stored(rules, &raw)?))
+}
+#[total]
+pub fn save(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], allowance: &[u8]) -> Go<()>
+    ensures { result ≡ Ok tt → (raw : _) × spec.Recorded granter.now grantee.now allowance.now raw × store.Writes ctx.old ctx.new spec.name (spec.key granter.now grantee.now) (Some raw) }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    let mut raw = message(1, &address::encode(granter));
+    bytes(&mut raw, 2, &address::encode(grantee));
+    bytes(&mut raw, 3, allowance);
+    ctx.set(STORE, &pair(granter, grantee), &raw)
+}
+#[total]
+pub fn remove(ctx: &mut Ctx, granter: &[u8], grantee: &[u8]) -> Go<()>
+    ensures { result ≡ Ok tt → store.Writes ctx.old ctx.new spec.name (spec.key granter.now grantee.now) (None) }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    ctx.delete(STORE, &pair(granter, grantee))
+}
+#[total]
+fn dequeue(ctx: &mut Ctx, time: i128, key: &[u8]) -> Go<()>
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let at = queue_key(time, key)?;
+    ctx.delete(STORE, &at)
+}
+#[total]
+fn enqueue(ctx: &mut Ctx, time: i128, key: &[u8]) -> Go<()>
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let at = queue_key(time, key)?;
+    ctx.set(STORE, &at, &[])
+}
+// The place of an allowance in the queue follows its end.
+#[total]
+pub fn requeue(ctx: &mut Ctx, key: &[u8], old: Option<i128>, new: Option<i128>) -> Go<()>
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    if old == new {
+        return Ok(());
+    }
+    if let Some(time) = old {
+        dequeue(ctx, time, key)?;
+    }
+    if let Some(time) = new {
+        enqueue(ctx, time, key)?;
+    }
+    Ok(())
+}
+#[total]
+pub fn tell(ctx: &mut Ctx, kind: &[u8], granter: &[u8], grantee: &[u8])
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let (from, to) = (address::encode(granter), address::encode(grantee));
+    ctx.emit(kind, &[(b"granter", &from), (b"grantee", &to)]);
+}
+#[total]
+fn not_found<T>() -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    refused(38, String::from("fee-grant not found: not found"))
+}
+#[never_panics]
+pub fn revoke(rules: &Rules, ctx: &mut Ctx, granter: &[u8], grantee: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    if load(rules, ctx, granter, grantee)?.is_none() {
+        return not_found();
+    }
+    remove(ctx, granter, grantee)?;
+    tell(ctx, b"revoke_feegrant", granter, grantee);
+    Ok(())
+}
+// Go goes on after an error, but not after a panic.
+#[total]
+fn passes(done: &Go<()>) -> bool
+    ensures { result ≡ true ↔ spec.Passes done.now }
+{
+    match done {
+        Ok(()) | Err(Stop::Error(..)) => true,
+        Err(_) => false,
+    }
+}
+// Pay a fee for the messages with these URLs from an allowance.
+#[never_panics]
+pub fn use_fee(rules: &Rules, ctx: &mut Ctx, granter: &[u8], grantee: &[u8], fee: &[Coin], urls: &[Vec<u8>]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let Some(mut allowance) = load(rules, ctx, granter, grantee)? else {
+        return not_found();
+    };
+    let (used, outcome) = allowance.accept(ctx, fee, urls);
+    if !used || !passes(&outcome) {
+        outcome?;
+    } else {
+        // Go does not look at the error of the removal.
+        let removed = revoke(rules, ctx, granter, grantee);
+        if !passes(&removed) {
+            return removed;
+        }
+        outcome?;
+        tell(ctx, b"use_feegrant", granter, grantee);
+        return Ok(());
+    }
+    tell(ctx, b"use_feegrant", granter, grantee);
+    if load(rules, ctx, granter, grantee)?.is_none() {
+        return not_found();
+    }
+    save(ctx, granter, grantee, &allowance.encode())?;
+    tell(ctx, b"update_feegrant", granter, grantee);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v046_store::{Header, Overlay};
+    use crate::{state::Tree, v046_purse::named};
+
+    fn coins(n: i128) -> Vec<Coin> {
+        vec![named(b"utia", crate::fixed::Value::from_i128(n))]
+    }
+    fn basic(n: i128, expires: Option<i128>) -> Basic {
+        Basic { limit: coins(n), expires }
+    }
+    // The result of a fee of 6 at second 10 for a message /a, and the allowance after it.
+    fn pay(mut from: Allowance) -> (bool, String, Vec<u8>) {
+        let (memory, empty) = (Tree::new(), Tree::new());
+        let mut overlay = Overlay::new(&[]);
+        let header = Header { seconds: 10, ..Header::default() };
+        let mut ctx = Ctx::new(&[], &memory, &empty, &mut overlay, &header, 1);
+        let (used, done) = from.accept(&mut ctx, &coins(6), &[b"/a".to_vec()]);
+        let text = match done {
+            Ok(()) => String::new(),
+            Err(Stop::Error(_, _, log)) => log,
+            Err(_) => String::from("panic"),
+        };
+        (used, text, from.encode())
+    }
+
+    #[test]
+    fn a_fee_stays_below_the_limit() {
+        let of = |filters: &[&[&[u8]]], base: Base| Allowance {
+            filters: filters.iter().map(|f| f.iter().map(|u| u.to_vec()).collect()).collect(),
+            base,
+        };
+        let period = |all: i128, left: i128, reset: i128| {
+            Base::Periodic(Periodic { basic: basic(all, None), period: 5 * SECOND, limit: coins(8), left: coins(left), reset: reset * SECOND })
+        };
+        let left = |n: i128| of(&[], Base::Basic(basic(n, None))).encode();
+        assert_eq!(pay(of(&[], Base::Basic(basic(9, None)))), (false, String::new(), left(3)));
+        assert_eq!(pay(of(&[], Base::Basic(basic(5, None)))), (false, "basic allowance: fee limit exceeded".into(), left(5)));
+        let used = pay(of(&[], Base::Basic(basic(6, None))));
+        assert_eq!((used.0, used.1.as_str()), (true, ""));
+        let old = pay(of(&[], Base::Basic(basic(9, Some(9 * SECOND)))));
+        assert_eq!((old.0, old.1.as_str()), (true, "basic allowance: fee allowance expired"));
+        // The period is over, so it starts again with its limit.
+        let again = of(&[], period(94, 2, 15)).encode();
+        assert_eq!(pay(of(&[], period(100, 1, 10))), (false, String::new(), again));
+        assert_eq!(pay(of(&[], period(100, 1, 11))).1, "period limit: fee limit exceeded");
+        let inner = || Base::Basic(basic(9, None));
+        assert_eq!(pay(of(&[&[b"/b", b"/a"], &[b"/a"]], inner())).1, "");
+        assert_eq!(pay(of(&[&[b"/a"], &[b"/b"]], inner())).1, "message does not exist in allowed messages: message not allowed");
+    }
+
+    #[test]
+    fn filters_come_back_in_order() {
+        let raw = Allowance {
+            filters: vec![vec![b"/a".to_vec()], vec![b"/b".to_vec(), b"/c".to_vec()]],
+            base: Base::Basic(basic(9, Some(-1))),
+        }
+        .encode();
+        let back = Allowance::decode(Some(&raw)).unwrap_or_else(|_| panic!("allowance"));
+        assert_eq!(back.encode(), raw);
+        assert_eq!((back.filters.len(), back.filters[1].len()), (2, 2));
+        assert_eq!(back.expires(), Ok(Some(-1)));
+        assert!(back.validate().is_err());
+    }
+
+    // A period without an end began at the zero time of Go, so it is over.
+    #[test]
+    fn a_record_is_read_as_go_reads_it() {
+        let rules = Rules { version: 3, types: crate::registry::TYPES };
+        let mut value = message(1, &basic(9, None).encode());
+        bytes(&mut value, 2, &stamp(5 * SECOND));
+        write(&mut value, 3, &coins(8));
+        let known = any(PERIODIC, &value);
+        let mut first = crate::table::tail(&value, 0).to_vec();
+        // Field 9 is not in the type.
+        bytes(&mut first, 9, b"x");
+        let more = any(PERIODIC, &first);
+        for inner in [known, more] {
+            let Ok(found) = stored(&rules, &message(3, &inner)) else {
+                panic!("a stored allowance");
+            };
+            assert!(matches!(&found.base, Base::Periodic(p) if p.reset == ZERO_TIME && p.left.is_empty()));
+            let Allowance { base: Base::Periodic(mut p), .. } = found else {
+                return;
+            };
+            assert!(p.renew(10 * SECOND).is_ok());
+            assert_eq!((p.reset, p.left == coins(8)), (15 * SECOND, true));
+        }
+    }
+}

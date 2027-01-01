@@ -1,0 +1,483 @@
+// A light client from its request to its report: the settings, the store that
+// it starts with, the first block that it trusts, and what each operation asks
+// for. The steps are in walk.rt and the witnesses in dispute.rt.
+use crate::{
+    blocks::commit,
+    commits::{Ask, Ballot, gather},
+    heads,
+    proto::{Msg, bytes, integer},
+    rank,
+    rules::{level, same},
+    trail::{Block, Provider, before, evidence_hash, find, header, height, root},
+    walk::Rules,
+    wire::number,
+    witness::Sources,
+};
+use std::cmp::Ordering;
+ghost { use Rattle.app.specs.Session as spec };
+ghost { use Rattle.app.specs.Commits as commits };
+ghost { use Rattle.app.specs.Witness as witness };
+ghost { use Rattle.core.specs.Sequences.Sort as sorting };
+
+type Res<T> = Result<T, &'static str>;
+// A block with its height.
+type At<'a> = (usize, Block<'a>);
+
+// The order of the heights, and then of the bytes.
+#[total]
+fn turn(a: &At, b: &At) -> Ordering
+    ensures { result ≡ spec.turn a.now b.now }
+{
+    rank::compare(-(a.0 as i128), a.1, -(b.0 as i128), b.1)
+}
+
+#[total]
+fn arrange(all: &mut [At])
+    ensures moves { sorting.Moves all }
+    ensures sorted { spec.Arranged all.new }
+{
+    all.sort_by(|a, b| turn(a, b));
+}
+
+// ---- The settings
+
+#[derive(Clone, Copy)]
+pub struct Settings<'a> {
+    chain: &'a [u8],
+    // The height and the hash of the first block that the client trusts.
+    height: usize,
+    pinned: &'a [u8],
+    period: usize,
+    // Whether the client goes over each height.
+    pub each: bool,
+    num: usize,
+    den: usize,
+    // How many blocks stay in the store.
+    pub max: usize,
+    drift: usize,
+    // The client goes on with the blocks that it has.
+    resumed: bool,
+}
+
+#[total]
+pub fn settings<'a>(req: &Msg<'a>, providers: usize) -> Res<Settings<'a>>
+    ensures { spec.Sets req.now.fields providers result }
+{
+    let (num, den) = (req.n(6), req.n(7));
+    if providers < 2 || !level(num, den) || den > i64::MAX as usize {
+        return Err("invalid client configuration");
+    }
+    Ok(Settings {
+        chain: req.b(1),
+        height: req.n(2),
+        pinned: req.b(3),
+        period: req.n(4),
+        each: req.n(5) != 0,
+        num,
+        den,
+        max: req.n(8),
+        drift: req.n(9),
+        resumed: req.n(12) != 0,
+    })
+}
+
+impl<'a> Settings<'a> {
+    #[total]
+    pub fn rules(&self, time: &'a [u8]) -> Rules<'a>
+        ensures { result ≡ spec.rules self.now time }
+    {
+        Rules { period: self.period, drift: self.drift, num: self.num, den: self.den, time }
+    }
+}
+
+// ---- The store
+
+// The blocks that the request gives, in order.
+#[total]
+pub fn stored<'a>(req: &Msg<'a>) -> Vec<At<'a>>
+    ensures { spec.Stored (spec.many 11 req.now.fields) result }
+{
+    let raws = req.many(11);
+    let mut all = Vec::with_capacity(raws.len());
+    let mut i = 0usize;
+    while i < raws.len() {
+        all.push((height(raws[i]), raws[i]));
+        i += 1;
+    }
+    arrange(&mut all);
+    all
+}
+
+// The blocks up to this height.
+#[total]
+fn upto<'a>(store: &[At<'a>], h: usize) -> Vec<At<'a>>
+    ensures { result ≡ spec.upto h store.now }
+{
+    let mut out = Vec::with_capacity(store.len());
+    let mut i = 0usize;
+    while i < store.len() {
+        if store[i].0 <= h {
+            out.push((store[i].0, store[i].1));
+        }
+        i += 1;
+    }
+    out
+}
+
+// Whether the client can start with the blocks that it has. If not, it needs
+// the pinned block. Blocks that do not agree with it or with the primary go.
+#[total]
+pub fn resume<'a>(store: &mut Vec<At<'a>>, set: &Settings, sources: &mut Sources<'a>) -> Res<bool>
+    ensures { spec.Resumes set.now store.old sources.old store.new result }
+{
+    if set.resumed {
+        return Ok(true);
+    }
+    let h = set.height;
+    if h == 0 || set.pinned.len() != 32 || set.period == 0 {
+        return Err("invalid trust options");
+    }
+    let count = store.len();
+    if count == 0 {
+        return Ok(false);
+    }
+    let (last, b) = store[count - 1];
+    if h > last {
+        let other = sources.fetch(last)?;
+        if !same(&root(other)?, &root(b)?) {
+            *store = Vec::new();
+        }
+        return Ok(false);
+    }
+    let kept = upto(store, h);
+    let count = kept.len();
+    if count != 0 {
+        let (i, b) = kept[count - 1];
+        if i == h && same(&root(b)?, set.pinned) {
+            *store = kept;
+            return Ok(true);
+        }
+    }
+    *store = Vec::new();
+    Ok(false)
+}
+
+// ---- The first block
+
+// The block with the pinned hash. Its own validators have to sign it.
+pub struct Anchor<'a> {
+    block: Block<'a>,
+    ballot: Ballot<'a>,
+}
+
+#[total]
+pub fn anchor<'a>(set: &Settings<'a>, sources: &mut Sources<'a>) -> Res<Anchor<'a>>
+    ensures { spec.Anchors set.now sources.old result }
+{
+    let h = set.height;
+    let b = sources.fetch(h)?;
+    let hdr = header(b)?;
+    let block = Msg::parse(b)?;
+    let vals = Msg::parse(block.b(2))?;
+    heads::anchor(&hdr, &vals, set.chain, set.pinned)?;
+    let signed = Msg::parse(block.b(1))?;
+    let c = Msg::parse(signed.b(2))?;
+    commit(&c)?;
+    let id = Msg::parse(c.b(3))?;
+    if c.n(1) != h || !same(id.b(1), set.pinned) {
+        return Err("incorrect anchor commit");
+    }
+    let ballot = gather(&vals, &c, hdr.b(2), None, false, false)?;
+    Ok(Anchor { block: b, ballot })
+}
+
+impl<'a> Anchor<'a> {
+    #[total]
+    pub fn asks(&self) -> Res<Vec<Ask<'_>>>
+        ensures { commits.AllAsks self.now.ballot result }
+    {
+        self.ballot.asks()
+    }
+
+    // The block, when the answers on the signatures are good.
+    #[total]
+    pub fn answer(self, valid: &[bool]) -> Res<Block<'a>>
+        ensures { spec.Accepts self valid.now result }
+    {
+        if self.ballot.settle(valid)? { Ok(self.block) } else { Err("insufficient voting power") }
+    }
+}
+
+// ---- The operations
+
+pub enum Order<'a> {
+    Nothing,
+    // A block of the store.
+    Give(Block<'a>),
+    // A new block to verify. The second one is for a caller who has it.
+    Adopt(Block<'a>),
+    Confirm(Block<'a>),
+}
+
+// Kind 2 asks for the last block of the primary, 3 for one of the store, 4 for
+// the check of a header and each other one for the block at a height.
+#[total]
+pub fn order<'a>(op: &Msg<'a>, store: &[At<'a>], sources: &mut Sources<'a>) -> Res<Order<'a>>
+    ensures { spec.Orders op.now.fields store.now sources.old result }
+{
+    let kind = op.n(1);
+    let h = op.n(2);
+    let count = store.len();
+    if kind == 2 {
+        let latest = if count == 0 { 0 } else { store[count - 1].0 };
+        if latest == 0 {
+            return Ok(Order::Nothing);
+        }
+        let b = sources.fetch(0)?;
+        return Ok(if height(b) <= latest { Order::Nothing } else { Order::Adopt(b) });
+    }
+    if kind == 3 && h == 0 {
+        return if count == 0 { Err("empty store") } else { Ok(Order::Give(store[count - 1].1)) };
+    }
+    if h == 0 || h > i64::MAX as usize {
+        return Err("invalid height");
+    }
+    let cached = find(store, h);
+    let b = match cached {
+        Some(b) => b,
+        None => {
+            if kind == 3 {
+                return Err("missing trusted block");
+            }
+            sources.fetch(h)?
+        }
+    };
+    if kind == 4 && !same(&root(b)?, &root(op.b(4))?) {
+        return Err("unexpected header");
+    }
+    Ok(match (cached.is_some(), kind == 4) {
+        (true, true) => Order::Nothing,
+        (true, false) => Order::Give(b),
+        (false, true) => Order::Confirm(b),
+        (false, false) => Order::Adopt(b),
+    })
+}
+
+pub enum Start<'a> {
+    // The target is below each block of the store.
+    Down(Block<'a>),
+    Up(Block<'a>),
+}
+
+// The block of the store from which the client goes to the target.
+#[total]
+pub fn start<'a>(store: &[At<'a>], target: Block<'a>) -> Res<Start<'a>>
+    ensures { spec.Begins store.now target result }
+{
+    if store.is_empty() {
+        return Err("empty trusted store");
+    }
+    let h = height(target);
+    let first = store[0].1;
+    if h < height(first) {
+        return Ok(Start::Down(first));
+    }
+    match before(store, h) {
+        Some(b) => Ok(Start::Up(b)),
+        None => Err("no earlier trusted header"),
+    }
+}
+
+// ---- The providers
+
+#[total]
+fn provider(raw: &[u8]) -> Res<Provider<'_>>
+    ensures { spec.Provides raw.now result }
+{
+    let p = Msg::parse(raw)?;
+    let items = p.many(2);
+    let mut blocks = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        let entry = Msg::parse(items[i])?;
+        blocks.push((entry.n(1), entry.b(2)));
+        i += 1;
+    }
+    arrange(&mut blocks);
+    Ok(Provider { dead: p.n(1) != 0, blocks, calls: Vec::new(), evidence: Vec::new() })
+}
+
+// The first provider is the primary.
+#[total]
+pub fn sources<'a>(req: &Msg<'a>) -> Res<Sources<'a>>
+    ensures { spec.Supplies (spec.many 10 req.now.fields) result }
+{
+    let raws = req.many(10);
+    let mut all = Vec::with_capacity(raws.len());
+    let mut witnesses = Vec::with_capacity(raws.len());
+    let mut i = 0usize;
+    while i < raws.len() {
+        all.push(provider(raws[i])?);
+        if i > 0 {
+            witnesses.push(i);
+        }
+        i += 1;
+    }
+    Ok(Sources { all, primary: 0, witnesses })
+}
+
+// ---- The report
+
+#[total]
+pub fn outcome(answer: Res<Option<Block>>) -> Res<Vec<u8>>
+    ensures { spec.Outcomes answer result }
+{
+    let mut out = Vec::new();
+    match answer {
+        Ok(None) => {}
+        Ok(Some(b)) => {
+            integer(&mut out, 2, height(b));
+            bytes(&mut out, 3, &root(b)?);
+        }
+        Err(e) => bytes(&mut out, 1, e.as_bytes()),
+    }
+    Ok(out)
+}
+
+// The blocks of the store, and who the primary and the witnesses are.
+#[total]
+pub fn state(store: &[At], sources: &Sources) -> Res<Vec<u8>>
+    ensures { spec.States store.now sources.now result }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < store.len() {
+        let mut entry = Vec::new();
+        integer(&mut entry, 1, store[i].0);
+        bytes(&mut entry, 2, &root(store[i].1)?);
+        bytes(&mut out, 3, &entry);
+        i += 1;
+    }
+    integer(&mut out, 4, sources.primary.wrapping_add(1));
+    let mut k = 0usize;
+    while k < sources.witnesses.len() {
+        integer(&mut out, 5, sources.witnesses[k].wrapping_add(1));
+        k += 1;
+    }
+    Ok(out)
+}
+
+// Evidence with its key.
+struct Filed<'a> {
+    id: Vec<u8>,
+    raw: &'a [u8],
+}
+
+// The last evidence with a key counts.
+#[total]
+fn file<'a>(all: &mut Vec<Filed<'a>>, one: Filed<'a>)
+    ensures { spec.Files one all.old all.new }
+{
+    let mut i = 0usize;
+    while i < all.len() {
+        if same(&all[i].id, &one.id) {
+            all[i] = one;
+            return;
+        }
+        i += 1;
+    }
+    all.push(one);
+}
+
+#[total]
+fn mark(ev: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.Keys ev.now result }
+{
+    let outer = Msg::parse(ev)?;
+    let value = Msg::parse(outer.b(2))?;
+    evidence_hash(value.b(1), value.n(2))
+}
+
+#[total]
+fn beside(a: &Filed, b: &Filed) -> Ordering
+    ensures { result ≡ spec.beside a.now b.now }
+{
+    rank::compare(0, &a.id, 0, &b.id)
+}
+
+#[total]
+fn sort(all: &mut [Filed])
+    ensures moves { sorting.Moves all }
+    ensures sorted { spec.InOrder all.new }
+{
+    all.sort_by(|a, b| beside(a, b));
+}
+
+// What the client asked a provider, and the evidence that it gave to it.
+#[total]
+pub fn told(p: &Provider) -> Res<Vec<u8>>
+    ensures { spec.Tells p.now result }
+{
+    let mut calls = Vec::new();
+    let mut i = 0usize;
+    while i < p.calls.len() {
+        number(&mut calls, p.calls[i]);
+        i += 1;
+    }
+    let mut all = Vec::new();
+    let mut k = 0usize;
+    while k < p.evidence.len() {
+        let raw = &p.evidence[k];
+        file(&mut all, Filed { id: mark(raw)?, raw });
+        k += 1;
+    }
+    sort(&mut all);
+    let mut reported = Vec::new();
+    let mut j = 0usize;
+    while j < all.len() {
+        bytes(&mut reported, 1, all[j].raw);
+        j += 1;
+    }
+    let mut out = Vec::new();
+    bytes(&mut out, 6, &calls);
+    bytes(&mut out, 7, &reported);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The old code, with the tools of the library.
+    #[test]
+    fn the_last_evidence_with_a_key_counts() {
+        let given: [(u8, &[u8]); 6] = [(3, b"a"), (1, b"b"), (3, b"c"), (2, b"d"), (1, b"e"), (3, b"f")];
+        for count in 0..=given.len() {
+            let mut want: Vec<(Vec<u8>, &[u8])> = vec![];
+            let mut all = vec![];
+            for (id, raw) in &given[..count] {
+                want.retain(|x| x.0 != [*id]);
+                want.push((vec![*id], raw));
+                file(&mut all, Filed { id: vec![*id], raw });
+            }
+            want.sort();
+            sort(&mut all);
+            let got: Vec<_> = all.into_iter().map(|x| (x.id, x.raw)).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn blocks_are_in_the_order_of_their_heights() {
+        let mut all: Vec<At> = vec![(7, b"b"), (usize::MAX, b""), (2, b"z"), (7, b"a"), (0, b"q"), (7, b"")];
+        let mut want = all.clone();
+        want.sort();
+        arrange(&mut all);
+        assert_eq!(all, want);
+        for h in [0, 1, 2, 6, 7, 8, usize::MAX] {
+            want.retain(|x| x.0 <= h);
+            assert_eq!(upto(&all, h), want);
+            want = all.clone();
+        }
+    }
+}

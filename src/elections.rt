@@ -1,0 +1,264 @@
+// The validators that can be in the active set, and what the end of a block
+// changes in this set.
+use crate::minting::amount;
+use crate::multikey::{ED, SINGLE};
+use crate::overlay::Cache;
+use crate::proto::{Msg, bytes, integer, message};
+use crate::rank::{self, Seat};
+use crate::rules::same;
+use crate::stakes::named;
+use crate::unbonding::shown;
+use std::cmp::Ordering;
+ghost { from native.List use get_elem?, length };
+ghost { from std.List use [], ◌++◌, ◌∷◌ };
+ghost { from RattleIntegers.Integer use pos };
+ghost { use Rattle.app.specs.Elections as spec };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.Rank as order };
+ghost { use Rattle.app.specs.Stakes as stakes };
+ghost { use Rattle.core.specs.Sequences.Sort as sorting };
+
+type Res<T> = Result<T, &'static str>;
+
+// A validator with its key as CometBFT writes it, and its power in whole TIA.
+#[total]
+pub fn candidate(op: Vec<u8>, key: &[u8], tokens: &[u8]) -> Res<Seat>
+    ensures { (s : _) → result ≡ Ok s → spec.Candidate op key.now tokens.now s }
+{
+    let any = Msg::parse(key)?;
+    let pk = Msg::parse(any.b(2))?;
+    let key = pk.b(1);
+    let kind = if key.len() == 32 && same(any.b(1), &ED) {
+        1
+    } else if key.len() == 33 && same(any.b(1), &SINGLE) {
+        2
+    } else {
+        return Err("unsupported validator key");
+    };
+    let power = amount(tokens)? / 1_000_000;
+    if power > 0x7fffffffffffffff {
+        return Err("power overflow");
+    }
+    Ok(Seat { operator: op, key: message(kind, key), power: power as usize })
+}
+
+// All validators but this one, in the same order.
+#[total]
+fn without(seats: &mut Vec<Seat>, op: &[u8])
+    ensures { spec.Without op.now seats.old seats.new }
+{
+    let mut i = 0usize;
+    while i < seats.len() {
+        if same(&seats[i].operator, op) {
+            seats.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// The new record of a validator. In jail it is no candidate.
+#[total]
+pub fn observe(seats: &mut Vec<Seat>, op: &[u8], value: Option<&[u8]>) -> Res<()>
+    ensures { result ≡ Ok tt → spec.Observes op.now (spec.now value) seats.old seats.new }
+{
+    without(seats, op);
+    if let Some(raw) = value {
+        let msg = Msg::parse(raw)?;
+        if msg.n(3) == 0 {
+            seats.push(candidate(op.to_vec(), msg.b(2), msg.b(5))?);
+        }
+    }
+    Ok(())
+}
+
+// The update that CometBFT gets.
+#[total]
+pub fn update(seat: &Seat, power: usize) -> Vec<u8>
+    ensures { result ≡ spec.update seat.now power }
+{
+    let mut result = message(1, &seat.key);
+    integer(&mut result, 2, power);
+    result
+}
+
+#[total]
+pub fn member(seats: &[Seat], op: &[u8]) -> bool
+    ensures { result ≡ true ↔ spec.Member seats.now op.now }
+{
+    let mut i = 0usize;
+    while i < seats.len() {
+        if same(&seats[i].operator, op) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// The validator is there with the same power.
+#[total]
+fn unchanged(seats: &[Seat], seat: &Seat) -> bool
+    ensures { result ≡ true ↔ spec.Unchanged seats.now seat.now }
+{
+    let mut i = 0usize;
+    while i < seats.len() {
+        if seats[i].power == seat.power && same(&seats[i].operator, &seat.operator) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn by_operator(a: &Seat, b: &Seat) -> Ordering
+    ensures { result ≡ order.rank (pos 0) a.now.operator (pos 0) b.now.operator }
+{
+    rank::compare(0, &a.operator, 0, &b.operator)
+}
+
+// Store the power of each new or changed validator: the updates, and the sum of
+// all powers.
+#[total]
+fn arrivals(cache: &mut Cache, active: &[Seat], selected: &[Seat], all: bool) -> (Vec<Vec<u8>>, u128)
+    ensures { (us : _) (sum : _) → result ≡ (us, sum) → spec.Arrives cache.old cache.new active.now selected.now all us sum }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    let mut updates = Vec::new();
+    let mut total = 0u128;
+    let mut i = 0usize;
+    while i < selected.len() {
+        let seat = &selected[i];
+        total = total.saturating_add(seat.power as u128);
+        let changed = !unchanged(active, seat);
+        if all || changed {
+            let mut power = Vec::new();
+            integer(&mut power, 1, seat.power);
+            cache.set(named(17, &seat.operator), Some(power));
+        }
+        if changed {
+            updates.push(update(seat, seat.power));
+        }
+        i += 1;
+    }
+    (updates, total)
+}
+
+// The validators that left have no power.
+#[total]
+fn departures(cache: &mut Cache, active: &[Seat], selected: &[Seat], updates: &mut Vec<Vec<u8>>)
+    ensures { spec.Departs cache.old cache.new active.now selected.now updates.old updates.new }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    let mut i = 0usize;
+    while i < active.len() {
+        let seat = &active[i];
+        if !member(selected, &seat.operator) {
+            cache.set(named(17, &seat.operator), None);
+            updates.push(update(seat, 0));
+        }
+        i += 1;
+    }
+}
+
+#[total]
+fn copy_all(out: &mut Vec<u8>, id: usize, parts: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ spec.each id parts.now }
+{
+    let mut i = 0usize;
+    while i < parts.len() {
+        bytes(out, id, &parts[i]);
+        i += 1;
+    }
+}
+
+// The new active set. The store gets the powers, their sum and the updates.
+#[total]
+pub fn elect(cache: &mut Cache, active: &mut Vec<Seat>, selected: Vec<Seat>, first: bool, fresh: bool, out: &mut Vec<u8>)
+    ensures { spec.Elects cache.old cache.new active.old selected first fresh out.old out.new }
+    ensures next { active.new ≡ selected }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    let (mut updates, total) = arrivals(cache, active, &selected, first);
+    active.sort_by(|a, b| by_operator(a, b));
+    departures(cache, active, &selected, &mut updates);
+    if !updates.is_empty() || fresh {
+        cache.set(vec![0x12], Some(message(1, &shown(total))));
+    }
+    let mut list = Vec::new();
+    copy_all(&mut list, 1, &updates);
+    cache.set(vec![0x61], Some(list));
+    copy_all(out, 3, &updates);
+    *active = selected;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Tree;
+
+    fn seat(op: u8, power: usize) -> Seat {
+        Seat { operator: vec![op; 20], key: message(1, &[op; 32]), power }
+    }
+
+    #[test]
+    fn a_candidate_has_a_known_key_and_whole_coins() {
+        let any = |url: &[u8], size: usize| {
+            let mut any = message(1, url);
+            bytes(&mut any, 2, &message(1, &vec![4; size]));
+            any
+        };
+        let got = candidate(vec![1], &any(&ED, 32), b"2999999").unwrap();
+        assert_eq!((got.operator, got.key, got.power), (vec![1], message(1, &[4; 32]), 2));
+        assert_eq!(candidate(vec![1], &any(&SINGLE, 33), b"0").unwrap().key, message(2, &[4; 33]));
+        for (url, size) in [(&ED[..], 33), (&SINGLE[..], 32), (b"/other", 32)] {
+            assert_eq!(candidate(vec![1], &any(url, size), b"0").err(), Some("unsupported validator key"));
+        }
+        assert_eq!(candidate(vec![1], &any(&ED, 32), b"9223372036854775808000000").err(), Some("power overflow"));
+    }
+
+    #[test]
+    fn a_validator_has_one_candidate_at_most() {
+        let mut raw = Vec::new();
+        let mut any = message(1, &ED);
+        bytes(&mut any, 2, &message(1, &[4; 32]));
+        bytes(&mut raw, 2, &any);
+        bytes(&mut raw, 5, b"7000000");
+        let mut seats = vec![seat(1, 1), seat(2, 2), seat(1, 3), seat(1, 4)];
+        observe(&mut seats, &[1; 20], Some(&raw)).unwrap();
+        assert_eq!(seats.iter().map(|s| (s.operator[0], s.power)).collect::<Vec<_>>(), [(2, 2), (1, 7)]);
+        integer(&mut raw, 3, 1);
+        observe(&mut seats, &[1; 20], Some(&raw)).unwrap();
+        assert_eq!(seats.len(), 1);
+        observe(&mut seats, &[2; 20], None).unwrap();
+        assert!(seats.is_empty());
+    }
+
+    #[test]
+    fn only_changes_reach_the_engine() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let mut active = vec![seat(4, 9), seat(3, 5), seat(1, 2)];
+        let mut out = b"x".to_vec();
+        elect(&mut cache, &mut active, vec![seat(2, 8), seat(3, 5)], false, false, &mut out);
+        let updates = [update(&seat(2, 8), 8), update(&seat(1, 2), 0), update(&seat(4, 9), 0)];
+        let mut all = b"x".to_vec();
+        let mut list = Vec::new();
+        for u in &updates {
+            bytes(&mut all, 3, u);
+            bytes(&mut list, 1, u);
+        }
+        assert_eq!(out, all);
+        assert_eq!(cache.read(&tree, &[0x61]), Some(&list[..]));
+        assert_eq!(cache.read(&tree, &[0x12]), Some(&message(1, b"13")[..]));
+        assert_eq!(cache.read(&tree, &named(17, &[2; 20])), Some(&[8, 8][..]));
+        assert_eq!(cache.read(&tree, &named(17, &[1; 20])), None);
+        // Without a change the sum stays, and the list of updates is empty.
+        let mut cache = Cache::new();
+        elect(&mut cache, &mut active, vec![seat(2, 8), seat(3, 5)], false, false, &mut Vec::new());
+        assert_eq!(cache.keys, [[0x61]]);
+        elect(&mut cache, &mut active, vec![seat(2, 8), seat(3, 5)], true, true, &mut Vec::new());
+        assert_eq!(cache.keys.len(), 5);
+    }
+}

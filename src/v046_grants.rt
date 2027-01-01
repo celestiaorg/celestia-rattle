@@ -1,0 +1,650 @@
+// The authorizations of x/authz in cosmos-sdk v0.46: their records, their limits
+// and their use. A payment never takes more from an authorization than its limit
+// has. v046_authz.rt has the messages, and the queue of the old grants.
+use crate::{
+    address,
+    go_text::go_string,
+    limits::UNLIMITED,
+    proto::{Msg, bytes, integer, message},
+    queue_keys::sortable_time,
+    quoted::quote,
+    rules::same,
+    times::stamp,
+    v046_accounts::{any, moment, parse, some, write},
+    v046_fee_grants::{sent, single},
+    v046_keys::sized,
+    v046_moves::{Refusal, less},
+    v046_policy::{look, permits},
+    v046_purse::{Coin, amount_of, named, valid_denom},
+    v046_store::{Ctx, Go, Stop},
+    v046_sums::{difference, sanitize},
+    v046_vault::number,
+};
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from RattleIntegers.Integer use floor_div, modulo };
+ghost { from native.List use length, take };
+ghost { from std.List use [], ◌++◌, ◌∷◌ };
+ghost { from std.Logic use ◌≢◌ };
+ghost { use Rattle.app.specs.V046Accounts as accounts };
+ghost { use Rattle.app.specs.V046Grants as spec };
+ghost { use Rattle.app.specs.V046FeeGrants as fees };
+ghost { use Rattle.app.specs.V046Store as store };
+ghost { use Rattle.app.specs.GoText as go };
+
+const STORE: &[u8] = b"authz";
+pub const GENERIC: &[u8] = b"/cosmos.authz.v1beta1.GenericAuthorization";
+pub const STAKE: &[u8] = b"/cosmos.staking.v1beta1.StakeAuthorization";
+pub const SEND: &[u8] = b"/cosmos.bank.v1beta1.SendAuthorization";
+pub const TRANSFER: &[u8] = b"/ibc.applications.transfer.v1.TransferAuthorization";
+const DELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgDelegate";
+const UNDELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgUndelegate";
+const REDELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgBeginRedelegate";
+const BANK_SEND: &[u8] = b"/cosmos.bank.v1beta1.MsgSend";
+const IBC_TRANSFER: &[u8] = b"/ibc.applications.transfer.v1.MsgTransfer";
+const SECOND: i128 = 1_000_000_000;
+
+#[total]
+pub fn error<T>(code: usize, text: &str) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    let name = match code {
+        2 => "authorization not found",
+        3 => "expiration time of authorization should be more than current time",
+        4 => "unknown authorization type",
+        5 => "grant key not found",
+        6 => "authorization expired",
+        7 => "grantee and granter should be different",
+        9 => "authorization can be given to msg with only one signer",
+        _ => "max tokens should be positive",
+    };
+    if text.is_empty() {
+        return Err(Stop::Error(code, STORE, String::from(name)));
+    }
+    Err(Stop::Error(code, STORE, format!("{text}: {name}")))
+}
+#[total]
+fn refused<T>(code: usize, log: String) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    Err(Stop::Error(code, b"sdk", log))
+}
+#[total]
+fn mismatch<T>() -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    refused(29, String::from("type mismatch: invalid type"))
+}
+#[total]
+fn overflow<T>() -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    Err(Stop::Panic(String::from("Int overflow")))
+}
+
+// The message type of an authorization, given as an Any.
+#[total]
+pub fn target(auth: &Msg) -> Go<Vec<u8>>
+    ensures { (url : _) → result ≡ Ok url → (m : _) × accounts.Reads (spec.value auth.now) m × spec.Targets (spec.kind auth.now) m url }
+{
+    let m = parse(auth.b(2))?;
+    let kind = auth.b(1);
+    if same(kind, GENERIC) {
+        return Ok(m.b(1).to_vec());
+    }
+    if same(kind, SEND) {
+        return Ok(BANK_SEND.to_vec());
+    }
+    if same(kind, TRANSFER) {
+        return Ok(IBC_TRANSFER.to_vec());
+    }
+    if !same(kind, STAKE) {
+        return refused(29, String::from("expected <nil>, got <nil>: invalid type"));
+    }
+    match m.n(4) as i32 {
+        1 => Ok(DELEGATE.to_vec()),
+        2 => Ok(UNDELEGATE.to_vec()),
+        3 => Ok(REDELEGATE.to_vec()),
+        _ => {
+            let log = "cannot normalize authz type with types.AuthorizationType: unknown authorization type";
+            Err(Stop::Panic(String::from(log)))
+        }
+    }
+}
+
+// What an authorization becomes when it accepts a message.
+pub enum Next {
+    Same,
+    Used,
+    Changed(Vec<u8>),
+}
+// What a limit has after a payment.
+#[total]
+fn spend(limit: &[Coin], amount: &[Coin]) -> Go<Vec<Coin>>
+    ensures { (left : _) → result ≡ Ok left → fees.Spends limit.now amount.now left }
+{
+    let amount = sanitize(amount)?;
+    let (left, below) = difference(limit, &amount)?;
+    if below {
+        return refused(5, String::from("requested amount is more than spend limit: insufficient funds"));
+    }
+    Ok(left)
+}
+// Whether a list lets this name pass. Each name that Go looks at costs gas.
+#[total]
+fn listed(ctx: &mut Ctx, list: &[&[u8]], who: &[u8], field: usize, price: usize, what: &'static str) -> Go<bool>
+    ensures { result ≡ Ok true → field ≡ 2 → list.now ≢ [] → spec.Among who.now list.now }
+    ensures denied { result ≡ Ok true → field ≡ 3 → spec.Among who.now list.now → ⊥ }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    let seen = look(list, who);
+    let mut i = 0usize;
+    while i < seen.names {
+        ctx.gas.charge(price, what)?;
+        i += 1;
+    }
+    Ok(permits(field, seen.names, seen.found))
+}
+// An authorization of the bank pays from its limit.
+#[total]
+fn accept_send(a: &Msg, m: &Msg) -> Go<Next>
+    ensures { (next : _) → result ≡ Ok next → spec.Pays a.now m.now next }
+{
+    let limit = sent(&a.many(1))?;
+    let amount = sent(&m.many(3))?;
+    let left = spend(&limit, &amount)?;
+    if left.is_empty() {
+        return Ok(Next::Used);
+    }
+    let mut out = Vec::new();
+    write(&mut out, 1, &left);
+    Ok(Next::Changed(any(SEND, &out)))
+}
+// The first allocation for this port and channel.
+#[total]
+fn place(all: &[&[u8]], m: &Msg) -> Go<Option<usize>>
+    ensures { (i : _) → result ≡ Ok (Some i) → i < length all.now }
+{
+    let mut found = None;
+    let mut i = 0usize;
+    while i < all.len() {
+        let item = parse(all[i])?;
+        if found.is_none() && same(item.b(1), m.b(1)) && same(item.b(2), m.b(2)) {
+            found = Some(i);
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+// An allocation with another limit.
+#[total]
+fn allocation(item: &Msg, left: &[Coin]) -> Vec<u8>
+    ensures { spec.Allocates item.now left.now result }
+{
+    let mut out = Vec::new();
+    some(&mut out, 1, item.b(1));
+    some(&mut out, 2, item.b(2));
+    write(&mut out, 3, left);
+    let receivers = item.many(4);
+    let mut i = 0usize;
+    while i < receivers.len() {
+        bytes(&mut out, 4, receivers[i]);
+        i += 1;
+    }
+    out
+}
+// The allocations with one of them changed, or gone.
+#[total]
+fn replaced(all: &[&[u8]], at: usize, item: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.replaced at item.now 0 all.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < all.len() {
+        if i == at {
+            out.extend_from_slice(item);
+        } else {
+            bytes(&mut out, 1, all[i]);
+        }
+        i += 1;
+    }
+    out
+}
+#[total]
+fn accept_transfer(ctx: &mut Ctx, a: &Msg, m: &Msg) -> Go<Next>
+    ensures { store.Quiet ctx.old ctx.new }
+{
+    let all = a.many(1);
+    let Some(at) = place(&all, m)? else {
+        let log = "requested port and channel allocation does not exist: not found";
+        return refused(38, String::from(log));
+    };
+    let item = parse(all[at])?;
+    if !listed(ctx, &item.many(4), m.b(5), 2, 30, "transfer authorization")? {
+        return refused(7, String::from("not allowed receiver address for transfer: invalid address"));
+    }
+    let token = parse(m.b(3))?;
+    if !valid_denom(token.b(1)) {
+        return Err(Stop::Panic(format!("invalid denom: {}", go_string(token.b(1)))));
+    }
+    let limit = sent(&item.many(3))?;
+    let unlimited = number(UNLIMITED)?;
+    if amount_of(&limit, token.b(1)) == unlimited {
+        return Ok(Next::Same);
+    }
+    let left = spend(&limit, &sent(&[m.b(3)])?)?;
+    let out = if !left.is_empty() {
+        replaced(&all, at, &message(1, &allocation(&item, &left)))
+    } else if all.len() > 1 {
+        replaced(&all, at, &[])
+    } else {
+        return Ok(Next::Used);
+    };
+    Ok(Next::Changed(any(TRANSFER, &out)))
+}
+// What the limit of a staking authorization has after a message.
+#[total]
+fn rest(max: &[u8], amount: &[u8]) -> Go<Coin>
+    ensures { (left : _) → result ≡ Ok left → (from asked : _) × fees.Read max.now from × fees.Read amount.now asked × spec.Lowers from asked left }
+{
+    let max = single(max)?;
+    let asked = single(amount)?;
+    if !same(&max.denom, &asked.denom) {
+        let names = format!("{}, {}", go_string(&max.denom), go_string(&asked.denom));
+        return Err(Stop::Error(1, b"undefined", format!("invalid coin denoms: {names}")));
+    }
+    match less(&max.amount, &asked.amount) {
+        Ok(left) => Ok(named(&max.denom, left)),
+        Err(Refusal::Overflow) => overflow(),
+        Err(_) => Err(Stop::Error(1, b"undefined", String::from("negative coin amount"))),
+    }
+}
+#[total]
+fn accept_stake(ctx: &mut Ctx, a: &Msg, url: &[u8], m: &Msg) -> Go<Next>
+    ensures { store.Quiet ctx.old ctx.new }
+{
+    let (validator, amount) = if same(url, DELEGATE) || same(url, UNDELEGATE) {
+        (m.b(2), m.b(3))
+    } else if same(url, REDELEGATE) {
+        (m.b(3), m.b(4))
+    } else {
+        return refused(18, String::from("unknown msg type: invalid request"));
+    };
+    let policy = a.last_message(&[2, 3]);
+    if let Some((tag, raw)) = policy {
+        let list = parse(raw)?;
+        if !listed(ctx, &list.many(1), validator, tag, 10, "stake authorization")? {
+            let who = go_string(validator);
+            return refused(4, format!("cannot delegate/undelegate to {who} validator: unauthorized"));
+        }
+    }
+    let mut out = Vec::new();
+    if let Some((_, max)) = a.last_message(&[1]) {
+        let left = rest(max, amount)?;
+        if left.amount.zero() {
+            return Ok(Next::Used);
+        }
+        write(&mut out, 1, &[left]);
+    }
+    if let Some((tag, raw)) = policy {
+        bytes(&mut out, tag, raw);
+    }
+    integer(&mut out, 4, a.n(4));
+    Ok(Next::Changed(any(STAKE, &out)))
+}
+#[total]
+fn accept(ctx: &mut Ctx, auth: &Msg, url: &[u8], raw: &[u8]) -> Go<Next>
+    ensures { (next : _) → result ≡ Ok next → spec.kind auth.now ≡ spec.send_url → (a m : _) × accounts.Reads (spec.value auth.now) a × accounts.Reads raw.now m × spec.Pays a m next }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    let a = parse(auth.b(2))?;
+    let m = parse(raw)?;
+    let kind = auth.b(1);
+    if same(kind, GENERIC) {
+        return Ok(Next::Same);
+    }
+    if same(kind, STAKE) {
+        return accept_stake(ctx, &a, url, &m);
+    }
+    if same(kind, SEND) {
+        if !same(url, BANK_SEND) {
+            return mismatch();
+        }
+        return accept_send(&a, &m);
+    }
+    if !same(url, IBC_TRANSFER) {
+        return mismatch();
+    }
+    accept_transfer(ctx, &a, &m)
+}
+
+pub struct Grant {
+    // google.protobuf.Any, if there is one.
+    pub auth: Option<Vec<u8>>,
+    pub expires: Option<i128>,
+}
+impl Grant {
+    #[total]
+    pub fn decode(raw: &[u8]) -> Go<Self>
+        ensures { (v : _) → result ≡ Ok v → spec.Stored raw.now v }
+    {
+        let m = parse(raw)?;
+        // Go packs the authorization again.
+        let auth = match m.last_message(&[1]) {
+            Some((_, raw)) => {
+                let held = parse(raw)?;
+                Some(any(held.b(1), held.b(2)))
+            }
+            None => None,
+        };
+        let expires = match m.last_message(&[2]) {
+            Some((_, raw)) => Some(moment(raw)?),
+            None => None,
+        };
+        Ok(Self { auth, expires })
+    }
+    #[total]
+    fn encode(&self) -> Vec<u8>
+        ensures { result ≡ spec.written self.now.auth self.now.expires }
+    {
+        let mut out = match &self.auth {
+            Some(raw) => message(1, raw),
+            None => message(1, &[]),
+        };
+        if let Some(time) = self.expires {
+            bytes(&mut out, 2, &stamp(time));
+        }
+        out
+    }
+}
+// Go reads an absent authorization as an empty one.
+#[total]
+fn held(grant: &Grant) -> &[u8]
+    ensures { result.now ≡ spec.content grant.now.auth }
+{
+    match &grant.auth {
+        Some(raw) => raw,
+        None => &[],
+    }
+}
+
+#[total]
+fn names(granter: &[u8], grantee: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.names granter.now grantee.now }
+{
+    let mut out = sized(granter);
+    out.extend_from_slice(&sized(grantee));
+    out
+}
+#[total]
+pub fn grant_key(granter: &[u8], grantee: &[u8], url: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.key granter.now grantee.now url.now }
+{
+    let mut key = vec![1u8];
+    key.extend_from_slice(&names(granter, grantee));
+    key.extend_from_slice(url);
+    key
+}
+#[total]
+fn seconds(time: i128) -> i128
+    ensures { result ≡ floor_div time 1000000000 }
+{
+    time.div_euclid(SECOND)
+}
+#[total]
+fn nanos(time: i128) -> usize
+    ensures { result ≡ modulo time 1000000000 }
+{
+    time.rem_euclid(SECOND) as usize
+}
+#[total]
+pub fn time_text(time: i128) -> Go<Vec<u8>>
+    ensures { (text : _) → result ≡ Ok text → spec.Shows time text }
+{
+    match sortable_time(seconds(time), nanos(time)) {
+        Ok(text) => Ok(text),
+        Err(why) => Err(Stop::Broken(why)),
+    }
+}
+#[total]
+fn queue_key(time: i128, granter: &[u8], grantee: &[u8]) -> Go<Vec<u8>>
+    ensures { (key : _) → result ≡ Ok key → (text : _) × spec.Shows time text × (key ≡ (2 ∷ text) ++ spec.names granter.now grantee.now) }
+{
+    let mut key = vec![2u8];
+    key.extend_from_slice(&time_text(time)?);
+    key.extend_from_slice(&names(granter, grantee));
+    Ok(key)
+}
+#[never_panics]
+fn load(ctx: &mut Ctx, key: &[u8]) -> Go<Option<Grant>>
+    total_if { store.Ready ctx.old }
+    ensures { store.Quiet ctx.old ctx.new }
+{
+    match ctx.get(STORE, key)? {
+        Some(raw) => Ok(Some(Grant::decode(&raw)?)),
+        None => Ok(None),
+    }
+}
+#[total]
+fn set_queue(ctx: &mut Ctx, key: &[u8], urls: &[&[u8]]) -> Go<()>
+    ensures { result ≡ Ok tt → store.Writes ctx.old ctx.new spec.name key.now (Some (spec.queued urls.now)) }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < urls.len() {
+        bytes(&mut out, 1, urls[i]);
+        i += 1;
+    }
+    ctx.set(STORE, key, &out)
+}
+#[never_panics]
+fn dequeue(ctx: &mut Ctx, time: i128, granter: &[u8], grantee: &[u8], url: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let key = queue_key(time, granter, grantee)?;
+    let Some(raw) = ctx.get(STORE, &key)? else {
+        return error(5, "can't remove grant from the expire queue, grant key not found");
+    };
+    let m = parse(&raw)?;
+    let mut urls = m.many(1);
+    let mut i = 0usize;
+    while i < urls.len() {
+        ctx.gas.charge(20, "grant queue")?;
+        if same(urls[i], url) {
+            let _ = urls.swap_remove(i);
+            return set_queue(ctx, &key, &urls);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+#[never_panics]
+fn enqueue(ctx: &mut Ctx, time: i128, granter: &[u8], grantee: &[u8], url: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let key = queue_key(time, granter, grantee)?;
+    let raw = match ctx.get(STORE, &key)? {
+        Some(raw) => raw,
+        None => Vec::new(),
+    };
+    let m = parse(&raw)?;
+    let mut urls = m.many(1);
+    urls.push(url);
+    set_queue(ctx, &key, &urls)
+}
+#[total]
+fn tell(ctx: &mut Ctx, kind: &[u8], granter: &[u8], grantee: &[u8], url: &[u8])
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let to = quote(&address::encode(grantee));
+    let from = quote(&address::encode(granter));
+    let what = quote(url);
+    ctx.emit(kind, &[(b"grantee", to.as_bytes()), (b"granter", from.as_bytes()), (b"msg_type_url", what.as_bytes())]);
+}
+// time.RFC3339, which has no fraction.
+#[total]
+fn shown(time: i128) -> Go<String>
+    ensures { (shown : _) → result ≡ Ok shown → (text : _) × spec.Shows time text × go.Shown (take 19 text ++ [ 90 ]) shown }
+{
+    let text = time_text(time)?;
+    let end = text.len().min(19);
+    let mut out = text[..end].to_vec();
+    out.push(b'Z');
+    Ok(go_string(&out))
+}
+#[total]
+pub fn now(ctx: &Ctx) -> i128
+    ensures { result ≡ spec.time ctx.now }
+{
+    ctx.header.seconds as i128 * SECOND + ctx.header.nanos as i128
+}
+// Store a grant. Its place in the queue follows its end.
+#[never_panics]
+pub fn save(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], grant: &Grant) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let auth = parse(held(grant))?;
+    let url = target(&auth)?;
+    let now = now(ctx);
+    if let Some(time) = grant.expires {
+        if time <= now {
+            let (now, time) = (shown(now)?, shown(time)?);
+            return error(3, &format!("expiration must be after the current block time ({now}), got {time}"));
+        }
+    }
+    let key = grant_key(granter, grantee, &url);
+    let old = match load(ctx, &key)? {
+        Some(old) => old.expires,
+        None => None,
+    };
+    if old != grant.expires {
+        if let Some(time) = old {
+            dequeue(ctx, time, granter, grantee, &url)?;
+        }
+        if let Some(time) = grant.expires {
+            enqueue(ctx, time, granter, grantee, &url)?;
+        }
+    }
+    ctx.set(STORE, &key, &grant.encode())?;
+    tell(ctx, b"cosmos.authz.v1beta1.EventGrant", granter, grantee, &url);
+    Ok(())
+}
+#[never_panics]
+pub fn remove(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], url: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let key = grant_key(granter, grantee, url);
+    let Some(grant) = load(ctx, &key)? else {
+        let key = go_string(&key);
+        return error(2, &format!("failed to delete grant with key {key}"));
+    };
+    if let Some(time) = grant.expires {
+        dequeue(ctx, time, granter, grantee, url)?;
+    }
+    ctx.delete(STORE, &key)?;
+    tell(ctx, b"cosmos.authz.v1beta1.EventRevoke", granter, grantee, url);
+    Ok(())
+}
+#[total]
+pub fn delete(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], url: &[u8]) -> Go<()>
+    ensures { result ≡ Ok tt → store.Writes ctx.old ctx.new spec.name (spec.key granter.now grantee.now url.now) (None) }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    ctx.delete(STORE, &grant_key(granter, grantee, url))
+}
+#[never_panics]
+fn update(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], auth: Vec<u8>) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let m = parse(&auth)?;
+    let key = grant_key(granter, grantee, &target(&m)?);
+    let Some(old) = load(ctx, &key)? else {
+        return error(2, "");
+    };
+    let next = Grant { auth: Some(auth), expires: old.expires };
+    ctx.set(STORE, &key, &next.encode())
+}
+// Check that a grant allows a message, and update the grant.
+#[never_panics]
+pub fn use_grant(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], url: &[u8], raw: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { spec.Keeps ctx.old ctx.new }
+{
+    let key = grant_key(granter, grantee, url);
+    let Some(grant) = load(ctx, &key)? else {
+        let key = go_string(&key);
+        return error(2, &format!("failed to update grant with key {key}"));
+    };
+    if let Some(time) = grant.expires {
+        if time < now(ctx) {
+            return error(6, "");
+        }
+    }
+    let Some(held) = &grant.auth else {
+        return refused(29, String::from("authorization is nil: invalid type"));
+    };
+    let held = parse(held)?;
+    match accept(ctx, &held, url, raw)? {
+        Next::Same => Ok(()),
+        Next::Used => remove(ctx, granter, grantee, url),
+        Next::Changed(next) => update(ctx, granter, grantee, next),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Store, Tree};
+    use crate::v046_store::{Header, Overlay};
+
+    fn coins(field: usize, n: i128) -> Vec<u8> {
+        let mut out = Vec::new();
+        write(&mut out, field, &[named(b"utia", crate::fixed::Value::from_i128(n))]);
+        out
+    }
+    fn code(done: Go<()>) -> usize {
+        match done {
+            Ok(()) => 0,
+            Err(Stop::Error(code, ..)) => code,
+            Err(_) => usize::MAX,
+        }
+    }
+
+    #[test]
+    fn a_grant_ends_when_its_limit_is_used() {
+        let stores = [Store { name: STORE.to_vec(), tree: Tree::new() }];
+        let (memory, empty) = (Tree::new(), Tree::new());
+        let mut overlay = Overlay::new(&stores);
+        let header = Header { seconds: 10, ..Header::default() };
+        let mut ctx = Ctx::new(&stores, &memory, &empty, &mut overlay, &header, 1);
+        let (a, b) = ([1u8; 20], [2u8; 20]);
+        let grant = |n: i128, end: i128| Grant { auth: Some(any(SEND, &coins(1, n))), expires: Some(end * SECOND) };
+        // An end that is not later than the block is refused.
+        assert_eq!(code(save(&mut ctx, &a, &b, &grant(9, 10))), 3);
+        assert_eq!(code(save(&mut ctx, &a, &b, &grant(9, 11))), 0);
+        let key = grant_key(&a, &b, BANK_SEND);
+        let queue = queue_key(11 * SECOND, &a, &b).unwrap_or_default();
+        let mut pay = |ctx: &mut Ctx, n: i128| code(use_grant(ctx, &a, &b, BANK_SEND, &coins(3, n)));
+        assert_eq!(pay(&mut ctx, 4), 0);
+        assert_eq!(ctx.get(STORE, &key), Ok(Some(grant(5, 11).encode())));
+        assert_eq!(pay(&mut ctx, 6), 5);
+        assert_eq!(code(use_grant(&mut ctx, &b, &a, BANK_SEND, &coins(3, 1))), 2);
+        // The queue names the type of the message until the grant is gone.
+        assert_eq!(ctx.get(STORE, &queue), Ok(Some(message(1, BANK_SEND))));
+        assert_eq!(pay(&mut ctx, 5), 0);
+        assert_eq!(ctx.get(STORE, &key), Ok(None));
+        assert_eq!(ctx.get(STORE, &queue), Ok(Some(vec![])));
+    }
+
+    #[test]
+    fn one_allocation_changes() {
+        let all: [&[u8]; 3] = [b"a", b"b", b"c"];
+        assert_eq!(replaced(&all, 1, b"XY"), b"\x0a\x01aXY\x0a\x01c");
+        assert_eq!(replaced(&all, 2, b""), b"\x0a\x01a\x0a\x01b");
+    }
+}

@@ -1,0 +1,154 @@
+// A transfer from one account to one or more receivers. It takes all coins of the
+// payer first, and then gives them. No coin appears or is lost, also when the payer
+// is one of the receivers.
+use crate::{
+    accounts,
+    balances::Due,
+    meter::{HAS, Meter, TxFailure},
+    overlay::Cache,
+    state::Tree,
+};
+ghost { use Rattle.app.specs.Accounts as holder };
+ghost { use Rattle.app.specs.Balances as bank };
+ghost { use Rattle.app.specs.Coins as coins };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.Send as spec };
+ghost { use Rattle.app.specs.State as state };
+
+type Res<T> = Result<T, &'static str>;
+
+pub const FROZEN: &str = "account is frozen: funds can only move to the whitehat address";
+
+#[total]
+pub fn refuse(meter: &mut Meter, detail: &str) -> &'static str
+    ensures { (meter.new.used ≡ meter.old.used) × (meter.new.limit ≡ meter.old.limit) }
+{
+    let reason = if detail.is_empty() { FROZEN.to_string() } else { format!("{detail}: {FROZEN}") };
+    *meter.failure = Some(TxFailure { gas_wanted: true, space: b"frozen", code: 2, gas: meter.used, reason });
+    "account is frozen"
+}
+
+impl Meter<'_> {
+    // The account of a receiver, which the first coins make.
+    #[never_panics]
+    pub fn receive(&mut self, auth: &mut Cache, accounts: &Tree, to: &[u8]) -> Res<()>
+        total_if { ends.CanRead accounts.now.nodes (overlay.root auth.old accounts.now) }
+        ensures { (m : _) → state.Map accounts.now.nodes (overlay.root auth.old accounts.now) m → result ≡ Ok tt → spec.Known auth.new m to.now }
+        ensures others { (m : _) → result ≡ Ok tt → holder.OtherAccounts to.now auth.old auth.new m }
+        ensures rest { overlay.Same auth.old auth.new }
+    {
+        self.charge(HAS, "Has")?;
+        self.ensure_account(auth, accounts, to)
+    }
+    #[never_panics]
+    pub fn ensure_account(&mut self, auth: &mut Cache, accounts: &Tree, to: &[u8]) -> Res<()>
+        total_if { ends.CanRead accounts.now.nodes (overlay.root auth.old accounts.now) }
+        ensures { (m : _) → state.Map accounts.now.nodes (overlay.root auth.old accounts.now) m → result ≡ Ok tt → spec.Known auth.new m to.now }
+        ensures others { (m : _) → result ≡ Ok tt → holder.OtherAccounts to.now auth.old auth.new m }
+        ensures rest { overlay.Same auth.old auth.new }
+    {
+        if accounts::signer_record(auth, accounts, to).is_ok() {
+            return Ok(());
+        }
+        let number = match auth.read(accounts, &[2]) {
+            Some(raw) => raw.len(),
+            None => 0,
+        };
+        self.read(1, number)?;
+        self.write(1, 8)?;
+        accounts::receive(auth, accounts, to)?;
+        let len = accounts::signer_record(auth, accounts, to)?.len();
+        self.account(to.len(), 0, len)
+    }
+}
+
+// The coins that one receiver of a transfer gets.
+pub struct Share<'a> {
+    pub to: &'a [u8],
+    pub coins: Vec<(&'a [u8], Vec<u8>)>,
+}
+
+impl Cache {
+    // Each output's account lookup precedes the next recipient's balance reads.
+    // Debit the full input before crediting any output, including self-transfers.
+    #[never_panics]
+    pub fn send(&mut self, tree: &Tree, from: &[u8], paid: Vec<Due>, shares: Vec<Share>, meter: &mut Meter, auth: &mut Cache, accounts: Option<&Tree>) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) × ((t : _) → accounts ≡ Some t → ends.CanRead t.now.nodes (overlay.root auth.old t.now)) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Sends self.old self.new m from.now paid shares }
+        ensures even { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Balanced paid shares → spec.Keeps self.old self.new m from.now shares }
+        ensures frozen { (n : _) → self.old.frozen ≡ Some n → result ≡ Ok tt → spec.Recovers n.now from.now shares }
+        ensures supply { bank.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+        ensures accounts { overlay.Same auth.old auth.new }
+    {
+        self.take_all(tree, from, paid, meter)?;
+        for share in shares {
+            if let Some(network) = self.frozen {
+                if !network.sendable(from, share.to) {
+                    return Err(refuse(meter, ""));
+                }
+            }
+            self.give_all(tree, share.to, share.coins, meter)?;
+            if let Some(accounts) = accounts {
+                meter.receive(auth, accounts, share.to)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(bank: &Cache, who: &[u8]) -> u128 {
+        let tree = Tree::new();
+        let raw = bank.read(&tree, &crate::balances::key(who, b"utia")).unwrap_or(b"0");
+        std::str::from_utf8(raw).unwrap().parse().unwrap()
+    }
+
+    // Send to many receivers at random, and compare with plain numbers.
+    #[test]
+    fn a_transfer_keeps_the_sum() {
+        let tree = Tree::new();
+        let who: Vec<Vec<u8>> = (1..5u8).map(|i| vec![i; 20]).collect();
+        let (mut bank, mut auth) = (Cache::new(), Cache::new());
+        for account in &who {
+            bank.mint(&tree, account, b"utia", b"1000").unwrap();
+        }
+        let mut model = [1000u128; 4];
+        let mut seed = 11usize;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut done = 0;
+        for _ in 0..500 {
+            let from = next(4);
+            let outs: Vec<(usize, u128)> = (0..next(4) + 1).map(|_| (next(4), next(200) as u128 + 1)).collect();
+            let sum: u128 = outs.iter().map(|o| o.1).sum();
+            let paid = vec![Due { denom: b"utia", amount: sum.to_string().into_bytes(), locked: Ok(b"0".to_vec()) }];
+            let shares = outs
+                .iter()
+                .map(|(to, n)| Share { to: &who[*to], coins: vec![(&b"utia"[..], n.to_string().into_bytes())] })
+                .collect();
+            let mut failure = None;
+            let mut meter = Meter { used: 0, limit: usize::MAX, failure: &mut failure };
+            let sent = bank.send(&tree, &who[from], paid, shares, &mut meter, &mut auth, Some(&tree));
+            assert_eq!(sent.is_ok(), model[from] >= sum);
+            if sent.is_ok() {
+                done += 1;
+                model[from] -= sum;
+                for (to, n) in outs {
+                    model[to] += n;
+                    assert!(accounts::signer_record(&auth, &tree, &who[to]).is_ok());
+                }
+            }
+            for (account, n) in who.iter().zip(model) {
+                assert_eq!(held(&bank, account), n);
+            }
+        }
+        assert!(done > 100);
+    }
+}

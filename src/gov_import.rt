@@ -1,30 +1,38 @@
 // Governance v1 genesis records and their time-ordered secondary indexes.
+// `gov_start.rt` has the records and the queues, with proofs.
 use crate::{
     Res, bank,
     cache::Cache,
     events,
-    json::{enumeration, get, rows, string, text, unsigned as number, utc},
-    limits,
-    proto::{Msg, bytes, integer},
+    gov_start::{self, Given},
+    govern::{self, Coin},
+    json::{enumeration, get, rows, text, unescape, unsigned as number, utc},
+    proto::Msg,
 };
 
-fn coins(raw: &[u8], name: &[u8]) -> Res<limits::Limits> {
+fn coins(raw: &[u8], name: &[u8]) -> Res<Vec<Coin>> {
     let coins = bank::digits(get(raw, name).unwrap_or(b"[]"))?;
-    let coins = coins.into_iter().map(|(d, n)| (d.to_vec(), n.to_vec()));
-    Ok(crate::maps::gather!(coins))
+    Ok(coins.into_iter().map(|(d, n)| (d.to_vec(), n.to_vec())).collect())
 }
-fn proposal_record(p: &[u8], legacy: bool) -> Res<Vec<u8>> {
-    let mut record = vec![];
-    integer(&mut record, 1, number(get(p, b"id")?)?);
+// A value of the file. One that is null is absent.
+fn value<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    get(raw, name).ok().filter(|v| *v != b"null")
+}
+fn words(raw: &[u8], name: &[u8]) -> Res<Vec<u8>> {
+    value(raw, name).map_or(Ok(vec![]), unescape)
+}
+fn time(raw: &[u8], name: &[u8]) -> Res<Option<Vec<u8>>> {
+    value(raw, name).map(utc).transpose()
+}
+fn given(p: &[u8], legacy: bool) -> Res<Given> {
+    let mut messages = vec![];
     for m in rows(p, b"messages")? {
         // Go writes fields that JSON omits, such as the zero time of a plan.
         let wrapped = [b"{\"messages\":[".as_slice(), m, b"]}"].concat();
-        let decoded = crate::ica_json::decode(&wrapped, legacy);
-        let any = match &decoded {
+        messages.push(match &crate::ica_json::decode(&wrapped, legacy) {
             Ok(tx) => Msg::parse(tx)?.b(1).to_vec(),
             Err(_) => crate::proto_json::any(m)?,
-        };
-        bytes(&mut record, 2, &any);
+        });
     }
     let status = enumeration(
         get(p, b"status").unwrap_or(b"0"),
@@ -37,127 +45,84 @@ fn proposal_record(p: &[u8], legacy: bool) -> Res<Vec<u8>> {
             b"PROPOSAL_STATUS_FAILED",
         ],
     )?;
-    integer(&mut record, 3, status);
-    if let Ok(t) = get(p, b"final_tally_result") {
-        if t != b"null" {
-            let mut tally = vec![];
-            for (i, k) in [
-                "yes_count",
-                "abstain_count",
-                "no_count",
-                "no_with_veto_count",
-            ]
-            .iter()
-            .enumerate()
-            {
-                string(&mut tally, i.saturating_add(1), t, k.as_bytes())?;
-            }
-            bytes(&mut record, 4, &tally);
+    let mut tally = None;
+    if let Some(t) = value(p, b"final_tally_result") {
+        let names = ["yes_count", "abstain_count", "no_count", "no_with_veto_count"];
+        let mut counts = vec![];
+        for (i, name) in names.iter().enumerate() {
+            govern::some(&mut counts, i.saturating_add(1), &words(t, name.as_bytes())?);
         }
+        tally = Some(counts);
     }
-    for (tag, k) in [
-        (5, "submit_time"),
-        (6, "deposit_end_time"),
-        (8, "voting_start_time"),
-        (9, "voting_end_time"),
-    ] {
-        if tag == 8 {
-            limits::put(&mut record, 7, &coins(p, b"total_deposit")?);
-        }
-        let raw = get(p, k.as_bytes()).unwrap_or(b"null");
-        if raw != b"null" {
-            bytes(&mut record, tag, &utc(raw)?);
-        } else if (status == 1 && tag == 6) || (status == 2 && tag == 9) {
-            return Err("missing proposal deadline");
-        }
-    }
-    for (i, k) in ["metadata", "title", "summary", "proposer"]
-        .iter()
-        .enumerate()
-    {
-        string(&mut record, i.saturating_add(10), p, k.as_bytes())?;
-    }
-    integer(
-        &mut record,
-        14,
-        (get(p, b"expedited") == Ok(b"true")) as usize,
-    );
-    string(&mut record, 15, p, b"failed_reason")?;
-    Ok(record)
+    Ok(Given {
+        id: number(get(p, b"id")?)?,
+        messages,
+        status,
+        tally,
+        submitted: time(p, b"submit_time")?,
+        deposit_end: time(p, b"deposit_end_time")?,
+        total: coins(p, b"total_deposit")?,
+        voting_start: time(p, b"voting_start_time")?,
+        voting_end: time(p, b"voting_end_time")?,
+        metadata: words(p, b"metadata")?,
+        title: words(p, b"title")?,
+        summary: words(p, b"summary")?,
+        proposer: words(p, b"proposer")?,
+        expedited: get(p, b"expedited") == Ok(b"true"),
+        reason: words(p, b"failed_reason")?,
+    })
 }
 pub fn restore(app: &[u8], section: &[u8], cache: &mut Cache, err: &mut String) -> Res<()> {
-    use crate::gov::{proposal, queue, vote_key};
-    let mut total = limits::Limits::new();
+    use crate::gov::{proposal, vote_key};
+    let mut deposits = vec![];
     for d in rows(section, b"deposits")? {
         let id = number(get(d, b"proposal_id")?)?;
         let depositor = text(get(d, b"depositor")?)?;
-        let mut key = vote_key(id, &bank::account(depositor)?);
-        crate::table::put(&mut key, 0, 0x10);
-        let mut value = vec![];
-        integer(&mut value, 1, id);
-        bytes(&mut value, 2, depositor);
         let amount = coins(d, b"amount")?;
-        limits::put(&mut value, 3, &amount);
-        for (denom, n) in amount {
-            let value = total.entry(denom).or_default();
-            *value = limits::add(value, &n)?;
-        }
-        cache.set(key, Some(value));
+        let key = govern::owner_key(0x10, id, &bank::account(depositor)?);
+        cache.set(key, Some(govern::deposit(id, depositor, &amount)));
+        deposits.push((depositor.to_vec(), amount));
     }
+    let total = gov_start::pooled(&deposits)?;
     for vote in rows(section, b"votes")? {
         let id = number(get(vote, b"proposal_id")?)?;
         let voter = text(get(vote, b"voter")?)?;
-        let mut value = vec![];
-        integer(&mut value, 1, id);
-        bytes(&mut value, 2, voter);
+        let mut options = vec![];
         for opt in rows(vote, b"options")? {
-            let mut item = vec![];
-            integer(
-                &mut item,
-                1,
-                enumeration(
-                    get(opt, b"option")?,
-                    &[
-                        b"VOTE_OPTION_UNSPECIFIED",
-                        b"VOTE_OPTION_YES",
-                        b"VOTE_OPTION_ABSTAIN",
-                        b"VOTE_OPTION_NO",
-                        b"VOTE_OPTION_NO_WITH_VETO",
-                    ],
-                )?,
-            );
-            string(&mut item, 2, opt, b"weight")?;
-            bytes(&mut value, 4, &item);
+            let option = enumeration(
+                get(opt, b"option")?,
+                &[
+                    b"VOTE_OPTION_UNSPECIFIED",
+                    b"VOTE_OPTION_YES",
+                    b"VOTE_OPTION_ABSTAIN",
+                    b"VOTE_OPTION_NO",
+                    b"VOTE_OPTION_NO_WITH_VETO",
+                ],
+            )?;
+            options.push((option, words(opt, b"weight")?));
         }
-        string(&mut value, 5, vote, b"metadata")?;
-        cache.set(vote_key(id, &bank::account(voter)?), Some(value));
+        let record = gov_start::vote(id, voter, &options, &words(vote, b"metadata")?);
+        cache.set(vote_key(id, &bank::account(voter)?), Some(record));
     }
     for p in rows(section, b"proposals")? {
         let legacy = get(app, b"fibre").is_err();
-        let value = proposal_record(p, legacy)?;
-        let m = Msg::parse(&value)?;
+        let p = given(p, legacy)?;
+        let place = gov_start::waits(&p)?;
         // Go panics on a proposal that it cannot decode.
-        for item in m.many(2) {
+        for item in &p.messages {
             if let Err(why) = crate::txdecode::stored_message(item, legacy) {
                 *err = format!("panic: {why}");
                 return Err("genesis error");
             }
         }
-        let id = m.n(1);
-        let active = m.n(3) == 2;
-        if active || m.n(3) == 1 {
-            let key = if active {
-                queue(1, m.b(9), id)?
-            } else {
-                queue(2, m.b(6), id)?
-            };
-            cache.set(key, Some(id.to_be_bytes().to_vec()));
+        if let Some(key) = place {
+            cache.set(key, Some(p.id.to_be_bytes().to_vec()));
         }
-        proposal(cache, id, active, value);
+        proposal(cache, p.id, p.status == 2, gov_start::record(&p));
     }
     if let Ok(bank) = get(app, b"bank") {
         let holder = events::pool(b"gov");
-        let mut balances = limits::Limits::new();
+        let mut balances = vec![];
         for row in rows(bank, b"balances")? {
             if text(get(row, b"address")?)? == holder {
                 balances = coins(row, b"coins")?;
@@ -165,7 +130,7 @@ pub fn restore(app: &[u8], section: &[u8], cache: &mut Cache, err: &mut String) 
             }
         }
         if balances != total {
-            let display = |m: limits::Limits| {
+            let display = |m: Vec<Coin>| {
                 m.into_iter()
                     .map(|(d, n)| format!("{}{}", crate::show::lossy(&n), crate::show::lossy(&d)))
                     .collect::<Vec<_>>()

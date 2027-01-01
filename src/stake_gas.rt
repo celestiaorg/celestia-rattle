@@ -1,0 +1,212 @@
+// The gas of the writes that a delegation makes in the staking store. The records
+// are parsed before the first charge, so a charge fails only when the gas is out.
+use crate::fee::DELETE;
+use crate::meter::Meter;
+use crate::overlay::Cache;
+use crate::proto::Msg;
+use crate::queue_keys::pair_key;
+use crate::stakes::{named, rank_key};
+use crate::state::Tree;
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { use Rattle.app.specs.Iavl as iavl };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.StakeGas as spec };
+ghost { use Rattle.app.specs.State as state };
+
+type Res<T> = Result<T, &'static str>;
+
+// The length of the key in the order of power. A validator in jail has none.
+#[total]
+fn seat_size(raw: &[u8], op: &[u8]) -> Res<Option<usize>>
+    ensures { (n : _) → result ≡ Ok n → spec.Seated raw.now op.now n }
+{
+    let v = Msg::parse(raw)?;
+    if v.n(3) != 0 {
+        return Ok(None);
+    }
+    Ok(Some(rank_key(&v, op)?.len()))
+}
+
+#[total]
+fn write_seat(meter: &mut Meter, seat: Option<usize>, op: usize) -> Res<()>
+    ensures { spec.Pays (spec.seat_costs seat op) meter.old meter.new result }
+{
+    match seat {
+        Some(size) => meter.write(size, op),
+        None => Ok(()),
+    }
+}
+
+// The record of a validator, and its place in the order of power.
+#[total]
+fn write_validator(meter: &mut Meter, key: usize, raw: usize, seat: Option<usize>, op: usize) -> Res<()>
+    ensures { spec.Pays (spec.validator_costs key raw seat op) meter.old meter.new result }
+{
+    meter.charge(DELETE, "Delete")?;
+    meter.write(key, raw)?;
+    write_seat(meter, seat, op)
+}
+
+// The record of a delegation, and its entry in the index of the validator.
+#[total]
+fn write_shares(meter: &mut Meter, key: usize, raw: usize) -> Res<()>
+    ensures { spec.Pays (spec.shares_costs key raw) meter.old meter.new result }
+{
+    meter.write(key, raw)?;
+    meter.write(key.saturating_sub(1), 0)
+}
+
+#[total]
+fn delete(meter: &mut Meter, more: bool) -> Res<()>
+    ensures { spec.Pays (spec.deletes more) meter.old meter.new result }
+{
+    meter.charge(DELETE, "Delete")?;
+    meter.charge(DELETE, "Delete")?;
+    if more { meter.charge(DELETE, "Delete") } else { Ok(()) }
+}
+
+// A validator goes to jail when its own stake is below its least.
+#[total]
+fn jail(meter: &mut Meter, key: usize, raw: usize) -> Res<()>
+    ensures { key < 131072 → spec.Pays (spec.jail_costs key raw) meter.old meter.new result }
+{
+    meter.write(key, raw)?;
+    meter.charge(DELETE, "Delete")?;
+    meter.read(key, raw)
+}
+
+// A delegation writes the validator and then the shares.
+#[never_panics]
+pub fn delegate(new: &Cache, tree: &Tree, op: &[u8], addr: &[u8], meter: &mut Meter) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root new.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root new.now tree.now) m → spec.Delegates (spec.view new.now m) op.now addr.now meter.old meter.new result }
+{
+    let k = named(0x21, op);
+    let d = pair_key(0x31, addr, op);
+    let next = new.read(tree, &k).ok_or("missing validator")?;
+    let shares = new.read(tree, &d).ok_or("missing delegation")?;
+    let seat = seat_size(next, op)?;
+    write_validator(meter, k.len(), next.len(), seat, op.len())?;
+    write_shares(meter, d.len(), shares.len())
+}
+
+// An unbonding writes the shares first. The hook of x/distribution comes before
+// the validator, and sees the rate of before.
+#[never_panics]
+pub fn unbond_shares(old: &Cache, new: &Cache, tree: &Tree, op: &[u8], addr: &[u8], removed: Option<&[u8]>, meter: &mut Meter) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root old.now tree.now) × ends.CanRead tree.now.nodes (overlay.root new.now tree.now) }
+    ensures { (m n : _) → state.Map tree.now.nodes (overlay.root old.now tree.now) m → state.Map tree.now.nodes (overlay.root new.now tree.now) n → length op.now < 256 → spec.Unbonds (spec.view old.now m) (spec.view new.now n) op.now addr.now (iavl.now removed) meter.old meter.new result }
+{
+    let k = named(0x21, op);
+    let d = pair_key(0x31, addr, op);
+    let prior = old.read(tree, &k).ok_or("missing validator")?;
+    let next = new.read(tree, &k).or(removed).ok_or("missing updated validator")?;
+    let jailed = Msg::parse(prior)?.n(3) == 0 && Msg::parse(next)?.n(3) != 0;
+    let shares = new.read(tree, &d);
+    meter.read(k.len(), prior.len())?;
+    if jailed {
+        jail(meter, k.len(), prior.len() + 2)?;
+    }
+    match shares {
+        Some(shares) => write_shares(meter, d.len(), shares.len()),
+        None => delete(meter, false),
+    }
+}
+
+// The validator, which goes away with its last shares.
+#[never_panics]
+pub fn unbond_validator(new: &Cache, tree: &Tree, op: &[u8], removed: Option<&[u8]>, meter: &mut Meter) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root new.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root new.now tree.now) m → length op.now < 256 → spec.Leaves (spec.view new.now m) op.now (iavl.now removed) meter.old meter.new result }
+{
+    let k = named(0x21, op);
+    let next = new.read(tree, &k).or(removed).ok_or("missing updated validator")?;
+    let seat = seat_size(next, op)?;
+    write_validator(meter, k.len(), next.len(), seat, op.len())?;
+    if removed.is_none() {
+        return Ok(());
+    }
+    meter.read(k.len(), next.len())?;
+    delete(meter, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, integer, message};
+
+    const OP: [u8; 20] = [5; 20];
+    const ADDR: [u8; 20] = [6; 20];
+
+    fn validator(jailed: usize) -> Vec<u8> {
+        let mut raw = message(1, b"operator");
+        integer(&mut raw, 3, jailed);
+        bytes(&mut raw, 5, b"9000000");
+        raw
+    }
+
+    fn cache(record: Option<Vec<u8>>, shares: Option<Vec<u8>>) -> Cache {
+        let mut cache = Cache::new();
+        cache.set(named(0x21, &OP), record);
+        cache.set(pair_key(0x31, &ADDR, &OP), shares);
+        cache
+    }
+
+    fn cost(limit: usize, run: impl FnOnce(&mut Meter) -> Res<()>) -> (usize, Res<()>) {
+        let mut failure = None;
+        let mut meter = Meter { used: 0, limit, failure: &mut failure };
+        let result = run(&mut meter);
+        (meter.used, result)
+    }
+
+    // The gas of a write and a read in the store of Go.
+    fn write(key: usize, value: usize) -> usize {
+        2000 + 30 * (key + value)
+    }
+    fn read(key: usize, value: usize) -> usize {
+        1000 + 3 * (key + value)
+    }
+
+    #[test]
+    fn a_delegation_pays_for_the_validator_and_the_shares() {
+        let tree = Tree::new();
+        let (free, held) = (validator(0), validator(1));
+        let shares = write(43, 7) + write(42, 0);
+        let seat = write(rank_key(&Msg::parse(&free).unwrap(), &OP).unwrap().len(), 20);
+        for (raw, place) in [(free, seat), (held, 0)] {
+            let new = cache(Some(raw.clone()), Some(vec![1; 7]));
+            let due = 1000 + write(22, raw.len()) + place + shares;
+            assert_eq!(cost(1 << 40, |m| delegate(&new, &tree, &OP, &ADDR, m)), (due, Ok(())));
+            assert_eq!(cost(due, |m| delegate(&new, &tree, &OP, &ADDR, m)).1, Ok(()));
+            assert!(cost(due - 1, |m| delegate(&new, &tree, &OP, &ADDR, m)).1.is_err());
+        }
+        assert_eq!(cost(9, |m| delegate(&cache(None, None), &tree, &OP, &ADDR, m)), (0, Err("missing validator")));
+        let alone = cache(Some(validator(0)), None);
+        assert_eq!(cost(9, |m| delegate(&alone, &tree, &OP, &ADDR, m)), (0, Err("missing delegation")));
+    }
+
+    #[test]
+    fn an_unbonding_pays_for_the_jail_and_the_removal() {
+        let tree = Tree::new();
+        let (free, held) = (validator(0), validator(1));
+        let old = cache(Some(free.clone()), Some(vec![1; 7]));
+        let jail = write(22, free.len() + 2) + 1000 + read(22, free.len() + 2);
+        let left = write(43, 7) + write(42, 0);
+        for (next, more) in [(&free, 0), (&held, jail)] {
+            for (shares, due) in [(Some(vec![1; 7]), left), (None, 2000)] {
+                let new = cache(Some(next.clone()), shares);
+                let got = cost(1 << 40, |m| unbond_shares(&old, &new, &tree, &OP, &ADDR, None, m));
+                assert_eq!(got, (read(22, free.len()) + more + due, Ok(())));
+            }
+        }
+        let gone = cache(None, None);
+        let kept = cost(1 << 40, |m| unbond_validator(&cache(Some(held.clone()), None), &tree, &OP, None, m));
+        assert_eq!(kept, (1000 + write(22, held.len()), Ok(())));
+        let removed = cost(1 << 40, |m| unbond_validator(&gone, &tree, &OP, Some(&held), m));
+        assert_eq!(removed, (kept.0 + read(22, held.len()) + 3000, Ok(())));
+        let lost = cost(9, |m| unbond_validator(&gone, &tree, &OP, None, m));
+        assert_eq!(lost, (0, Err("missing updated validator")));
+    }
+}

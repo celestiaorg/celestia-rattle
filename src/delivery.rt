@@ -1,139 +1,420 @@
-// One part of a block or of its parity, on its way from a peer. Reading also
-// does the checks of ValidateBasic of Go.
-use crate::{
-    messages::PART_BYTES,
-    merkle::digest,
-    proto::{Msg, bytes, integer, message},
-    rules::same,
-    wants::position,
-};
+// The packets of an IBC channel (ICS-4): whether a chain takes a packet, the
+// records that it keeps, and what the sender commits to. A chain takes each
+// packet once at most, and never one that timed out (proofs/DeliveryFacts.antt).
+use crate::access;
+use crate::cache::Cache;
+use crate::meter::Meter;
+use crate::sha256::hash;
+use crate::state::Tree;
 ghost { use Rattle.app.specs.Delivery as spec };
-ghost { use Rattle.app.specs.Wants as wants };
+ghost { from Rattle.app.specs.Iavl use now };
+ghost { from Rattle.app.specs.Access use store };
+ghost { from Rattle.app.specs.Cache use CanScan };
+ghost { from Rattle.app.specs.IavlEnds use CanRead };
+ghost { from Rattle.app.specs.IavlMap use Sorted };
+ghost { from Rattle.app.specs.Overlay use Same, root };
+ghost { from Rattle.app.specs.State use Map };
 
 type Res<T> = Result<T, &'static str>;
 
-pub struct Recovery {
-    pub height: i64,
-    pub round: i32,
-    pub index: usize,
-    pub data: Vec<u8>,
-    // The hash of the data, and the encoded Merkle proof if there is one.
-    pub hash: Vec<u8>,
-    pub proof: Option<Vec<u8>>,
+// The states in which a channel end takes packets: open, flushing for an
+// upgrade, and flushed.
+#[total]
+pub fn takes_packets(state: usize) -> bool
+    ensures { result ≡ true ↔ spec.Flows state }
+{
+    state == 3 || state == 5 || state == 6
+}
+
+// A flushed end has no packet left that an acknowledgement could be for.
+#[total]
+pub fn takes_acknowledgements(state: usize) -> bool
+    ensures { result ≡ true ↔ (state ≡ 3) ⊎ (state ≡ 5) }
+{
+    state == 3 || state == 5
 }
 
 #[total]
-pub fn encode_part(height: i64, round: i32, index: usize, data: &[u8], proof: &[u8]) -> Vec<u8>
-    ensures { result ≡ spec.part height round index data.now proof.now }
+pub fn sequence(raw: &[u8]) -> Option<usize>
+    ensures { result ≡ spec.sequence raw.now }
 {
-    let mut out = Vec::with_capacity(data.len().saturating_add(proof.len()).saturating_add(64));
-    integer(&mut out, 1, height as usize);
-    integer(&mut out, 2, round as usize);
-    integer(&mut out, 3, index);
-    bytes(&mut out, 4, data);
-    bytes(&mut out, 5, proof);
-    message(4, &out)
+    if raw.len() != 8 {
+        return None;
+    }
+    Some(usize::from_be_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]))
 }
 
-// Whether each hash of a proof has 32 bytes.
+// An upgrade of the channel settles all packets below its start.
 #[total]
-fn hashes(aunts: &[&[u8]]) -> bool
-    ensures { result ≡ spec.hashes aunts.now }
+pub fn obsolete(seq: usize, start: Option<&[u8]>) -> Option<bool>
+    ensures { result ≡ spec.obsolete seq (now start) }
 {
-    for a in aunts {
-        if a.len() != 32 {
-            return false;
+    match start {
+        None => Some(false),
+        Some(raw) => match sequence(raw) {
+            None => None,
+            Some(first) => Some(seq < first),
+        },
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Arrival {
+    New,
+    // The chain has this packet.
+    Again,
+    // An ordered channel waits for this packet first.
+    Early(usize),
+    Missing,
+    Broken,
+}
+
+// An unordered channel keeps a receipt for each packet. An ordered one keeps
+// the sequence of the next packet.
+#[total]
+pub fn arrival(ordered: bool, seq: usize, kept: Option<&[u8]>) -> Arrival
+    ensures { result ≡ spec.arrival ordered seq (now kept) }
+{
+    match kept {
+        None => {
+            if ordered {
+                Arrival::Missing
+            } else {
+                Arrival::New
+            }
+        }
+        Some(raw) => {
+            if !ordered {
+                return Arrival::Again;
+            }
+            match sequence(raw) {
+                None => Arrival::Broken,
+                Some(next) => {
+                    if seq < next {
+                        Arrival::Again
+                    } else if seq == next {
+                        Arrival::New
+                    } else {
+                        Arrival::Early(next)
+                    }
+                }
+            }
         }
     }
-    true
 }
 
-// A proof names the leaf of these bytes. Whether it leads to the root of the
-// block is for `parts.rt`.
+// The record that a new packet leaves.
 #[total]
-fn names(proof: &Msg, aunts: &[&[u8]], leaf: &[u8]) -> bool
-    ensures { result ≡ true → spec.Named proof.now.fields aunts.now leaf.now }
+pub fn record(ordered: bool, seq: usize) -> Vec<u8>
+    ensures { result ≡ spec.record' ordered seq }
 {
-    same(proof.b(3), leaf)
-        && proof.n(1) as i64 >= 0
-        && proof.n(2) as i64 >= 0
-        && aunts.len() <= 100
-        && hashes(aunts)
+    if ordered {
+        seq.wrapping_add(1).to_be_bytes().to_vec()
+    } else {
+        vec![1]
+    }
 }
 
-impl Recovery {
-    #[total]
-    pub fn decode(raw: &[u8]) -> Res<Self>
-        ensures { wants.Decoded spec.Sound result }
-    {
-        let m = Msg::parse(raw)?;
-        let (height, round) = position(&m, 1, 2)?;
-        let data = m.b(4);
-        if data.is_empty() || data.len() > PART_BYTES {
-            return Err("invalid part size");
-        }
-        let leaf = digest(0, data, &[]);
-        let raw = m.merged(5);
-        let proof = Msg::parse(&raw)?;
-        let aunts = proof.many(4);
-        let proven = !proof.b(3).is_empty() || !aunts.is_empty();
-        if proven && !names(&proof, &aunts, &leaf) {
-            return Err("invalid part proof");
-        }
-        let index = m.n(3) as u32 as usize;
-        let data = data.to_vec();
-        let proof = if proven { Some(raw) } else { None };
-        Ok(Self { height, round, index, data, hash: leaf, proof })
+#[total]
+pub fn channel_key(kind: &[u8], path: &str) -> Vec<u8>
+    ensures { result ≡ kind.now ++ path.now }
+{
+    let mut key = kind.to_vec();
+    key.extend_from_slice(path.as_bytes());
+    key
+}
+
+#[total]
+pub fn packet_key(kind: &[u8], path: &str, seq: &str) -> Vec<u8>
+    ensures { result ≡ spec.packet_key kind.now path.now seq.now }
+{
+    let mut key = kind.to_vec();
+    key.extend_from_slice(path.as_bytes());
+    key.extend_from_slice(b"/sequences/");
+    key.extend_from_slice(seq.as_bytes());
+    key
+}
+
+#[total]
+pub fn start_key(path: &str) -> Vec<u8>
+    ensures { result ≡ spec.start_key path.now }
+{
+    channel_key(b"recvStartSequence/", path)
+}
+
+#[total]
+pub fn arrival_key(ordered: bool, path: &str, seq: &str) -> Vec<u8>
+    ensures { result ≡ spec.arrival_key ordered path.now seq.now }
+{
+    if ordered {
+        channel_key(b"nextSequenceRecv/", path)
+    } else {
+        packet_key(b"receipts/", path, seq)
     }
+}
+
+// Whether the other end shows that it took the packet: on an ordered channel
+// it waits for a later one.
+#[total]
+pub fn arrived(ordered: bool, seq: usize, next: usize) -> bool
+    ensures { result ≡ true ↔ (ordered ≡ true) × (seq < next) }
+{
+    ordered && next > seq
+}
+
+// What the sender keeps of a packet: its timeout and the hash of its data.
+#[total]
+pub fn commitment(data: &[u8], revision: usize, height: usize, time: usize) -> Vec<u8>
+    ensures { result ≡ spec.commitment data.now revision height time }
+{
+    let mut input = time.to_be_bytes().to_vec();
+    input.extend_from_slice(&revision.to_be_bytes());
+    input.extend_from_slice(&height.to_be_bytes());
+    input.extend_from_slice(&hash(data.to_vec()));
+    hash(input)
+}
+
+// Take a packet, if it is new, and write its record. None is a packet from
+// before a channel upgrade.
+#[never_panics]
+pub fn receive(cache: &mut Cache, tree: &Tree, gas: &mut Meter, ordered: bool, path: &str, seq: usize, text: &str) -> Res<Option<Arrival>>
+    total_if { CanRead tree.now.nodes (root cache.old tree.now) }
+    ensures { (m : _) → Map tree.now.nodes (root cache.old tree.now) m → spec.Arrives ordered path.now text.now seq (store cache.old m) (store cache.new m) result }
+    ensures same { Same cache.old cache.new }
+{
+    let start = access::read(cache, tree, gas, &start_key(path))?;
+    if obsolete(seq, start).ok_or("bad receive sequence")? {
+        return Ok(None);
+    }
+    let key = arrival_key(ordered, path, text);
+    let kept = access::read(cache, tree, gas, &key)?;
+    let found = arrival(ordered, seq, kept);
+    if matches!(found, Arrival::New) {
+        access::set(cache, gas, key, record(ordered, seq))?;
+    }
+    Ok(Some(found))
+}
+
+// The sequence in the key of a record.
+#[total]
+fn number(key: &[u8], prefix: &[u8]) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n ↔ spec.Numbers prefix.now key.now n × (n < 2 ^ 64) }
+{
+    if key.len() < prefix.len() || !crate::rules::same(&key[..prefix.len()], prefix) {
+        return None;
+    }
+    std::str::from_utf8(&key[prefix.len()..]).ok()?.parse().ok()
+}
+
+// A range of this length looks for each sequence at once.
+const EACH: usize = 64;
+
+// Remove the records of a range, and read only those.
+#[never_panics]
+fn clear_each(cache: &mut Cache, tree: &Tree, kind: &[u8], path: &str, start: usize, stop: usize)
+    total_if { CanScan cache.old tree.now }
+    ensures { spec.Drops (spec.Cleared kind.now path.now start stop) cache.old cache.new }
+    ensures gone { (m : _) → Map tree.now.nodes (root cache.old tree.now) m → spec.Empties kind.now path.now start stop (store cache.new m) }
+{
+    let mut n = start;
+    while n < stop {
+        let seq = n.to_string();
+        let key = packet_key(kind, path, &seq);
+        if cache.read(tree, &key).is_some() {
+            cache.set(key, None);
+        }
+        n += 1;
+    }
+}
+
+// Remove those of these records that are in a range.
+#[total]
+fn clear_rows(cache: &mut Cache, kind: &[u8], path: &str, start: usize, stop: usize, keys: Vec<Vec<u8>>)
+    ensures { spec.Drops (spec.Cleared kind.now path.now start stop) cache.old cache.new }
+    ensures gone { (m : _) → Sorted m → spec.Without kind.now path.now start stop keys (store cache.new m) }
+{
+    let prefix = packet_key(kind, path, "");
+    for key in keys {
+        if let Some(n) = number(&key, &prefix) {
+            if n >= start && n < stop {
+                cache.set(key, None);
+            }
+        }
+    }
+}
+
+// Remove the records of a range: by number, or from the list of those that are
+// there when they are few.
+#[never_panics]
+fn clear(cache: &mut Cache, tree: &Tree, kind: &[u8], path: &str, start: usize, stop: usize)
+    total_if { CanScan cache.old tree.now }
+    ensures { spec.Drops (spec.Cleared kind.now path.now start stop) cache.old cache.new }
+    ensures gone { (m : _) → Map tree.now.nodes (root cache.old tree.now) m → spec.Empties kind.now path.now start stop (store cache.new m) }
+{
+    let count = stop.saturating_sub(start);
+    if count > EACH {
+        let few = count / 8;
+        let keys = cache.first_from(tree, &packet_key(kind, path, ""), &[], few);
+        if keys.len() < few {
+            clear_rows(cache, kind, path, start, stop, keys);
+            return;
+        }
+    }
+    clear_each(cache, tree, kind, path, start, stop);
+}
+
+// Remove the acknowledgements and the receipts in a range of sequences.
+#[never_panics]
+pub fn prune(cache: &mut Cache, tree: &Tree, path: &str, start: usize, stop: usize)
+    total_if { CanScan cache.old tree.now }
+    ensures { spec.Drops (spec.Pruned path.now start stop) cache.old cache.new }
+    ensures gone { (m : _) → Map tree.now.nodes (root cache.old tree.now) m → spec.Empties spec.acks path.now start stop (store cache.new m) × spec.Empties spec.receipts path.now start stop (store cache.new m) }
+{
+    clear(cache, tree, b"acks/", path, start, stop);
+    clear(cache, tree, b"receipts/", path, start, stop);
+}
+
+// The sequences of a channel after an upgrade. A new ordered channel goes on
+// where each end stopped. An older packet of the other end is obsolete.
+#[total]
+pub fn restart(cache: &mut Cache, gas: &mut Meter, path: &str, from: usize, to: usize, peer: usize, own: usize) -> Res<()>
+    ensures { (m : _) → Sorted m → spec.Restarts path.now from to peer own (store cache.old m) (store cache.new m) result }
+{
+    if from != to {
+        let (recv, ack) = match (from, to) {
+            (2, 1) => (1usize, 1usize),
+            (1, 2) => (peer, own),
+            _ => return Err("invalid ordering change"),
+        };
+        access::set(cache, gas, channel_key(b"nextSequenceRecv/", path), recv.to_be_bytes().to_vec())?;
+        access::set(cache, gas, channel_key(b"nextSequenceAck/", path), ack.to_be_bytes().to_vec())?;
+    }
+    access::set(cache, gas, start_key(path), peer.to_be_bytes().to_vec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // The body of a part message, without the envelope.
-    fn body(height: i64, data: &[u8], proof: &[u8]) -> Vec<u8> {
-        let raw = encode_part(height, 1, 3, data, proof);
-        Msg::parse(&raw).unwrap().b(4).to_vec()
-    }
-    fn proof(leaf: &[u8], total: i64, aunts: usize, size: usize) -> Vec<u8> {
-        let mut raw = vec![];
-        integer(&mut raw, 1, total as usize);
-        integer(&mut raw, 2, 1);
-        bytes(&mut raw, 3, leaf);
-        for _ in 0..aunts {
-            bytes(&mut raw, 4, &vec![9; size]);
-        }
-        raw
+    #[test]
+    fn a_receipt_or_a_later_sequence_stops_a_packet() {
+        assert_eq!(arrival(false, 4, None), Arrival::New);
+        assert_eq!(arrival(false, 4, Some(&[1])), Arrival::Again);
+        let next = 4usize.to_be_bytes();
+        assert_eq!(arrival(true, 3, Some(&next)), Arrival::Again);
+        assert_eq!(arrival(true, 4, Some(&next)), Arrival::New);
+        assert_eq!(arrival(true, 5, Some(&next)), Arrival::Early(4));
+        assert_eq!(arrival(true, 4, None), Arrival::Missing);
+        assert_eq!(arrival(true, 4, Some(&[4])), Arrival::Broken);
+        assert_eq!(record(true, 4), 5usize.to_be_bytes());
+        assert_eq!(record(false, 4), [1]);
     }
 
     #[test]
-    fn a_part_needs_a_proof_of_its_own_bytes_or_none() {
-        let leaf = digest(0, b"part", &[]);
-        let decode = |proof: &[u8]| Recovery::decode(&body(5, b"part", proof));
-        let got = decode(&proof(&leaf, 4, 2, 32)).unwrap();
-        assert_eq!((got.height, got.round, got.index), (5, 1, 3));
-        assert_eq!((got.data, got.hash), (b"part".to_vec(), leaf.clone()));
-        assert_eq!(got.proof, Some(proof(&leaf, 4, 2, 32)));
-        assert_eq!(decode(&[]).unwrap().proof, None);
-        assert!(decode(&proof(&leaf, 4, 100, 32)).is_ok());
-        for bad in [
-            proof(&leaf, 4, 101, 32),
-            proof(&leaf, 4, 2, 31),
-            proof(&leaf, -1, 2, 32),
-            proof(&[1; 32], 4, 2, 32),
-            proof(&[], 4, 1, 32),
-        ] {
-            assert_eq!(decode(&bad).err(), Some("invalid part proof"));
+    fn an_upgrade_ends_the_packets_before_it() {
+        assert_eq!(obsolete(4, None), Some(false));
+        assert_eq!(obsolete(4, Some(&5usize.to_be_bytes())), Some(true));
+        assert_eq!(obsolete(5, Some(&5usize.to_be_bytes())), Some(false));
+        assert_eq!(obsolete(5, Some(&[5])), None);
+    }
+
+    #[test]
+    fn keys_are_the_paths_of_ics_24() {
+        let path = "ports/transfer/channels/channel-7";
+        assert_eq!(start_key(path), b"recvStartSequence/ports/transfer/channels/channel-7");
+        assert_eq!(arrival_key(true, path, "9"), b"nextSequenceRecv/ports/transfer/channels/channel-7");
+        assert_eq!(arrival_key(false, path, "9"), b"receipts/ports/transfer/channels/channel-7/sequences/9");
+    }
+
+    #[test]
+    fn states_and_sequences_decide() {
+        let taken: Vec<usize> = (0..9).filter(|&s| takes_packets(s)).collect();
+        assert_eq!(taken, [3, 5, 6]);
+        let taken: Vec<usize> = (0..9).filter(|&s| takes_acknowledgements(s)).collect();
+        assert_eq!(taken, [3, 5]);
+        assert!(arrived(true, 4, 5) && !arrived(true, 4, 4) && !arrived(false, 4, 5));
+    }
+    const PATH: &str = "ports/transfer/channels/channel-7";
+
+    fn rows(cache: &Cache, tree: &Tree) -> Vec<(String, Vec<u8>)> {
+        let keys = cache.prefix_keys(tree, b"").into_iter();
+        keys.map(|k| (String::from_utf8(k.clone()).unwrap(), cache.read(tree, &k).unwrap().to_vec())).collect()
+    }
+
+    #[test]
+    fn a_store_takes_each_packet_once() {
+        let tree = Tree::new();
+        for ordered in [false, true] {
+            let mut failure = None;
+            let mut gas = Meter { used: 0, limit: 1_000_000, failure: &mut failure };
+            let mut cache = Cache::new();
+            cache.set(start_key(PATH), Some(3usize.to_be_bytes().to_vec()));
+            cache.set(channel_key(b"nextSequenceRecv/", PATH), Some(3usize.to_be_bytes().to_vec()));
+            let mut take = |seq: usize| receive(&mut cache, &tree, &mut gas, ordered, PATH, seq, &seq.to_string());
+            assert_eq!(take(2), Ok(None));
+            assert_eq!(take(3), Ok(Some(Arrival::New)));
+            assert_eq!(take(3), Ok(Some(Arrival::Again)));
+            assert_eq!(take(5), Ok(Some(if ordered { Arrival::Early(4) } else { Arrival::New })));
+            let marks = cache.mark();
+            gas.limit = 0;
+            assert_eq!(receive(&mut cache, &tree, &mut gas, ordered, PATH, 9, "9"), Err("out of gas"));
+            assert_eq!(cache.mark(), marks);
         }
     }
+
     #[test]
-    fn a_part_has_a_position_and_a_limited_size() {
-        let size = |n| Recovery::decode(&body(5, &vec![1; n], &[])).err();
-        assert_eq!(size(PART_BYTES), None);
-        assert_eq!(size(PART_BYTES + 1), Some("invalid part size"));
-        assert_eq!(size(0), Some("invalid part size"));
-        let low = Recovery::decode(&body(-1, b"part", &[])).err();
-        assert_eq!(low, Some("negative height or round"));
+    fn pruning_removes_only_the_range_of_the_channel() {
+        let mut tree = Tree::new();
+        for n in 1..12 {
+            tree.write(&packet_key(b"receipts/", PATH, &n.to_string()), Some(b"1"), 1).unwrap();
+        }
+        let mut cache = Cache::new();
+        for key in ["acks/ports/transfer/channels/channel-7/sequences/4", "acks/ports/transfer/channels/channel-7/sequences/x"] {
+            cache.set(key.as_bytes().to_vec(), Some(vec![2]));
+        }
+        cache.set(packet_key(b"receipts/", "ports/transfer/channels/channel-70", "4"), Some(vec![1]));
+        prune(&mut cache, &tree, PATH, 3, 11);
+        let left: Vec<String> = rows(&cache, &tree).into_iter().map(|(k, _)| k).collect();
+        let all = ["acks/ports/transfer/channels/channel-7/sequences/x",
+            "receipts/ports/transfer/channels/channel-7/sequences/1",
+            "receipts/ports/transfer/channels/channel-7/sequences/11",
+            "receipts/ports/transfer/channels/channel-7/sequences/2",
+            "receipts/ports/transfer/channels/channel-70/sequences/4"];
+        assert_eq!(left, all);
+    }
+
+    #[test]
+    fn a_list_and_the_numbers_remove_the_same_records() {
+        let mut tree = Tree::new();
+        for n in 0..20 {
+            tree.write(&packet_key(b"receipts/", PATH, &(n * 7).to_string()), Some(b"1"), 1).unwrap();
+        }
+        let mut cache = Cache::new();
+        cache.set(packet_key(b"receipts/", PATH, "14"), None);
+        cache.set(packet_key(b"receipts/", PATH, "15"), Some(vec![1]));
+        cache.set(packet_key(b"receipts/", "ports/transfer/channels/channel-70", "15"), Some(vec![1]));
+        for stop in [10, 75, 130, 200, 900] {
+            let (mut one, mut two) = (cache.clone(), cache.clone());
+            clear(&mut one, &tree, b"receipts/", PATH, 10, stop);
+            clear_each(&mut two, &tree, b"receipts/", PATH, 10, stop);
+            assert_eq!(rows(&one, &tree), rows(&two, &tree));
+        }
+    }
+
+    #[test]
+    fn an_upgrade_starts_the_sequences_again() {
+        let row = |kind: &str, n: usize| (format!("{kind}/{PATH}"), n.to_be_bytes().to_vec());
+        for (from, to, numbers) in [(1, 1, None), (2, 1, Some((1, 1))), (1, 2, Some((8, 9)))] {
+            let mut failure = None;
+            let mut gas = Meter { used: 0, limit: 1_000_000, failure: &mut failure };
+            let mut cache = Cache::new();
+            restart(&mut cache, &mut gas, PATH, from, to, 8, 9).unwrap();
+            let mut want = vec![];
+            if let Some((recv, ack)) = numbers {
+                want = vec![row("nextSequenceAck", ack), row("nextSequenceRecv", recv)];
+            }
+            want.push(row("recvStartSequence", 8));
+            assert_eq!(rows(&cache, &Tree::new()), want);
+        }
     }
 }

@@ -1,0 +1,403 @@
+// The queue of the times at which coins and validators leave. The store has the
+// lists and the records; this has the times and the validators in order.
+use crate::address::{decode, encode, prefixed_by};
+use crate::coins::account;
+use crate::iavl::less;
+use crate::leaving::{self, stamp};
+use crate::maturity::retire_each;
+use crate::overlay::Cache;
+use crate::pending::{self, append, settle};
+use crate::proto::Msg;
+use crate::queue_keys::{date_key, later, pair, pair_key};
+use crate::rank::compare;
+use crate::redelegations::triple;
+use crate::rules::same;
+use crate::state::Tree;
+use crate::table::{part, tail};
+use crate::unbonding::{Time, due, enqueue, first_later, time_of};
+use std::cmp::Ordering;
+ghost { use Rattle.app.specs.Cache as caches };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.KeyScan as scan };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+ghost { use Rattle.app.specs.Unbonding as unbonding };
+ghost { use Rattle.app.specs.Completions as spec };
+ghost { use Rattle.core.specs.Sequences.Sort as sorting };
+ghost { from native.List use drop };
+ghost { from std.List use ◌++◌, ◌∷◌, [] };
+
+type Res<T> = Result<T, &'static str>;
+pub type Row = (Time, usize, Vec<u8>);
+
+const OPERATOR: &[u8] = b"celestiavaloper";
+
+#[derive(Clone, Default)]
+pub struct Queue {
+    pub times: Vec<Time>,
+    // The end, the height at which it started, and the key of the validator.
+    pub validators: Vec<Row>,
+    pub now: Time,
+    pub height: usize,
+}
+
+// A pair or a triple whose entries are complete: its addresses as the list has
+// them, the delegator, what each entry pays, and the sum.
+pub struct Release {
+    pub pair: Vec<u8>,
+    pub delegator: Vec<u8>,
+    pub paid: Vec<(usize, u128)>,
+    pub sum: u128,
+}
+
+// The record of a redelegation and its places in the two indexes.
+#[total]
+pub fn keys(m: &Msg) -> Res<(Vec<u8>, Vec<u8>, Vec<u8>)>
+    ensures { (k source target : _) → result ≡ Ok (k, source, target) → spec.Triple m.now.fields k source target }
+{
+    let del = account(m.b(1))?;
+    let src = prefixed_by(m.b(2), OPERATOR)?;
+    let dst = prefixed_by(m.b(3), OPERATOR)?;
+    Ok((triple(0x34, &del, &src, &dst), triple(0x35, &src, &del, &dst), triple(0x36, &dst, &del, &src)))
+}
+
+// The entries of one pair that are complete are paid. None if the pair has no
+// record any more.
+#[never_panics]
+fn unbond(cache: &mut Cache, tree: &Tree, item: &[u8], now: Time) -> Res<Option<Release>>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (r : _) → result ≡ Ok r → spec.Unbonds now m cache.old cache.new item.now r }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let pair = Msg::parse(item)?;
+    let del = account(pair.b(1))?;
+    let op = decode(pair.b(2))?;
+    let Some((paid, sum)) = settle(
+        cache,
+        tree,
+        pair_key(0x32, &del, &op),
+        vec![pair_key(0x33, &op, &del)],
+        item,
+        3,
+        4,
+        now,
+        "payout overflow",
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Release { pair: item.to_vec(), delegator: del, paid, sum }))
+}
+
+// The same for one triple of a redelegation. Its coins stay where they are.
+#[never_panics]
+fn arrive(cache: &mut Cache, tree: &Tree, item: &[u8], now: Time) -> Res<Option<Release>>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (r : _) → result ≡ Ok r → spec.Arrives now m cache.old cache.new item.now r }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let (k, src, dst) = keys(&Msg::parse(item)?)?;
+    let Some((paid, sum)) = settle(cache, tree, k, vec![src, dst], item, 4, 3, now, "redelegation overflow")? else {
+        return Ok(None);
+    };
+    Ok(Some(Release { pair: item.to_vec(), delegator: Vec::new(), paid, sum }))
+}
+
+// The list at a time leaves the store, and its pairs or triples are complete.
+#[never_panics]
+fn drain(cache: &mut Cache, tree: &Tree, key: &[u8], now: Time, moves: bool, all: &mut Vec<Release>) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok tt → (new : _) × (all.new ≡ all.old ++ new) × spec.Drains now moves m cache.old cache.new key.now new }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let raw = cache.read(tree, key).ok_or("missing queue entry")?.to_vec();
+    cache.set(key.to_vec(), None);
+    let items = Msg::parse(&raw)?.many(1);
+    let mut i = 0usize;
+    while i < items.len() {
+        let item = items[i];
+        let done = if moves { arrive(cache, tree, item, now)? } else { unbond(cache, tree, item, now)? };
+        if let Some(r) = done {
+            all.push(r);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// The redelegations whose time has come.
+#[never_panics]
+pub fn arrivals(cache: &mut Cache, tree: &Tree, now: Time) -> Res<Vec<Release>>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) × caches.CanScan cache.old tree.now }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (all : _) → result ≡ Ok all → spec.Arrivals now m cache.old cache.new all }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let mut limit = date_key(now)?;
+    crate::table::put(&mut limit, 0, 0x42);
+    let list = cache.prefix_keys(tree, &[0x42]);
+    let mut all = Vec::new();
+    let mut i = 0usize;
+    while i < list.len() && !less(&limit, &list[i]) {
+        drain(cache, tree, &list[i], now, true, &mut all)?;
+        i += 1;
+    }
+    Ok(all)
+}
+
+#[total]
+fn turn(a: &Row, b: &Row) -> Ordering
+    ensures { result ≡ spec.turn a.now b.now }
+{
+    match compare(-(a.0.0 as i128), &[], -(b.0.0 as i128), &[]) {
+        Ordering::Equal => match compare(-(a.0.1 as i128), &[], -(b.0.1 as i128), &[]) {
+            Ordering::Equal => compare(-(a.1 as i128), &[], -(b.1 as i128), &[]),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+#[total]
+fn sort(rows: &mut [Row])
+    ensures moves { sorting.Moves rows }
+    ensures sorted { spec.InOrder rows.new }
+{
+    rows.sort_by(|a, b| turn(a, b));
+}
+
+// Whether a validator stays in the queue: its time has not come, or it is on hold.
+#[never_panics]
+fn stays(cache: &Cache, tree: &Tree, row: &Row, now: Time, height: usize) -> Res<bool>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → (stay : _) → result ≡ Ok stay → spec.Stays cache.now m now height row.now stay }
+{
+    if !due(row.0, now) || row.1 > height {
+        return Ok(true);
+    }
+    match cache.read(tree, &row.2) {
+        None => Ok(false),
+        Some(raw) => Ok(Msg::parse(raw)?.n(12) > 0),
+    }
+}
+
+impl Queue {
+    #[total]
+    pub fn begin(&mut self, h: usize, time: &[u8]) -> Res<()>
+        ensures { result ≡ Ok tt → unbonding.TimeOf time.now self.new.now × (self.new.height ≡ h) × (self.new.times ≡ self.old.times) × (self.new.validators ≡ self.old.validators) }
+    {
+        self.now = time_of(time)?;
+        self.height = h;
+        Ok(())
+    }
+
+    #[total]
+    pub fn now(&self) -> Time
+        ensures { result ≡ self.now.now }
+    {
+        self.now
+    }
+
+    #[total]
+    pub fn completion(&self, delay: &[u8]) -> Res<Time>
+        ensures { (t : _) → result ≡ Ok t → spec.Ends self.now.now delay.now t }
+    {
+        later(self.now, delay)
+    }
+
+    // Coins of a delegator start to unbond. The result is the time of the end,
+    // and the start of its text.
+    #[never_panics]
+    pub fn add(&mut self, cache: &mut Cache, tree: &Tree, params: &[u8], msg: &Msg, n: u128) -> Res<(Vec<u8>, Vec<u8>)>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (time text : _) → result ≡ Ok (time, text) → spec.Adds self.old self.new m params.now msg.now.fields n cache.old cache.new time text }
+        ensures rest { overlay.Same cache.old cache.new }
+    {
+        let p = Msg::parse(params)?;
+        let t = self.completion(p.b(1))?;
+        let q = date_key(t)?;
+        let time = stamp(t);
+        let del = account(msg.b(1))?;
+        let op = decode(msg.b(2))?;
+        let start = pair(&encode(&del), &msg.b(2).to_ascii_lowercase());
+        pending::enter(cache, tree, &del, &op, &start, p.n(3), self.height, &time, n)?;
+        let mut text = part(&q, 1, 19).to_vec();
+        text.push(90);
+        append(cache, tree, q, &start);
+        enqueue(&mut self.times, t);
+        Ok((time, text))
+    }
+
+    // The unbondings whose time has come.
+    #[never_panics]
+    pub fn payouts(&mut self, cache: &mut Cache, tree: &Tree) -> Res<Vec<Release>>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (all : _) → result ≡ Ok all → spec.Pays self.old self.new m cache.old cache.new all }
+        ensures rest { overlay.Same cache.old cache.new }
+    {
+        let count = first_later(&self.times, self.now);
+        let mut all = Vec::new();
+        let mut i = 0usize;
+        while i < count && i < self.times.len() {
+            let key = date_key(self.times[i])?;
+            drain(cache, tree, &key, self.now, false, &mut all)?;
+            i += 1;
+        }
+        self.times = tail(&self.times, count).to_vec();
+        Ok(all)
+    }
+
+    // A validator starts to leave.
+    #[never_panics]
+    pub fn remove_validator(&mut self, cache: &mut Cache, tree: &Tree, k: &[u8], params: &[u8]) -> Res<u128>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (n : _) → result ≡ Ok n → spec.Leaves self.old self.new m k.now params.now cache.old cache.new n }
+        ensures rest { overlay.Same cache.old cache.new }
+    {
+        let t = self.completion(Msg::parse(params)?.b(1))?;
+        let n = leaving::enlist(cache, tree, k, t, self.height)?;
+        self.validators.push((t, self.height, k.to_vec()));
+        Ok(n)
+    }
+
+    // A validator starts again before its end.
+    #[never_panics]
+    pub fn promote(&mut self, cache: &mut Cache, tree: &Tree, k: &[u8]) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok tt → spec.Returns self.old self.new m k.now cache.old cache.new }
+        ensures rest { overlay.Same cache.old cache.new }
+    {
+        if leaving::dismiss(cache, tree, k)? {
+            let mut kept = Vec::new();
+            let mut i = 0usize;
+            while i < self.validators.len() {
+                let row = &self.validators[i];
+                if !same(&row.2, k) {
+                    kept.push(row.clone());
+                }
+                i += 1;
+            }
+            self.validators = kept;
+        }
+        Ok(())
+    }
+
+    // The validators whose time has come: each one that is gone, with its key in
+    // x/slashing. The caller deletes that one after the hook of x/distribution.
+    #[never_panics]
+    pub fn mature_validators(&mut self, cache: &mut Cache, tree: &Tree) -> Res<Vec<(Vec<u8>, Vec<u8>)>>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (gone : _) → result ≡ Ok gone → spec.Matures self.old self.new m cache.old cache.new gone }
+        ensures rest { overlay.Same cache.old cache.new }
+    {
+        sort(&mut self.validators);
+        let gone = retire_each(cache, tree, &self.validators, self.now, self.height)?;
+        let mut kept = Vec::new();
+        let mut i = 0usize;
+        while i < self.validators.len() {
+            let row = &self.validators[i];
+            if stays(cache, tree, row, self.now, self.height)? {
+                kept.push(row.clone());
+            }
+            i += 1;
+        }
+        self.validators = kept;
+        Ok(gone)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::prefixed;
+    use crate::proto::{bytes, integer, message};
+    use crate::stakes::named;
+
+    fn time(seconds: usize) -> Vec<u8> {
+        let mut t = Vec::new();
+        integer(&mut t, 1, seconds);
+        t
+    }
+
+    fn params() -> Vec<u8> {
+        let mut p = message(1, &time(10));
+        integer(&mut p, 3, 7);
+        p
+    }
+
+    fn validator(op: &[u8], shares: &[u8]) -> Vec<u8> {
+        let mut any = message(1, b"/cosmos.crypto.ed25519.PubKey");
+        bytes(&mut any, 2, &message(1, &[7; 32]));
+        let mut v = message(1, &prefixed(op, OPERATOR));
+        bytes(&mut v, 2, &any);
+        integer(&mut v, 4, 3);
+        bytes(&mut v, 5, b"0");
+        bytes(&mut v, 6, shares);
+        v
+    }
+
+    #[test]
+    fn coins_are_paid_when_their_time_has_come() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let mut q = Queue::default();
+        q.begin(3, &time(100)).unwrap();
+        let mut msg = message(1, &encode(&[1; 20]));
+        bytes(&mut msg, 2, &prefixed(&[2; 20], OPERATOR));
+        let msg = Msg::parse(&msg).unwrap();
+        let (end, text) = q.add(&mut cache, &tree, &params(), &msg, 5).unwrap();
+        assert_eq!((end, text.as_slice()), (time(110), &b"1970-01-01T00:01:50Z"[..]));
+        assert_eq!(q.times, [(110, 0)]);
+
+        q.begin(4, &time(109)).unwrap();
+        assert!(q.payouts(&mut cache, &tree).unwrap().is_empty());
+        q.begin(5, &time(110)).unwrap();
+        let paid = q.payouts(&mut cache, &tree).unwrap();
+        assert_eq!(paid.len(), 1);
+        assert_eq!((&paid[0].delegator, &paid[0].paid, paid[0].sum), (&vec![1; 20], &vec![(1, 5)], 5));
+        assert!(q.times.is_empty());
+        assert!(cache.read(&tree, &pair_key(0x32, &[1; 20], &[2; 20])).is_none());
+    }
+
+    #[test]
+    fn a_validator_leaves_when_its_time_has_come() {
+        let tree = Tree::new();
+        for (shares, there) in [(b"0".as_slice(), false), (b"1", true)] {
+            let mut cache = Cache::new();
+            let key = named(0x21, &[2; 20]);
+            cache.set(key.clone(), Some(validator(&[2; 20], shares)));
+            let mut q = Queue::default();
+            q.begin(3, &time(100)).unwrap();
+            q.remove_validator(&mut cache, &tree, &key, &params()).unwrap();
+            assert_eq!(q.validators, [((110, 0), 3, key.clone())]);
+
+            q.begin(4, &time(109)).unwrap();
+            assert!(q.mature_validators(&mut cache, &tree).unwrap().is_empty());
+            assert_eq!(q.validators.len(), 1);
+            q.begin(5, &time(110)).unwrap();
+            assert_eq!(q.mature_validators(&mut cache, &tree).unwrap().len(), !there as usize);
+            assert!(q.validators.is_empty());
+            assert_eq!(cache.read(&tree, &key).is_some(), there);
+        }
+    }
+
+    #[test]
+    fn a_validator_that_returns_is_not_in_the_queue() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let key = named(0x21, &[2; 20]);
+        cache.set(key.clone(), Some(validator(&[2; 20], b"1")));
+        let mut q = Queue::default();
+        q.begin(3, &time(100)).unwrap();
+        q.remove_validator(&mut cache, &tree, &key, &params()).unwrap();
+        q.promote(&mut cache, &tree, &key).unwrap();
+        assert!(q.validators.is_empty());
+    }
+
+    #[test]
+    fn validators_are_in_the_order_of_their_ends() {
+        let row = |s: i64, n: usize, h: usize| ((s, n), h, vec![]);
+        let mut rows = vec![row(2, 0, 1), row(1, 5, 9), row(-1, 7, 9), row(1, 5, 2), row(1, 4, 9)];
+        sort(&mut rows);
+        assert_eq!(rows, [row(-1, 7, 9), row(1, 4, 9), row(1, 5, 2), row(1, 5, 9), row(2, 0, 1)]);
+    }
+}

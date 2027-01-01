@@ -1,0 +1,259 @@
+// The rewards of a delegation before app version 4, and the hooks that the staking
+// module calls: x/distribution/keeper of cosmos-sdk v0.46. A payment of rewards
+// moves coins from the module without making any. v046_distribution.rt has the
+// messages and shares out the fees of a block.
+use crate::{
+    address,
+    fixed::Value,
+    go_text::go_string,
+    proto::{bytes, integer},
+    v046_accounts::parse,
+    v046_earnings::{
+        add_reference, add_to_pool, commission_key, current_key, drop_reference, history_key, load, next_period,
+        outstanding_key, pay, rewards_between, save, slash_key, start, start_key,
+    },
+    v046_fees as fees,
+    v046_keys::key1,
+    v046_purse::{self as purse, Coin, intersect},
+    v046_store::{Ctx, Go, Stop},
+    v046_sums::{add_decimals, sub_decimals},
+    v046_validators::{self as validators, Delegation, Validator, valoper},
+    v046_vault::{int, text},
+};
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { use Rattle.app.specs.QueueKeys as queue };
+ghost { use Rattle.app.specs.V046Earnings as records };
+ghost { use Rattle.app.specs.V046Rewards as spec };
+ghost { use Rattle.app.specs.V046Store as store };
+ghost { use Rattle.app.specs.V046Validators as staking };
+
+const STORE: &[u8] = b"distribution";
+pub const NIL: &str = "runtime error: invalid memory address or nil pointer dereference";
+
+#[total]
+fn stopped<T>(log: &str) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    Err(Stop::Panic(String::from(log)))
+}
+
+// What a delegation earned up to the end of a period. A slash in between makes
+// the stake smaller.
+#[never_panics]
+fn rewards(ctx: &mut Ctx, v: &Validator, d: &Delegation, to: usize) -> Go<Vec<Coin>>
+    total_if { store.Ready ctx.old }
+    ensures { store.Quiet ctx.old ctx.new }
+{
+    let op = &d.operator;
+    let begin = start(ctx, &d.delegator, op)?;
+    let now = ctx.header.height;
+    let mut out = Vec::new();
+    if begin.height == now {
+        return Ok(out);
+    }
+    let mut from = begin.period;
+    let mut stake = begin.stake;
+    if now > begin.height {
+        let upper = slash_key(op, now.saturating_add(1));
+        let mut iter = ctx.range(STORE, &slash_key(op, begin.height), Some(&upper), false)?;
+        while let Some((_, raw)) = iter.next(ctx)? {
+            let m = parse(&raw)?;
+            let period = m.n(1);
+            let fraction = validators::decimal(m.b(2))?;
+            if period > from {
+                let part = rewards_between(ctx, op, from, period, &stake)?;
+                out = add_decimals(&out, &part)?;
+                stake = int(fees::after_slash(&stake, &fraction))?;
+                from = period;
+            }
+        }
+    }
+    let current = v.tokens_from_shares(&d.shares, false)?;
+    let Some(rest) = int(fees::settled(stake.clone(), &current))? else {
+        return Err(Stop::Panic(format!(
+            "calculated final stake for delegator {} greater than current stake\n\tfinal stake:\t{}\n\tcurrent stake:\t{}",
+            go_string(&address::encode(&d.delegator)),
+            stake.text(true),
+            current.text(true)
+        )));
+    };
+    let part = rewards_between(ctx, op, from, to, &rest)?;
+    add_decimals(&out, &part)
+}
+
+// Pay the rewards of a delegation. The parts of a coin go to the community.
+#[never_panics]
+pub fn withdraw(ctx: &mut Ctx, v: &Validator, d: &Delegation) -> Go<Vec<Coin>>
+    total_if { store.Ready ctx.old }
+    ensures { (paid : _) → result ≡ Ok paid → spec.Acts ctx.old ctx.new }
+    ensures coins { (paid : _) → result ≡ Ok paid → spec.Settles ctx.old ctx.new d.now.delegator }
+    ensures ready { store.Ready ctx.old → store.Ready ctx.new }
+{
+    let del = &d.delegator;
+    let op = &d.operator;
+    if !ctx.has(STORE, &start_key(op, del))? {
+        return Err(Stop::Error(5, STORE, String::from("no delegation distribution info")));
+    }
+    let period = next_period(ctx, &v.tokens, op)?;
+    let raw = rewards(ctx, v, d, period)?;
+    let (held, _) = load(ctx, &outstanding_key(op))?;
+    let earned = intersect(&raw, &held);
+    let (paid, rest) = int(purse::truncate(&earned))?;
+    if !paid.is_empty() {
+        pay(ctx, del, &paid)?;
+    }
+    let held = sub_decimals(&held, &earned)?;
+    save(ctx, &outstanding_key(op), &held, 0)?;
+    add_to_pool(ctx, &rest)?;
+    let begin = start(ctx, del, op)?;
+    drop_reference(ctx, op, begin.period)?;
+    ctx.delete(STORE, &start_key(op, del))?;
+    let amount = if paid.is_empty() { String::from("0stake") } else { text(&paid) };
+    let operator = valoper(op);
+    let delegator = address::encode(del);
+    ctx.emit(
+        b"withdraw_rewards",
+        &[(b"amount", amount.as_bytes()), (b"validator", &operator), (b"delegator", &delegator)],
+    );
+    Ok(paid)
+}
+
+// The staking hooks of the module.
+#[never_panics]
+fn validator(ctx: &mut Ctx, op: &[u8]) -> Go<Validator>
+    total_if { store.Ready ctx.old }
+    ensures { (v : _) → result ≡ Ok v → staking.Loads ctx.old (staking.validator op.now) (Some v) }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    match validators::get(ctx, op)? {
+        Some(v) => Ok(v),
+        None => stopped(NIL),
+    }
+}
+#[never_panics]
+fn delegation(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<Delegation>
+    total_if { store.Ready ctx.old }
+    ensures { (d : _) → result ≡ Ok d → staking.Holds ctx.old (queue.pair_key 49 del.now op.now) (Some d) }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    match validators::delegation(ctx, del, op)? {
+        Some(d) => Ok(d),
+        None => stopped(NIL),
+    }
+}
+#[never_panics]
+pub fn validator_created(ctx: &mut Ctx, op: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { result ≡ Ok tt → spec.Notes ctx.old ctx.new }
+{
+    validator(ctx, op)?;
+    save(ctx, &history_key(op, 0), &[], 1)?;
+    save(ctx, &current_key(op), &[], 1)?;
+    save(ctx, &commission_key(op), &[], 0)?;
+    save(ctx, &outstanding_key(op), &[], 0)
+}
+// Delete all records of a kind of a validator.
+#[never_panics]
+fn clear(ctx: &mut Ctx, prefix: u8, op: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { result ≡ Ok tt → 3 < prefix → records.Chosen ctx.old ctx.new }
+    ensures keeps { records.Keeps ctx.old ctx.new }
+{
+    let mut iter = ctx.iter(STORE, &key1(prefix, op))?;
+    while let Some((key, _)) = iter.next(ctx)? {
+        ctx.delete(STORE, &key)?;
+    }
+    Ok(())
+}
+// The commission goes to the operator, and all other rewards to the community.
+#[never_panics]
+fn close(ctx: &mut Ctx, op: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { result ≡ Ok tt → spec.Acts ctx.old ctx.new }
+    ensures coins { result ≡ Ok tt → spec.Settles ctx.old ctx.new op.now }
+    ensures ready { store.Ready ctx.old → store.Ready ctx.new }
+{
+    let (held, _) = load(ctx, &outstanding_key(op))?;
+    let (commission, _) = load(ctx, &commission_key(op))?;
+    if commission.is_empty() {
+        return add_to_pool(ctx, &held);
+    }
+    let held = sub_decimals(&held, &commission)?;
+    let (paid, rest) = int(purse::truncate(&commission))?;
+    add_to_pool(ctx, &rest)?;
+    if !paid.is_empty() {
+        pay(ctx, op, &paid)?;
+    }
+    add_to_pool(ctx, &held)
+}
+#[never_panics]
+pub fn validator_removed(ctx: &mut Ctx, op: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { result ≡ Ok tt → spec.Acts ctx.old ctx.new }
+    ensures coins { result ≡ Ok tt → spec.Settles ctx.old ctx.new op.now }
+    ensures ready { store.Ready ctx.old → store.Ready ctx.new }
+{
+    close(ctx, op)?;
+    ctx.delete(STORE, &outstanding_key(op))?;
+    ctx.delete(STORE, &commission_key(op))?;
+    clear(ctx, 8, op)?;
+    clear(ctx, 5, op)?;
+    ctx.delete(STORE, &current_key(op))
+}
+#[never_panics]
+pub fn before_shares(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { result ≡ Ok tt → spec.Acts ctx.old ctx.new }
+    ensures coins { result ≡ Ok tt → spec.Owed ctx.old ctx.new del.now op.now }
+{
+    let v = validator(ctx, op)?;
+    let d = delegation(ctx, del, op)?;
+    withdraw(ctx, &v, &d)?;
+    Ok(())
+}
+#[never_panics]
+pub fn before_delegation(ctx: &mut Ctx, op: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { result ≡ Ok tt → spec.Notes ctx.old ctx.new }
+{
+    let v = validator(ctx, op)?;
+    next_period(ctx, &v.tokens, op)?;
+    Ok(())
+}
+#[never_panics]
+pub fn after_delegation(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { result ≡ Ok tt → spec.Notes ctx.old ctx.new }
+{
+    let (_, current) = load(ctx, &current_key(op))?;
+    let period = current.wrapping_sub(1);
+    add_reference(ctx, op, period)?;
+    let v = validator(ctx, op)?;
+    let d = delegation(ctx, del, op)?;
+    let stake = v.tokens_from_shares(&d.shares, true)?;
+    let mut raw = Vec::new();
+    integer(&mut raw, 1, period);
+    bytes(&mut raw, 2, &stake.encode());
+    integer(&mut raw, 3, ctx.header.height);
+    ctx.set(STORE, &start_key(op, del), &raw)
+}
+#[never_panics]
+pub fn before_slashed(ctx: &mut Ctx, op: &[u8], fraction: &Value) -> Go<()>
+    total_if { store.Ready ctx.old }
+    ensures { result ≡ Ok tt → spec.Notes ctx.old ctx.new }
+    ensures part { result ≡ Ok tt → spec.Part fraction.now }
+    ensures ready { store.Ready ctx.old → store.Ready ctx.new }
+{
+    if fraction.negative() || Value::one().less(fraction) {
+        return Err(Stop::Panic(format!("fraction must be >=0 and <=1, current fraction: {}", fraction.text(true))));
+    }
+    let v = validator(ctx, op)?;
+    let period = next_period(ctx, &v.tokens, op)?;
+    add_reference(ctx, op, period)?;
+    let mut raw = Vec::new();
+    integer(&mut raw, 1, period);
+    bytes(&mut raw, 2, &fraction.encode());
+    let mut key = slash_key(op, ctx.header.height);
+    key.extend_from_slice(&(period as u64).to_be_bytes());
+    ctx.set(STORE, &key, &raw)
+}

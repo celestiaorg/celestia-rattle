@@ -1,0 +1,384 @@
+// What a fee grant still pays. A basic allowance has a limit for all fees and
+// a time at which it ends. A periodic one also has a limit for each period. A
+// restricted one holds another allowance and the messages that can use it.
+use crate::{
+    limits::{Limits, limit, put, subtract},
+    proto::{Msg, bytes, integer, message},
+    rules::same,
+};
+ghost { use Rattle.app.specs.Allowance as spec };
+ghost { use Rattle.app.specs.Coins as coins };
+ghost { use Rattle.app.specs.Minting as minting };
+ghost { from std.List use map };
+
+type Res<T> = Result<T, &'static str>;
+pub const BASIC: &[u8] = b"/cosmos.feegrant.v1beta1.BasicAllowance";
+pub const PERIODIC: &[u8] = b"/cosmos.feegrant.v1beta1.PeriodicAllowance";
+pub const ALLOWED: &[u8] = b"/cosmos.feegrant.v1beta1.AllowedMsgAllowance";
+
+// Why a grant does not pay a fee.
+#[derive(Debug, PartialEq)]
+pub enum Stop {
+    // The time of the grant is over.
+    Expired(&'static str),
+    // The fee is above a limit.
+    Exceeded(&'static str),
+    // The transaction has a message that cannot use the grant.
+    Message(&'static str),
+    // The grant cannot be read.
+    Bad(&'static str),
+}
+impl Stop {
+    #[total]
+    pub fn reason(&self) -> &'static str
+        ensures { result ≡ spec.reason self.now }
+    {
+        match self {
+            Stop::Expired(why) | Stop::Exceeded(why) | Stop::Message(why) | Stop::Bad(why) => why,
+        }
+    }
+}
+
+#[total]
+fn bad<T>(read: Res<T>) -> Result<T, Stop>
+    ensures { (it : _) → result ≡ Ok it → read ≡ Ok it }
+    ensures stops { (stop : _) → result ≡ Err stop → spec.Unread stop }
+{
+    match read {
+        Ok(it) => Ok(it),
+        Err(why) => Err(Stop::Bad(why)),
+    }
+}
+
+// The nanoseconds since 1970 of a timestamp or duration message.
+#[total]
+pub fn time(raw: &[u8]) -> Res<i128>
+    ensures { (t : ℤ) → result ≡ Ok t → minting.Stamp raw.now t }
+{
+    let m = Msg::parse(raw)?;
+    if m.n(2) >= 1_000_000_000 {
+        return Err("invalid allowance time");
+    }
+    Ok((m.n(1) as i64 as i128) * 1_000_000_000 + m.n(2) as i128)
+}
+
+#[total]
+pub fn timestamp(t: i128) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Written t out }
+{
+    if t < 0 || t / 1_000_000_000 > 253402300799 {
+        return Err("invalid reset time");
+    }
+    let mut out = Vec::new();
+    integer(&mut out, 1, (t / 1_000_000_000) as usize);
+    integer(&mut out, 2, (t % 1_000_000_000) as usize);
+    Ok(out)
+}
+
+// The end of the current period. Without one, it is the zero time of Go.
+#[total]
+fn renewal(data: &Msg) -> Res<i128>
+    ensures { (t : ℤ) → result ≡ Ok t → spec.Resets data.now.fields t }
+{
+    if data.many(5).is_empty() {
+        return Ok(-62_135_596_800_000_000_000);
+    }
+    time(data.b(5))
+}
+
+// The end of the period after a fee at `now`. After a long pause the next
+// period starts at `now`.
+#[total]
+fn renewed(now: i128, reset: i128, period: i128) -> i128
+    ensures { result ≡ spec.renewed now reset period }
+{
+    if now < reset {
+        return reset;
+    }
+    let next = reset.saturating_add(period);
+    if now > next {
+        now.saturating_add(period)
+    } else {
+        next
+    }
+}
+
+// The limit of a new period. The SDK falls back to the entire absolute balance
+// if any periodic denomination exceeds its remaining allowance.
+#[total]
+fn budget(total: &Limits, max: &Limits) -> Limits
+    ensures { coins.Fit total.now → coins.Fit max.now → spec.Budget total.now max.now result }
+{
+    if !total.is_empty() && subtract(total, max).is_none() {
+        total.clone()
+    } else {
+        max.clone()
+    }
+}
+
+// The limit for all fees, what is left of it, and the new allowance.
+struct Purse {
+    total: Limits,
+    left: Option<Limits>,
+    next: Vec<u8>,
+}
+
+#[total]
+fn purse(raw: &[u8], fee: &Limits, now: i128, expired: &'static str) -> Result<Purse, Stop>
+    ensures { (p : _) → result ≡ Ok p → spec.Basic raw.now fee.now now p.total p.left p.next }
+    ensures fit { (p : _) → result ≡ Ok p → coins.Fit p.total }
+    ensures stops { (stop : _) → result ≡ Err stop → spec.Early raw.now now stop }
+{
+    let basic = bad(Msg::parse(raw))?;
+    let ends = !basic.many(2).is_empty();
+    if ends && bad(time(basic.b(2)))? < now {
+        return Err(Stop::Expired(expired));
+    }
+    let total = bad(limit(basic.many(1)))?;
+    let left = subtract(&total, fee);
+    let mut next = Vec::new();
+    if let Some(left) = &left {
+        put(&mut next, 1, left);
+    }
+    if ends {
+        bytes(&mut next, 2, basic.b(2));
+    }
+    Ok(Purse { total, left, next })
+}
+
+// The new periodic allowance after the fee.
+#[total]
+fn periodic(data: &Msg, total: &Limits, next: &[u8], fee: &Limits, now: i128) -> Result<Vec<u8>, Stop>
+    ensures { (out : _) → result ≡ Ok out → coins.Fit total.now → spec.Periodic data.now.fields total.now next.now fee.now now out }
+    ensures stops { (stop : _) → result ≡ Err stop → coins.Fit total.now → coins.Fit fee.now → spec.Over data.now.fields total.now fee.now now stop }
+{
+    let reset = bad(renewal(data))?;
+    let period = bad(time(data.b(2)))?;
+    let max = bad(limit(data.many(3)))?;
+    let old = bad(limit(data.many(4)))?;
+    let available = if now >= reset { budget(total, &max) } else { old };
+    let Some(left) = subtract(&available, fee) else {
+        return Err(Stop::Exceeded("period limit: fee limit exceeded"));
+    };
+    let when = bad(timestamp(renewed(now, reset, period)))?;
+    let mut out = message(1, next);
+    bytes(&mut out, 2, data.b(2));
+    put(&mut out, 3, &max);
+    put(&mut out, 4, &left);
+    bytes(&mut out, 5, &when);
+    Ok(out)
+}
+
+#[total]
+fn listed(list: &[&[u8]], url: &[u8]) -> bool
+    ensures { result ≡ true ↔ spec.In url.now (map (λ it. it.now) list.now) }
+{
+    for one in list {
+        if same(one, url) {
+            return true;
+        }
+    }
+    false
+}
+
+// Each message of the transaction is in the list. Each step costs gas.
+#[total]
+fn allowed(list: &[&[u8]], items: Vec<&[u8]>, checks: &mut usize) -> Result<(), Stop>
+    ensures { result ≡ Ok tt → spec.Each (spec.Listed (map (λ it. it.now) list.now)) (map (λ it. it.now) items) }
+    ensures stops { (stop : _) → result ≡ Err stop → spec.Outside (map (λ it. it.now) list.now) (map (λ it. it.now) items) stop }
+{
+    *checks = checks.saturating_add(list.len());
+    for item in items {
+        *checks = checks.saturating_add(1);
+        let message = bad(Msg::parse(item))?;
+        if !listed(list, message.b(1)) {
+            return Err(Stop::Message(
+                "message does not exist in allowed messages: message not allowed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+// An allowance without limits has no fields, and Go omits it.
+#[total]
+pub fn packed(kind: &[u8], value: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.packed kind.now value.now }
+{
+    let mut out = message(1, kind);
+    if !value.is_empty() {
+        bytes(&mut out, 2, value);
+    }
+    out
+}
+
+// Pay a fee. The result is the new allowance, or none when nothing is left of it.
+#[total]
+pub fn accept(raw: &[u8], fee: &Limits, body: &Msg, now: i128, checks: &mut usize) -> Result<Option<Vec<u8>>, Stop>
+    ensures { (next : _) → result ≡ Ok next → spec.Pays fee.now (spec.parts 1 body.now.fields) now raw.now next }
+    ensures stops { (stop : _) → result ≡ Err stop → coins.Fit fee.now → spec.Stops fee.now (spec.parts 1 body.now.fields) now raw.now stop }
+{
+    let a = bad(Msg::parse(raw))?;
+    let kind = a.b(1);
+    let value = a.b(2);
+    let data = bad(Msg::parse(value))?;
+    if same(kind, ALLOWED) {
+        let list = data.many(2);
+        allowed(&list, body.many(1), checks)?;
+        let Some(updated) = accept(data.b(1), fee, body, now, checks)? else {
+            return Ok(None);
+        };
+        let mut out = message(1, &updated);
+        for url in list.iter() {
+            bytes(&mut out, 2, url);
+        }
+        return Ok(Some(packed(kind, &out)));
+    }
+    let base = same(kind, BASIC);
+    if !base && !same(kind, PERIODIC) {
+        return Err(Stop::Bad("unsupported allowance"));
+    }
+    let (inner, expired, exceeded) = if base {
+        (value, "basic allowance: fee allowance expired", "basic allowance: fee limit exceeded")
+    } else {
+        (data.b(1), "absolute limit: fee allowance expired", "absolute limit: fee limit exceeded")
+    };
+    let Purse { total, left, next } = purse(inner, fee, now, expired)?;
+    let out = if base { next } else { periodic(&data, &total, &next, fee, now)? };
+    if !total.is_empty() {
+        let Some(left) = left else {
+            return Err(Stop::Exceeded(exceeded));
+        };
+        if left.is_empty() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(packed(kind, &out)))
+}
+
+// The time at which an allowance ends, if it has one.
+#[total]
+pub fn expiration(raw: &[u8]) -> Res<Option<&[u8]>>
+    ensures { (end : _) → result ≡ Ok end → spec.Ends raw.now (elim end [ None ↦ None | Some it ↦ Some it.now ]) }
+{
+    let a = Msg::parse(raw)?;
+    let kind = a.b(1);
+    let value = a.b(2);
+    let data = Msg::parse(value)?;
+    if same(kind, ALLOWED) && !data.many(2).is_empty() {
+        return expiration(data.b(1));
+    }
+    let inner = if same(kind, BASIC) {
+        value
+    } else if same(kind, PERIODIC) {
+        if time(data.b(2))? < 0 || limit(data.many(3))?.is_empty() {
+            return Err("invalid allowance period");
+        }
+        limit(data.many(4))?;
+        data.b(1)
+    } else {
+        return Err("unsupported allowance");
+    };
+    let basic = Msg::parse(inner)?;
+    limit(basic.many(1))?;
+    let end = if basic.many(2).is_empty() { None } else { Some(basic.b(2)) };
+    Ok(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_allowance_without_limits_has_no_value() {
+        let grant = message(1, BASIC);
+        let mut fee = Limits::new();
+        let body = Msg::parse(&[]).unwrap();
+        for raw in [grant.clone(), [&grant[..], &[18, 0]].concat()] {
+            let next = accept(&raw, &fee, &body, 0, &mut 0).unwrap();
+            assert_eq!(next, Some(grant.clone()));
+        }
+        fee.clear();
+    }
+
+    fn any(url: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut out = message(1, url);
+        bytes(&mut out, 2, value);
+        out
+    }
+    fn at(seconds: usize) -> Vec<u8> {
+        let mut out = vec![];
+        integer(&mut out, 1, seconds);
+        out
+    }
+    fn coin(amount: &[u8]) -> Vec<u8> {
+        let mut out = message(1, b"utia");
+        bytes(&mut out, 2, amount);
+        out
+    }
+    // A period of 10 seconds with a limit of 5, of which `left` can be spent until `reset`.
+    fn period(total: &[u8], left: &[u8], reset: usize) -> Vec<u8> {
+        let mut basic = message(1, &coin(total));
+        bytes(&mut basic, 2, &at(1000));
+        let mut out = message(1, &basic);
+        bytes(&mut out, 2, &at(10));
+        bytes(&mut out, 3, &coin(b"5"));
+        bytes(&mut out, 4, &coin(left));
+        bytes(&mut out, 5, &at(reset));
+        any(PERIODIC, &out)
+    }
+
+    #[test]
+    fn the_last_end_counts() {
+        let mut basic = message(1, &coin(b"9"));
+        bytes(&mut basic, 2, &at(70));
+        bytes(&mut basic, 2, &at(50));
+        let grant = any(BASIC, &basic);
+        assert_eq!(expiration(&grant), Ok(Some(&at(50)[..])));
+        let body = Msg::parse(&[]).unwrap();
+        let late = accept(&grant, &Limits::new(), &body, 60_000_000_000, &mut 0);
+        assert!(matches!(late, Err(Stop::Expired(_))));
+    }
+
+    #[test]
+    fn a_period_has_its_own_limit() {
+        let fee = limit(vec![&coin(b"2")]).unwrap();
+        let body = Msg::parse(&[]).unwrap();
+        let pay = |raw: &[u8], now: i128| accept(raw, &fee, &body, now * 1_000_000_000, &mut 0);
+        // In the period, at its end, and long after it.
+        assert_eq!(pay(&period(b"100", b"3", 50), 49), Ok(Some(period(b"98", b"1", 50))));
+        assert_eq!(pay(&period(b"100", b"1", 50), 50), Ok(Some(period(b"98", b"3", 60))));
+        assert_eq!(pay(&period(b"100", b"1", 50), 90), Ok(Some(period(b"98", b"3", 100))));
+        // A new period has not more than the whole limit has.
+        assert_eq!(pay(&period(b"4", b"1", 50), 50), Ok(Some(period(b"2", b"2", 60))));
+        assert_eq!(pay(&period(b"2", b"5", 50), 50), Ok(None));
+        let why = "period limit: fee limit exceeded";
+        assert_eq!(pay(&period(b"100", b"1", 50), 49), Err(Stop::Exceeded(why)));
+        let why = "absolute limit: fee limit exceeded";
+        assert_eq!(pay(&period(b"1", b"5", 50), 49), Err(Stop::Exceeded(why)));
+        let why = "absolute limit: fee allowance expired";
+        assert_eq!(pay(&period(b"100", b"5", 50), 1001), Err(Stop::Expired(why)));
+        assert_eq!(expiration(&period(b"100", b"5", 50)), Ok(Some(&at(1000)[..])));
+    }
+
+    #[test]
+    fn only_messages_of_the_list_use_the_grant() {
+        let fee = limit(vec![&coin(b"2")]).unwrap();
+        let restricted = |amount: &[u8]| {
+            let mut out = message(1, &any(BASIC, &message(1, &coin(amount))));
+            bytes(&mut out, 2, b"/a");
+            bytes(&mut out, 2, b"/b");
+            any(ALLOWED, &out)
+        };
+        let mut checks = 0;
+        let body = message(1, &any(b"/b", b""));
+        let body = Msg::parse(&body).unwrap();
+        assert_eq!(accept(&restricted(b"7"), &fee, &body, 0, &mut checks), Ok(Some(restricted(b"5"))));
+        assert_eq!(accept(&restricted(b"2"), &fee, &body, 0, &mut checks), Ok(None));
+        assert_eq!(checks, 6);
+        let other = message(1, &any(b"/c", b""));
+        let other = Msg::parse(&other).unwrap();
+        let stop = accept(&restricted(b"7"), &fee, &other, 0, &mut checks);
+        assert!(matches!(stop, Err(Stop::Message(_))));
+    }
+}

@@ -1,11 +1,12 @@
 // Hyperlane and Warp use separate KV stores and shared router counters.
 use crate::{
-    Res,
+    Res, access,
     cache::Cache,
     cursor::Cursor,
     events::Results,
     gas::{HAS, Meter},
-    proto::{Msg, bytes, integer, message},
+    mailbox,
+    proto::{Msg, bytes, first, integer, message, scalar},
     state::{Store, Tree},
 };
 const ISM: &[u8] = b"/hyperlane.core.interchain_security.v1.MsgCreateNoopIsm";
@@ -89,13 +90,6 @@ impl Block {
         Ok(())
     }
 }
-pub fn hex(b: &[u8]) -> Vec<u8> {
-    let mut out = b"0x".to_vec();
-    for n in b {
-        out.extend_from_slice(format!("{n:02x}").as_bytes());
-    }
-    out
-}
 fn string(raw: &[u8]) -> String {
     crate::txdecode::go_string(raw)
 }
@@ -132,27 +126,12 @@ fn coin_set(gas: &RefCell<Meter>, coin: &Msg) -> Res<Value> {
     };
     Err(crate::gas::lend(gas)?.reject(111222, format!("invalid coin set {shown}: {reason}")))
 }
+pub use crate::mailbox::{digest, domain, hex, key};
 pub fn text(raw: &[u8]) -> Res<&str> {
     std::str::from_utf8(raw).map_err(|_| "invalid Hyperlane string")
 }
 pub fn id(raw: &[u8]) -> Res<usize> {
-    if raw.len() != 66 || !raw.starts_with(b"0x") || !raw[2..].iter().all(u8::is_ascii_hexdigit) {
-        return Err("invalid Hyperlane address");
-    }
-    usize::from_str_radix(text(&raw[50..])?, 16).map_err(|_| "invalid identifier")
-}
-pub fn key(prefix: &[u8], i: usize) -> Vec<u8> {
-    let mut k = prefix.to_vec();
-    k.extend_from_slice(&i.to_be_bytes());
-    k
-}
-pub fn domain(mut k: Vec<u8>, n: usize) -> Res<Vec<u8>> {
-    k.extend_from_slice(
-        &u32::try_from(n)
-            .map_err(|_| "invalid domain")?
-            .to_be_bytes(),
-    );
-    Ok(k)
+    mailbox::id(raw).ok_or("invalid Hyperlane address")
 }
 pub fn quote(raw: &[u8]) -> Vec<u8> {
     crate::amino::quote(raw).into_bytes()
@@ -167,21 +146,12 @@ fn optional(raw: &[u8]) -> Vec<u8> {
 pub fn num(n: usize) -> Vec<u8> {
     n.to_string().into_bytes()
 }
-pub fn digest(raw: &[u8]) -> Res<Vec<u8>> {
-    let mut h = vec![0; 32];
-    if !crate::keccak256(raw, &mut h) {
-        return Err("Keccak unavailable");
-    }
-    Ok(h)
-}
 fn empty_tree() -> Res<Vec<u8>> {
     let mut result = Vec::new();
     let mut zero = vec![0; 32];
     for _ in 0..32 {
         bytes(&mut result, 1, &zero);
-        let mut next = zero.clone();
-        next.extend_from_slice(&zero);
-        zero = digest(&next)?;
+        zero = mailbox::above(&zero, &zero)?;
     }
     Ok(result)
 }
@@ -198,8 +168,8 @@ pub struct Kv<'a, 'b> {
 }
 impl Kv<'_, '_> {
     pub fn get(&mut self, k: &[u8]) -> Res<Vec<u8>> {
-        let v = self.cache.read(self.tree, k);
-        crate::gas::lend(self.gas)?.read(k.len(), v.unwrap_or_default().len())?;
+        let mut gas = crate::gas::lend(self.gas)?;
+        let v = access::read(self.cache, self.tree, &mut gas, k)?;
         v.map(|v| v.to_vec()).ok_or("missing Hyperlane record")
     }
     // Reads a record whose absence the message server reports in its own words.
@@ -233,18 +203,13 @@ impl Kv<'_, '_> {
         Ok(items)
     }
     pub fn has(&mut self, k: &[u8]) -> bool {
-        let charged = crate::gas::lend(&self.gas).and_then(|mut gas| gas.charge(HAS, "Has"));
-        if charged.is_err() {
-            return false;
-        }
-        self.cache.read(self.tree, k).is_some()
+        crate::gas::lend(self.gas)
+            .and_then(|mut gas| access::has(self.cache, self.tree, &mut gas, k))
+            .unwrap_or(false)
     }
     pub fn set(&mut self, k: Vec<u8>, v: Vec<u8>) {
-        let charged = crate::gas::lend(&self.gas).and_then(|mut gas| gas.write(k.len(), v.len()));
-        if charged.is_err() {
-            return;
-        }
-        self.cache.set(k, Some(v));
+        // The meter keeps the failure.
+        let _ = crate::gas::lend(self.gas).and_then(|mut gas| access::set(self.cache, &mut gas, k, v));
     }
     pub fn next(&mut self, seq: u8, kind: u32) -> Res<(usize, Vec<u8>)> {
         let k = vec![0, seq];
@@ -264,11 +229,7 @@ impl Kv<'_, '_> {
             6 => b"router_app",
             _ => return Err("unknown router"),
         };
-        let mut raw = prefix.to_vec();
-        raw.resize(20, 0);
-        raw.extend_from_slice(&kind.to_be_bytes());
-        raw.extend_from_slice(&i.to_be_bytes());
-        Ok((i, hex(&raw)))
+        Ok((i, mailbox::address(prefix, kind, i)))
     }
 }
 
@@ -392,15 +353,11 @@ fn mailbox(
         );
     }
     let mut value = message(1, &address);
-    if !next_owner.is_empty() {
-        bytes(&mut value, 2, next_owner);
-    }
+    scalar(&mut value, 2, next_owner);
     integer(&mut value, 3, old.n(3));
     integer(&mut value, 4, old.n(4));
     for (j, v) in defaults.iter().enumerate() {
-        if !v.is_empty() {
-            bytes(&mut value, j.saturating_add(5), v);
-        }
+        scalar(&mut value, j.saturating_add(5), v);
     }
     integer(&mut value, 8, domain);
     core.set(key(&[0, 1], i), value);
@@ -408,17 +365,13 @@ fn mailbox(
 }
 
 fn token_bytes(t: &Msg, owner: &[u8], balance: &[u8], ism: &[u8]) -> Vec<u8> {
-    let mut v = message(1, t.b(1));
-    if !owner.is_empty() {
-        bytes(&mut v, 2, owner);
-    }
+    let mut v = first(1, t.b(1));
+    scalar(&mut v, 2, owner);
     integer(&mut v, 3, t.n(3));
-    bytes(&mut v, 4, t.b(4));
-    bytes(&mut v, 5, t.b(5));
+    scalar(&mut v, 4, t.b(4));
+    scalar(&mut v, 5, t.b(5));
     bytes(&mut v, 6, balance);
-    if !ism.is_empty() {
-        bytes(&mut v, 7, ism);
-    }
+    scalar(&mut v, 7, ism);
     v
 }
 
@@ -621,7 +574,7 @@ fn configure(
                 ],
             );
         } else {
-            bytes(&mut stored, 2, cfg.b(2));
+            scalar(&mut stored, 2, cfg.b(2));
             bytes(&mut stored, 3, &gas);
             warp.set(domain(key(&[2], i), cfg.n(1))?, stored);
             event(
@@ -675,8 +628,8 @@ fn configure(
     let response = message(1, &address);
     let mut v = response.clone();
     if url == MERKLE {
-        bytes(&mut v, 2, m.b(2));
-        bytes(&mut v, 3, owner);
+        scalar(&mut v, 2, m.b(2));
+        scalar(&mut v, 3, owner);
         bytes(&mut v, 4, &empty_tree()?);
         event(
             out,
@@ -688,7 +641,7 @@ fn configure(
             ],
         );
     } else {
-        bytes(&mut v, 2, owner);
+        scalar(&mut v, 2, owner);
         if url == ISM {
             let mut any = message(1, b"/hyperlane.core.interchain_security.v1.NoopISM");
             bytes(&mut any, 2, &v);
@@ -705,7 +658,7 @@ fn configure(
                 &[(b"noop_hook_id", quote(&address)), (b"owner", quote(owner))],
             );
         } else if url == IGP {
-            bytes(&mut v, 3, crate::bank::denom(m.b(2))?);
+            scalar(&mut v, 3, crate::bank::denom(m.b(2))?);
             event(
                 out,
                 url,
@@ -724,8 +677,8 @@ fn configure(
                 bank::denom(m.b(3))?.to_vec()
             };
             integer(&mut v, 3, if url == TOKEN { 1 } else { 2 });
-            bytes(&mut v, 4, m.b(2));
-            bytes(&mut v, 5, &denom);
+            scalar(&mut v, 4, m.b(2));
+            scalar(&mut v, 5, &denom);
             bytes(&mut v, 6, b"0");
             event(
                 out,
@@ -978,7 +931,7 @@ impl Funds<'_> {
         let (src, dst) = if deposit { (user, pool) } else { (pool, user) };
         let coin = |addr: &[u8]| bank::Payment {
             addr: addr.to_vec(),
-            coins: coins.to_vec(),
+            coins: coins.iter().map(|(d, n)| (*d, n.to_string())).collect(),
             display: Vec::new(),
         };
         let tx = bank::Transfer {
@@ -1021,11 +974,9 @@ fn claimable<'a>(igp: &Msg<'a>) -> Res<Vec<(&'a [u8], String)>> {
 }
 
 fn store_igp(core: &mut Kv, igp: &Msg, coins: &[(&[u8], String)]) -> Res<()> {
-    let mut v = message(1, igp.b(1));
-    if !igp.b(2).is_empty() {
-        bytes(&mut v, 2, igp.b(2));
-    }
-    bytes(&mut v, 3, igp.b(3));
+    let mut v = first(1, igp.b(1));
+    scalar(&mut v, 2, igp.b(2));
+    scalar(&mut v, 3, igp.b(3));
     for (d, n) in coins {
         let mut coin = message(1, d);
         bytes(&mut coin, 2, n.as_bytes());
@@ -1074,11 +1025,9 @@ fn move_igp(
         *why = Some(format!("{msg}: invalid owner"));
         return Err("invalid igp owner");
     }
-    let mut v = message(1, igp.b(1));
-    if !next.is_empty() {
-        bytes(&mut v, 2, next);
-    }
-    bytes(&mut v, 3, igp.b(3));
+    let mut v = first(1, igp.b(1));
+    scalar(&mut v, 2, next);
+    scalar(&mut v, 3, igp.b(3));
     for c in igp.many(4) {
         bytes(&mut v, 4, c);
     }
@@ -1211,10 +1160,8 @@ fn collateral(warp: &mut Kv, t: &Msg, n: &str, deposit: bool) -> Res<()> {
 
 fn record(core: &mut Kv, mb: &Msg, hash: &[u8], send: bool, why: &mut Option<String>) -> Res<()> {
     let i = id(mb.b(1))?;
-    let mut v = message(1, mb.b(1));
-    if !mb.b(2).is_empty() {
-        bytes(&mut v, 2, mb.b(2));
-    }
+    let mut v = first(1, mb.b(1));
+    scalar(&mut v, 2, mb.b(2));
     for f in 3..=4 {
         integer(
             &mut v,
@@ -1223,29 +1170,25 @@ fn record(core: &mut Kv, mb: &Msg, hash: &[u8], send: bool, why: &mut Option<Str
         );
     }
     for f in 5..=7 {
-        if !mb.b(f).is_empty() {
-            bytes(&mut v, f, mb.b(f));
-        }
+        scalar(&mut v, f, mb.b(f));
     }
     integer(&mut v, 8, mb.n(8));
-    let mut k = key(&[0, 3], i);
     // Dispatch indexes the message before updating the nonce. Receipt
     // writes the new count before checking for duplicate delivery.
-    k.extend_from_slice(hash);
     if send {
-        core.set(k, Vec::new());
+        core.set(mailbox::seen(i, hash), Vec::new());
         core.set(key(&[0, 1], i), v);
         return Ok(());
     }
     core.set(key(&[0, 1], i), v);
-    if core.has(&k) {
+    let new = mailbox::deliver(core.cache, core.tree, &mut *crate::gas::lend(core.gas)?, i, hash)?;
+    if !new {
         *why = Some(format!(
             "already received messsage with id {}",
             text(&hex(hash))?
         ));
         return Err("message already delivered");
     }
-    core.set(k, Vec::new());
     Ok(())
 }
 
@@ -1277,29 +1220,18 @@ fn insert(
     let tree = Msg::parse(hook.b(4))?;
     let index = tree.n(2);
     let mut next = Vec::new();
-    let mut node = hash.to_vec();
-    let mut inserted = false;
     let branches = tree.many(1);
     if branches.len() != 32 || index >= u32::MAX as usize {
         return Err("invalid Hyperlane tree");
     }
+    let (at, node) = mailbox::insert(&branches, index, hash)?;
     for (i, left) in branches.into_iter().enumerate() {
-        if !inserted && index.wrapping_shr(i as u32) & 1 == 0 {
-            bytes(&mut next, 1, &node);
-            inserted = true;
-        } else {
-            bytes(&mut next, 1, left);
-            if !inserted {
-                let mut pair = left.to_vec();
-                pair.extend_from_slice(&node);
-                node = digest(&pair)?;
-            }
-        }
+        bytes(&mut next, 1, if i == at { &node } else { left });
     }
     integer(&mut next, 2, index + 1);
-    let mut v = message(1, hook.b(1));
-    bytes(&mut v, 2, hook.b(2));
-    bytes(&mut v, 3, hook.b(3));
+    let mut v = first(1, hook.b(1));
+    scalar(&mut v, 2, hook.b(2));
+    scalar(&mut v, 3, hook.b(3));
     bytes(&mut v, 4, &next);
     core.set(k, v);
     event(
@@ -1525,14 +1457,18 @@ fn remote(
     })?;
     let mb = Msg::parse(&raw)?;
     hooks_set(&mb, why)?;
-    let mut payload = vec![3];
-    payload.extend_from_slice(&(mb.n(3) as u32).to_be_bytes());
-    payload.extend_from_slice(&(mb.n(8) as u32).to_be_bytes());
-    payload.extend_from_slice(&crate::wire::hex(text(crate::table::tail(&token.b(1), 2))?)?);
-    payload.extend_from_slice(&(dest as u32).to_be_bytes());
-    payload.extend_from_slice(&contract);
-    payload.extend_from_slice(&crate::wire::hex(text(crate::table::tail(&m.b(4), 2))?)?);
-    payload.extend_from_slice(&encoded);
+    let from = crate::wire::hex(text(crate::table::tail(&token.b(1), 2))?)?;
+    let mut body = crate::wire::hex(text(crate::table::tail(&m.b(4), 2))?)?;
+    body.extend_from_slice(&encoded);
+    let payload = mailbox::encode(&mailbox::Message {
+        version: 3,
+        nonce: mb.n(3) as u32,
+        origin: mb.n(8) as u32,
+        sender: &from,
+        destination: dest as u32,
+        recipient: &contract,
+        body: &body,
+    });
     let hash = digest(&payload)?;
     record(core, &mb, &hash, true, &mut None)?;
     event(
@@ -1631,16 +1567,16 @@ fn process(
     }
     crate::checkpoint::decode(m.b(3))
         .map_err(|_| reject(why, "failed to decode metadata".into()))?;
-    if b.len() < 77 {
+    let Some(message) = mailbox::decode(&b) else {
         return Err(reject(why, "invalid hyperlane message".into()));
+    };
+    if message.version != 3 {
+        return Err(reject(why, format!("unsupported message version {}", message.version)));
     }
-    if b[0] != 3 {
-        return Err(reject(why, format!("unsupported message version {}", b[0])));
-    }
-    let origin = u32::from_be_bytes(b[5..9].try_into().unwrap()) as usize;
-    let sender = hex(&b[9..41]);
-    let dest = u32::from_be_bytes(b[41..45].try_into().unwrap()) as usize;
-    let recipient = hex(&b[45..77]);
+    let origin = message.origin as usize;
+    let sender = hex(message.sender);
+    let dest = message.destination as usize;
+    let recipient = hex(message.recipient);
     let mailbox = text(m.b(1))?;
     let raw = core
         .get(&key(&[0, 1], id(m.b(1))?))
@@ -1707,11 +1643,7 @@ fn process(
     if !Msg::parse(&raw)?.b(2).eq_ignore_ascii_case(&sender) {
         return Err(reject(why, "invalid receiver contract".into()));
     }
-    let user = if b[77..89] == [0; 12] {
-        &b[89..109]
-    } else {
-        &b[77..109]
-    };
+    let user = mailbox::user(&b[77..109]);
     let digits = crate::sdk_math::Value::from_uint256(&b[109..141])?.text(false);
     let n = digits.as_str();
     match token.n(3) {
@@ -2058,7 +1990,7 @@ fn forward(
         let sender = bank::account(m.b(1))?;
         let coin = |a: Vec<u8>| bank::Payment {
             addr: a,
-            coins: vec![(&denom, price.as_str())],
+            coins: vec![(&denom, price.clone())],
             display: vec![],
         };
         let tx = bank::Transfer {
@@ -2079,14 +2011,12 @@ fn forward(
     }
     let router = warp.get(&k)?;
     let mut request = message(1, m.b(2));
-    bytes(&mut request, 2, t.b(1));
+    scalar(&mut request, 2, t.b(1));
     integer(&mut request, 3, dest);
     bytes(&mut request, 4, &recipient);
     bytes(&mut request, 5, amount_str.as_bytes());
-    if !hook.is_empty() {
-        bytes(&mut request, 6, &hook);
-    }
-    bytes(&mut request, 7, Msg::parse(&router)?.b(3));
+    scalar(&mut request, 6, &hook);
+    scalar(&mut request, 7, Msg::parse(&router)?.b(3));
     let mut quoted = message(1, &denom);
     bytes(&mut quoted, 2, price.as_bytes());
     bytes(&mut request, 8, &quoted);
@@ -2126,7 +2056,7 @@ fn forward(
             (b"token_id", quote(m.b(5))),
         ],
     );
-    let mut answer = message(1, d);
+    let mut answer = first(1, d);
     bytes(&mut answer, 2, amount_str.as_bytes());
     bytes(&mut answer, 3, msg_id);
     Ok(answer)
@@ -2292,8 +2222,8 @@ mod tests {
         let gas = RefCell::new(Meter { used: 0, limit: 1_000_000, failure: &mut failure });
         let mut core = Kv { cache: &mut cache, tree: &tree, zkism: None, gas: &gas };
         for want in [usize::MAX, 0, 1] {
-            let (got, _) = core.next(4, 42).unwrap();
-            assert_eq!(got, want);
+            let got = core.next(4, 42);
+            assert_eq!(got, Ok((want, mailbox::address(b"router_ism", 42, want))));
         }
     }
 }

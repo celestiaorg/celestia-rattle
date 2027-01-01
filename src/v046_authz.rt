@@ -1,14 +1,11 @@
 // The authz keeper of cosmos-sdk v0.46.
 use crate::{
-    address,
-    amino::quote,
-    proto::{Msg, bytes, integer, message},
+    proto::{Msg, bytes},
     txdecode::go_string,
     v046_auth as auth,
-    v046_coins::{self as coins, Coin, Coins, NIL},
-    v046_ctx::{
-        Ctx, Go, Stop, any, fail, panic, plain, read_time, rfc3339, sdk, sortable, timestamp,
-    },
+    v046_coins::{self as coins, NIL},
+    v046_ctx::{Ctx, Go, Stop, fail, panic, sdk, sortable},
+    v046_grants::{GENERIC, Grant, SEND, STAKE, TRANSFER, delete, error, now, remove, save, target, use_grant},
     v046_msgs as msgs,
     v046_staking::parts,
 };
@@ -16,58 +13,13 @@ use crate::{
 const STORE: &[u8] = b"authz";
 const GRANT: &[u8] = b"/cosmos.authz.v1beta1.MsgGrant";
 const REVOKE: &[u8] = b"/cosmos.authz.v1beta1.MsgRevoke";
-const GENERIC: &[u8] = b"/cosmos.authz.v1beta1.GenericAuthorization";
-const STAKE: &[u8] = b"/cosmos.staking.v1beta1.StakeAuthorization";
-const SEND: &[u8] = b"/cosmos.bank.v1beta1.SendAuthorization";
-const TRANSFER: &[u8] = crate::transfer_auth::URL;
 const DELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgDelegate";
 const UNDELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgUndelegate";
 const REDELEGATE: &[u8] = b"/cosmos.staking.v1beta1.MsgBeginRedelegate";
 const CANCEL: &[u8] = b"/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation";
-const BANK_SEND: &[u8] = b"/cosmos.bank.v1beta1.MsgSend";
-const IBC_TRANSFER: &[u8] = b"/ibc.applications.transfer.v1.MsgTransfer";
 
 pub fn supports(url: &[u8]) -> bool {
     [GRANT, REVOKE, msgs::EXEC].contains(&url)
-}
-fn error<T>(code: usize, text: &str) -> Go<T> {
-    let name = match code {
-        2 => "authorization not found",
-        3 => "expiration time of authorization should be more than current time",
-        4 => "unknown authorization type",
-        5 => "grant key not found",
-        6 => "authorization expired",
-        7 => "grantee and granter should be different",
-        9 => "authorization can be given to msg with only one signer",
-        _ => "max tokens should be positive",
-    };
-    let log = match text {
-        "" => name.into(),
-        _ => format!("{text}: {name}"),
-    };
-    fail(code, STORE, log)
-}
-
-// The message type of an authorization, given as an Any.
-fn target(auth: &Msg) -> Go<Vec<u8>> {
-    let m = Msg::parse(auth.b(2))?;
-    Ok(match auth.b(1) {
-        GENERIC => m.b(1),
-        SEND => BANK_SEND,
-        TRANSFER => IBC_TRANSFER,
-        STAKE => match m.n(4) as i32 {
-            1 => DELEGATE,
-            2 => UNDELEGATE,
-            3 => REDELEGATE,
-            _ => {
-                return panic(
-                    "cannot normalize authz type with types.AuthorizationType: unknown authorization type",
-                );
-            }
-        },
-        _ => return sdk(29, "expected <nil>, got <nil>"),
-    }
-    .to_vec())
 }
 fn validate_authorization(auth: &Msg) -> Go<()> {
     let m = Msg::parse(auth.b(2))?;
@@ -110,318 +62,6 @@ fn validate_authorization(auth: &Msg) -> Go<()> {
     }
 }
 
-// What an authorization becomes when it accepts a message.
-enum Next {
-    Same,
-    Used,
-    Changed(Vec<u8>),
-}
-fn less(limit: &[Coin], amount: Coins) -> Go<Coins> {
-    match coins::difference(limit, &coins::sanitize(amount)?)? {
-        (_, true) => sdk(5, "requested amount is more than spend limit"),
-        (left, false) => Ok(left),
-    }
-}
-fn accept(ctx: &mut Ctx, auth: &Msg, url: &[u8], raw: &[u8]) -> Go<Next> {
-    let a = Msg::parse(auth.b(2))?;
-    let m = Msg::parse(raw)?;
-    let mut out = vec![];
-    match auth.b(1) {
-        GENERIC => return Ok(Next::Same),
-        STAKE => return accept_stake(ctx, &a, url, &m),
-        SEND => {
-            if url != BANK_SEND {
-                return sdk(29, "type mismatch");
-            }
-            let left = less(&coins::sent(&a.many(1))?, coins::sent(&m.many(3))?)?;
-            if left.is_empty() {
-                return Ok(Next::Used);
-            }
-            coins::write(&mut out, 1, &left);
-        }
-        _ => {
-            if url != IBC_TRANSFER {
-                return sdk(29, "type mismatch");
-            }
-            let mut all = a.many(1);
-            let mut place = None;
-            for (i, raw) in all.iter().enumerate() {
-                let item = Msg::parse(raw)?;
-                if place.is_none() && item.b(1) == m.b(1) && item.b(2) == m.b(2) {
-                    place = Some((i, item));
-                }
-            }
-            let Some((i, item)) = place else {
-                return sdk(38, "requested port and channel allocation does not exist");
-            };
-            let receivers = item.many(4);
-            let mut allowed = receivers.is_empty();
-            for receiver in receivers {
-                ctx.gas.charge(30, "transfer authorization")?;
-                if receiver == m.b(5) {
-                    allowed = true;
-                    break;
-                }
-            }
-            if !allowed {
-                return sdk(7, "not allowed receiver address for transfer");
-            }
-            let token = Msg::parse(m.b(3))?;
-            if !coins::valid_denom(token.b(1)) {
-                return panic(format!("invalid denom: {}", go_string(token.b(1))));
-            }
-            let limit = coins::sent(&item.many(3))?;
-            let unlimited = coins::number(crate::transfer_auth::UNLIMITED)?;
-            if coins::amount_of(&limit, token.b(1)) == unlimited {
-                return Ok(Next::Same);
-            }
-            let left = less(&limit, coins::sent(&[m.b(3)])?)?;
-            let mut next = message(1, item.b(1));
-            if left.is_empty() {
-                let rest = crate::table::tail(&all, i.saturating_add(1)).to_vec();
-                all.truncate(i);
-                all.extend_from_slice(&rest);
-                if all.is_empty() {
-                    return Ok(Next::Used);
-                }
-            } else {
-                if item.b(1).is_empty() {
-                    next.clear();
-                }
-                if !item.b(2).is_empty() {
-                    bytes(&mut next, 2, item.b(2));
-                }
-                coins::write(&mut next, 3, &left);
-                for receiver in item.many(4) {
-                    bytes(&mut next, 4, receiver);
-                }
-                crate::table::put(&mut all, i, next.as_slice());
-            }
-            for raw in all {
-                bytes(&mut out, 1, raw);
-            }
-        }
-    }
-    Ok(Next::Changed(any(auth.b(1), &out)))
-}
-fn accept_stake(ctx: &mut Ctx, a: &Msg, url: &[u8], m: &Msg) -> Go<Next> {
-    let (validator, amount) = match url {
-        DELEGATE | UNDELEGATE => (m.b(2), m.b(3)),
-        REDELEGATE => (m.b(3), m.b(4)),
-        _ => return sdk(18, "unknown msg type"),
-    };
-    let refuse = |who: &[u8]| {
-        let who = go_string(who);
-        sdk(4, format!("cannot delegate/undelegate to {who} validator"))
-    };
-    let policy = a.last_message(&[2, 3]);
-    if let Some((tag, raw)) = policy {
-        let list = Msg::parse(raw)?.many(1);
-        let mut found = false;
-        for v in &list {
-            ctx.gas.charge(10, "stake authorization")?;
-            if *v == validator {
-                found = true;
-                break;
-            }
-        }
-        if (tag == 3 && found) || (tag == 2 && !found && !list.is_empty()) {
-            return refuse(validator);
-        }
-    }
-    let mut out = vec![];
-    if let Some((_, max)) = a.last_message(&[1]) {
-        let (max, asked) = (coins::single(max)?, coins::single(amount)?);
-        if max.denom != asked.denom {
-            let names = [go_string(&max.denom), go_string(&asked.denom)].join(", ");
-            return plain(format!("invalid coin denoms: {names}"));
-        }
-        let left = coins::int(max.amount.int_difference(&asked.amount))?;
-        if left.negative() {
-            return plain("negative coin amount");
-        }
-        if left.zero() {
-            return Ok(Next::Used);
-        }
-        bytes(&mut out, 1, &Coin::new(&max.denom, left).encode());
-    }
-    if let Some((tag, raw)) = policy {
-        bytes(&mut out, tag, raw);
-    }
-    integer(&mut out, 4, a.n(4));
-    Ok(Next::Changed(any(STAKE, &out)))
-}
-
-struct Grant {
-    // google.protobuf.Any, if there is one.
-    auth: Option<Vec<u8>>,
-    expires: Option<i128>,
-}
-impl Grant {
-    fn decode(raw: &[u8]) -> Go<Self> {
-        let m = Msg::parse(raw)?;
-        // Go packs the authorization again.
-        let auth = match m.last_message(&[1]) {
-            Some((_, raw)) => {
-                let held = Msg::parse(raw)?;
-                Some(any(held.b(1), held.b(2)))
-            }
-            None => None,
-        };
-        Ok(Self {
-            auth,
-            expires: match m.last_message(&[2]) {
-                Some((_, raw)) => Some(read_time(raw)?),
-                None => None,
-            },
-        })
-    }
-    fn encode(&self) -> Vec<u8> {
-        let mut out = message(1, self.auth.as_deref().unwrap_or_default());
-        if let Some(time) = self.expires {
-            bytes(&mut out, 2, &timestamp(time));
-        }
-        out
-    }
-}
-fn names(granter: &[u8], grantee: &[u8]) -> Vec<u8> {
-    let sized = crate::v046_bank::sized;
-    [sized(granter), sized(grantee)].concat()
-}
-fn grant_key(granter: &[u8], grantee: &[u8], url: &[u8]) -> Vec<u8> {
-    [&[1], names(granter, grantee).as_slice(), url].concat()
-}
-fn queue_key(time: i128, granter: &[u8], grantee: &[u8]) -> Go<Vec<u8>> {
-    let time = sortable(time)?;
-    Ok([&[2], time.as_slice(), &names(granter, grantee)].concat())
-}
-fn load(ctx: &mut Ctx, key: &[u8]) -> Go<Option<Grant>> {
-    match ctx.get(STORE, key)? {
-        Some(raw) => Ok(Some(Grant::decode(&raw)?)),
-        None => Ok(None),
-    }
-}
-fn set_queue(ctx: &mut Ctx, key: &[u8], urls: &[&[u8]]) -> Go<()> {
-    let mut out = vec![];
-    for url in urls {
-        bytes(&mut out, 1, url);
-    }
-    ctx.set(STORE, key, &out)
-}
-fn dequeue(ctx: &mut Ctx, time: i128, granter: &[u8], grantee: &[u8], url: &[u8]) -> Go<()> {
-    let key = queue_key(time, granter, grantee)?;
-    let Some(raw) = ctx.get(STORE, &key)? else {
-        return error(
-            5,
-            "can't remove grant from the expire queue, grant key not found",
-        );
-    };
-    let mut urls = Msg::parse(&raw)?.many(1);
-    for i in 0..urls.len() {
-        ctx.gas.charge(20, "grant queue")?;
-        if urls[i] == url {
-            urls.swap_remove(i);
-            return set_queue(ctx, &key, &urls);
-        }
-    }
-    Ok(())
-}
-fn emit(ctx: &mut Ctx, kind: &[u8], granter: &[u8], grantee: &[u8], url: &[u8]) {
-    let text = |raw: &[u8]| quote(raw).into_bytes();
-    ctx.emit(
-        kind,
-        &[
-            (b"grantee", &text(&address::encode(grantee))),
-            (b"granter", &text(&address::encode(granter))),
-            (b"msg_type_url", &text(url)),
-        ],
-    );
-}
-fn save(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], grant: &Grant) -> Go<()> {
-    let raw = grant.auth.as_deref().unwrap_or_default();
-    let url = target(&Msg::parse(raw)?)?;
-    let now = ctx.header.unix_nanos();
-    if let Some(time) = grant.expires.filter(|t| *t <= now) {
-        let (now, time) = (rfc3339(now)?, rfc3339(time)?);
-        return error(
-            3,
-            &format!(
-                "expiration must be after the current block time ({}), got {}",
-                go_string(&now),
-                go_string(&time)
-            ),
-        );
-    }
-    let key = grant_key(granter, grantee, &url);
-    let old = load(ctx, &key)?.and_then(|g| g.expires);
-    if old != grant.expires {
-        if let Some(time) = old {
-            dequeue(ctx, time, granter, grantee, &url)?;
-        }
-        if let Some(time) = grant.expires {
-            let key = queue_key(time, granter, grantee)?;
-            let raw = ctx.get(STORE, &key)?.unwrap_or_default();
-            let mut urls = Msg::parse(&raw)?.many(1);
-            urls.push(&url);
-            set_queue(ctx, &key, &urls)?;
-        }
-    }
-    ctx.set(STORE, &key, &grant.encode())?;
-    emit(
-        ctx,
-        b"cosmos.authz.v1beta1.EventGrant",
-        granter,
-        grantee,
-        &url,
-    );
-    Ok(())
-}
-fn remove(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], url: &[u8]) -> Go<()> {
-    let key = grant_key(granter, grantee, url);
-    let Some(grant) = load(ctx, &key)? else {
-        let key = go_string(&key);
-        return error(2, &format!("failed to delete grant with key {key}"));
-    };
-    if let Some(time) = grant.expires {
-        dequeue(ctx, time, granter, grantee, url)?;
-    }
-    ctx.delete(STORE, &key)?;
-    emit(
-        ctx,
-        b"cosmos.authz.v1beta1.EventRevoke",
-        granter,
-        grantee,
-        url,
-    );
-    Ok(())
-}
-// Check that a grant allows a message, and update the grant.
-fn spend(ctx: &mut Ctx, granter: &[u8], grantee: &[u8], url: &[u8], raw: &[u8]) -> Go<()> {
-    let key = grant_key(granter, grantee, url);
-    let Some(grant) = load(ctx, &key)? else {
-        let key = go_string(&key);
-        return error(2, &format!("failed to update grant with key {key}"));
-    };
-    if grant.expires.is_some_and(|t| t < ctx.header.unix_nanos()) {
-        return error(6, "");
-    }
-    let Some(held) = &grant.auth else {
-        return sdk(29, "authorization is nil");
-    };
-    match accept(ctx, &Msg::parse(held)?, url, raw)? {
-        Next::Same => Ok(()),
-        Next::Used => remove(ctx, granter, grantee, url),
-        Next::Changed(next) => {
-            let key = grant_key(granter, grantee, &target(&Msg::parse(&next)?)?);
-            let Some(mut grant) = load(ctx, &key)? else {
-                return error(2, "");
-            };
-            grant.auth = Some(next);
-            ctx.set(STORE, &key, &grant.encode())
-        }
-    }
-}
-
 // The message router of baseapp. It lets a zero amount pass.
 pub fn route(ctx: &mut Ctx, url: &[u8], raw: &[u8]) -> Go<Vec<u8>> {
     if let Err(why) = msgs::validate(url, raw) {
@@ -452,7 +92,7 @@ fn execute_all(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
             return error(9, "");
         };
         if *granter != grantee {
-            spend(ctx, granter, &grantee, url, raw)?;
+            use_grant(ctx, granter, &grantee, url, raw)?;
         }
         if !msgs::known(url) {
             let url = go_string(url);
@@ -541,7 +181,7 @@ pub fn begin_block(ctx: &mut Ctx) -> Go<()> {
             .map_err(|_| "invalid grant queue")?;
         ctx.delete(STORE, &key)?;
         for url in Msg::parse(&raw)?.many(1) {
-            ctx.delete(STORE, &grant_key(&granter, &grantee, url))?;
+            delete(ctx, &granter, &grantee, url)?;
         }
     }
     Ok(())
@@ -556,7 +196,7 @@ pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
             }
         }
         let grant = Grant::decode(&rest)?;
-        if grant.expires.is_some_and(|t| t < ctx.header.unix_nanos()) {
+        if grant.expires.is_some_and(|t| t < now(ctx)) {
             continue;
         }
         let (granter, grantee) = (auth::account(m.b(1))?, auth::account(m.b(2))?);

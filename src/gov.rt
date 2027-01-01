@@ -4,14 +4,16 @@ use crate::{
     cache::Cache,
     cursor::Cursor,
     gas,
-    limits::{self, Limits},
+    govern::{self, Ballot, Coin, ONE, Roll, closed, deadline, funded},
+    limits,
     mint::amount,
     params,
-    poll::{self, Counts, Outcome, outcome},
-    proto::{Msg, bytes, integer},
+    proto::{Msg, bytes, integer, scalar},
+    queue_keys::id_key,
     sdk_math::Value,
     state::Tree,
 };
+pub use crate::govern::queue;
 pub const OLD_VOTE: &[u8] = b"/cosmos.gov.v1beta1.MsgVote";
 pub const OLD_WEIGHTED: &[u8] = b"/cosmos.gov.v1beta1.MsgVoteWeighted";
 pub const OLD_DEPOSIT: &[u8] = b"/cosmos.gov.v1beta1.MsgDeposit";
@@ -26,18 +28,8 @@ pub fn supports(url: &[u8]) -> bool {
         || url == EXEC_LEGACY
         || url == CANCEL
 }
-const ONE: u128 = 1_000_000_000_000_000_000;
-
-fn id_key(prefix: u8, id: usize) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&id.to_be_bytes());
-    k
-}
 pub fn vote_key(id: usize, addr: &[u8]) -> Vec<u8> {
-    let mut k = id_key(0x20, id);
-    k.push(addr.len() as u8);
-    k.extend_from_slice(addr);
-    k
+    govern::owner_key(0x20, id, addr)
 }
 
 pub struct Vote {
@@ -46,9 +38,30 @@ pub struct Vote {
     pub options: String,
 }
 
-// Go accepts a sign before a decimal, and stores the text as sent.
-fn portion(text: &[u8]) -> Res<u128> {
-    amount(&crate::sdk_math::Value::decimal(text)?.encode())
+// The text of Go for an option that is not valid.
+fn wrong_option(index: usize, text: &[u8], simple: bool) -> String {
+    let label = match index {
+        0 => "VOTE_OPTION_UNSPECIFIED".to_string(),
+        1 => "VOTE_OPTION_YES".to_string(),
+        2 => "VOTE_OPTION_ABSTAIN".to_string(),
+        3 => "VOTE_OPTION_NO".to_string(),
+        4 => "VOTE_OPTION_NO_WITH_VETO".to_string(),
+        _ if simple => (index as i32).to_string(),
+        _ => (index as u8).to_string(),
+    };
+    if simple {
+        return label;
+    }
+    let mut reason = String::new();
+    if index != 0 {
+        reason.push_str(&format!("option:{label} "));
+    }
+    if !text.is_empty() {
+        let mut weight = b"weight:".to_vec();
+        crate::compact::quoted(&mut weight, text);
+        reason.push_str(&crate::txdecode::go_string(&weight));
+    }
+    reason
 }
 
 pub fn cast(
@@ -62,9 +75,6 @@ pub fn cast(
     let id = m.n(1);
     let addr = bank::account(m.b(2))?;
     let voter = address::encode(&addr);
-    let mut encoded = Vec::new();
-    integer(&mut encoded, 1, id);
-    bytes(&mut encoded, 2, &voter);
     let mut options = Vec::new();
     let simple = matches!(any.b(1), VOTE | OLD_VOTE);
     if simple {
@@ -88,62 +98,27 @@ pub fn cast(
             options.push((option.n(1), weight));
         }
     }
-    let mut seen = [false; 5];
-    let mut total = 0u128;
+    let checked = govern::ballot(&options);
+    let refusal = match checked {
+        Ballot::Fair => None,
+        Ballot::Wrong(i) => {
+            let (index, text) = options.get(i).ok_or("invalid vote option")?;
+            Some((wrong_option(*index, text, simple), "invalid vote option"))
+        }
+        Ballot::Twice => Some(("duplicated vote option".to_string(), "duplicate option")),
+        Ballot::Over => Some(("total weight overflow 1.00".to_string(), "invalid total weight")),
+        Ballot::Under => {
+            Some(("total weight lower than 1.00".to_string(), "invalid total weight"))
+        }
+    };
+    if let Some((reason, err)) = refusal {
+        *detail = Some((7, format!("{reason}: invalid vote option")));
+        return Err(err);
+    }
     let mut labels = Vec::new();
-    for (index, text) in options {
-        let text = text.as_slice();
-        let weight = portion(text).unwrap_or(0);
-        if !(1..=4).contains(&index) || weight == 0 || weight > ONE {
-            let label = match index {
-                0 => "VOTE_OPTION_UNSPECIFIED".to_string(),
-                1 => "VOTE_OPTION_YES".to_string(),
-                2 => "VOTE_OPTION_ABSTAIN".to_string(),
-                3 => "VOTE_OPTION_NO".to_string(),
-                4 => "VOTE_OPTION_NO_WITH_VETO".to_string(),
-                _ if simple => (index as i32).to_string(),
-                _ => (index as u8).to_string(),
-            };
-            let mut reason = String::new();
-            if simple {
-                reason = label;
-            } else {
-                if index != 0 {
-                    reason.push_str(&format!("option:{label} "));
-                }
-                if !text.is_empty() {
-                    let mut weight = b"weight:".to_vec();
-                    crate::compact::quoted(&mut weight, text);
-                    reason.push_str(&crate::txdecode::go_string(&weight));
-                }
-            }
-            *detail = Some((7, format!("{reason}: invalid vote option")));
-            return Err("invalid vote option");
-        }
-        if crate::table::at(&seen, index) {
-            *detail = Some((7, "duplicated vote option: invalid vote option".to_string()));
-            return Err("duplicate option");
-        }
-        crate::table::put(&mut seen, index, true);
-        total = total.saturating_add(weight);
-        let mut option = Vec::new();
-        integer(&mut option, 1, index);
-        bytes(&mut option, 2, text);
-        bytes(&mut encoded, 4, &option);
+    for (index, text) in &options {
         let weight = std::str::from_utf8(text).map_err(|_| "invalid weight")?;
         labels.push(format!(r#"{{"option":{index},"weight":"{weight}"}}"#));
-    }
-    if total != ONE {
-        let reason = if total > ONE {
-            "overflow"
-        } else {
-            "lower than"
-        };
-        *detail = Some((
-            7,
-            format!("total weight {reason} 1.00: invalid vote option"),
-        ));
-        return Err("invalid total weight");
     }
     used.charge(gas::HAS, "Has")?;
     if cache.read(tree, &id_key(4, id)).is_none() {
@@ -161,9 +136,7 @@ pub fn cast(
         ));
         return Err("metadata too long");
     }
-    if !metadata.is_empty() {
-        bytes(&mut encoded, 5, metadata);
-    }
+    let encoded = govern::vote(id, &voter, &options, metadata);
     let key = vote_key(id, &addr);
     used.write(key.len(), encoded.len())?;
     cache.set(key, Some(encoded));
@@ -206,7 +179,7 @@ pub fn genesis(app: &[u8], raw: &[u8], err: &mut String) -> Res<crate::state::St
         match tag {
             1 | 12 => {
                 for item in array(value)? {
-                    let mut coin = crate::proto::message(1, text(get(item, b"denom")?)?);
+                    let mut coin = crate::proto::first(1, text(get(item, b"denom")?)?);
                     let n = text(get(item, b"amount")?)?;
                     Value::digits(n, false)?;
                     bytes(&mut coin, 2, n);
@@ -217,9 +190,7 @@ pub fn genesis(app: &[u8], raw: &[u8], err: &mut String) -> Res<crate::state::St
             13..=15 => integer(&mut params, tag, (value == b"true") as usize),
             _ => {
                 let v = text(value)?;
-                if !v.is_empty() {
-                    bytes(&mut params, tag, v);
-                }
+                scalar(&mut params, tag, v);
             }
         }
     }
@@ -256,9 +227,7 @@ pub fn query(
     match method {
         "Constitution" => {
             let text = tree.at(root, &[0x31]).ok_or("no constitution")?;
-            if !text.is_empty() {
-                bytes(&mut out, 1, text);
-            }
+            scalar(&mut out, 1, text);
         }
         "Params" => {
             let raw = tree.at(root, &[0x30]).ok_or("no gov params")?;
@@ -389,37 +358,11 @@ pub fn query(
 
 pub const DEPOSIT: &[u8] = b"/cosmos.gov.v1.MsgDeposit";
 
-fn deadline(now: &[u8], delta: &[u8]) -> Res<Vec<u8>> {
-    let a = Msg::parse(now)?;
-    let b = Msg::parse(delta)?;
-    let nanos = a
-        .n(2)
-        .checked_add(b.n(2))
-        .ok_or("invalid voting duration")?;
-    let secs = (a.n(1) as i64)
-        .checked_add(b.n(1) as i64)
-        .and_then(|v| v.checked_add((nanos / 1_000_000_000) as i64))
-        .ok_or("voting deadline overflow")?;
-    let mut stamp = Vec::new();
-    integer(&mut stamp, 1, secs as usize);
-    integer(&mut stamp, 2, nanos % 1_000_000_000);
-    Ok(stamp)
-}
-pub fn queue(prefix: u8, time: &[u8], id: usize) -> Res<Vec<u8>> {
-    let t = Msg::parse(time)?;
-    let mut key = vec![prefix];
-    key.extend_from_slice(&crate::unbond::sortable_time(
-        t.n(1) as i64 as i128,
-        t.n(2),
-    )?);
-    key.extend_from_slice(&id.to_be_bytes());
-    Ok(key)
-}
 pub fn payment<'a>(
     from: &[u8],
     coins: Vec<&'a [u8]>,
     failure: &mut Option<Failure>,
-) -> Res<bank::Transfer<'a, String>> {
+) -> Res<bank::Transfer<'a>> {
     let addr = bank::account(from)?;
     let input = if coins.is_empty() {
         bank::Payment {
@@ -436,36 +379,20 @@ pub fn payment<'a>(
     Ok(bank::to_module(input, b"gov"))
 }
 
-fn add_coins(mut total: Limits, coins: &Limits) -> Res<Limits> {
-    for (d, n) in coins {
-        let sum = limits::add(total.get(d).map_or(b"0".as_slice(), Vec::as_slice), n)?;
-        if sum != b"0" {
-            total.insert(d.clone(), sum);
-        }
-    }
-    Ok(total)
+fn held(raw: Vec<&[u8]>) -> Res<Vec<Coin>> {
+    Ok(limits::limit(raw)?.into_iter().collect())
 }
-fn scaled(coins: &Limits, ratio: u128, round: bool) -> Res<Limits> {
-    let mut result = Limits::new();
-    for (d, n) in coins {
-        result.insert(
-            d.clone(),
-            Value::digits(n, false)?.fixed(ratio, round)?.encode(),
-        );
-    }
-    Ok(result)
+fn scaled(coins: &[Coin], ratio: u128, near: bool) -> Res<Vec<Coin>> {
+    let part = |(d, n): &Coin| Ok((d.clone(), govern::part(n, ratio, near)?));
+    coins.iter().map(part).collect()
 }
-fn shares(coins: &Limits, ratio: &Value) -> Res<Limits> {
-    let mut result = Limits::new();
-    for (d, n) in coins {
-        let share = Value::digits(n, false)?.fixed_product(ratio)?;
-        result.insert(d.clone(), share.encode());
-    }
-    Ok(result)
+fn shares(coins: &[Coin], ratio: &Value) -> Res<Vec<Coin>> {
+    let part = |(d, n): &Coin| Ok((d.clone(), Value::digits(n, false)?.fixed_product(ratio)?.encode()));
+    coins.iter().map(part).collect()
 }
 // Go looks at one denomination after the other, and stops at the first that
 // is enough. A share that is no valid amount panics.
-fn reaches(coins: &Limits, min: &Limits, ratio: &Value, cost: &mut gas::Meter) -> Res<bool> {
+fn reaches(coins: &[Coin], min: &[Coin], ratio: &Value, cost: &mut gas::Meter) -> Res<bool> {
     for (d, n) in min {
         let n = Value::digits(n, false)?;
         if n.fixed_integer(ratio).is_err() {
@@ -476,7 +403,7 @@ fn reaches(coins: &Limits, min: &Limits, ratio: &Value, cost: &mut gas::Meter) -
             let why = format!("negative coin amount: {}", share.text(false));
             return Err(cost.reject(111222, why));
         }
-        if let Some(paid) = coins.get(d) {
+        if let Some(paid) = govern::amount(coins, d) {
             if !Value::digits(paid, false)?.less(&share) {
                 return Ok(true);
             }
@@ -484,7 +411,7 @@ fn reaches(coins: &Limits, min: &Limits, ratio: &Value, cost: &mut gas::Meter) -
     }
     Ok(false)
 }
-fn display(coins: &Limits) -> String {
+fn display(coins: &[Coin]) -> String {
     coins
         .iter()
         .map(|(d, n)| {
@@ -497,19 +424,16 @@ fn display(coins: &Limits) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
-fn covers(coins: &Limits, min: &Limits) -> bool {
-    min.is_empty()
-        || !coins.is_empty()
-            && min.iter().all(|(d, n)| {
-                let paid = coins.get(d).map_or(b"0".as_slice(), Vec::as_slice);
-                (paid.len(), paid) >= (n.len(), n.as_slice())
-            })
+// No coins cover only an empty minimum, as in Go.
+fn covers(coins: &[Coin], min: &[Coin]) -> Res<bool> {
+    Ok(min.is_empty() || !coins.is_empty() && govern::covers(coins, min)?)
 }
-fn paid(input: &bank::Payment<String>) -> Limits {
+fn paid(input: &bank::Payment) -> Vec<Coin> {
     let coins = input.coins.iter();
-    crate::maps::gather!(coins.map(|(d, n)| (d.to_vec(), n.as_bytes().to_vec())))
+    let coins = crate::maps::gather!(coins.map(|(d, n)| (d.to_vec(), n.as_bytes().to_vec())));
+    coins.into_iter().collect()
 }
-fn payout<'a>(from: &[u8], to: &[u8], coins: &'a Limits) -> bank::Transfer<'a, String> {
+fn payout<'a>(from: &[u8], to: &[u8], coins: &'a [Coin]) -> bank::Transfer<'a> {
     let payment = |addr: &[u8]| bank::Payment {
         addr: addr.to_vec(),
         coins: coins
@@ -544,46 +468,11 @@ fn save(
     Ok(())
 }
 
-fn with_total(p: &Msg, total: &Limits, start: Option<(&[u8], &[u8])>) -> Vec<u8> {
-    let mut out = Vec::new();
-    integer(&mut out, 1, p.n(1));
-    for value in p.many(2) {
-        bytes(&mut out, 2, value);
-    }
-    integer(&mut out, 3, if start.is_some() { 2 } else { p.n(3) });
-    for i in 4..=6 {
-        for value in p.many(i) {
-            bytes(&mut out, i, value);
-        }
-    }
-    limits::put(&mut out, 7, total);
-    if let Some((now, end)) = start {
-        bytes(&mut out, 8, now);
-        bytes(&mut out, 9, end);
-    } else {
-        for i in 8..=9 {
-            for value in p.many(i) {
-                bytes(&mut out, i, value);
-            }
-        }
-    }
-    for i in 10..=13 {
-        if !p.b(i).is_empty() {
-            bytes(&mut out, i, p.b(i));
-        }
-    }
-    integer(&mut out, 14, p.n(14));
-    if !p.b(15).is_empty() {
-        bytes(&mut out, 15, p.b(15));
-    }
-    out
-}
-
 pub fn deposit(
     cache: &mut Cache,
     tree: &Tree,
     id: usize,
-    tx: &bank::Transfer<String>,
+    tx: &bank::Transfer,
     auth: &mut Cache,
     accounts: &Tree,
     bank: &mut Cache,
@@ -617,7 +506,7 @@ pub fn deposit(
     let cp = Msg::parse(&params)?;
     let expedited = p.n(14) != 0;
     cost.read(1, params.len())?;
-    let min = limits::limit(cp.many(if expedited { 12 } else { 1 }))?;
+    let min = held(cp.many(if expedited { 12 } else { 1 }))?;
     // The code and the text are the ones of Go.
     let ratio = match crate::gov_params::decimal(cp.b(16)) {
         Ok(ratio) => ratio,
@@ -634,9 +523,9 @@ pub fn deposit(
     let record = crate::auth::signer_record(auth, accounts, &input.addr)?;
     bank.move_metered(funds, tx, Some(record), seconds, cost, None)?;
     cost.charge(gas::HAS, "Has")?;
-    let total = add_coins(limits::limit(p.many(7))?, &n)?;
-    save(cache, id, p.n(3) == 2, with_total(&p, &total, None), cost)?;
-    let activate = p.n(3) == 1 && covers(&total, &min);
+    let total = govern::joined(&held(p.many(7))?, &n)?;
+    save(cache, id, p.n(3) == 2, funded(&p, &total, None), cost)?;
+    let activate = p.n(3) == 1 && covers(&total, &min)?;
     if activate {
         cost.read(1, params.len())?;
         let end = deadline(now, cp.b(if expedited { 10 } else { 3 }))?;
@@ -644,7 +533,7 @@ pub fn deposit(
             cache,
             id,
             true,
-            with_total(&p, &total, Some((now, &end))),
+            funded(&p, &total, Some((now, &end))),
             cost,
         )?;
         cache.set(queue(2, p.b(6), id)?, None);
@@ -653,15 +542,11 @@ pub fn deposit(
         cost.write(k.len(), 8)?;
         cache.set(k, Some(id.to_be_bytes().to_vec()));
     }
-    let mut k = vote_key(id, &input.addr);
-    crate::table::put(&mut k, 0, 0x10);
+    let k = govern::owner_key(0x10, id, &input.addr);
     let old = cache.read(tree, &k).unwrap_or(&[]);
     cost.read(k.len(), old.len())?;
-    let sum = add_coins(limits::limit(Msg::parse(old)?.many(3))?, &n)?;
-    let mut record = Vec::new();
-    integer(&mut record, 1, id);
-    bytes(&mut record, 2, &address::encode(&input.addr));
-    limits::put(&mut record, 3, &sum);
+    let sum = govern::joined(&held(Msg::parse(old)?.many(3))?, &n)?;
+    let record = govern::deposit(id, &address::encode(&input.addr), &sum);
     cost.write(k.len(), record.len())?;
     cache.set(k, Some(record));
     Ok(Some(activate))
@@ -723,7 +608,7 @@ fn invalid_metadata(m: &Msg) -> Option<Vec<u8>> {
 }
 
 fn check_deposit(
-    input: &bank::Payment<String>,
+    input: &bank::Payment,
     params: &Msg,
     failure: &mut Option<Failure>,
 ) -> Res<()> {
@@ -928,15 +813,15 @@ pub fn wrap_legacy(m: &Msg, failure: &mut Option<Failure>) -> Res<Vec<u8>> {
         return Err("invalid legacy content");
     }
     let (title, desc) = (body.b(1), body.b(2));
-    let mut exec = crate::proto::message(1, m.b(1));
+    let mut exec = crate::proto::first(1, m.b(1));
     bytes(&mut exec, 2, &crate::events::pool(b"gov"));
     let mut any = crate::proto::message(1, EXEC_LEGACY);
-    bytes(&mut any, 2, &exec);
+    scalar(&mut any, 2, &exec);
     let mut proposal = crate::proto::message(1, &any);
     for coin in m.many(2) {
         bytes(&mut proposal, 2, coin);
     }
-    bytes(&mut proposal, 3, m.b(3));
+    scalar(&mut proposal, 3, m.b(3));
     bytes(&mut proposal, 5, title);
     bytes(&mut proposal, 6, desc);
     Ok(proposal)
@@ -952,7 +837,7 @@ pub fn submit<'a>(
     now: &[u8],
     gas: &mut gas::Meter,
     failure: &mut Option<Failure>,
-) -> Res<(usize, Vec<u8>, bank::Transfer<'a, String>)> {
+) -> Res<(usize, Vec<u8>, bank::Transfer<'a>)> {
     for (tag, name) in [(5, "title"), (6, "summary")] {
         if m.b(tag).is_empty() {
             *failure = Some((
@@ -988,10 +873,10 @@ pub fn submit<'a>(
     let params = Msg::parse(&raw)?;
     gas.read(1, raw.len())?;
     let payment = payment(m.b(3), m.many(2), failure)?;
-    let minimum = limits::limit(params.many(if m.n(7) != 0 { 12 } else { 1 }))?;
-    let ratio = portion(params.b(7))?;
+    let minimum = held(params.many(if m.n(7) != 0 { 12 } else { 1 }))?;
+    let ratio = govern::weight(params.b(7))?;
     let needed = scaled(&minimum, ratio, true)?;
-    if ratio != 0 && !covers(&paid(&payment.input), &needed) {
+    if ratio != 0 && !covers(&paid(&payment.input), &needed)? {
         let needed = display(&needed);
         *failure = Some((
             16,
@@ -1105,26 +990,11 @@ pub fn submit<'a>(
     );
     let end = deadline(now, params.b(2))?;
     let legacy = Msg::parse(Msg::parse(cp)?.b(4))?.n(1) == 9;
-    let mut record = Vec::new();
-    integer(&mut record, 1, id);
+    let mut messages = vec![];
     for any in m.many(1) {
-        bytes(&mut record, 2, &repack(any, legacy)?);
+        messages.push(repack(any, legacy)?);
     }
-    integer(&mut record, 3, 1);
-    let mut tally = Vec::new();
-    for i in 1..=4 {
-        bytes(&mut tally, i, b"0");
-    }
-    bytes(&mut record, 4, &tally);
-    bytes(&mut record, 5, now);
-    bytes(&mut record, 6, &end);
-    for tag in 4..=6 {
-        if !m.b(tag).is_empty() {
-            bytes(&mut record, tag.saturating_add(6), m.b(tag));
-        }
-    }
-    bytes(&mut record, 13, &address::encode(&proposer));
-    integer(&mut record, 14, m.n(7));
+    let record = govern::opened(m, id, &messages, now, &end, &address::encode(&proposer));
     let size = record.len();
     save(cache, id, false, record, gas)?;
     let k = queue(2, &end, id)?;
@@ -1137,11 +1007,9 @@ pub fn submit<'a>(
 // The SDK marshals every message again before it stores the proposal.
 pub fn repack(raw: &[u8], legacy: bool) -> Res<Vec<u8>> {
     let any = Msg::parse(raw)?;
-    let mut out = crate::proto::message(1, any.b(1));
+    let mut out = crate::proto::first(1, any.b(1));
     let value = crate::txdecode::repack_for(any.b(1), any.b(2), legacy)?;
-    if !value.is_empty() {
-        bytes(&mut out, 2, &value);
-    }
+    scalar(&mut out, 2, &value);
     Ok(out)
 }
 
@@ -1163,7 +1031,7 @@ pub const CANCEL: &[u8] = b"/cosmos.gov.v1.MsgCancelProposal";
 pub struct Settlement {
     pub refunds: Vec<(Vec<u8>, String)>,
     pub burned: Option<String>,
-    charge: Limits,
+    charge: Vec<Coin>,
 }
 
 fn collect_rows(
@@ -1220,21 +1088,25 @@ fn settle(
     let digest = crate::sha256::hash(b"gov".to_vec());
     let from = &digest[..20];
     let module = crate::auth::signer_record(auth, accounts, from)?;
+    let mut keys = vec![];
+    let mut deposits = vec![];
     for (key, row) in collect_rows(cache, tree, 0x10, id, cost)? {
         let d = Msg::parse(&row)?;
-        let n = limits::limit(d.many(3))?;
-        let charge = scaled(&n, rate, false)?;
-        result.charge = add_coins(result.charge, &charge)?;
-        let refund = limits::subtract(&n, &charge).ok_or("invalid cancellation charge")?;
+        deposits.push((d.b(2).to_vec(), held(d.many(3))?));
+        keys.push(key);
+    }
+    let govern::Settled { refunds, burned: charges, charge } = govern::settled(&deposits, rate, burn)?;
+    result.charge = charge;
+    for (key, (who, refund)) in keys.into_iter().zip(&refunds) {
         if !refund.is_empty() {
-            let to = bank::account(d.b(2))?;
-            let tx = payout(from, &to, &refund);
+            let to = bank::account(who)?;
+            let tx = payout(from, &to, refund);
             bank.move_metered(funds, &tx, Some(module), 0, cost, None)?;
             cost.charge(gas::HAS, "Has")?;
-            result.refunds.push((to, display(&refund)));
+            result.refunds.push((to, display(refund)));
         } else if ended && rate == 0 {
             // Go reports the refund of an empty deposit too.
-            result.refunds.push((bank::account(d.b(2))?, String::new()));
+            result.refunds.push((bank::account(who)?, String::new()));
         }
         cost.charge(gas::DELETE, "Delete")?;
         cache.set(key, None);
@@ -1242,8 +1114,7 @@ fn settle(
     if ended && rate == ONE {
         result.burned = Some(String::new());
     }
-    if burn && !result.charge.is_empty() {
-        let charges = std::mem::take(&mut result.charge);
+    if !charges.is_empty() {
         result.burned = Some(display(&charges));
         cost.read(21, module.len())?;
         cost.read(21, module.len())?;
@@ -1366,7 +1237,7 @@ pub fn cancel(
     cost.read(1, raw_params.len())?;
     let cp = Msg::parse(raw_params)?;
     let dest = cp.b(9).to_vec();
-    let rate = portion(cp.b(8))?;
+    let rate = govern::weight(cp.b(8))?;
     let mut result = settle(
         None,
         cache,
@@ -1415,33 +1286,10 @@ pub fn cancel(
     Ok(Some(result))
 }
 
-// A delegator's own vote overrides its share of the validator's vote.
-struct Voter {
-    op: Vec<u8>,
-    tokens: u128,
-    shares: Value,
-    remaining: Value,
-    vote: Vec<u8>,
-}
 struct Tally {
     counts: Vec<u8>,
     passed: bool,
     burn: bool,
-}
-fn weighted(counts: &mut [Value; 5], vote: &Msg, power: Value) -> Res<()> {
-    for item in vote.many(4) {
-        let option = Msg::parse(item)?;
-        let i = option.n(1);
-        if !(1..=4).contains(&i) {
-            return Err("invalid ballot");
-        }
-        let weight = portion(option.b(2))?;
-        let count = counts.get_mut(i).ok_or("invalid ballot")?;
-        *count = count.plus(&power.fixed(weight, true)?)?;
-    }
-    let [total, ..] = counts;
-    *total = total.plus(&power)?;
-    Ok(())
 }
 fn tally(
     p: &Msg,
@@ -1451,127 +1299,32 @@ fn tally(
     tree: &Tree,
     bonded: u128,
 ) -> Res<Tally> {
-    let mut validators = Vec::new();
-    let mut counts: [Value; 5] = Default::default();
+    let mut roll = Roll::new();
     for k in stake.prefix_keys(tree, &[0x21]) {
-        let v = Msg::parse(stake.read(tree, &k).ok_or("missing validator")?)?;
-        if v.n(4) != 3 || v.n(3) != 0 {
-            continue;
-        }
-        let shares = Value::stored(v.b(6))?;
-        validators.push(Voter {
-            op: v.b(1).to_vec(),
-            tokens: amount(v.b(5))?,
-            shares: shares.clone(),
-            remaining: shares,
-            vote: Vec::new(),
-        });
+        roll.register(stake.read(tree, &k).ok_or("missing validator")?)?;
     }
-    // Only the strongest validators count, up to the limit of the parameters.
-    let limit = Msg::parse(stake.read(tree, &[0x51]).ok_or("missing staking params")?)?.n(2);
-    if validators.len() > limit {
-        let mut ranked = Vec::new();
-        for v in validators {
-            ranked.push((v.tokens / 1_000_000, crate::staking::operator(&v.op)?, v));
-        }
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        ranked.truncate(limit);
-        validators = ranked.into_iter().map(|(_, _, v)| v).collect();
-    }
+    // A proposal of the same block can lower the limit below the bonded validators.
+    let limit = Msg::parse(stake.read(tree, &[0x51]).ok_or("missing staking params")?)?;
+    roll.strongest(limit.n(2))?;
     for raw in votes {
         let vote = Msg::parse(&raw)?;
         let voter = bank::account(vote.b(2))?;
         // Go compares the stored texts, so an address in uppercase has no match.
-        let own = crate::address::prefixed(&voter, b"celestiavaloper");
-        if let Some(v) = validators.iter_mut().find(|v| v.op == own) {
-            v.vote = raw.clone();
-        }
+        roll.own(&crate::address::prefixed(&voter, b"celestiavaloper"), &raw);
         let mut prefix = vec![0x31, voter.len() as u8];
         prefix.extend_from_slice(&voter);
         for k in stake.prefix_keys(tree, &prefix) {
-            let d = Msg::parse(stake.read(tree, &k).ok_or("missing delegation")?)?;
-            if let Some(v) = validators.iter_mut().find(|v| v.op == d.b(2)) {
-                let shares = Value::stored(d.b(3))?;
-                v.remaining = v.remaining.minus(&shares)?;
-                weighted(
-                    &mut counts,
-                    &vote,
-                    shares.times(v.tokens)?.quotient(&v.shares, false)?,
-                )?;
-            }
+            roll.delegated(&vote, stake.read(tree, &k).ok_or("missing delegation")?)?;
         }
     }
-    for v in validators {
-        if !v.vote.is_empty() {
-            weighted(
-                &mut counts,
-                &Msg::parse(&v.vote)?,
-                v.remaining.times(v.tokens)?.quotient(&v.shares, false)?,
-            )?;
-        }
-    }
-    let mut result = Vec::new();
-    for (i, count) in counts.iter().enumerate().skip(1) {
-        bytes(&mut result, i, &count.whole().encode());
-    }
-    let [all, yes, abstain, _, veto] = counts;
-    let counts = Counts { all, yes, abstain, veto };
-    let limit = |tag| Value::decimal(cp.b(tag));
-    let (passed, burn) = if bonded == 0 {
-        (false, false)
-    } else {
-        let limits = poll::Limits {
-            quorum: limit(4)?,
-            veto: limit(6)?,
-            pass: limit(if p.n(14) != 0 { 11 } else { 5 })?,
-        };
-        let bonded = Value::decimal(bonded.to_string().as_bytes())?;
-        match outcome(&counts, &bonded, &limits)? {
-            Outcome::Absent => (false, cp.n(13) != 0),
-            Outcome::Vetoed => (false, cp.n(15) != 0),
-            Outcome::Passed => (true, false),
-            Outcome::Silent | Outcome::Failed => (false, false),
-        }
-    };
+    let sums = roll.finish()?;
+    let counts = govern::tallied(&sums);
+    let govern::Verdict { passed, burn } = govern::verdict(p.n(14) != 0, cp, sums, bonded)?;
     Ok(Tally {
-        counts: result,
+        counts,
         passed,
         burn,
     })
-}
-
-fn final_record(
-    p: &Msg,
-    status: usize,
-    tally: &[u8],
-    reason: &[u8],
-    end: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    integer(&mut out, 1, p.n(1));
-    for item in p.many(2) {
-        bytes(&mut out, 2, item);
-    }
-    integer(&mut out, 3, status);
-    bytes(&mut out, 4, tally);
-    for i in 5..=8 {
-        for item in p.many(i) {
-            bytes(&mut out, i, item);
-        }
-    }
-    bytes(&mut out, 9, end.unwrap_or(p.b(9)));
-    for i in 10..=13 {
-        if !p.b(i).is_empty() {
-            bytes(&mut out, i, p.b(i));
-        }
-    }
-    if end.is_none() {
-        integer(&mut out, 14, p.n(14));
-    }
-    if !reason.is_empty() {
-        bytes(&mut out, 15, reason);
-    }
-    out
 }
 
 fn store<'a>(stores: &'a [crate::state::Store], name: &[u8]) -> Res<&'a Tree> {
@@ -1654,7 +1407,7 @@ fn validator_action(
         crate::slashing::UNJAIL => {
             let op = staking::operator(m.b(1))?;
             if let Some((_, why)) =
-                validators.unjail(stake, tree, store(stores, b"slashing")?, &op, gas)?
+                validators.roll.unjail(stake, tree, &validators.signing, store(stores, b"slashing")?, &op, gas)?
             {
                 return Ok(Some(why));
             }
@@ -2645,8 +2398,8 @@ fn execute(
                             bytes(&mut client, tag, value);
                         }
                     }
-                    let mut wrapped = crate::proto::message(1, any.b(1));
-                    bytes(&mut wrapped, 2, &client);
+                    let mut wrapped = crate::proto::first(1, any.b(1));
+                    scalar(&mut wrapped, 2, &client);
                     replace_plan(stores, &mut pending, updates, raw)?;
                     pending.push((
                         b"upgrade".to_vec(),
@@ -2814,7 +2567,7 @@ pub fn finish(
                 let mut bare = Msg::parse(&raw)?;
                 bare.remove(2);
                 let why = format!("proposal failed because it cannot be processed by gov: {why}");
-                let record = final_record(&bare, 5, p.b(4), why.as_bytes(), None);
+                let record = closed(&bare, 5, p.b(4), why.as_bytes(), None);
                 let settlement = settle(
                     Some(detail),
                     cache,
@@ -3007,7 +2760,7 @@ pub fn finish(
                     crate::events::proposal(out, id, b"proposal_passed", b"passed");
                     None
                 };
-                final_record(
+                closed(
                     &p,
                     if reason.is_some() { 5 } else { 3 },
                     &t.counts,
@@ -3023,10 +2776,10 @@ pub fn finish(
                 );
                 let end = deadline(p.b(8), cp.b(3))?;
                 cache.set(queue(1, &end, id)?, Some(id.to_be_bytes().to_vec()));
-                final_record(&p, 2, &t.counts, &[], Some(&end))
+                closed(&p, 2, &t.counts, &[], Some(&end))
             } else {
                 crate::events::proposal(out, id, b"proposal_rejected", b"rejected");
-                final_record(
+                closed(
                     &p,
                     4,
                     &t.counts,

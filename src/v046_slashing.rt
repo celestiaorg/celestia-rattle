@@ -2,14 +2,14 @@
 use crate::{
     address,
     proto::{Msg, bytes, integer},
-    sdk_math::Value,
-    sha256::hash,
     txdecode::go_string,
     v046_auth as auth,
-    v046_coins::{NIL, int},
+    v046_coins::NIL,
     v046_ctx::{Ctx, Go, SECOND, any, fail, go_time, panic, plain, read_time, timestamp},
     v046_distribution::Vote,
+    v046_liveness::{self as liveness, Fault as Bad},
     v046_params as params,
+    v046_signing::{self as signing, Info, evidence_key, info, known_key, set_bit, set_info},
     v046_staking::{self as staking, Validator, key1, valcons},
 };
 
@@ -31,56 +31,9 @@ fn error<T>(code: usize) -> Go<T> {
     fail(code, b"slashing", log)
 }
 
-struct Info {
-    address: Vec<u8>,
-    start: i64,
-    offset: i64,
-    until: i128,
-    tombstoned: bool,
-    missed: i64,
-}
-fn info(ctx: &mut Ctx, cons: &[u8]) -> Go<Option<Info>> {
-    let Some(raw) = ctx.get(STORE, &key1(1, cons))? else {
-        return Ok(None);
-    };
-    let m = Msg::parse(&raw)?;
-    Ok(Some(Info {
-        address: m.b(1).to_vec(),
-        start: m.n(2) as i64,
-        offset: m.n(3) as i64,
-        until: read_time(m.b(4))?,
-        tombstoned: m.n(5) != 0,
-        missed: m.n(6) as i64,
-    }))
-}
-fn set_info(ctx: &mut Ctx, cons: &[u8], info: &Info) -> Go<()> {
-    let mut raw = vec![];
-    if !info.address.is_empty() {
-        bytes(&mut raw, 1, &info.address);
-    }
-    integer(&mut raw, 2, info.start as usize);
-    integer(&mut raw, 3, info.offset as usize);
-    bytes(&mut raw, 4, &timestamp(info.until));
-    integer(&mut raw, 5, info.tombstoned as usize);
-    integer(&mut raw, 6, info.missed as usize);
-    ctx.set(STORE, &key1(1, cons), &raw)
-}
-fn bit_key(cons: &[u8], index: i64) -> Vec<u8> {
-    let mut key = key1(2, cons);
-    key.extend_from_slice(&index.to_le_bytes());
-    key
-}
-fn set_bit(ctx: &mut Ctx, cons: &[u8], index: i64, missed: bool) -> Go<()> {
-    let mut raw = vec![];
-    integer(&mut raw, 1, missed as usize);
-    ctx.set(STORE, &bit_key(cons, index), &raw)
-}
-fn known_key(ctx: &mut Ctx, cons: &[u8]) -> Go<bool> {
-    Ok(ctx.get(STORE, &key1(3, cons))?.is_some())
-}
 fn add_key(ctx: &mut Ctx, v: &Validator) -> Go<()> {
     let cons = v.consensus()?;
-    ctx.set(STORE, &key1(3, &cons), &v.key)
+    signing::add_key(ctx, &cons, &v.key)
 }
 
 // The staking hooks of the module.
@@ -89,9 +42,6 @@ pub fn validator_created(ctx: &mut Ctx, op: &[u8]) -> Go<()> {
         Some(v) => add_key(ctx, &v),
         None => panic(NIL),
     }
-}
-pub fn validator_removed(ctx: &mut Ctx, cons: &[u8]) -> Go<()> {
-    ctx.delete(STORE, &key1(3, cons))
 }
 pub fn validator_bonded(ctx: &mut Ctx, cons: &[u8]) -> Go<()> {
     let height = ctx.header.height as i64;
@@ -131,27 +81,21 @@ fn count_vote(ctx: &mut Ctx, vote: &Vote) -> Go<()> {
         ));
     };
     let window = window(ctx)?;
-    let Some(index) = info.offset.checked_rem(window) else {
+    let Some(index) = liveness::place(info.offset, window) else {
         return panic("runtime error: integer divide by zero");
     };
     info.offset = info.offset.saturating_add(1);
-    let before = match ctx.get(STORE, &bit_key(cons, index))? {
-        Some(raw) => Msg::parse(&raw)?.n(1) != 0,
-        None => false,
-    };
     let missed = !vote.signed;
-    if before != missed {
-        set_bit(ctx, cons, index, missed)?;
-        info.missed = info.missed.saturating_add(if missed { 1 } else { -1 });
-    }
+    info.missed = signing::note(ctx, cons, index, missed, info.missed)?;
     let least = params::get_dec(ctx, SPACE, "MinSignedPerWindow")?;
     // Go reads the length of the window three times more.
     for _ in 0..3 {
         params::get_raw(ctx, SPACE, "SignedBlocksWindow")?;
     }
-    let least = int(least.fixed_integer(&Value::from_i128(window as i128)))?;
-    let Some(least) = least.rounded().to_i64() else {
-        return panic("Int64() out of bound");
+    let least = match liveness::least(&least, window) {
+        Ok(Some(n)) => n,
+        Ok(None) => return panic("Int64() out of bound"),
+        Err(_) => return panic("Int overflow"),
     };
     if missed {
         ctx.emit(
@@ -163,7 +107,7 @@ fn count_vote(ctx: &mut Ctx, vote: &Vote) -> Go<()> {
             ],
         );
     }
-    if height > info.start.saturating_add(window) && info.missed > window.saturating_sub(least) {
+    if liveness::absent(height, info.start, window, info.missed, least) {
         let found = staking::by_consensus(ctx, cons)?;
         if found.is_some_and(|v| !v.jailed) {
             let factor = params::get_dec(ctx, SPACE, "SlashFractionDowntime")?;
@@ -225,7 +169,7 @@ pub fn execute(ctx: &mut Ctx, raw: &[u8]) -> Go<Vec<u8>> {
     }
     let cons = v.consensus()?;
     if let Some(info) = info(ctx, &cons)?
-        && (info.tombstoned || ctx.header.unix_nanos() < info.until)
+        && liveness::held(info.tombstoned, info.until, ctx.header.unix_nanos())
     {
         return error(4);
     }
@@ -263,11 +207,6 @@ pub struct Fault {
     pub height: i64,
     pub time: i128,
 }
-fn evidence_key(value: &[u8]) -> Vec<u8> {
-    let mut key = vec![0];
-    key.extend_from_slice(&hash(value.to_vec()));
-    key
-}
 fn too_old(ctx: &Ctx, fault: &Fault) -> Go<bool> {
     let Some((_, raw)) = Msg::parse(&ctx.consensus)?.last_message(&[2]) else {
         return Ok(false);
@@ -276,7 +215,7 @@ fn too_old(ctx: &Ctx, fault: &Fault) -> Go<bool> {
     let most = crate::params::duration_nanos(&Msg::parse(m.b(2))?);
     let age = ctx.header.unix_nanos().saturating_sub(fault.time);
     let blocks = (ctx.header.height as i64).wrapping_sub(fault.height);
-    Ok(age > most && blocks > m.n(1) as i64)
+    Ok(liveness::stale(age, most, blocks, m.n(1) as i64))
 }
 pub fn punish(ctx: &mut Ctx, fault: &Fault) -> Go<()> {
     let cons = &fault.address;
@@ -341,21 +280,14 @@ fn valid_evidence(raw: &[u8]) -> Go<()> {
         Some((_, raw)) => read_time(raw)?,
         None => staking::NEVER,
     };
-    if time < SECOND {
-        let time = go_time(time)?;
-        return plain(format!("invalid equivocation time: {time}"));
+    let (height, power) = (m.n(1) as i64, m.n(3) as i64);
+    match liveness::check(time, height, power, m.b(4)) {
+        Ok(()) => Ok(()),
+        Err(Bad::Time) => plain(format!("invalid equivocation time: {}", go_time(time)?)),
+        Err(Bad::Height) => plain(format!("invalid equivocation height: {height}")),
+        Err(Bad::Power) => plain(format!("invalid equivocation validator power: {power}")),
+        Err(Bad::Address) => plain("invalid equivocation validator consensus address: "),
     }
-    if (m.n(1) as i64) < 1 {
-        return plain(format!("invalid equivocation height: {}", m.n(1) as i64));
-    }
-    if (m.n(3) as i64) < 1 {
-        let power = m.n(3) as i64;
-        return plain(format!("invalid equivocation validator power: {power}"));
-    }
-    if m.b(4).is_empty() {
-        return plain("invalid equivocation validator consensus address: ");
-    }
-    Ok(())
 }
 pub fn validate_evidence(raw: &[u8]) -> Go<()> {
     let m = Msg::parse(raw)?;

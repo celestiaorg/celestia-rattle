@@ -7,16 +7,16 @@
 // have_wants.go).
 use crate::{
     Res,
-    bft_types::{BlockId, PART_BYTES, Part, PartHeader, PartSet, Proposal},
+    bft_types::{BlockId, Part, PartHeader, PartSet, Proposal},
     bits::Bits,
     channels::{PARTS, WANTS},
+    halves::{Halves, Ration},
     hosts::AnyLink,
     maps::BTreeMap,
     mconn::Message,
     os::Instant,
     prop_wire::{Compact, Hash, Haves, Recovery, Wants, encode_part},
     proto::Msg,
-    table::{at, put},
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -24,7 +24,6 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEIGHTS: usize = 16;
 const MAX_ROUNDS: usize = 32;
-const MAX_SERVES: u8 = 3;
 const MAX_QUEUE: usize = 20_000;
 const MAX_UNVERIFIED: usize = 24;
 // Go bounds only the number of unverified proposals of a peer.
@@ -99,13 +98,11 @@ pub struct Entry {
     // Missing when only votes told us about the block.
     pub id: Option<BlockId>,
     pub layout: Option<Arc<Layout>>,
-    pub set: PartSet,
-    parity: Vec<Option<Arc<Vec<u8>>>>,
-    pub held: Bits,
+    // The parts that are here. Without `originals`, the parity counts too. It
+    // does not when it is unknown or a lie.
+    pub parts: Halves,
     // Parts that enough peers were asked for.
     full: Bits,
-    // Take only parts of the block itself. The parity is unknown or a lie.
-    pub originals: bool,
     // This block is behind, so the consensus core must not wait for others.
     pub catchup: bool,
     // The proposal and its sender, until consensus gets them.
@@ -118,21 +115,18 @@ pub struct Entry {
     pub decoding: bool,
 }
 impl Entry {
-    fn new(header: &PartHeader) -> Self {
-        let total = header.total;
+    fn new(header: &PartHeader, originals: bool) -> Self {
+        let parts = Halves::new(header, originals);
         Self {
             header: header.clone(),
             id: None,
             layout: None,
-            set: PartSet::empty(header),
-            parity: vec![None; total],
-            held: Bits::new(2 * total),
-            full: Bits::new(2 * total),
-            originals: true,
+            full: Bits::new(parts.total()),
+            parts,
             catchup: true,
             pending: None,
             forwarded: false,
-            sent: Bits::new(total),
+            sent: Bits::new(header.total),
             recover: false,
             decoding: false,
         }
@@ -142,108 +136,78 @@ impl Entry {
         Self {
             id: Some(id.clone()),
             layout: Some(layout.clone()),
-            originals: false,
             catchup: false,
-            ..Self::new(&id.parts)
+            ..Self::new(&id.parts, false)
         }
     }
     pub fn total(&self) -> usize {
-        self.header.total.wrapping_mul(2)
+        self.parts.total()
     }
     pub fn complete(&self) -> bool {
-        self.set.complete() && (self.originals || self.held.count() == self.total())
+        self.parts.complete()
     }
-    // The number of parts that are still needed to compute the others.
     pub fn missing(&self) -> usize {
-        self.header.total.saturating_sub(self.held.count())
+        self.parts.missing()
     }
     pub fn decodable(&self) -> bool {
-        !self.originals && !self.decoding && self.missing() == 0 && !self.complete()
+        !self.parts.originals() && !self.decoding && self.missing() == 0 && !self.complete()
     }
     pub fn same_block(&self, id: &BlockId) -> bool {
         self.header == id.parts && self.id.as_ref().is_none_or(|own| own == id)
     }
     // The parts without a copy, for work outside the lock.
     pub fn shared(&self) -> Vec<Option<Shared>> {
-        let block = (0..self.header.total).map(|i| self.set.part(i).cloned().map(Shared::Block));
-        let parity = self.parity.iter().map(|p| p.clone().map(Shared::Parity));
+        let block = (0..self.header.total).map(|i| self.parts.block().part(i).cloned().map(Shared::Block));
+        let parity = (0..self.header.total).map(|i| self.parts.share(i).map(Shared::Parity));
         block.chain(parity).collect()
     }
     // Take all parts of our own block.
     pub fn fill(&mut self, set: &PartSet, parity: Vec<Arc<Vec<u8>>>) {
-        self.set = set.clone();
-        self.parity = parity.into_iter().map(Some).collect();
-        (0..self.total()).for_each(|i| self.held.set(i));
+        self.parts.fill(set.clone(), &parity);
         (0..self.header.total).for_each(|i| self.sent.set(i));
     }
     pub fn data(&self, index: usize) -> Option<&[u8]> {
-        if index < self.header.total {
-            Some(&self.set.part(index)?.data)
-        } else {
-            let part = self.parity.get(index - self.header.total)?;
-            Some(part.as_ref()?)
-        }
+        self.parts.data(index)
     }
     fn proof(&self, index: usize) -> &[u8] {
         if let Some(layout) = &self.layout {
             layout.proofs.get(index).map_or(&[], |p| p)
         } else {
-            self.set.part(index).map_or(&[], |p| &p.proof)
+            self.parts.block().part(index).map_or(&[], |p| &p.proof)
         }
     }
     // Add a part whose hash is known to be right if there is a layout. False
     // means that we have it, or do not want it.
     pub fn add(&mut self, index: usize, data: Vec<u8>, proof: Option<Vec<u8>>) -> Res<bool> {
-        if self.held.get(index) {
+        if self.parts.has(index) {
             return Ok(false);
         }
-        if index >= self.header.total {
-            if self.originals || index >= self.total() {
-                return Ok(false);
-            }
-            if data.len() != PART_BYTES {
-                return Err("wrong parity size");
-            }
-            let place = index.wrapping_sub(self.header.total);
-            put(&mut self.parity, place, Some(Arc::new(data)));
-        } else {
-            let known = self.layout.as_ref().and_then(|l| l.proofs.get(index));
-            let proof = known.cloned().or(proof).ok_or("missing part proof")?;
-            self.set.add(&Arc::new(Part { index, data, proof }))?;
-        }
-        self.held.set(index);
-        Ok(true)
+        let known = self.layout.as_ref().and_then(|l| l.proofs.get(index));
+        let known = known.filter(|_| index < self.header.total).cloned();
+        self.parts.add(index, data, known.or(proof))
     }
     // The parity does not belong to this block. The block itself can still be
     // valid, so ask for its own parts.
     pub fn drop_parity(&mut self) {
-        self.originals = true;
+        self.parts.drop_parity();
         self.catchup = true;
-        for i in 0..self.header.total {
-            put(&mut self.parity, i, None);
-            self.held.clear(self.header.total.wrapping_add(i));
-        }
     }
 }
 
 // What a peer and we want from each other for one proposal.
 struct Exchange {
-    wants: Bits,
+    // What the peer gets from us.
+    ration: Ration,
+    // What we asked for.
     requests: Bits,
     requested: Option<Instant>,
-    // How many more parts the peer can use.
-    remaining: usize,
-    // How often it got each part, so that it cannot ask forever.
-    served: Vec<u8>,
 }
 impl Exchange {
     fn new(size: usize) -> Self {
         Self {
-            wants: Bits::new(size),
+            ration: Ration::new(size),
             requests: Bits::new(size),
             requested: None,
-            remaining: 0,
-            served: vec![0; size],
         }
     }
 }
@@ -417,7 +381,7 @@ impl State {
                 }
             }
         }
-        self.insert(key, Entry::new(header));
+        self.insert(key, Entry::new(header, true));
         // Go goes back to round 0. This does not refuse the proposal of the
         // current round.
         self.round = if key.0 == self.height {
@@ -551,11 +515,11 @@ impl State {
                 .get(*index)
                 .is_some_and(|h| h[..] == hash[..])
         };
-        if !haves.parts.iter().all(right) || entry.set.complete() {
+        if !haves.parts.iter().all(right) || entry.parts.block().complete() {
             return;
         }
         for (index, _) in &haves.parts {
-            if peer.offers.len() < MAX_QUEUE && !entry.held.get(*index) && !entry.full.get(*index) {
+            if peer.offers.len() < MAX_QUEUE && !entry.parts.has(*index) && !entry.full.get(*index) {
                 peer.offers.push_back((key, *index));
             }
         }
@@ -594,7 +558,7 @@ impl State {
             if entry.recover {
                 return;
             }
-            let (total, missing, originals) = (entry.total(), entry.missing(), entry.originals);
+            let (total, missing, originals) = (entry.total(), entry.missing(), entry.parts.originals());
             let mut wants = Bits::new(total);
             let mut full = vec![];
             let mut count = 0usize;
@@ -606,7 +570,7 @@ impl State {
                 let Some(entry) = self.entries.get(&key) else {
                     break;
                 };
-                let skip = entry.held.get(index)
+                let skip = entry.parts.has(index)
                     || entry.full.get(index)
                     || wants.get(index)
                     || (originals && index >= total / 2);
@@ -686,7 +650,7 @@ impl State {
                 continue;
             }
             let mut missing = Bits::new(total);
-            for i in (0..total / 2).filter(|i| !entry.held.get(*i)) {
+            for i in (0..total / 2).filter(|i| !entry.parts.has(*i)) {
                 missing.set(i);
             }
             // Go does this one by one while it asks. The old request of a silent
@@ -767,7 +731,7 @@ impl State {
             let Some(exchange) = peer.known_mut(key) else {
                 continue;
             };
-            if exchange.remaining == 0 || !exchange.wants.get(index) {
+            if !exchange.ration.waits(index) {
                 continue;
             }
             if message.is_none() {
@@ -777,8 +741,7 @@ impl State {
                 message = Some(encode_part(key.0, key.1, index, data, entry.proof(index)));
             }
             if message.as_ref().is_some_and(|m| link.try_send(PARTS.id, m)) {
-                exchange.wants.clear(index);
-                exchange.remaining -= 1;
+                exchange.ration.deliver(index);
             }
         }
     }
@@ -811,23 +774,20 @@ impl State {
         let Some(exchange) = peer.exchange(key, entry.total()) else {
             return Served::Done;
         };
-        exchange.remaining = wants.missing;
+        exchange.ration.start(wants.missing);
         let mut open = true;
         for index in wants.parts.ones() {
             let Some(data) = entry.data(index) else {
-                exchange.wants.set(index);
+                exchange.ration.want(index);
                 continue;
             };
-            open &= exchange.remaining > 0;
-            let served = at(&exchange.served, index);
-            if !open || served >= MAX_SERVES {
+            if !open || !exchange.ration.allows(index) {
                 continue;
             }
             let proof = if wants.prove { entry.proof(index) } else { &[] };
             open = link.try_send(PARTS.id, &encode_part(key.0, key.1, index, data, proof));
             if open {
-                put(&mut exchange.served, index, served.wrapping_add(1));
-                exchange.remaining = exchange.remaining.wrapping_sub(1);
+                exchange.ration.serve(index);
             }
         }
         Served::Done
@@ -847,8 +807,8 @@ impl State {
         let limit = entry
             .header
             .total
-            .wrapping_mul(if entry.originals { 1 } else { 2 });
-        part.index < limit && !entry.held.get(part.index) && entry.layout.as_ref().is_none_or(right)
+            .wrapping_mul(if entry.parts.originals() { 1 } else { 2 });
+        part.index < limit && !entry.parts.has(part.index) && entry.layout.as_ref().is_none_or(right)
     }
 }
 

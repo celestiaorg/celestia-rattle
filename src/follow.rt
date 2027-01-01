@@ -1,0 +1,415 @@
+// What consensus and block sync check of a block, and of the block after it,
+// next to the signatures. The callers check the signatures.
+use crate::{
+    blocks,
+    blocksync,
+    commits,
+    proto::{Msg, bytes, integer, message},
+    rules::same,
+    sha256,
+    succession,
+    table::part,
+    wire,
+    wrapped::tx_hash,
+};
+ghost { use Rattle.app.specs.Follow as spec };
+ghost { use Rattle.app.specs.Blocks as sound };
+
+type Res<T> = Result<T, &'static str>;
+
+// The question to `consensus::verify`: whether these validators have signed
+// this block with this commit.
+#[total]
+pub fn request(validators: &[u8], commit: &[u8], height: usize, id: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.request validators.now commit.now height id.now }
+{
+    let mut out = message(1, validators);
+    bytes(&mut out, 2, commit);
+    integer(&mut out, 3, height);
+    bytes(&mut out, 4, id);
+    out
+}
+
+// ---- Block sync
+
+// The block and the extended commit in an answer of a peer.
+#[total]
+pub fn response(packet: &[u8], most_txs: usize) -> Res<Msg<'_>>
+    ensures { spec.Responds packet.now most_txs result }
+{
+    blocksync::precheck(packet, most_txs)?;
+    let msg = Msg::parse(packet)?;
+    msg.check_tags(&[26], &[])?;
+    let r = Msg::parse(msg.b(3))?;
+    r.check_tags(&[10, 18], &[])?;
+    if r.b(1).is_empty() {
+        return Err("missing sync block");
+    }
+    Ok(r)
+}
+
+// A block from a peer, with the commit for it in the next block.
+pub struct Pair<'a> {
+    block: &'a [u8],
+    // The commit with vote extensions. It is there when they are active.
+    pub extended: &'a [u8],
+    pub active: bool,
+    // The first height with vote extensions.
+    pub enabled: usize,
+    pub commit: Vec<u8>,
+    // The ID of the block.
+    pub id: &'a [u8],
+}
+
+#[total]
+pub fn pair<'a>(params: &[u8], height: usize, previous: &'a [u8], next: &'a [u8]) -> Res<Pair<'a>>
+    ensures { spec.Pairs params.now height previous.now next.now result }
+{
+    let params = Msg::parse(params)?;
+    let version = Msg::parse(params.b(4))?.n(1);
+    // Later versions allow fewer, so this also fits the second block.
+    let most = blocksync::most_txs(version);
+    let first = response(previous, most)?;
+    let second = response(next, most)?;
+    let child = Msg::parse(second.b(1))?;
+    let header = Msg::parse(child.b(1))?;
+    if header.n(3) != height.wrapping_add(1) {
+        return Err("nonconsecutive sync blocks");
+    }
+    // The commit has no hash that covers unknown fields, and it goes into
+    // our log.
+    let commit = commits::canonical_commit(child.b(4))?;
+    if !same(Msg::parse(&commit)?.b(3), header.b(5)) {
+        return Err("wrong sync child link");
+    }
+    let enabled = Msg::parse(params.b(5))?.n(1);
+    let active = enabled != 0 && height >= enabled;
+    if active == first.many(2).is_empty() {
+        return Err("sync extension presence mismatch");
+    }
+    Ok(Pair { block: first.b(1), extended: first.b(2), active, enabled, commit, id: header.b(5) })
+}
+
+impl Pair<'_> {
+    // What the peer gives for the decision of this height. With extensions,
+    // `extended` is the commit inside the extended one.
+    #[total]
+    pub fn decision(&self, extended: Option<&[u8]>, most: usize) -> Res<Vec<u8>>
+        ensures { spec.Decides self.now extended most result }
+    {
+        let mut out = message(1, self.block);
+        if self.active {
+            let Some(commit) = extended else {
+                return Err("missing sync extended commit");
+            };
+            if !same(Msg::parse(commit)?.b(3), self.id) {
+                return Err("wrong sync extended commit");
+            }
+            bytes(&mut out, 2, commit);
+            bytes(&mut out, 3, self.extended);
+        } else {
+            bytes(&mut out, 2, &self.commit);
+        }
+        let out = message(7, &out);
+        if out.len() > most {
+            return Err("oversized sync decision");
+        }
+        Ok(out)
+    }
+}
+
+// ---- The block before
+
+// Whether a block names the one before it. The first block has no commit.
+#[total]
+pub fn parent(block: &Msg, header: &Msg, prior: &[u8], first: bool) -> Res<()>
+    ensures { spec.Follows block.now.fields header.now.fields prior.now first result }
+{
+    if !same(header.b(5), prior) {
+        return Err("invalid observed parent");
+    }
+    // Go does not look at the other fields of this commit.
+    if first && !Msg::parse(block.b(4))?.many(4).is_empty() {
+        return Err("unexpected genesis commit");
+    }
+    Ok(())
+}
+
+// Whether a block has the time that its last commit gives.
+#[total]
+pub fn timed(validators: &[u8], commit: &[u8], time: i128) -> Res<()>
+    ensures { spec.Timed validators.now commit.now time result }
+{
+    let (seconds, nanos) = succession::commit_time(&Msg::parse(validators)?, &Msg::parse(commit)?)?;
+    if seconds as i128 * 1_000_000_000 + nanos as i128 != time {
+        return Err("wrong median time");
+    }
+    Ok(())
+}
+
+// ---- The bytes of a block
+
+// The hash of a block for this chain, height and validator set. These are the
+// only bytes for it. Nothing compares its transactions with the data root yet.
+#[total]
+pub fn open(raw: &[u8], chain: &[u8], validators: &[u8], height: usize) -> Res<Vec<u8>>
+    ensures { spec.Opens raw.now chain.now validators.now height result }
+{
+    let block = Msg::parse(raw)?;
+    block.check_tags(&[10, 18, 26, 34], &[])?;
+    let header = Msg::parse(block.b(1))?;
+    let data = Msg::parse(block.b(2))?;
+    data.check_tags(&[40, 50], &[10])?;
+    blocks::target(&header, chain, validators, height)?;
+    let Ok(hash) = blocks::check(&block) else {
+        return Err("inconsistent block");
+    };
+    if !blocks::canonical(raw, &block, &data, header.b(7)) {
+        return Err("noncanonical block");
+    }
+    Ok(hash)
+}
+
+// What the data square of a block comes from, and what the block says of it.
+pub struct Cargo<'a> {
+    // The transactions, each with its length before it.
+    pub stream: Vec<u8>,
+    pub width: usize,
+    pub root: &'a [u8],
+}
+
+#[total]
+fn stream(txs: &[&[u8]]) -> Vec<u8>
+    ensures { result ≡ spec.frames txs.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < txs.len() {
+        wire::frame(&mut out, txs[i]);
+        i += 1;
+    }
+    out
+}
+
+#[total]
+pub fn cargo(raw: &[u8]) -> Res<Cargo<'_>>
+    ensures { spec.Carries raw.now result }
+{
+    let block = Msg::parse(raw)?;
+    let data = Msg::parse(block.b(2))?;
+    Ok(Cargo { stream: stream(&data.many(1)), width: data.n(5), root: data.b(6) })
+}
+
+// ---- A report on a block
+
+#[total]
+fn texts(txs: &[&[u8]]) -> Vec<u8>
+    ensures { result ≡ spec.texts txs.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < txs.len() {
+        bytes(&mut out, 1, txs[i]);
+        i += 1;
+    }
+    out
+}
+
+// Where the transactions are in the block, when the first one is at `start`.
+#[total]
+fn spans(out: &mut Vec<u8>, txs: &[&[u8]], start: usize)
+    requires { start < 2 ^ 64 }
+    ensures { out.new ≡ out.old ++ spec.spans start txs.now }
+{
+    let mut at = start;
+    let mut i = 0usize;
+    while i < txs.len() {
+        let end = at.wrapping_add(message(1, txs[i]).len());
+        let mut span = Vec::new();
+        integer(&mut span, 1, at);
+        integer(&mut span, 2, end);
+        bytes(out, 8, &span);
+        at = end;
+        i += 1;
+    }
+}
+
+#[total]
+fn hashes(txs: &[&[u8]]) -> Vec<Vec<u8>>
+    ensures { sound.Each spec.TxHashed txs.now result }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < txs.len() {
+        out.push(tx_hash(txs[i]));
+        i += 1;
+    }
+    out
+}
+
+#[total]
+fn named(out: &mut Vec<u8>, hashes: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ spec.named hashes.now }
+{
+    let mut i = 0usize;
+    while i < hashes.len() {
+        bytes(out, 9, &hashes[i]);
+        i += 1;
+    }
+}
+
+// The bytes in pieces of this size. Only the last one can be shorter.
+#[total]
+fn pieces(raw: &[u8], size: usize) -> Vec<Vec<u8>>
+    requires { 0 < size }
+    ensures { result ≡ spec.cut size raw.now (spec.count size (length raw.now)) }
+{
+    let n = raw.len().div_ceil(size);
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        out.push(part(raw, i.saturating_mul(size), size).to_vec());
+        i += 1;
+    }
+    out
+}
+
+// The number of pieces and the root of them.
+#[total]
+fn pieced(out: &mut Vec<u8>, field: usize, raw: &[u8], size: usize)
+    requires { 0 < size }
+    ensures { spec.Pieced (1 + field) field size raw.now out.old out.new }
+{
+    let pieces = pieces(raw, size);
+    integer(out, field, pieces.len());
+    bytes(out, field.wrapping_add(1), &blocks::root(&pieces));
+}
+
+// The facts of a block with this hash, for tests against Go.
+#[total]
+pub fn facts(block: &Msg, hash: &[u8]) -> Res<Vec<u8>>
+    ensures { spec.States block.now.fields hash.now result }
+{
+    let header = Msg::parse(block.b(1))?;
+    let data = Msg::parse(block.b(2))?;
+    let txs = data.many(1);
+    let mut encoded = texts(&txs);
+    integer(&mut encoded, 5, data.n(5));
+    wire::field(&mut encoded, 50, header.b(7));
+    let mut raw = message(1, block.b(1));
+    bytes(&mut raw, 2, &encoded);
+    let start = raw.len().wrapping_sub(encoded.len());
+    bytes(&mut raw, 3, block.b(3));
+    bytes(&mut raw, 4, block.b(4));
+    let mut out = message(2, hash);
+    integer(&mut out, 3, raw.len());
+    pieced(&mut out, 4, &raw, 65536);
+    pieced(&mut out, 6, &raw, 1000);
+    spans(&mut out, &txs, start);
+    named(&mut out, &hashes(&txs));
+    bytes(&mut out, 10, &sha256::hash(raw));
+    bytes(&mut out, 11, header.b(7));
+    bytes(&mut out, 12, header.b(13));
+    bytes(&mut out, 13, header.b(6));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn number(id: usize, n: usize) -> Vec<u8> {
+        let mut out = vec![];
+        integer(&mut out, id, n);
+        out
+    }
+
+    fn id(seed: u8) -> Vec<u8> {
+        let parts = [number(1, 2), message(2, &[seed; 32])].concat();
+        [message(1, &[seed; 32]), message(2, &parts)].concat()
+    }
+
+    fn commit(height: usize, seed: u8) -> Vec<u8> {
+        let sig = [number(1, 2), message(2, &[1; 20]), message(3, &number(1, 1_800_000_000)), message(4, &[3; 64])].concat();
+        [number(1, height), message(3, &id(seed)), message(4, &sig)].concat()
+    }
+
+    fn packet(height: usize, prior: u8, voted: u8, extended: Option<&[u8]>) -> Vec<u8> {
+        let header = [number(3, height), message(5, &id(prior))].concat();
+        let block = [message(1, &header), message(4, &commit(height - 1, voted))].concat();
+        let mut answer = message(1, &block);
+        if let Some(extended) = extended {
+            bytes(&mut answer, 2, extended);
+        }
+        message(3, &answer)
+    }
+
+    #[test]
+    fn a_pair_of_blocks_has_one_link() {
+        let params = |enabled| [message(4, &number(1, 11)), message(5, &number(1, enabled))].concat();
+        let first = packet(9, 1, 1, None);
+        let next = packet(10, 5, 5, None);
+        let good = pair(&params(0), 9, &first, &next).unwrap();
+        assert!(good.id == id(5) && !good.active);
+        let block = Msg::parse(&first).unwrap().b(3);
+        let block = Msg::parse(block).unwrap().b(1);
+        let want = message(7, &[message(1, block), message(2, &commit(9, 5))].concat());
+        assert_eq!(good.decision(None, want.len()), Ok(want.clone()));
+        assert_eq!(good.decision(None, want.len() - 1), Err("oversized sync decision"));
+        let fails = |enabled, height, next: &[u8]| pair(&params(enabled), height, &first, next).err();
+        assert_eq!(fails(0, 8, &next), Some("nonconsecutive sync blocks"));
+        assert_eq!(fails(0, 9, &packet(10, 5, 6, None)), Some("wrong sync child link"));
+        assert_eq!(fails(9, 9, &next), Some("sync extension presence mismatch"));
+        assert_eq!(fails(10, 9, &next), None);
+        assert_eq!(fails(0, 9, &message(3, &[])), Some("missing sync block"));
+    }
+
+    #[test]
+    fn active_extensions_need_both_commits() {
+        let params = [message(4, &number(1, 11)), message(5, &number(1, 9))].concat();
+        let first = packet(9, 1, 1, Some(&[8, 9]));
+        let next = packet(10, 5, 5, None);
+        let good = pair(&params, 9, &first, &next).unwrap();
+        assert!(good.active && good.extended == [8, 9] && good.enabled == 9);
+        assert!(good.decision(None, 1 << 20).is_err());
+        assert_eq!(good.decision(Some(&commit(9, 6)), 1 << 20), Err("wrong sync extended commit"));
+        let out = good.decision(Some(&commit(9, 5)), 1 << 20).unwrap();
+        let out = Msg::parse(&out).unwrap();
+        let out = Msg::parse(out.b(7)).unwrap();
+        assert!(out.b(2) == commit(9, 5) && out.b(3) == [8, 9]);
+        assert_eq!(pair(&params, 8, &first, &packet(9, 5, 5, None)).err(), Some("sync extension presence mismatch"));
+    }
+
+    #[test]
+    fn a_block_names_its_parent_and_has_its_time() {
+        let header = message(5, &id(5));
+        let header = Msg::parse(&header).unwrap();
+        let (voted, empty) = (message(4, &commit(9, 5)), message(4, &[]));
+        let (voted, empty) = (Msg::parse(&voted).unwrap(), Msg::parse(&empty).unwrap());
+        assert_eq!(parent(&voted, &header, &id(5), false), Ok(()));
+        assert_eq!(parent(&voted, &header, &id(6), false), Err("invalid observed parent"));
+        assert_eq!(parent(&voted, &header, &id(5), true), Err("unexpected genesis commit"));
+        assert_eq!(parent(&empty, &header, &id(5), true), Ok(()));
+        let set = message(1, &[message(1, &[1; 20]), number(3, 10)].concat());
+        let time = 1_800_000_000_000_000_000;
+        assert_eq!(timed(&set, voted.b(4), time), Ok(()));
+        assert_eq!(timed(&set, voted.b(4), time + 1), Err("wrong median time"));
+    }
+
+    #[test]
+    fn pieces_and_places_cover_the_bytes() {
+        for size in [0, 1, 999, 1000, 1001, 5000] {
+            let raw: Vec<u8> = (0..size).map(|i| i as u8).collect();
+            let want: Vec<Vec<u8>> = raw.chunks(1000).map(<[u8]>::to_vec).collect();
+            assert_eq!(pieces(&raw, 1000), want);
+        }
+        let txs: [&[u8]; 3] = [&[7; 5], &[], &[8; 200]];
+        let mut out = vec![];
+        spans(&mut out, &txs, 3);
+        let all = [vec![0; 3], texts(&txs)].concat();
+        for (raw, tx) in Msg::parse(&out).unwrap().many(8).iter().zip(txs) {
+            let span = Msg::parse(raw).unwrap();
+            assert_eq!(all[span.n(1)..span.n(2)], message(1, tx));
+        }
+    }
+}

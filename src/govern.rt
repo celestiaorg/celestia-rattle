@@ -1,0 +1,946 @@
+// Governance: what a vote may say, how the votes are counted, when a proposal
+// passes, how deposits are kept and given back, and the records of all these.
+// `gov.rt` reads and writes the stores. specs/Govern.antt says what is decided.
+use crate::fixed::Value;
+use crate::poll::{Counts, Limits, Outcome, outcome};
+use crate::proto::{Msg, bytes, integer, message};
+use crate::queue_keys::{id_key, sortable_time};
+use crate::rules::same;
+use crate::{address, capped, minting, money, rank, table};
+use std::cmp::Ordering;
+ghost { use Rattle.app.specs.Decimal as dec };
+ghost { use Rattle.app.specs.Govern as spec };
+ghost { use Rattle.app.specs.Limbs as limbs };
+ghost { use Rattle.app.specs.QueueKeys as keys };
+ghost { use Rattle.app.specs.Proto as proto };
+ghost { use Rattle.core.specs.Sequences.Sort as sorting };
+
+type Res<T> = Result<T, &'static str>;
+// The name of a coin, and its amount in decimal digits.
+pub type Coin = (Vec<u8>, Vec<u8>);
+// A depositor, and the coins of the deposit or the refund.
+pub type Deposit = (Vec<u8>, Vec<Coin>);
+pub const ONE: u128 = 1_000_000_000_000_000_000;
+
+// ---- Keys and periods
+
+#[total]
+pub fn owner_key(prefix: u8, id: usize, addr: &[u8]) -> Vec<u8>
+    ensures { result ≡ (prefix ∷ keys.eight id) ++ ((length addr.now % 256) ∷ addr.now) }
+{
+    let mut k = id_key(prefix, id);
+    k.push(addr.len() as u8);
+    k.extend_from_slice(addr);
+    k
+}
+
+// The end of a period that starts now.
+#[total]
+pub fn deadline(now: &[u8], delta: &[u8]) -> Res<Vec<u8>>
+    ensures { (end : _) → result ≡ Ok end → spec.Ends now.now delta.now end }
+{
+    let a = Msg::parse(now)?;
+    let b = Msg::parse(delta)?;
+    let Some(nanos) = a.n(2).checked_add(b.n(2)) else {
+        return Err("invalid voting duration");
+    };
+    let Some(seconds) = (a.n(1) as i64).checked_add(b.n(1) as i64) else {
+        return Err("voting deadline overflow");
+    };
+    let Some(seconds) = seconds.checked_add((nanos / 1_000_000_000) as i64) else {
+        return Err("voting deadline overflow");
+    };
+    let mut stamp = Vec::new();
+    integer(&mut stamp, 1, seconds as usize);
+    integer(&mut stamp, 2, nanos % 1_000_000_000);
+    Ok(stamp)
+}
+
+// The place of a proposal in a queue, which is in the order of the times.
+#[total]
+pub fn queue(prefix: u8, time: &[u8], id: usize) -> Res<Vec<u8>>
+    ensures { (k : _) → result ≡ Ok k → spec.Queued prefix time.now id k }
+{
+    let t = Msg::parse(time)?;
+    let text = sortable_time(t.n(1) as i64 as i128, t.n(2))?;
+    let mut key = vec![prefix];
+    key.extend_from_slice(&text);
+    key.extend_from_slice(&id.to_be_bytes());
+    Ok(key)
+}
+
+// ---- Votes
+
+// The part of a voter for one option. Go accepts a sign before the number.
+#[total]
+pub fn weight(text: &[u8]) -> Res<u128>
+    ensures { (n : _) → result ≡ Ok n → spec.Weighs text.now n }
+{
+    let value = Value::decimal(text)?;
+    minting::amount(&value.encode())
+}
+
+// What is wrong with the options of a vote.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ballot {
+    Fair,
+    // The option at this place is unknown, or has no part from 0 to 1.
+    Wrong(usize),
+    Twice,
+    Over,
+    Under,
+}
+
+// A vote names each option once at most, and its parts are together one.
+#[total]
+pub fn ballot(options: &[(usize, Vec<u8>)]) -> Ballot
+    ensures { spec.Checked options.now result }
+{
+    let mut seen = [false; 5];
+    let mut total = 0u128;
+    let mut i = 0usize;
+    while i < options.len() {
+        let option = options[i].0;
+        let part = match weight(options[i].1.as_slice()) {
+            Ok(part) => part,
+            Err(_) => 0,
+        };
+        if option < 1 || option > 4 || part == 0 || part > ONE {
+            return Ballot::Wrong(i);
+        }
+        if table::at(&seen, option) {
+            return Ballot::Twice;
+        }
+        table::put(&mut seen, option, true);
+        let Some(sum) = total.checked_add(part) else {
+            return Ballot::Over;
+        };
+        total = sum;
+        i += 1;
+    }
+    if total > ONE {
+        return Ballot::Over;
+    }
+    if total < ONE {
+        return Ballot::Under;
+    }
+    Ballot::Fair
+}
+
+pub struct Sums {
+    pub all: Value,
+    pub yes: Value,
+    pub abstain: Value,
+    pub no: Value,
+    pub veto: Value,
+}
+
+#[total]
+fn counted(sums: &mut Sums, option: usize, part: &Value) -> Res<()>
+    ensures { result ≡ Ok tt → spec.Counted option part.now sums.old sums.new }
+{
+    if option == 1 {
+        sums.yes = sums.yes.plus(part)?;
+        return Ok(());
+    }
+    if option == 2 {
+        sums.abstain = sums.abstain.plus(part)?;
+        return Ok(());
+    }
+    if option == 3 {
+        sums.no = sums.no.plus(part)?;
+        return Ok(());
+    }
+    if option == 4 {
+        sums.veto = sums.veto.plus(part)?;
+        return Ok(());
+    }
+    Err("invalid ballot")
+}
+
+// Add a vote with this power. Each option gets its part, to the nearest unit.
+#[total]
+fn weighted(sums: &mut Sums, vote: &Msg, power: &Value) -> Res<()>
+    ensures { result ≡ Ok tt → spec.Weighted vote.now.fields power.now sums.old sums.new }
+{
+    let options = vote.many(4);
+    let mut i = 0usize;
+    while i < options.len() {
+        let option = Msg::parse(options[i])?;
+        let part = power.fixed(weight(option.b(2))?, true)?;
+        counted(sums, option.n(1), &part)?;
+        i += 1;
+    }
+    sums.all = sums.all.plus(power)?;
+    Ok(())
+}
+
+pub struct Voter {
+    pub op: Vec<u8>,
+    pub tokens: u128,
+    pub shares: Value,
+}
+
+// A validator with its power in whole tokens and the bytes of its address.
+struct Rival {
+    power: i128,
+    who: Vec<u8>,
+    voter: Voter,
+}
+
+#[total]
+fn stronger(a: &Rival, b: &Rival) -> Ordering
+    ensures { result ≡ spec.stronger a.now b.now }
+{
+    rank::compare(a.power, &a.who, b.power, &b.who)
+}
+
+#[total]
+fn ordered(all: &mut [Rival])
+    ensures same { sorting.Permutes all }
+    ensures ranked { spec.Ordered all.new }
+{
+    all.sort_by(|a, b| stronger(a, b));
+}
+
+#[total]
+fn rivals(voters: &[Voter]) -> Res<Vec<Rival>>
+    ensures { (all : _) → result ≡ Ok all → spec.Rivals voters.now all }
+{
+    let mut all: Vec<Rival> = vec![];
+    let mut i = 0usize;
+    while i < voters.len() {
+        let who = address::prefixed_by(voters[i].op.as_slice(), b"celestiavaloper")?;
+        let power = (voters[i].tokens / 1_000_000) as i128;
+        let voter = Voter { op: voters[i].op.clone(), tokens: voters[i].tokens, shares: voters[i].shares.clone() };
+        all.push(Rival { power, who, voter });
+        i += 1;
+    }
+    Ok(all)
+}
+
+// The tokens behind some of the shares of a validator.
+#[total]
+fn behind(shares: &Value, voter: &Voter) -> Res<Value>
+    ensures { (v : _) → result ≡ Ok v → spec.Behind shares.now voter.now v }
+{
+    let tokens = shares.times(voter.tokens)?;
+    tokens.quotient(&voter.shares, false)
+}
+
+// Whether two addresses are the same. All have the same start, but the end is a
+// checksum, so its last byte tells most of them apart.
+#[total]
+fn matches(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.len() > 0 && a[a.len() - 1] != b[a.len() - 1] {
+        return false;
+    }
+    same(a, b)
+}
+
+// The validators that count, what is left of their shares after the votes of
+// their delegators, their own votes, and the sums.
+pub struct Roll {
+    voters: Vec<Voter>,
+    left: Vec<Value>,
+    votes: Vec<Vec<u8>>,
+    sums: Sums,
+}
+
+impl Roll {
+    #[total]
+    pub fn new() -> Roll
+        ensures lists { (result.voters ≡ []) × (result.left ≡ []) × (result.votes ≡ []) }
+        ensures sums { dec.size result.sums.all ≡ 0 }
+    {
+        let (all, yes, abstain) = (Value::small(0), Value::small(0), Value::small(0));
+        let (no, veto) = (Value::small(0), Value::small(0));
+        Roll { voters: vec![], left: vec![], votes: vec![], sums: Sums { all, yes, abstain, no, veto } }
+    }
+
+    // Only a bonded validator that is not in jail counts.
+    #[total]
+    pub fn register(&mut self, raw: &[u8]) -> Res<()>
+        ensures { result ≡ Ok tt → spec.Registers raw.now self.old self.new }
+    {
+        let v = Msg::parse(raw)?;
+        if v.n(4) != 3 || v.n(3) != 0 {
+            return Ok(());
+        }
+        let shares = Value::stored(v.b(6))?;
+        let tokens = minting::amount(v.b(5))?;
+        self.left.push(shares.clone());
+        self.voters.push(Voter { op: v.b(1).to_vec(), tokens, shares });
+        self.votes.push(vec![]);
+        Ok(())
+    }
+
+    // Only the validators with the most power count, up to the limit of the
+    // parameters. No vote is counted before.
+    #[total]
+    pub fn strongest(&mut self, limit: usize) -> Res<()>
+        ensures { result ≡ Ok tt → spec.Strongest limit self.old self.new }
+    {
+        if self.voters.len() <= limit {
+            return Ok(());
+        }
+        let mut all = rivals(&self.voters)?;
+        ordered(&mut all);
+        all.truncate(limit);
+        let mut voters: Vec<Voter> = vec![];
+        let mut left: Vec<Value> = vec![];
+        let mut votes: Vec<Vec<u8>> = vec![];
+        let mut i = 0usize;
+        while i < all.len() {
+            let v = &all[i].voter;
+            left.push(v.shares.clone());
+            voters.push(Voter { op: v.op.clone(), tokens: v.tokens, shares: v.shares.clone() });
+            votes.push(vec![]);
+            i += 1;
+        }
+        self.voters = voters;
+        self.left = left;
+        self.votes = votes;
+        Ok(())
+    }
+
+    #[total]
+    fn place(&self, op: &[u8]) -> Option<usize>
+        ensures { spec.Placed op.now self.now.voters result }
+    {
+        let mut i = 0usize;
+        while i < self.voters.len() {
+            if matches(self.voters[i].op.as_slice(), op) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // The own vote of a validator. A later one takes the place of an earlier one.
+    #[total]
+    pub fn own(&mut self, op: &[u8], vote: &[u8])
+        ensures { spec.Owns op.now vote.now self.old self.new }
+    {
+        if let Some(i) = self.place(op) {
+            if i < self.votes.len() {
+                self.votes[i] = vote.to_vec();
+            }
+        }
+    }
+
+    // The vote of a delegator with this delegation. Its shares do not count
+    // for the validator any more.
+    #[total]
+    pub fn delegated(&mut self, vote: &Msg, delegation: &[u8]) -> Res<()>
+        ensures { result ≡ Ok tt → spec.Delegated vote.now.fields delegation.now self.old self.new }
+    {
+        let d = Msg::parse(delegation)?;
+        let Some(i) = self.place(d.b(2)) else {
+            return Ok(());
+        };
+        let shares = Value::stored(d.b(3))?;
+        if i >= self.left.len() || i >= self.voters.len() {
+            return Err("missing validator");
+        }
+        let left = self.left[i].minus(&shares)?;
+        let power = behind(&shares, &self.voters[i])?;
+        weighted(&mut self.sums, vote, &power)?;
+        self.left[i] = left;
+        Ok(())
+    }
+
+    // The sums with the votes of the validators for what is left.
+    #[total]
+    pub fn finish(self) -> Res<Sums>
+        ensures { (s : _) → result ≡ Ok s → spec.Rest self.voters self.left self.votes self.sums s }
+    {
+        let Roll { voters, left, votes, sums } = self;
+        let mut sums = sums;
+        let mut i = 0usize;
+        while i < voters.len() && i < left.len() && i < votes.len() {
+            if !votes[i].is_empty() {
+                let power = behind(&left[i], &voters[i])?;
+                let vote = Msg::parse(votes[i].as_slice())?;
+                weighted(&mut sums, &vote, &power)?;
+            }
+            i += 1;
+        }
+        Ok(sums)
+    }
+}
+
+// The counts in whole tokens: yes, abstain, no and veto.
+#[total]
+pub fn tallied(sums: &Sums) -> Vec<u8>
+    ensures { spec.Tallied sums.now result }
+{
+    let mut out = message(1, &sums.yes.whole().encode());
+    bytes(&mut out, 2, &sums.abstain.whole().encode());
+    bytes(&mut out, 3, &sums.no.whole().encode());
+    bytes(&mut out, 4, &sums.veto.whole().encode());
+    out
+}
+
+pub struct Verdict {
+    pub passed: bool,
+    // The deposits are burned, else they go back.
+    pub burn: bool,
+}
+
+// What the sums decide, with the limits of the parameters. An expedited
+// proposal has its own threshold.
+#[total]
+pub fn verdict(expedited: bool, params: &Msg, sums: Sums, bonded: u128) -> Res<Verdict>
+    ensures { (v : _) → result ≡ Ok v → spec.Judged expedited params.now.fields sums bonded v }
+{
+    if bonded == 0 {
+        return Ok(Verdict { passed: false, burn: false });
+    }
+    let Sums { all, yes, abstain, no: _, veto } = sums;
+    let counts = Counts { all, yes, abstain, veto };
+    let quorum = Value::decimal(params.b(4))?;
+    let veto = Value::decimal(params.b(6))?;
+    let pass = Value::decimal(params.b(if expedited { 11 } else { 5 }))?;
+    let limits = Limits { quorum, veto, pass };
+    let bonded = Value::factor(bonded).to_dec();
+    let end = outcome(&counts, &bonded, &limits)?;
+    let burn = match end {
+        Outcome::Absent => params.n(13) != 0,
+        Outcome::Vetoed => params.n(15) != 0,
+        _ => false,
+    };
+    let passed = match end {
+        Outcome::Passed => true,
+        _ => false,
+    };
+    Ok(Verdict { passed, burn })
+}
+
+// ---- Deposits
+
+// A part of an amount: the next lower unit, or the nearest one.
+#[total]
+pub fn part(n: &[u8], rate: u128, near: bool) -> Res<Vec<u8>>
+    ensures low { near ≡ false → (v : _) → result ≡ Ok v → limbs.decimal v ≡ limbs.decimal n.now * rate / 1000000000000000000 }
+    ensures near { near ≡ true → (v : _) → result ≡ Ok v → spec.Nearest (limbs.decimal n.now * rate) (limbs.decimal v) }
+{
+    if !money::plain(n) {
+        return Err("invalid digits");
+    }
+    let value = Value::digits(n, false)?;
+    if value.negative() {
+        return Err("negative coin");
+    }
+    let part = value.fixed(rate, near)?;
+    if part.negative() {
+        return Err("negative coin");
+    }
+    Ok(part.encode())
+}
+
+// Split a deposit: the charge at this rate, and the refund. Together they are
+// the deposit.
+#[total]
+pub fn cut(coins: &[Coin], rate: u128) -> Res<(Vec<Coin>, Vec<Coin>)>
+    ensures { (charge refund : _) → result ≡ Ok (charge, refund) → spec.Cut rate coins.now charge refund }
+{
+    let mut charge: Vec<Coin> = vec![];
+    let mut refund: Vec<Coin> = vec![];
+    let mut i = 0usize;
+    while i < coins.len() {
+        let (denom, n) = &coins[i];
+        let less = part(n.as_slice(), rate, false)?;
+        let Ok(Some(rest)) = capped::difference(n.as_slice(), &less) else {
+            return Err("invalid cancellation charge");
+        };
+        if !same(less.as_slice(), b"0") {
+            charge.push((denom.to_vec(), less));
+        }
+        if !rest.is_empty() {
+            refund.push((denom.to_vec(), rest));
+        }
+        i += 1;
+    }
+    Ok((charge, refund))
+}
+
+// The sum of two lists of coins, each in the order of the names.
+#[total]
+pub fn joined(a: &[Coin], b: &[Coin]) -> Res<Vec<Coin>>
+    ensures { (all : _) → result ≡ Ok all → spec.Joined a.now b.now all }
+{
+    let mut all: Vec<Coin> = vec![];
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && same(a[i].0.as_slice(), b[j].0.as_slice()) {
+            all.push((a[i].0.to_vec(), capped::add(a[i].1.as_slice(), b[j].1.as_slice())?));
+            i += 1;
+            j += 1;
+        } else if j >= b.len() || i < a.len() && a[i].0.as_slice() < b[j].0.as_slice() {
+            all.push((a[i].0.to_vec(), a[i].1.to_vec()));
+            i += 1;
+        } else {
+            all.push((b[j].0.to_vec(), capped::add(b"0", b[j].1.as_slice())?));
+            j += 1;
+        }
+    }
+    Ok(all)
+}
+
+// The deposits of a proposal at its end: what goes back to each depositor, and
+// the sum of the charges, which is burned or goes to another account.
+pub struct Settled {
+    pub refunds: Vec<Deposit>,
+    pub burned: Vec<Coin>,
+    pub charge: Vec<Coin>,
+}
+
+// Nothing is lost and nothing is new: for each coin, the refunds, the burned
+// amount and the charge are together the deposits.
+#[total]
+pub fn settled(deposits: &[Deposit], rate: u128, burn: bool) -> Res<Settled>
+    ensures all { (s : _) → result ≡ Ok s → (denom : _) → spec.sums denom deposits.now ≡ (spec.sums denom s.refunds + spec.sum denom s.burned) + spec.sum denom s.charge }
+    ensures each { (s : _) → result ≡ Ok s → spec.Refunds rate deposits.now s.refunds }
+    ensures way { (s : _) → result ≡ Ok s → cond burn (s.charge ≡ []) (s.burned ≡ []) }
+{
+    let mut refunds: Vec<Deposit> = vec![];
+    let mut total: Vec<Coin> = vec![];
+    let mut i = 0usize;
+    while i < deposits.len() {
+        let (charge, refund) = cut(&deposits[i].1, rate)?;
+        total = joined(&total, &charge)?;
+        refunds.push((deposits[i].0.clone(), refund));
+        i += 1;
+    }
+    if burn {
+        return Ok(Settled { refunds, burned: total, charge: vec![] });
+    }
+    Ok(Settled { refunds, burned: vec![], charge: total })
+}
+
+// The amount of a coin in a list.
+#[total]
+pub fn amount<'a>(coins: &'a [Coin], denom: &[u8]) -> Option<&'a [u8]>
+    ensures { spec.Has denom.now coins.now result }
+{
+    let mut i = 0usize;
+    while i < coins.len() {
+        if same(coins[i].0.as_slice(), denom) {
+            return Some(coins[i].1.as_slice());
+        }
+        i += 1;
+    }
+    None
+}
+
+// If a deposit has at least the minimum of each coin.
+#[total]
+pub fn covers(coins: &[Coin], min: &[Coin]) -> Res<bool>
+    ensures { (out : _) → result ≡ Ok out → spec.Covers coins.now min.now out }
+{
+    let mut i = 0usize;
+    while i < min.len() {
+        let paid = match amount(coins, min[i].0.as_slice()) {
+            Some(n) => n,
+            None => b"0".as_slice(),
+        };
+        if capped::difference(paid, min[i].1.as_slice())?.is_none() {
+            return Ok(false);
+        }
+        i += 1;
+    }
+    Ok(true)
+}
+
+// ---- Records
+
+#[total]
+fn copies(out: &mut Vec<u8>, p: &Msg, id: usize)
+    ensures { out.new ≡ out.old ++ spec.copies id p.now.fields }
+{
+    let parts = p.many(id);
+    let mut i = 0usize;
+    while i < parts.len() {
+        bytes(out, id, parts[i]);
+        i += 1;
+    }
+}
+
+// A text that is left out if it is empty.
+#[total]
+pub fn some(out: &mut Vec<u8>, id: usize, text: &[u8])
+    ensures { out.new ≡ out.old ++ spec.some' id text.now }
+{
+    if !text.is_empty() {
+        bytes(out, id, text);
+    }
+}
+
+#[total]
+pub fn coins(out: &mut Vec<u8>, id: usize, list: &[Coin])
+    ensures { out.new ≡ out.old ++ spec.coins id list.now }
+{
+    let mut i = 0usize;
+    while i < list.len() {
+        let mut coin = message(1, list[i].0.as_slice());
+        bytes(&mut coin, 2, list[i].1.as_slice());
+        bytes(out, id, &coin);
+        i += 1;
+    }
+}
+
+#[total]
+pub fn messages(out: &mut Vec<u8>, list: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ spec.messages list.now }
+{
+    let mut i = 0usize;
+    while i < list.len() {
+        bytes(out, 2, list[i].as_slice());
+        i += 1;
+    }
+}
+
+// The metadata, the title, the summary and the proposer.
+#[total]
+fn named(out: &mut Vec<u8>, p: &Msg)
+    ensures { out.new ≡ spec.named out.old p.now.fields }
+{
+    some(out, 10, p.b(10));
+    some(out, 11, p.b(11));
+    some(out, 12, p.b(12));
+    some(out, 13, p.b(13));
+}
+
+// A new proposal. It waits for deposits until the end of the period.
+#[total]
+pub fn opened(m: &Msg, id: usize, list: &[Vec<u8>], now: &[u8], end: &[u8], proposer: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.opened m.now.fields id list.now now.now end.now proposer.now }
+{
+    let mut out = Vec::new();
+    integer(&mut out, 1, id);
+    messages(&mut out, list);
+    integer(&mut out, 3, 1);
+    let mut tally = message(1, b"0");
+    bytes(&mut tally, 2, b"0");
+    bytes(&mut tally, 3, b"0");
+    bytes(&mut tally, 4, b"0");
+    bytes(&mut out, 4, &tally);
+    bytes(&mut out, 5, now);
+    bytes(&mut out, 6, end);
+    some(&mut out, 10, m.b(4));
+    some(&mut out, 11, m.b(5));
+    some(&mut out, 12, m.b(6));
+    bytes(&mut out, 13, proposer);
+    integer(&mut out, 14, m.n(7));
+    out
+}
+
+// The start and the end of the vote.
+#[total]
+fn period(out: &mut Vec<u8>, p: &Msg, start: Option<(&[u8], &[u8])>)
+    ensures { out.new ≡ spec.period out.old p.now.fields (spec.times start) }
+{
+    match start {
+        Some((now, end)) => {
+            bytes(out, 8, now);
+            bytes(out, 9, end);
+        }
+        None => {
+            copies(out, p, 8);
+            copies(out, p, 9);
+        }
+    }
+}
+
+#[total]
+fn status(p: &Msg, start: Option<(&[u8], &[u8])>) -> usize
+    ensures { result ≡ spec.status p.now.fields (spec.times start) }
+{
+    match start {
+        Some(_) => 2,
+        None => p.n(3),
+    }
+}
+
+// A proposal with another sum of deposits. With a start and an end, its vote
+// starts.
+#[total]
+pub fn funded(p: &Msg, total: &[Coin], start: Option<(&[u8], &[u8])>) -> Vec<u8>
+    ensures { result ≡ spec.funded p.now.fields total.now (spec.times start) }
+{
+    let mut out = Vec::new();
+    integer(&mut out, 1, p.n(1));
+    copies(&mut out, p, 2);
+    integer(&mut out, 3, status(p, start));
+    copies(&mut out, p, 4);
+    copies(&mut out, p, 5);
+    copies(&mut out, p, 6);
+    coins(&mut out, 7, total);
+    period(&mut out, p, start);
+    named(&mut out, p);
+    integer(&mut out, 14, p.n(14));
+    some(&mut out, 15, p.b(15));
+    out
+}
+
+#[total]
+fn ending(out: &mut Vec<u8>, p: &Msg, end: Option<&[u8]>)
+    ensures { out.new ≡ spec.ending out.old p.now.fields (spec.time end) }
+{
+    match end {
+        Some(end) => {
+            bytes(out, 9, end);
+            named(out, p);
+        }
+        None => {
+            bytes(out, 9, p.b(9));
+            named(out, p);
+            integer(out, 14, p.n(14));
+        }
+    }
+}
+
+// A proposal after its vote. With an end, an expedited one goes on as a usual
+// one.
+#[total]
+pub fn closed(p: &Msg, status: usize, tally: &[u8], reason: &[u8], end: Option<&[u8]>) -> Vec<u8>
+    ensures { result ≡ spec.closed p.now.fields status tally.now reason.now (spec.time end) }
+{
+    let mut out = Vec::new();
+    integer(&mut out, 1, p.n(1));
+    copies(&mut out, p, 2);
+    integer(&mut out, 3, status);
+    bytes(&mut out, 4, tally);
+    copies(&mut out, p, 5);
+    copies(&mut out, p, 6);
+    copies(&mut out, p, 7);
+    copies(&mut out, p, 8);
+    ending(&mut out, p, end);
+    some(&mut out, 15, reason);
+    out
+}
+
+#[total]
+pub fn deposit(id: usize, who: &[u8], total: &[Coin]) -> Vec<u8>
+    ensures { result ≡ (proto.integer 1 id ++ proto.bytes 2 who.now) ++ spec.coins 3 total.now }
+{
+    let mut out = Vec::new();
+    integer(&mut out, 1, id);
+    bytes(&mut out, 2, who);
+    coins(&mut out, 3, total);
+    out
+}
+
+#[total]
+fn choices(out: &mut Vec<u8>, list: &[(usize, Vec<u8>)])
+    ensures { out.new ≡ out.old ++ spec.options list.now }
+{
+    let mut i = 0usize;
+    while i < list.len() {
+        let mut option = Vec::new();
+        integer(&mut option, 1, list[i].0);
+        bytes(&mut option, 2, list[i].1.as_slice());
+        bytes(out, 4, &option);
+        i += 1;
+    }
+}
+
+#[total]
+pub fn vote(id: usize, who: &[u8], options: &[(usize, Vec<u8>)], metadata: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.vote id who.now options.now metadata.now }
+{
+    let mut out = Vec::new();
+    integer(&mut out, 1, id);
+    bytes(&mut out, 2, who);
+    choices(&mut out, options);
+    some(&mut out, 5, metadata);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(coins: &[(&str, &str)]) -> Vec<Coin> {
+        coins.iter().map(|(d, n)| (d.as_bytes().to_vec(), n.as_bytes().to_vec())).collect()
+    }
+    fn vote_of(options: &[(usize, &str)]) -> Vec<u8> {
+        let options: Vec<_> = options.iter().map(|(i, w)| (*i, w.as_bytes().to_vec())).collect();
+        vote(1, b"who", &options, b"")
+    }
+    fn power(tokens: usize) -> Vec<u8> {
+        (tokens as u128 * ONE).to_string().into_bytes()
+    }
+    // One bonded validator for each number of tokens. Its name is its place.
+    fn roll(all: &[usize]) -> Roll {
+        let mut roll = Roll::new();
+        for (i, tokens) in all.iter().enumerate() {
+            let mut v = message(1, i.to_string().as_bytes());
+            integer(&mut v, 4, 3);
+            bytes(&mut v, 5, tokens.to_string().as_bytes());
+            bytes(&mut v, 6, &power(*tokens));
+            roll.register(&v).unwrap();
+        }
+        roll
+    }
+    fn judged(sums: Sums, bonded: u128, expedited: bool) -> (bool, bool) {
+        let mut params = Vec::new();
+        for (id, text) in [(4, "0.4"), (5, "0.5"), (6, "0.25"), (11, "0.75")] {
+            bytes(&mut params, id, text.as_bytes());
+        }
+        integer(&mut params, 13, 1);
+        integer(&mut params, 15, 1);
+        let v = verdict(expedited, &Msg::parse(&params).unwrap(), sums, bonded).unwrap();
+        (v.passed, v.burn)
+    }
+
+    #[test]
+    fn the_parts_of_a_vote_are_together_one() {
+        let check = |options: &[(usize, &str)]| {
+            let options: Vec<_> = options.iter().map(|(i, w)| (*i, w.as_bytes().to_vec())).collect();
+            ballot(&options)
+        };
+        assert_eq!(check(&[(1, "0.5"), (4, "+0.5")]), Ballot::Fair);
+        assert_eq!(check(&[(1, "0.5"), (1, "0.5")]), Ballot::Twice);
+        assert_eq!(check(&[(1, "1"), (2, "0.000000000000000001")]), Ballot::Over);
+        assert_eq!(check(&[(1, "0.999999999999999999")]), Ballot::Under);
+        assert_eq!(check(&[]), Ballot::Under);
+        for bad in [(0, "1"), (5, "1"), (2, "0"), (2, "-1"), (2, "1.1"), (2, "x")] {
+            assert_eq!(check(&[(1, "0.5"), bad]), Ballot::Wrong(1));
+        }
+    }
+    #[test]
+    fn a_vote_of_a_delegator_takes_the_place_of_the_validator() {
+        let mut roll = roll(&[100, 50]);
+        roll.own(b"0", &vote_of(&[(1, "1")]));
+        roll.own(b"none", &vote_of(&[(4, "1")]));
+        let mut d = message(2, b"0");
+        bytes(&mut d, 3, &power(30));
+        let no = vote_of(&[(3, "0.5"), (2, "0.5")]);
+        roll.delegated(&Msg::parse(&no).unwrap(), &d).unwrap();
+        let sums = roll.finish().unwrap();
+        assert_eq!(tallied(&sums), b"\x0a\x0270\x12\x0215\x1a\x0215\x22\x010");
+        assert_eq!(judged(sums, 150, false), (true, false));
+    }
+    #[test]
+    fn quorum_and_threshold_have_the_limits_of_go() {
+        let sums = |yes: usize, no: usize, veto: usize| {
+            let mut roll = roll(&[yes, no, veto]);
+            for (i, tokens) in [(1, yes), (3, no), (4, veto)] {
+                let place = [0, 0, 9, 1, 2][i].to_string();
+                if tokens > 0 {
+                    roll.own(place.as_bytes(), &vote_of(&[(i, "1")]));
+                }
+            }
+            roll.finish().unwrap()
+        };
+        // A quorum that is met exactly is enough. A threshold must be passed.
+        assert_eq!(judged(sums(39, 0, 0), 100, false), (false, true));
+        assert_eq!(judged(sums(40, 0, 0), 100, false), (true, false));
+        assert_eq!(judged(sums(50, 50, 0), 100, false), (false, false));
+        assert_eq!(judged(sums(51, 49, 0), 100, false), (true, false));
+        assert_eq!(judged(sums(75, 25, 0), 100, true), (false, false));
+        assert_eq!(judged(sums(76, 24, 0), 100, true), (true, false));
+        assert_eq!(judged(sums(75, 0, 25), 100, false), (true, false));
+        assert_eq!(judged(sums(74, 0, 26), 100, false), (false, true));
+        assert_eq!(judged(sums(100, 0, 0), 0, false), (false, false));
+    }
+    #[test]
+    fn only_the_strongest_validators_count() {
+        let name = |byte: u8| crate::address::prefixed(&[byte; 20], b"celestiavaloper");
+        let all = [(1, 5_000_000), (2, 7_999_999), (3, 9_000_000), (4, 7_000_001)];
+        let build = || {
+            let mut roll = Roll::new();
+            for (who, tokens) in all {
+                let mut v = message(1, &name(who));
+                integer(&mut v, 4, 3);
+                bytes(&mut v, 5, tokens.to_string().as_bytes());
+                bytes(&mut v, 6, &power(tokens));
+                roll.register(&v).unwrap();
+            }
+            roll
+        };
+        // Two and four have the same power in whole tokens, so the address decides.
+        for (limit, kept) in [(0, vec![]), (1, vec![3]), (2, vec![3, 2]), (3, vec![3, 2, 4]), (4, vec![1, 2, 3, 4]), (9, vec![1, 2, 3, 4])] {
+            let mut roll = build();
+            roll.strongest(limit).unwrap();
+            let names: Vec<_> = roll.voters.iter().map(|v| v.op.clone()).collect();
+            assert_eq!(names, kept.iter().map(|w| name(*w)).collect::<Vec<_>>());
+            assert_eq!([roll.left.len(), roll.votes.len()], [kept.len(); 2]);
+            for who in 1..=4 {
+                roll.own(&name(who), &vote_of(&[(1, "1")]));
+            }
+            let sum: usize = all.iter().filter(|(w, _)| kept.contains(w)).map(|(_, t)| t).sum();
+            let mut counts = message(1, sum.to_string().as_bytes());
+            for i in 2..5 {
+                bytes(&mut counts, i, b"0");
+            }
+            assert_eq!(tallied(&roll.finish().unwrap()), counts);
+        }
+        let mut bad = roll(&[1, 2]);
+        assert!(bad.strongest(1).is_err());
+    }
+    #[test]
+    fn a_settlement_has_all_the_coins_of_the_deposits() {
+        let deposits = vec![
+            (b"one".to_vec(), list(&[("a", "3"), ("b", "1")])),
+            (b"two".to_vec(), list(&[("a", "5"), ("c", "10")])),
+            (b"three".to_vec(), vec![]),
+        ];
+        let names = |s: &Settled| s.refunds.iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+        let half = list(&[("a", "3"), ("c", "5")]);
+        let s = settled(&deposits, ONE / 2, true).unwrap();
+        assert_eq!((&s.burned, &s.charge), (&half, &vec![]));
+        assert_eq!(names(&s), [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+        assert_eq!(s.refunds[0].1, list(&[("a", "2"), ("b", "1")]));
+        assert_eq!(s.refunds[1].1, list(&[("a", "3"), ("c", "5")]));
+        assert_eq!(s.refunds[2].1, vec![]);
+        let s = settled(&deposits, ONE / 2, false).unwrap();
+        assert_eq!((s.burned, s.charge), (vec![], half));
+        let s = settled(&deposits, 0, true).unwrap();
+        assert_eq!((s.refunds, s.burned, s.charge), (deposits.clone(), vec![], vec![]));
+        let s = settled(&deposits, ONE, true).unwrap();
+        assert!(s.refunds.iter().all(|r| r.1.is_empty()));
+        assert_eq!(s.burned, list(&[("a", "8"), ("b", "1"), ("c", "10")]));
+    }
+    #[test]
+    fn a_deposit_is_cut_without_a_loss() {
+        let coins = list(&[("a", "3"), ("b", "1"), ("c", "10")]);
+        let (charge, refund) = cut(&coins, ONE / 2).unwrap();
+        assert_eq!(charge, list(&[("a", "1"), ("c", "5")]));
+        assert_eq!(refund, list(&[("a", "2"), ("b", "1"), ("c", "5")]));
+        assert_eq!(joined(&refund, &charge).unwrap(), coins);
+        assert_eq!(cut(&coins, ONE).unwrap(), (coins.clone(), vec![]));
+        assert_eq!(cut(&coins, 0).unwrap(), (vec![], coins));
+    }
+    #[test]
+    fn a_minimum_is_for_each_coin() {
+        let min = list(&[("a", "10"), ("b", "9")]);
+        assert!(covers(&list(&[("a", "10"), ("b", "10")]), &min).unwrap());
+        assert!(!covers(&list(&[("a", "9"), ("b", "10")]), &min).unwrap());
+        assert!(!covers(&list(&[("a", "10")]), &min).unwrap());
+        assert_eq!(part(b"25", ONE / 10, true).unwrap(), b"2");
+        assert_eq!(part(b"35", ONE / 10, true).unwrap(), b"4");
+        assert_eq!(part(b"35", ONE / 10, false).unwrap(), b"3");
+    }
+    #[test]
+    fn a_period_ends_at_the_sum_of_the_times() {
+        let time = |s: i64, n: usize| {
+            let mut t = Vec::new();
+            integer(&mut t, 1, s as usize);
+            integer(&mut t, 2, n);
+            t
+        };
+        let end = deadline(&time(10, 600_000_000), &time(5, 700_000_000)).unwrap();
+        assert_eq!(end, time(16, 300_000_000));
+        assert!(deadline(&time(i64::MAX, 0), &time(1, 0)).is_err());
+    }
+}

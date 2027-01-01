@@ -1,0 +1,226 @@
+// A data square back into the transactions that made it, as Deconstruct of
+// go-square, and the place of each transaction in it.
+use crate::{
+    plan,
+    rules::{self, same},
+    shares::{self, NS, SIZE},
+    table::{at, head, part, put},
+    layout,
+    tx_schema::Rules,
+    wire::{self, Reader},
+};
+ghost { use Rattle.app.specs.Unpack as spec };
+
+type Res<T> = Result<T, &'static str>;
+
+// A compact namespace forms a single sequence. Read it, and return its end.
+// Leave all padding in place for the final check of all bytes.
+#[total]
+fn lane(raw: &[u8], start: usize, id: u8) -> Res<(Vec<u8>, usize)>
+    ensures { spec.Reads raw.now start id result }
+{
+    let mut ns = [0u8; NS];
+    ns[28] = id;
+    let mut end = start;
+    while end < raw.len() && same(part(raw, end, NS), &ns) {
+        end = end.saturating_add(SIZE);
+    }
+    Ok((shares::decode(part(raw, start, end.saturating_sub(start)), true)?, end))
+}
+
+// The blob that starts at this share, as the message of a payment has it.
+#[total]
+fn blob(raw: &[u8], index: usize) -> Res<Vec<u8>>
+    ensures { spec.Recovers raw.now index result }
+{
+    if index >= raw.len() / SIZE {
+        return Err("index outside square");
+    }
+    let start = index.saturating_mul(SIZE);
+    let first = part(raw, start, SIZE);
+    let info = at(first, NS);
+    if info & 1 == 0 {
+        return Err("index points to continuation");
+    }
+    let mut end = start.saturating_add(SIZE);
+    while end < raw.len() && at(raw, end.saturating_add(NS)) & 1 == 0 {
+        end = end.saturating_add(SIZE);
+    }
+    let data = shares::decode(part(raw, start, end.saturating_sub(start)), false)?;
+    let mut out = Vec::new();
+    wire::field(&mut out, 10, part(first, 1, NS - 1));
+    wire::field(&mut out, 18, &data);
+    let version = info >> 1;
+    if version != 0 {
+        out.push(24);
+        wire::number(&mut out, version as usize);
+    }
+    let kind = at(first, 0);
+    if kind != 0 {
+        out.push(32);
+        wire::number(&mut out, kind as usize);
+    }
+    if version != 0 {
+        let offset = shares::reserved(head(first, NS)).saturating_add(34);
+        wire::field(&mut out, 42, part(first, offset, 20));
+    }
+    Ok(out)
+}
+
+// The blobs at these places, each only once.
+#[total]
+fn blobs(tx: &mut Vec<u8>, raw: &[u8], packed: &[u8], least: usize, used: &mut [bool]) -> Res<()>
+    ensures { spec.Listed raw.now packed.now tx.old tx.new result }
+{
+    let mut indexes = Reader { rest: packed };
+    while !indexes.rest.is_empty() {
+        let index = indexes.number()?;
+        if index < least || used.get(index) != Some(&false) {
+            return Err("invalid or repeated blob index");
+        }
+        put(used, index, true);
+        wire::field(tx, 18, &blob(raw, index)?);
+    }
+    Ok(())
+}
+
+// The blob payments, each with its blobs again.
+#[total]
+fn payments(out: &mut Vec<u8>, raw: &[u8], text: &[u8], least: usize, cells: usize) -> Res<()>
+    ensures { spec.Paid raw.now text.now out.old out.new result }
+{
+    let mut used = vec![false; cells];
+    let mut r = Reader { rest: text };
+    while !r.rest.is_empty() {
+        let w = wire::wrapper(r.bytes()?)?;
+        if !same(w.marker, b"INDX") || w.items.len() != 1 {
+            return Err("expected packed index wrapper");
+        }
+        let mut tx = Vec::new();
+        wire::field(&mut tx, 10, w.tx);
+        blobs(&mut tx, raw, w.items[0], least, &mut used)?;
+        wire::field(&mut tx, 26, b"BLOB");
+        wire::frame(out, &tx);
+    }
+    Ok(())
+}
+
+// The transactions of a square. The square that they give is this one.
+#[total]
+pub fn deconstruct(rules: &Rules, raw: &[u8], threshold: usize) -> Res<Vec<u8>>
+    ensures { spec.Deconstructs rules.now raw.now threshold result }
+{
+    if raw.len() > 128 * 128 * SIZE {
+        return Err("square too large");
+    }
+    let Some(shape) = layout::shape(raw.len() / SIZE, threshold) else {
+        return Err("invalid share count or threshold");
+    };
+    let cells = shape.side.checked_mul(shape.side).ok_or("square too large")?;
+    if raw.len() / SIZE != cells || raw.len() % SIZE != 0 {
+        return Err("invalid square dimensions");
+    }
+    let (mut out, end) = lane(raw, 0, 1)?;
+    let (paid, end) = lane(raw, end, 4)?;
+    let (pff, end) = lane(raw, end, 5)?;
+    payments(&mut out, raw, &paid, end / SIZE, cells)?;
+    out.extend_from_slice(&pff);
+    if !same(&plan::construct(rules, &out, shape.side, threshold)?.1, raw) {
+        return Err("noncanonical square");
+    }
+    Ok(out)
+}
+
+enum Found {
+    // Where the transaction starts and ends.
+    Here(usize, usize),
+    // How many of the transactions before it are not in this lane.
+    Left(usize),
+}
+
+// Transaction `index` of these.
+#[total]
+fn find(text: &[u8], index: usize) -> Res<Found>
+    ensures { spec.Finds text.now index result }
+{
+    let mut left = index;
+    let mut r = Reader { rest: text };
+    while !r.rest.is_empty() {
+        let first = text.len().saturating_sub(r.rest.len());
+        r.bytes()?;
+        if left == 0 {
+            return Ok(Found::Here(first, text.len().saturating_sub(r.rest.len())));
+        }
+        left -= 1;
+    }
+    Ok(Found::Left(left))
+}
+
+// The shares with this transaction, in the lanes of transactions. Blob
+// payments have their indexes already, so use the length that they have here.
+#[total]
+pub fn tx_range(raw: &[u8], index: usize) -> Res<(usize, usize)>
+    ensures { spec.Ranges raw.now index result }
+{
+    let ids = [1u8, 4, 5];
+    let mut start = 0usize;
+    let mut left = index;
+    let mut i = 0usize;
+    while i < 3 {
+        let (text, end) = lane(raw, start, ids[i])?;
+        match find(&text, left)? {
+            Found::Here(a, b) => {
+                let base = start / SIZE;
+                let first = rules::shares(a.saturating_add(1)).saturating_sub(1);
+                return Ok((base.saturating_add(first), base.saturating_add(rules::shares(b))));
+            }
+            Found::Left(n) => left = n,
+        }
+        start = end;
+        i += 1;
+    }
+    Err("missing compact transaction")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, integer, message};
+
+    fn payment(ns: u8, version: usize, size: usize) -> Vec<u8> {
+        let mut blob = message(1, &[vec![0; 27], vec![ns]].concat());
+        bytes(&mut blob, 2, &vec![ns; size]);
+        if version != 0 {
+            integer(&mut blob, 3, version);
+            bytes(&mut blob, 5, &[3; 20]);
+        }
+        let mut tx = message(1, &[ns; 300]);
+        bytes(&mut tx, 2, &blob);
+        bytes(&mut tx, 3, b"BLOB");
+        tx
+    }
+
+    #[test]
+    fn a_square_gives_its_transactions_back() {
+        let txs = [vec![9; 700], vec![8; 3], payment(250, 0, 5000), payment(240, 1, 479), payment(245, 0, 1)];
+        let mut data = vec![];
+        for tx in &txs {
+            wire::frame(&mut data, tx);
+        }
+        let rules = &Rules { version: 12, types: crate::registry::TYPES };
+        let (_, square) = plan::construct(rules, &data, 16, 64).unwrap();
+        assert_eq!(deconstruct(rules, &square, 64), Ok(data));
+        for i in [0, 36, square.len() - 1] {
+            let mut bad = square.clone();
+            bad[i] ^= 1;
+            assert!(deconstruct(rules, &bad, 64).is_err(), "{i}");
+        }
+        assert!(deconstruct(rules, &square[SIZE..], 64).is_err());
+        // The payments have a lane of their own, so they start with share 2.
+        assert_eq!(tx_range(&square, 0), Ok((0, 2)));
+        assert_eq!(tx_range(&square, 1), Ok((1, 2)));
+        assert_eq!(tx_range(&square, 2), Ok((2, 3)));
+        assert_eq!(tx_range(&square, 3), Ok((2, 4)));
+        assert_eq!(tx_range(&square, 5), Err("missing compact transaction"));
+    }
+}

@@ -4,11 +4,13 @@ use crate::{
     client_upgrade,
     ibc::{self, TM_CONS, TM_STATE, Validation},
     light::{self, EVIDENCE, HEADER},
-    proto::{Msg, bytes, integer, message},
+    proto::{Msg, bytes, integer, message, scalar},
     solo,
     txdecode::{go_bytes, go_string, gogo},
     v046_coins::NIL,
     v046_ctx::{Ctx, Go, Stop, any, fail, sdk, sdk_stop},
+    v046_delay,
+    v046_escape::{escape, unescape},
     v046_ibc_solo as machine, v046_params as params,
 };
 
@@ -19,7 +21,7 @@ const LOCALHOST: &[u8] = b"/ibc.lightclients.localhost.v1.ClientState";
 const NEXT: &[u8] = b"nextClientSequence";
 const ITERATE: &[u8] = b"iterateConsensusStates";
 
-pub type Height = (usize, usize);
+pub use crate::v046_delay::Height;
 pub fn height(h: &Msg) -> Height {
     (h.n(1), h.n(2))
 }
@@ -170,9 +172,7 @@ pub fn unpack_state(raw: Option<&[u8]>) -> Go<Client> {
             solo::known(any.b(2), "ClientState", &fields).or_else(|why| sdk(2, why))?;
             let m = Msg::parse(any.b(2))?;
             let mut value = vec![];
-            if !m.b(1).is_empty() {
-                bytes(&mut value, 1, m.b(1));
-            }
+            scalar(&mut value, 1, m.b(1));
             bytes(&mut value, 2, &encode_height(read_height(&m.merged(2))?));
             (Kind::Localhost, Ok(value))
         }
@@ -412,8 +412,8 @@ fn nanos(consensus: &[u8]) -> Go<i128> {
     Ok(ibc::duration(state.b(1))?)
 }
 fn expired(ctx: &Ctx, client: &Msg, consensus: &[u8]) -> Go<bool> {
-    let end = nanos(consensus)?.saturating_add(ibc::duration(client.b(3))?);
-    Ok(end <= ctx.header.unix_nanos())
+    let (time, period) = (nanos(consensus)?, ibc::duration(client.b(3))?);
+    Ok(v046_delay::expired(time, period, ctx.header.unix_nanos()))
 }
 pub fn status(ctx: &mut Ctx, id: &[u8], client: &Client) -> Go<&'static str> {
     let m = Msg::parse(&client.value)?;
@@ -522,14 +522,10 @@ fn header_fields(update: &[u8]) -> Go<(Height, Vec<u8>)> {
     let signed = Msg::parse(update.b(1))?;
     let h = Msg::parse(signed.b(1))?;
     let mut root = vec![];
-    if !h.b(11).is_empty() {
-        bytes(&mut root, 1, h.b(11));
-    }
+    scalar(&mut root, 1, h.b(11));
     let mut state = message(1, h.b(4));
     bytes(&mut state, 2, &root);
-    if !h.b(9).is_empty() {
-        bytes(&mut state, 3, h.b(9));
-    }
+    scalar(&mut state, 3, h.b(9));
     Ok(((revision(h.b(2))?, h.n(3)), state))
 }
 
@@ -560,13 +556,13 @@ fn check_header(ctx: &mut Ctx, id: &[u8], c: &Msg, update: &[u8]) -> Go<(Client,
     let time = nanos(&state)?;
     let before = neighbour(ctx, id, h, true)?;
     let after = neighbour(ctx, id, h, false)?;
-    if before.is_some_and(|t| t >= time) || after.is_some_and(|t| t <= time) {
+    if v046_delay::conflicts(before, time, after) {
         return Ok((altered(c, Some(FROZEN), None), state));
     }
     prune(ctx, id, c)?;
     let latest = read_height(c.b(7))?;
     metadata(ctx, id, h)?;
-    Ok((altered(c, None, Some(latest.max(h))), state))
+    Ok((altered(c, None, Some(v046_delay::latest(latest, h))), state))
 }
 // The time of the consensus state before or after a height.
 fn neighbour(ctx: &mut Ctx, id: &[u8], h: Height, before: bool) -> Go<Option<i128>> {
@@ -908,40 +904,6 @@ impl Proven<'_> {
     }
 }
 
-// url.PathEscape
-fn escape(raw: &[u8]) -> String {
-    let mut out = String::new();
-    for &b in raw {
-        if b.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-// url.PathUnescape
-fn unescape(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let digit = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
-    let (mut out, mut i) = (vec![], 0);
-    while i < raw.len() {
-        if raw[i] != b'%' {
-            out.push(raw[i]);
-            i += 1;
-            continue;
-        }
-        let (Some(a), Some(b)) = (digit(raw.get(i + 1)), digit(raw.get(i + 2))) else {
-            let part = go_string(&raw[i..raw.len().min(i + 3)]);
-            return Err(format!(
-                "invalid URL escape {}",
-                crate::query_args::quote(&go_bytes(&part))
-            ));
-        };
-        out.push((a * 16 + b) as u8);
-        i += 3;
-    }
-    Ok(out)
-}
 pub fn path_text(path: &[Vec<u8>]) -> String {
     path.iter().map(|k| format!("/{}", escape(k))).collect()
 }
@@ -956,7 +918,12 @@ pub fn prefixed(prefix: &[u8], path: &[u8]) -> Go<Vec<Vec<u8>>> {
 fn member(c: &Msg, root: &[u8], proof: &[u8], path: &[Vec<u8>], value: Option<&[u8]>) -> Go<()> {
     let mut keys = vec![];
     for k in path {
-        keys.push(unescape(k).or_else(|why| {
+        keys.push(unescape(k).or_else(|i| {
+            let part = go_string(crate::table::range(k, i, k.len().min(i.saturating_add(3))));
+            let why = format!(
+                "invalid URL escape {}",
+                crate::query_args::quote(&go_bytes(&part))
+            );
             let k = go_string(k);
             let log = match value {
                 Some(_) => format!("could not retrieve key bytes for key {k}: {why}"),
@@ -1005,9 +972,8 @@ fn check_delay(ctx: &mut Ctx, id: &[u8], h: Height, delay: usize, blocks: usize)
     let Some(raw) = ctx.get(STORE, &time_key(id, h))? else {
         return missing(8, "processed time");
     };
-    let valid = number(&raw)?.wrapping_add(delay);
     let now = ctx.header.unix_nanos() as u64 as usize;
-    if now < valid {
+    if let Some(valid) = v046_delay::wait(number(&raw)?, delay, now) {
         return early(format!(
             "cannot verify packet until time: {valid}, current time: {now}"
         ));
@@ -1016,9 +982,8 @@ fn check_delay(ctx: &mut Ctx, id: &[u8], h: Height, delay: usize, blocks: usize)
         return missing(9, "processed height");
     };
     let at = parse_height(&raw).ok_or("invalid processed height")?;
-    let valid = (at.0, at.1.wrapping_add(blocks));
     let now = self_height(ctx)?;
-    if now < valid {
+    if let Some(valid) = v046_delay::wait_height(at, blocks, now) {
         return early(format!(
             "cannot verify packet until height: {}, current height: {}",
             text(valid),
@@ -1251,14 +1216,10 @@ pub fn self_consensus(ctx: &mut Ctx, h: Height) -> Go<Vec<u8>> {
     let info = Msg::parse(&raw)?;
     let header = Msg::parse(info.b(1))?;
     let mut root = vec![];
-    if !header.b(11).is_empty() {
-        bytes(&mut root, 1, header.b(11));
-    }
+    scalar(&mut root, 1, header.b(11));
     let mut state = message(1, header.b(4));
     bytes(&mut state, 2, &root);
-    if !header.b(9).is_empty() {
-        bytes(&mut state, 3, header.b(9));
-    }
+    scalar(&mut state, 3, header.b(9));
     Ok(any(TM_CONS, &state))
 }
 

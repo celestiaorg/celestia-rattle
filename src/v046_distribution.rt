@@ -1,14 +1,27 @@
 // The distribution keeper of cosmos-sdk v0.46.
 use crate::{
     address,
-    proto::{Msg, bytes, integer},
+    proto::{Msg, bytes, integer, scalar},
     sdk_math::Value,
     txdecode::go_string,
     v046_auth as auth, v046_bank as bank,
     v046_coins::{self as coins, Coin, Coins, int},
     v046_ctx::{Ctx, Go, fail, panic, sdk},
+    v046_earnings::{
+        add_reference, add_to, commission_key, current_key, drop_reference, history_key, next_period, pay,
+        rewards_between, save, set_pool, set_withdraw_address, slash_key, spend, split, start, start_key,
+    },
+    v046_fees::{self as fees, Way},
     v046_params as params,
-    v046_staking::{self as staking, Delegation, Validator, key1, key2, valoper},
+    v046_rewards::withdraw,
+    v046_staking::{self as staking, Delegation, Validator, key1, valoper},
+};
+
+use crate::v046_earnings::add_to_pool;
+pub use crate::{
+    v046_earnings::{fund, load, outstanding_key, pool, unpack},
+    v046_fees::Vote,
+    v046_rewards::{after_delegation, before_delegation, before_shares, before_slashed, validator_created},
 };
 
 const STORE: &[u8] = b"distribution";
@@ -27,301 +40,14 @@ pub fn error<T>(code: usize) -> Go<T> {
     fail(code, b"distribution", log)
 }
 
-// A message with decimal coins in field 1, and a number in field 2 or none.
-fn pack(list: &[Coin], number: usize) -> Vec<u8> {
-    let mut out = vec![];
-    coins::write(&mut out, 1, list);
-    integer(&mut out, 2, number);
-    out
-}
-pub fn unpack(raw: &[u8]) -> Go<(Coins, usize)> {
-    let m = Msg::parse(raw)?;
-    Ok((coins::read_decimals(&m.many(1))?, m.n(2)))
-}
-pub fn load(ctx: &mut Ctx, key: &[u8]) -> Go<(Coins, usize)> {
-    let raw = ctx.get(STORE, key)?.unwrap_or_default();
-    unpack(&raw)
-}
-fn store(ctx: &mut Ctx, key: &[u8], list: &[Coin], number: usize) -> Go<()> {
-    ctx.set(STORE, key, &pack(list, number))
-}
-pub fn outstanding_key(op: &[u8]) -> Vec<u8> {
-    key1(2, op)
-}
-fn history_key(op: &[u8], period: usize) -> Vec<u8> {
-    let mut key = key1(5, op);
-    key.extend_from_slice(&(period as u64).to_le_bytes());
-    key
-}
-fn current_key(op: &[u8]) -> Vec<u8> {
-    key1(6, op)
-}
-fn commission_key(op: &[u8]) -> Vec<u8> {
-    key1(7, op)
-}
-fn slash_key(op: &[u8], height: usize) -> Vec<u8> {
-    let mut key = key1(8, op);
-    key.extend_from_slice(&(height as u64).to_be_bytes());
-    key
-}
-
-pub fn pool(ctx: &mut Ctx) -> Go<Coins> {
-    match ctx.get(STORE, &[0])? {
-        Some(raw) => Ok(unpack(&raw)?.0),
-        None => panic("Stored fee pool should not have been nil"),
-    }
-}
-pub fn set_pool(ctx: &mut Ctx, list: &[Coin]) -> Go<()> {
-    store(ctx, &[0], list, 0)
-}
-fn add_to_pool(ctx: &mut Ctx, more: &[Coin]) -> Go<()> {
-    let sum = coins::add_decimals(&pool(ctx)?, more)?;
-    set_pool(ctx, &sum)
-}
-// FundCommunityPool
-pub fn fund(ctx: &mut Ctx, from: &[u8], amount: &[Coin]) -> Go<()> {
-    bank::account_to_module(ctx, from, NAME, amount)?;
-    add_to_pool(ctx, &coins::to_decimals(amount))
-}
-fn withdraw_address(ctx: &mut Ctx, del: &[u8]) -> Go<Vec<u8>> {
-    let found = ctx.get(STORE, &key1(3, del))?;
-    Ok(found.unwrap_or(del.to_vec()))
-}
-
-struct Start {
-    period: usize,
-    stake: Value,
-    height: usize,
-}
-fn start(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<Start> {
-    let raw = ctx.get(STORE, &key2(4, op, del))?.unwrap_or_default();
-    let m = Msg::parse(&raw)?;
-    Ok(Start {
-        period: m.n(1),
-        stake: Value::digits(m.b(2), true)?,
-        height: m.n(3),
-    })
-}
-
-// How many records use the rewards of a period.
-fn add_reference(ctx: &mut Ctx, op: &[u8], period: usize) -> Go<()> {
-    let key = history_key(op, period);
-    let (ratio, count) = load(ctx, &key)?;
-    if count > 2 {
-        return panic("reference count should never exceed 2");
-    }
-    store(ctx, &key, &ratio, count + 1)
-}
-fn drop_reference(ctx: &mut Ctx, op: &[u8], period: usize) -> Go<()> {
-    let key = history_key(op, period);
-    let (ratio, count) = load(ctx, &key)?;
-    match count {
-        0 => panic("cannot set negative reference count"),
-        1 => ctx.delete(STORE, &key),
-        _ => store(ctx, &key, &ratio, count - 1),
-    }
-}
-
-// Close the current period of a validator and return its number.
-fn next_period(ctx: &mut Ctx, v: &Validator, op: &[u8]) -> Go<usize> {
-    let (rewards, period) = load(ctx, &current_key(op))?;
-    let mut ratio = vec![];
-    if v.tokens.zero() {
-        let pool = pool(ctx)?;
-        let (held, _) = load(ctx, &outstanding_key(op))?;
-        let pool = coins::add_decimals(&pool, &rewards)?;
-        let held = coins::sub_decimals(&held, &rewards)?;
-        set_pool(ctx, &pool)?;
-        store(ctx, &outstanding_key(op), &held, 0)?;
-    } else {
-        let tokens = v.tokens.to_dec();
-        ratio = coins::map(&rewards, |a| a.quotient(&tokens, true))?;
-    }
-    let before = period.wrapping_sub(1);
-    let (history, _) = load(ctx, &history_key(op, before))?;
-    drop_reference(ctx, op, before)?;
-    let sum = coins::add_decimals(&history, &ratio)?;
-    store(ctx, &history_key(op, period), &sum, 1)?;
-    store(ctx, &current_key(op), &[], period.wrapping_add(1))?;
-    Ok(period)
-}
-
-fn rewards_between(ctx: &mut Ctx, op: &[u8], from: usize, to: usize, stake: &Value) -> Go<Coins> {
-    if from > to {
-        return panic("startingPeriod cannot be greater than endingPeriod");
-    }
-    if stake.negative() {
-        return panic("stake should not be negative");
-    }
-    let (first, _) = load(ctx, &history_key(op, from))?;
-    let (last, _) = load(ctx, &history_key(op, to))?;
-    let (ratio, below) = coins::difference_decimals(&last, &first)?;
-    if below {
-        return panic("negative coin amount");
-    }
-    coins::map(&ratio, |a| a.fixed_product(stake))
-}
-fn rewards(ctx: &mut Ctx, v: &Validator, d: &Delegation, to: usize) -> Go<Coins> {
-    let op = &d.operator;
-    let begin = start(ctx, &d.delegator, op)?;
-    let now = ctx.header.height;
-    if begin.height == now {
-        return Ok(vec![]);
-    }
-    let (mut from, mut stake) = (begin.period, begin.stake);
-    let mut out = vec![];
-    if now > begin.height {
-        let upper = slash_key(op, now.saturating_add(1));
-        let mut iter = ctx.range(STORE, &slash_key(op, begin.height), Some(&upper), false)?;
-        while let Some((_, raw)) = iter.next(ctx)? {
-            let m = Msg::parse(&raw)?;
-            let (period, fraction) = (m.n(1), Value::digits(m.b(2), true)?);
-            if period > from {
-                let part = rewards_between(ctx, op, from, period, &stake)?;
-                out = coins::add_decimals(&out, &part)?;
-                let rest = int(Value::from_i128(1).to_dec().difference(&fraction))?;
-                stake = int(stake.fixed_product(&rest))?;
-                from = period;
-            }
-        }
-    }
-    let current = v.tokens_from_shares(&d.shares, false)?;
-    if current.less(&stake) {
-        let margin = Value::digits(b"3", true)?;
-        if int(current.plus(&margin))?.less(&stake) {
-            return panic(format!(
-                "calculated final stake for delegator {} greater than current stake\n\tfinal stake:\t{}\n\tcurrent stake:\t{}",
-                go_string(&address::encode(&d.delegator)),
-                stake.text(true),
-                current.text(true)
-            ));
-        }
-        stake = current;
-    }
-    let part = rewards_between(ctx, op, from, to, &stake)?;
-    coins::add_decimals(&out, &part)
-}
-
-fn withdraw(ctx: &mut Ctx, v: &Validator, d: &Delegation) -> Go<Coins> {
-    let (del, op) = (&d.delegator, &d.operator);
-    if !ctx.has(STORE, &key2(4, op, del))? {
-        return error(5);
-    }
-    let period = next_period(ctx, v, op)?;
-    let raw = rewards(ctx, v, d, period)?;
-    let (held, _) = load(ctx, &outstanding_key(op))?;
-    let earned = coins::intersect(&raw, &held);
-    let (paid, rest) = coins::truncate(&earned)?;
-    if !paid.is_empty() {
-        let to = withdraw_address(ctx, del)?;
-        bank::module_to_account(ctx, NAME, &to, &paid)?;
-    }
-    let held = coins::sub_decimals(&held, &earned)?;
-    store(ctx, &outstanding_key(op), &held, 0)?;
-    add_to_pool(ctx, &rest)?;
-    let begin = start(ctx, del, op)?;
-    drop_reference(ctx, op, begin.period)?;
-    ctx.delete(STORE, &key2(4, op, del))?;
-    let text = match paid.is_empty() {
-        true => "0stake".into(),
-        false => coins::text(&paid),
-    };
-    ctx.emit(
-        b"withdraw_rewards",
-        &[
-            (b"amount", text.as_bytes()),
-            (b"validator", &valoper(op)),
-            (b"delegator", &address::encode(del)),
-        ],
-    );
-    Ok(paid)
-}
-
-// The staking hooks of the module.
-fn validator(ctx: &mut Ctx, op: &[u8]) -> Go<Validator> {
-    match staking::get(ctx, op)? {
-        Some(v) => Ok(v),
-        None => panic(coins::NIL),
-    }
-}
-pub fn validator_created(ctx: &mut Ctx, op: &[u8]) -> Go<()> {
-    validator(ctx, op)?;
-    store(ctx, &history_key(op, 0), &[], 1)?;
-    store(ctx, &current_key(op), &[], 1)?;
-    store(ctx, &commission_key(op), &[], 0)?;
-    store(ctx, &outstanding_key(op), &[], 0)
-}
-pub fn validator_removed(ctx: &mut Ctx, op: &[u8]) -> Go<()> {
-    let (mut held, _) = load(ctx, &outstanding_key(op))?;
-    let (commission, _) = load(ctx, &commission_key(op))?;
-    if !commission.is_empty() {
-        held = coins::sub_decimals(&held, &commission)?;
-        let (paid, rest) = coins::truncate(&commission)?;
-        add_to_pool(ctx, &rest)?;
-        if !paid.is_empty() {
-            let to = withdraw_address(ctx, op)?;
-            bank::module_to_account(ctx, NAME, &to, &paid)?;
-        }
-    }
-    add_to_pool(ctx, &held)?;
-    ctx.delete(STORE, &outstanding_key(op))?;
-    ctx.delete(STORE, &commission_key(op))?;
-    for prefix in [8, 5] {
-        let mut iter = ctx.iter(STORE, &key1(prefix, op))?;
-        while let Some((key, _)) = iter.next(ctx)? {
-            ctx.delete(STORE, &key)?;
-        }
-    }
-    ctx.delete(STORE, &current_key(op))
-}
-pub fn before_shares(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<()> {
-    let v = validator(ctx, op)?;
-    match staking::delegation(ctx, del, op)? {
-        Some(d) => withdraw(ctx, &v, &d).map(|_| ()),
-        None => panic(coins::NIL),
-    }
-}
-pub fn before_delegation(ctx: &mut Ctx, op: &[u8]) -> Go<()> {
-    let v = validator(ctx, op)?;
-    next_period(ctx, &v, op).map(|_| ())
-}
-pub fn after_delegation(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<()> {
-    let period = load(ctx, &current_key(op))?.1.wrapping_sub(1);
-    add_reference(ctx, op, period)?;
-    let v = validator(ctx, op)?;
-    let Some(d) = staking::delegation(ctx, del, op)? else {
-        return panic(coins::NIL);
-    };
-    let stake = v.tokens_from_shares(&d.shares, true)?;
-    let mut raw = vec![];
-    integer(&mut raw, 1, period);
-    bytes(&mut raw, 2, &stake.encode());
-    integer(&mut raw, 3, ctx.header.height);
-    ctx.set(STORE, &key2(4, op, del), &raw)
-}
-pub fn before_slashed(ctx: &mut Ctx, op: &[u8], fraction: &Value) -> Go<()> {
-    if fraction.negative() || Value::from_i128(1).to_dec().less(fraction) {
-        return panic(format!(
-            "fraction must be >=0 and <=1, current fraction: {}",
-            fraction.text(true)
-        ));
-    }
-    let v = validator(ctx, op)?;
-    let period = next_period(ctx, &v, op)?;
-    add_reference(ctx, op, period)?;
-    let mut raw = vec![];
-    integer(&mut raw, 1, period);
-    bytes(&mut raw, 2, &fraction.encode());
-    let mut key = slash_key(op, ctx.header.height);
-    key.extend_from_slice(&(period as u64).to_be_bytes());
-    ctx.set(STORE, &key, &raw)
+fn each(list: &[Coin], by: &Value, way: Way) -> Go<Coins> {
+    coins::int(fees::each(list, by, way))
 }
 
 // Give fees to a validator. Its commission comes first.
 fn allocate(ctx: &mut Ctx, v: &Validator, tokens: &[Coin]) -> Go<()> {
     let op = v.address()?;
-    let commission = coins::map(tokens, |a| a.dec_product(&v.rates[0]))?;
-    let shared = coins::sub_decimals(tokens, &commission)?;
+    let (commission, shared) = split(tokens, &v.rates[0])?;
     let emit = |ctx: &mut Ctx, kind: &[u8], list: &[Coin]| {
         let text = coins::decimal_text(list);
         ctx.emit(
@@ -330,44 +56,25 @@ fn allocate(ctx: &mut Ctx, v: &Validator, tokens: &[Coin]) -> Go<()> {
         );
     };
     emit(ctx, b"commission", &commission);
-    let (had, _) = load(ctx, &commission_key(&op))?;
-    let sum = coins::add_decimals(&had, &commission)?;
-    store(ctx, &commission_key(&op), &sum, 0)?;
-    let (had, period) = load(ctx, &current_key(&op))?;
-    let sum = coins::add_decimals(&had, &shared)?;
-    store(ctx, &current_key(&op), &sum, period)?;
+    add_to(ctx, &commission_key(&op), &commission, false)?;
+    add_to(ctx, &current_key(&op), &shared, true)?;
     emit(ctx, b"rewards", tokens);
-    let (had, _) = load(ctx, &outstanding_key(&op))?;
-    let sum = coins::add_decimals(&had, tokens)?;
-    store(ctx, &outstanding_key(&op), &sum, 0)
-}
-// A vote of the last commit: the validator, its power, and if it signed.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Vote {
-    pub address: Vec<u8>,
-    pub power: i64,
-    pub signed: bool,
+    add_to(ctx, &outstanding_key(&op), tokens, false)
 }
 fn share_fees(ctx: &mut Ctx, votes: &[Vote], proposer: &[u8]) -> Go<()> {
-    let power = |signed_only: bool| -> i128 {
-        let counted = votes.iter().filter(|v| v.signed || !signed_only);
-        counted.fold(0i128, |sum, v| sum.saturating_add(v.power as i128))
-    };
-    let (total, signed) = (power(false), power(true));
+    let (total, signed) = fees::powers(votes);
     auth::module(ctx, auth::COLLECTOR)?;
-    let fees = bank::balances(ctx, &auth::module_address(auth::COLLECTOR))?;
-    bank::module_to_module(ctx, auth::COLLECTOR, NAME, &fees)?;
-    let fees = coins::to_decimals(&fees);
+    let collected = bank::balances(ctx, &auth::module_address(auth::COLLECTOR))?;
+    bank::module_to_module(ctx, auth::COLLECTOR, NAME, &collected)?;
+    let fees = coins::to_decimals(&collected);
     let pool = pool(ctx)?;
     if total == 0 {
         return set_pool(ctx, &coins::add_decimals(&pool, &fees)?);
     }
-    let total = Value::from_i128(total).to_dec();
-    let fraction = int(Value::from_i128(signed).to_dec().quotient(&total, false))?;
     let base = params::get_dec(ctx, NAME, "baseproposerreward")?;
     let bonus = params::get_dec(ctx, NAME, "bonusproposerreward")?;
-    let part = int(base.plus(&int(bonus.fixed_product(&fraction))?))?;
-    let reward = coins::map(&fees, |a| a.fixed_product(&part))?;
+    let part = int(fees::proposer(signed, total, &base, &bonus))?;
+    let reward = each(&fees, &part, Way::Product)?;
     let mut rest = fees.clone();
     if let Some(v) = staking::by_consensus(ctx, proposer)? {
         let text = coins::decimal_text(&reward);
@@ -379,16 +86,14 @@ fn share_fees(ctx: &mut Ctx, votes: &[Vote], proposer: &[u8]) -> Go<()> {
         rest = coins::sub_decimals(&rest, &reward)?;
     }
     let tax = params::get_dec(ctx, NAME, "communitytax")?;
-    let voters = int(Value::from_i128(1).to_dec().difference(&part))?;
-    let voters = int(voters.difference(&tax))?;
-    let fees = coins::map(&fees, |a| a.fixed_product(&voters))?;
+    let voters = int(fees::voters(&part, &tax))?;
+    let fees = each(&fees, &voters, Way::Product)?;
     for vote in votes {
         let Some(v) = staking::by_consensus(ctx, &vote.address)? else {
             return panic(coins::NIL);
         };
-        let power = Value::from_i128(vote.power as i128).to_dec();
-        let share = int(power.quotient(&total, true))?;
-        let reward = coins::map(&fees, |a| a.fixed_product(&share))?;
+        let share = int(fees::share(vote.power, total))?;
+        let reward = each(&fees, &share, Way::Product)?;
         allocate(ctx, &v, &reward)?;
         rest = coins::sub_decimals(&rest, &reward)?;
     }
@@ -396,9 +101,7 @@ fn share_fees(ctx: &mut Ctx, votes: &[Vote], proposer: &[u8]) -> Go<()> {
 }
 fn set_proposer(ctx: &mut Ctx, cons: &[u8]) -> Go<()> {
     let mut raw = vec![];
-    if !cons.is_empty() {
-        bytes(&mut raw, 1, cons);
-    }
+    scalar(&mut raw, 1, cons);
     ctx.set(STORE, &[1], &raw)
 }
 pub fn begin_block(ctx: &mut Ctx, votes: &[Vote]) -> Go<()> {
@@ -413,16 +116,6 @@ pub fn begin_block(ctx: &mut Ctx, votes: &[Vote]) -> Go<()> {
     set_proposer(ctx, &proposer)
 }
 
-// Pay from the community pool.
-fn spend(ctx: &mut Ctx, amount: &[Coin], to: &[u8]) -> Go<()> {
-    let pool = pool(ctx)?;
-    let (rest, below) = coins::difference_decimals(&pool, &coins::to_decimals(amount))?;
-    if below {
-        return error(9);
-    }
-    bank::module_to_account(ctx, NAME, to, amount)?;
-    set_pool(ctx, &rest)
-}
 // CommunityPoolSpendProposal
 pub fn validate_spend(raw: &[u8]) -> Go<()> {
     let m = Msg::parse(raw)?;
@@ -500,7 +193,7 @@ pub fn execute(ctx: &mut Ctx, name: &[u8], raw: &[u8]) -> Go<Vec<u8>> {
                 b"set_withdraw_address",
                 &[(b"withdraw_address", &address::encode(&to))],
             );
-            ctx.set(STORE, &key1(3, &del), &to)?;
+            set_withdraw_address(ctx, &del, &to)?;
         }
         b"MsgWithdrawDelegatorReward" => {
             let op = auth::operator(m.b(2))?;
@@ -525,13 +218,12 @@ pub fn execute(ctx: &mut Ctx, name: &[u8], raw: &[u8]) -> Go<Vec<u8>> {
                 return error(7);
             }
             let (whole, rest) = coins::truncate(&commission)?;
-            store(ctx, &commission_key(&op), &rest, 0)?;
+            save(ctx, &commission_key(&op), &rest, 0)?;
             let (held, _) = load(ctx, &outstanding_key(&op))?;
             let held = coins::sub_decimals(&held, &coins::to_decimals(&whole))?;
-            store(ctx, &outstanding_key(&op), &held, 0)?;
+            save(ctx, &outstanding_key(&op), &held, 0)?;
             if !whole.is_empty() {
-                let to = withdraw_address(ctx, &op)?;
-                bank::module_to_account(ctx, NAME, &to, &whole)?;
+                pay(ctx, &op, &whole)?;
             }
             let text = coins::text(&whole);
             ctx.emit(b"withdraw_commission", &[(b"amount", text.as_bytes())]);
@@ -559,7 +251,7 @@ pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
         let m = Msg::parse(raw)?;
         let del = auth::account(m.b(1))?;
         let to = auth::account(m.b(2))?;
-        ctx.set(STORE, &key1(3, &del), &to)?;
+        set_withdraw_address(ctx, &del, &to)?;
     }
     let proposer = match g.b(4) {
         b"" => vec![],
@@ -571,7 +263,7 @@ pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
         let m = Msg::parse(raw)?;
         let list = coins::read_decimals(&m.many(2))?;
         sum = coins::add_decimals(&sum, &list)?;
-        store(ctx, &outstanding_key(&auth::operator(m.b(1))?), &list, 0)?;
+        save(ctx, &outstanding_key(&auth::operator(m.b(1))?), &list, 0)?;
     }
     for raw in g.many(6) {
         let m = Msg::parse(raw)?;
@@ -592,7 +284,7 @@ pub fn genesis(ctx: &mut Ctx, raw: &[u8]) -> Go<()> {
         let m = Msg::parse(raw)?;
         let del = auth::account(m.b(1))?;
         let op = auth::operator(m.b(2))?;
-        ctx.set(STORE, &key2(4, &op, &del), m.b(3))?;
+        ctx.set(STORE, &start_key(&op, &del), m.b(3))?;
     }
     for raw in g.many(10) {
         let m = Msg::parse(raw)?;

@@ -1,0 +1,537 @@
+// The validators and the delegations of the staking store before app version 4:
+// x/staking/keeper of cosmos-sdk v0.46. A record goes to the store of this module
+// only, and the rank of a validator follows its tokens. v046_staking.rt has the
+// messages and the changes of the validator set.
+use crate::{
+    address,
+    fixed::Value,
+    multikey::ED,
+    proto::{bytes, integer, message},
+    queue_keys::pair_key,
+    rules::same,
+    times::stamp,
+    v046_accounts::{account, moment, operator, parse},
+    v046_keys::key1,
+    v046_shares as shares,
+    v046_store::{Ctx, Go, Stop},
+    v046_vault::int,
+    validator_rows::consensus_address,
+    wire::upper_hex,
+};
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from std.List use ◌∷◌ };
+ghost { use Rattle.app.specs.Address as bech };
+ghost { use Rattle.app.specs.Decimal as dec };
+ghost { use Rattle.app.specs.QueueKeys as queue };
+ghost { use Rattle.app.specs.V046Shares as rules };
+ghost { use Rattle.app.specs.V046Store as store };
+ghost { use Rattle.app.specs.V046Validators as spec };
+ghost { use Rattle.app.specs.ValidatorRows as rows };
+
+const STORE: &[u8] = b"staking";
+
+pub const UNBONDED: usize = 1;
+pub const UNBONDING: usize = 2;
+pub const BONDED: usize = 3;
+
+#[total]
+pub fn error<T>(code: usize) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    let log = match code {
+        3 => "validator does not exist",
+        4 => {
+            "validator already exist for this operator address; must use new validator operator address"
+        }
+        5 => "validator already exist for this pubkey; must use new validator pubkey",
+        6 => "validator pubkey type is not supported",
+        7 => "validator for this address is currently jailed",
+        9 => "commission must be positive",
+        10 => "commission cannot be more than 100%",
+        11 => "commission cannot be more than the max rate",
+        12 => "commission cannot be changed more than once in 24h",
+        13 => "commission change rate must be positive",
+        14 => "commission change rate cannot be more than the max rate",
+        15 => "commission cannot be changed more than max change rate",
+        16 => "validator's self delegation must be greater than their minimum self delegation",
+        17 => "minimum self delegation cannot be decrease",
+        19 => "no delegation for (address, validator) tuple",
+        21 => "delegator does not contain delegation",
+        22 => "insufficient delegation shares",
+        24 => "not enough delegation shares",
+        26 => "no unbonding delegation found",
+        27 => "too many unbonding delegation entries for (delegator, validator) tuple",
+        28 => "no redelegation found",
+        29 => "cannot redelegate to the same validator",
+        30 => "too few tokens to redelegate (truncates to zero tokens)",
+        31 => "redelegation destination validator not found",
+        32 => {
+            "redelegation to this validator already in progress; first redelegation to this validator must complete before next redelegation"
+        }
+        33 => "too many redelegation entries for (delegator, src-validator, dst-validator) tuple",
+        34 => "cannot delegate to validators with invalid (zero) ex-rate",
+        39 => "empty validator public key",
+        40 => "commission cannot be less than min rate",
+        _ => "staking error",
+    };
+    Err(Stop::Error(code, STORE, String::from(log)))
+}
+#[total]
+fn stopped<T>(log: &str) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → ⊥ }
+{
+    Err(Stop::Panic(String::from(log)))
+}
+// The panics and errors of Go for the arithmetic of shares.
+#[total]
+pub fn priced<T>(done: Result<T, shares::Stop>) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → done ≡ Ok v }
+{
+    match done {
+        Ok(v) => Ok(v),
+        Err(shares::Stop::Overflow) => stopped("Int overflow"),
+        Err(shares::Stop::NoShares) => stopped("division by zero"),
+        Err(shares::Stop::NoTokens) => error(22),
+        Err(shares::Stop::TooMany) => stopped("attempting to remove more tokens than available in validator"),
+    }
+}
+
+#[derive(Clone)]
+pub struct Validator {
+    pub operator: Vec<u8>,
+    pub key: Vec<u8>,
+    pub jailed: bool,
+    pub status: usize,
+    pub tokens: Value,
+    pub shares: Value,
+    // cosmos.staking.v1beta1.Description
+    pub description: Vec<u8>,
+    pub height: i64,
+    pub time: i128,
+    // The rate, its maximum and its maximum change.
+    pub rates: [Value; 3],
+    pub changed: i128,
+    pub min_self: Value,
+}
+#[total]
+fn digits(raw: &[u8], decimal: bool) -> Go<Value>
+    ensures { (v : _) → result ≡ Ok v → spec.Number decimal raw.now v }
+{
+    match Value::digits(raw, decimal) {
+        Ok(v) => Ok(v),
+        Err(why) => Err(Stop::Broken(why)),
+    }
+}
+#[total]
+pub fn number(raw: &[u8]) -> Go<Value>
+    ensures { (v : _) → result ≡ Ok v → spec.Number false raw.now v }
+{
+    digits(raw, false)
+}
+#[total]
+pub fn decimal(raw: &[u8]) -> Go<Value>
+    ensures { (v : _) → result ≡ Ok v → spec.Number true raw.now v }
+{
+    digits(raw, true)
+}
+#[total]
+pub fn rates(raw: &[u8]) -> Go<[Value; 3]>
+    ensures { (list : _) → result ≡ Ok list → spec.Rates raw.now list }
+{
+    let m = parse(raw)?;
+    Ok([decimal(m.b(1))?, decimal(m.b(2))?, decimal(m.b(3))?])
+}
+#[total]
+fn ranked(power: i64, addr: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.rank power addr.now }
+{
+    let mut key = vec![0x23u8];
+    key.extend_from_slice(&(power as u64).to_be_bytes());
+    key.push(addr.len() as u8);
+    for b in addr {
+        key.push(255 - *b);
+    }
+    key
+}
+impl Validator {
+    #[total]
+    pub fn decode(raw: &[u8]) -> Go<Self>
+        ensures { (v : _) → result ≡ Ok v → spec.Record raw.now v }
+    {
+        let m = parse(raw)?;
+        let commission = parse(m.b(10))?;
+        let tokens = number(m.b(5))?;
+        let shares = decimal(m.b(6))?;
+        let time = moment(m.b(9))?;
+        let rates = rates(commission.b(1))?;
+        let changed = moment(commission.b(2))?;
+        let min_self = number(m.b(11))?;
+        Ok(Self {
+            operator: m.b(1).to_vec(),
+            key: m.b(2).to_vec(),
+            jailed: m.n(3) != 0,
+            status: m.n(4),
+            tokens,
+            shares,
+            description: m.b(7).to_vec(),
+            height: m.n(8) as i64,
+            time,
+            rates,
+            changed,
+            min_self,
+        })
+    }
+    #[total]
+    pub fn encode(&self) -> Vec<u8>
+        ensures { spec.Written self.now result }
+    {
+        let mut out = Vec::new();
+        bytes(&mut out, 1, &self.operator);
+        bytes(&mut out, 2, &self.key);
+        integer(&mut out, 3, if self.jailed { 1 } else { 0 });
+        integer(&mut out, 4, self.status);
+        bytes(&mut out, 5, &self.tokens.encode());
+        bytes(&mut out, 6, &self.shares.encode());
+        bytes(&mut out, 7, &self.description);
+        integer(&mut out, 8, self.height as usize);
+        bytes(&mut out, 9, &stamp(self.time));
+        let mut rates = Vec::new();
+        bytes(&mut rates, 1, &self.rates[0].encode());
+        bytes(&mut rates, 2, &self.rates[1].encode());
+        bytes(&mut rates, 3, &self.rates[2].encode());
+        let mut commission = message(1, &rates);
+        bytes(&mut commission, 2, &stamp(self.changed));
+        bytes(&mut out, 10, &commission);
+        bytes(&mut out, 11, &self.min_self.encode());
+        out
+    }
+    #[total]
+    pub fn address(&self) -> Go<Vec<u8>>
+        ensures { (a : _) → result ≡ Ok a → spec.Named self.now a }
+    {
+        match address::operator_address(&self.operator) {
+            Ok(a) => Ok(a),
+            Err(_) => Err(Stop::Broken("invalid operator address")),
+        }
+    }
+    #[total]
+    pub fn consensus(&self) -> Go<Vec<u8>>
+        ensures { (a : _) → result ≡ Ok a → rows.Owns self.now.key a }
+    {
+        match consensus_address(&self.key) {
+            Ok(a) => Ok(a),
+            Err(why) => Err(Stop::Broken(why)),
+        }
+    }
+    // The power that the tokens give, bonded or not.
+    #[total]
+    pub fn potential(&self) -> Go<i64>
+        ensures { (n : _) → result ≡ Ok n → spec.Potential self.now n }
+    {
+        let power = int(self.tokens.int_quotient(&Value::from_i128(1_000_000)))?;
+        match power.to_i64() {
+            Some(n) => Ok(n),
+            None => stopped("Int64() out of bound"),
+        }
+    }
+    #[total]
+    pub fn power(&self) -> Go<i64>
+        ensures { (n : _) → result ≡ Ok n → spec.Power self.now n }
+    {
+        if self.status == BONDED { self.potential() } else { Ok(0) }
+    }
+    #[total]
+    pub fn invalid_rate(&self) -> bool
+        ensures { result ≡ true ↔ (dec.size self.now.tokens ≡ 0) × (self.now.shares.negative ≡ false) × (0 < dec.size self.now.shares) }
+    {
+        self.tokens.zero() && self.shares.positive()
+    }
+    #[total]
+    pub fn tokens_from_shares(&self, shares: &Value, truncate: bool) -> Go<Value>
+        ensures { (v : _) → result ≡ Ok v → rules.Worth truncate self.now.tokens self.now.shares shares.now v }
+    {
+        priced(shares::worth(&self.tokens, &self.shares, shares, truncate))
+    }
+    // An ABCI validator update.
+    #[total]
+    pub fn update(&self, power: i64) -> Go<Vec<u8>>
+        ensures { (raw : _) → result ≡ Ok raw → spec.Updates self.now.key power raw }
+    {
+        let any = parse(&self.key)?;
+        let field = if same(any.b(1), &ED) { 1 } else { 2 };
+        let key = parse(any.b(2))?;
+        let mut out = message(1, &message(field, key.b(1)));
+        integer(&mut out, 2, power as usize);
+        Ok(out)
+    }
+    #[total]
+    pub fn power_key(&self) -> Go<Vec<u8>>
+        ensures { (k : _) → result ≡ Ok k → spec.Ranked self.now k }
+    {
+        let power = self.potential()?;
+        let addr = self.address()?;
+        Ok(ranked(power, &addr))
+    }
+}
+
+#[never_panics]
+pub fn get(ctx: &mut Ctx, op: &[u8]) -> Go<Option<Validator>>
+    total_if { store.Ready ctx.old }
+    ensures { (v : _) → result ≡ Ok v → spec.Loads ctx.old (spec.validator op.now) v }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    match ctx.get(STORE, &key1(0x21, op))? {
+        Some(raw) => Ok(Some(Validator::decode(&raw)?)),
+        None => Ok(None),
+    }
+}
+#[never_panics]
+pub fn known(ctx: &mut Ctx, op: &[u8]) -> Go<Validator>
+    total_if { store.Ready ctx.old }
+    ensures { (v : _) → result ≡ Ok v → spec.Loads ctx.old (spec.validator op.now) (Some v) }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    if let Some(v) = get(ctx, op)? {
+        return Ok(v);
+    }
+    let mut log = String::from("validator record not found for address: ");
+    log.push_str(&upper_hex(op));
+    log.push_str("\n");
+    Err(Stop::Panic(log))
+}
+#[never_panics]
+pub fn by_consensus(ctx: &mut Ctx, cons: &[u8]) -> Go<Option<Validator>>
+    total_if { store.Ready ctx.old }
+    ensures { store.Quiet ctx.old ctx.new }
+{
+    match ctx.get(STORE, &key1(0x22, cons))? {
+        Some(op) => get(ctx, &op),
+        None => Ok(None),
+    }
+}
+// The validator with this consensus address goes into the store.
+#[total]
+pub fn set_consensus(ctx: &mut Ctx, cons: &[u8], op: &[u8]) -> Go<()>
+    ensures { result ≡ Ok tt → store.Writes ctx.old ctx.new spec.name (spec.consensus cons.now) (Some op.now) }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    ctx.set(STORE, &key1(0x22, cons), op)
+}
+#[total]
+pub fn set(ctx: &mut Ctx, v: &Validator) -> Go<()>
+    ensures { result ≡ Ok tt → spec.Stores ctx.old ctx.new v.now }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    let op = v.address()?;
+    ctx.set(STORE, &key1(0x21, &op), &v.encode())
+}
+// A validator in jail has no rank.
+#[total]
+pub fn set_rank(ctx: &mut Ctx, v: &Validator) -> Go<()>
+    ensures { result ≡ Ok tt → spec.Ranks ctx.old ctx.new v.now }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    if v.jailed {
+        return Ok(());
+    }
+    let key = v.power_key()?;
+    let op = v.address()?;
+    ctx.set(STORE, &key, &op)
+}
+#[total]
+pub fn delete_rank(ctx: &mut Ctx, v: &Validator) -> Go<()>
+    ensures { result ≡ Ok tt → (k : _) × spec.Ranked v.now k × store.Writes ctx.old ctx.new spec.name k (None) }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    let key = v.power_key()?;
+    ctx.delete(STORE, &key)
+}
+#[total]
+pub fn jail_validator(ctx: &mut Ctx, v: &Validator) -> Go<()>
+    ensures { result ≡ Ok tt → (v.now.jailed ≡ false) × spec.Jails ctx.old ctx.new v.now }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    if v.jailed {
+        return stopped("cannot jail already jailed validator");
+    }
+    let mut v = v.clone();
+    v.jailed = true;
+    set(ctx, &v)?;
+    delete_rank(ctx, &v)
+}
+#[total]
+pub fn free_validator(ctx: &mut Ctx, mut v: Validator) -> Go<()>
+    ensures { result ≡ Ok tt → (v.jailed ≡ true) × spec.Frees ctx.old ctx.new v }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    if !v.jailed {
+        return stopped("cannot unjail already unjailed validator");
+    }
+    v.jailed = false;
+    set(ctx, &v)?;
+    set_rank(ctx, &v)
+}
+
+#[derive(Clone)]
+pub struct Delegation {
+    pub delegator: Vec<u8>,
+    pub operator: Vec<u8>,
+    pub shares: Value,
+}
+#[total]
+pub fn key2(prefix: u8, a: &[u8], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ queue.pair_key prefix a.now b.now }
+{
+    pair_key(prefix, a, b)
+}
+#[total]
+pub fn read_delegation(raw: &[u8]) -> Go<Delegation>
+    ensures { (d : _) → result ≡ Ok d → spec.Shares raw.now d }
+{
+    let m = parse(raw)?;
+    let delegator = account(m.b(1))?;
+    let operator = operator(m.b(2))?;
+    let shares = decimal(m.b(3))?;
+    Ok(Delegation { delegator, operator, shares })
+}
+#[never_panics]
+pub fn delegation(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<Option<Delegation>>
+    total_if { store.Ready ctx.old }
+    ensures { (d : _) → result ≡ Ok d → spec.Holds ctx.old (queue.pair_key 49 del.now op.now) d }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    match ctx.get(STORE, &key2(0x31, del, op))? {
+        Some(raw) => Ok(Some(read_delegation(&raw)?)),
+        None => Ok(None),
+    }
+}
+#[total]
+pub fn valoper(raw: &[u8]) -> Vec<u8>
+    ensures { bech.Written bech.operator raw.now result }
+{
+    address::prefixed(raw, b"celestiavaloper")
+}
+#[total]
+pub fn valcons(raw: &[u8]) -> Vec<u8>
+    ensures { bech.Written bech.consensus raw.now result }
+{
+    address::prefixed(raw, b"celestiavalcons")
+}
+#[total]
+pub fn set_delegation(ctx: &mut Ctx, d: &Delegation) -> Go<()>
+    ensures { result ≡ Ok tt → (raw : _) × spec.Shared d.now raw × store.Writes ctx.old ctx.new spec.name (queue.pair_key 49 d.now.delegator d.now.operator) (Some raw) }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    let mut raw = message(1, &address::encode(&d.delegator));
+    bytes(&mut raw, 2, &valoper(&d.operator));
+    bytes(&mut raw, 3, &d.shares.encode());
+    ctx.set(STORE, &key2(0x31, &d.delegator, &d.operator), &raw)
+}
+#[total]
+pub fn delete_delegation(ctx: &mut Ctx, del: &[u8], op: &[u8]) -> Go<()>
+    ensures { result ≡ Ok tt → store.Writes ctx.old ctx.new spec.name (queue.pair_key 49 del.now op.now) (None) }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    ctx.delete(STORE, &key2(0x31, del, op))
+}
+
+// The power of a validator at the last block.
+#[total]
+pub fn power_value(power: i64) -> Vec<u8>
+    ensures { result ≡ spec.power_value power }
+{
+    let mut out = Vec::new();
+    integer(&mut out, 1, power as usize);
+    out
+}
+#[never_panics]
+pub fn last_power(ctx: &mut Ctx, op: &[u8]) -> Go<i64>
+    total_if { store.Ready ctx.old }
+    ensures { (n : _) → result ≡ Ok n → spec.Had ctx.old (spec.last op.now) n }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    match ctx.get(STORE, &key1(0x11, op))? {
+        Some(raw) => Ok(parse(&raw)?.n(1) as i64),
+        None => Ok(0),
+    }
+}
+#[total]
+pub fn set_total(ctx: &mut Ctx, total: i128) -> Go<()>
+    ensures { result ≡ Ok tt → spec.Totals ctx.old ctx.new total }
+    ensures keeps { spec.Keeps ctx.old ctx.new }
+{
+    let text = Value::from_i128(total).encode();
+    ctx.set(STORE, &[0x12], &message(1, &text))
+}
+#[never_panics]
+pub fn total_power(ctx: &mut Ctx) -> Go<Value>
+    total_if { store.Ready ctx.old }
+    ensures { store.Quiet ctx.old ctx.new }
+{
+    match ctx.get(STORE, &[0x12])? {
+        Some(raw) => number(parse(&raw)?.b(1)),
+        None => Ok(Value::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Store, Tree};
+    use crate::v046_store::{Header, Overlay};
+
+    fn sample() -> Validator {
+        Validator {
+            operator: valoper(&[7; 20]),
+            key: vec![1, 2],
+            jailed: false,
+            status: BONDED,
+            tokens: Value::from_i128(5_999_999),
+            shares: Value::from_i128(6_000_000).to_dec(),
+            description: vec![10, 1, b'm'],
+            height: -1,
+            time: -1,
+            rates: [Value::from_i128(1), Value::from_i128(2), Value::from_i128(3)],
+            changed: 1_500_000_009,
+            min_self: Value::from_i128(1),
+        }
+    }
+
+    #[test]
+    fn a_record_comes_back() {
+        let raw = sample().encode();
+        let Ok(back) = Validator::decode(&raw) else {
+            panic!("a record");
+        };
+        assert_eq!(back.encode(), raw);
+        assert_eq!((back.height, back.time, back.changed, back.jailed), (-1, -1, 1_500_000_009, false));
+        assert!(back.rates[1] == Value::from_i128(2) && back.shares == sample().shares);
+        assert_eq!((back.potential(), back.power()), (Ok(5), Ok(5)));
+        assert_eq!(Validator { status: UNBONDING, ..sample() }.power(), Ok(0));
+        let key = back.power_key().unwrap();
+        assert_eq!(key[..10], [0x23, 0, 0, 0, 0, 0, 0, 0, 5, 20]);
+        assert_eq!(key[10..], [248; 20]);
+    }
+
+    #[test]
+    fn a_validator_in_jail_has_no_rank() {
+        let stores = [Store { name: STORE.to_vec(), tree: Tree::new() }];
+        let (memory, empty) = (Tree::new(), Tree::new());
+        let mut overlay = Overlay::new(&stores);
+        let header = Header::default();
+        let mut ctx = Ctx::new(&stores, &memory, &empty, &mut overlay, &header, 1);
+        let v = sample();
+        let key = v.power_key().unwrap();
+        assert!(set(&mut ctx, &v).is_ok() && set_rank(&mut ctx, &v).is_ok());
+        assert_eq!(ctx.get(STORE, &key), Ok(Some(vec![7; 20])));
+        assert!(jail_validator(&mut ctx, &v).is_ok());
+        assert_eq!(ctx.get(STORE, &key), Ok(None));
+        let held = known(&mut ctx, &[7; 20]).unwrap_or_else(|_| panic!("a validator"));
+        assert!(held.jailed);
+        assert!(matches!(jail_validator(&mut ctx, &held), Err(Stop::Panic(_))));
+        assert!(free_validator(&mut ctx, held).is_ok());
+        assert_eq!(ctx.get(STORE, &key), Ok(Some(vec![7; 20])));
+        let log = "validator record not found for address: 0A\n";
+        assert!(matches!(known(&mut ctx, &[10]), Err(Stop::Panic(why)) if why == log));
+    }
+}

@@ -1,0 +1,404 @@
+// What a block puts in the data square and where, as the builder of go-square
+// decides it: the transactions first, then the blobs in the order of their
+// namespaces. Each blob payment gets the places of its blobs.
+use crate::{
+    address,
+    grid::{self, Spot},
+    iavl::less,
+    layout::{self, Cell},
+    proto::Msg,
+    rules::{self, same},
+    shares::{self, Blob, NS, SIZE},
+    table,
+    tx_form::repack,
+    tx_schema::Rules,
+    wire::{self, Reader},
+};
+use std::cmp::Ordering;
+ghost { use Rattle.app.specs.Plan as spec };
+ghost { use Rattle.core.specs.Sequences.Sort as sorting };
+
+type Res<T> = Result<T, &'static str>;
+
+// The upper bound of Go for all supported app versions. A governance parameter
+// can only lower it.
+pub const WIDEST: usize = 512;
+// Three varint bytes for each index, before the places are known.
+const FAR: usize = 16384;
+
+enum Body<'a> {
+    Blob(Blob<'a>),
+    // The signer and the data in the only share of a Fibre payment.
+    Fibre(Vec<u8>, Vec<u8>),
+}
+
+struct Entry<'a> {
+    ns: [u8; NS],
+    body: Body<'a>,
+    // The number of the blob among those of all blob payments.
+    slot: Option<usize>,
+    cell: Cell,
+}
+
+// A blob payment: its transaction, and which blobs it has.
+struct Paid<'a> {
+    tx: &'a [u8],
+    first: usize,
+    count: usize,
+}
+
+// The transactions of a square, before any share exists.
+pub struct Plan<'a> {
+    ordinary: Vec<u8>,
+    accepted: Vec<u8>,
+    pff: Vec<u8>,
+    payments: Vec<Paid<'a>>,
+    entries: Vec<Entry<'a>>,
+    slots: usize,
+    // The bytes of the blob payments at most, and the shares of the blobs.
+    reserved: usize,
+    payload: usize,
+}
+
+// The namespace, the signer and the data of the blob for a Fibre payment.
+#[total]
+fn fibre(rules: &Rules, tx: &[u8]) -> Res<Option<([u8; NS], Vec<u8>, Vec<u8>)>>
+    ensures { (ns signer text : List ℕ) → result ≡ Ok (Some (ns, signer, text)) → spec.Promises rules.now tx.now ns signer text }
+{
+    let Ok(raw) = Msg::parse(tx) else {
+        return Ok(None);
+    };
+    let Ok(body) = Msg::parse(raw.b(1)) else {
+        return Ok(None);
+    };
+    let msgs = body.many(1);
+    if msgs.len() != 1 {
+        return Ok(None);
+    }
+    let Ok(any) = Msg::parse(msgs[0]) else {
+        return Ok(None);
+    };
+    if !same(any.b(1), b"/celestia.fibre.v1.MsgPayForFibre") {
+        return Ok(None);
+    }
+    // The decoded message, as for the checks of the transaction.
+    let form = repack(rules, any.b(1), any.b(2))?;
+    let msg = Msg::parse(&form)?;
+    let signer = address::decode(msg.b(1))?;
+    let promise = Msg::parse(msg.b(2))?;
+    let ns = promise.b(3);
+    if ns.len() != NS || ns[0] != 0 || promise.n(5) > 0xffffffff {
+        return Err("invalid fibre promise");
+    }
+    let mut own = [0u8; NS];
+    own.copy_from_slice(ns);
+    let mut data = Vec::with_capacity(36);
+    shares::long(&mut data, promise.n(5));
+    data.extend_from_slice(promise.b(6));
+    let blob = Blob { ns: own, version: 2, signer: &signer, data: &data };
+    blob.check()?;
+    Ok(Some((own, signer, data)))
+}
+
+// The shares of the three lanes of transactions with these sizes.
+#[total]
+fn lanes(ordinary: usize, reserved: usize, pff: usize) -> usize
+    ensures { result ≡ spec.shares ordinary + spec.shares reserved + spec.shares pff }
+{
+    rules::shares(ordinary) + rules::shares(reserved) + rules::shares(pff)
+}
+
+// The blobs of a payment, and the most shares that they need with padding.
+#[total]
+fn blobs<'a>(items: &[&'a [u8]], threshold: usize, first: usize) -> Res<(Vec<Entry<'a>>, usize)>
+    ensures { (entries : _) (need : ℕ) → result ≡ Ok (entries, need) → spec.Blobs threshold items.now first entries × (need ≡ min (spec.reserve entries) (2 ^ 64 - 1)) }
+{
+    let mut entries = Vec::with_capacity(items.len());
+    let mut need = 0usize;
+    let mut i = 0usize;
+    while i < items.len() {
+        let blob = wire::blob(items[i])?;
+        let count = blob.count();
+        let Some(shape) = layout::shape(count, threshold) else {
+            return Err("invalid share count or threshold");
+        };
+        let Some(slot) = first.checked_add(i) else {
+            return Err("too many blobs");
+        };
+        let width = shape.width;
+        need = need.saturating_add(count.saturating_add(width).saturating_sub(1));
+        entries.push(Entry { ns: blob.ns, body: Body::Blob(blob), slot: Some(slot), cell: Cell { count, width } });
+        i += 1;
+    }
+    Ok((entries, need))
+}
+
+#[total]
+fn order(a: &Entry, b: &Entry) -> Ordering
+    ensures { result ≡ spec.order a.now b.now }
+{
+    if less(&a.ns, &b.ns) {
+        return Ordering::Less;
+    }
+    if less(&b.ns, &a.ns) {
+        return Ordering::Greater;
+    }
+    Ordering::Equal
+}
+
+// The order of the namespaces. Blobs with one namespace stay in order.
+#[total]
+fn arrange(entries: &mut [Entry])
+    ensures same { sorting.Permutes entries }
+    ensures sorts { sorting.Sorts spec.order entries }
+{
+    entries.sort_by(|a, b| order(a, b));
+}
+
+#[total]
+fn cells(entries: &[Entry]) -> Vec<Cell>
+    ensures { result ≡ spec.cells entries.now }
+{
+    let mut out = Vec::with_capacity(entries.len());
+    let mut i = 0usize;
+    while i < entries.len() {
+        out.push(entries[i].cell);
+        i += 1;
+    }
+    out
+}
+
+#[total]
+fn spots<'b>(entries: &'b [Entry], starts: &[usize]) -> Res<Vec<Spot<'b>>>
+    ensures { (out : _) → result ≡ Ok out → spec.Shown entries.now starts.now out }
+{
+    if entries.len() != starts.len() {
+        return Err("missing place of a blob");
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut i = 0usize;
+    while i < entries.len() {
+        let e = &entries[i];
+        let blob = match &e.body {
+            Body::Blob(b) => Blob { ns: e.ns, version: b.version, signer: b.signer, data: b.data },
+            Body::Fibre(signer, data) => Blob { ns: e.ns, version: 2, signer, data },
+        };
+        out.push(Spot { blob, start: starts[i] });
+        i += 1;
+    }
+    Ok(out)
+}
+
+// The start of each blob that has a payment, in the order of the payments.
+#[total]
+fn places(entries: &[Entry], starts: &[usize], count: usize) -> Res<Vec<usize>>
+    ensures { (out : _) → result ≡ Ok out → (length out ≡ count) × (spec.Apart entries.now → spec.Told entries.now starts.now out) }
+{
+    let mut out = vec![0usize; count];
+    let mut i = 0usize;
+    while i < entries.len() {
+        if let Some(slot) = entries[i].slot {
+            if slot >= out.len() || i >= starts.len() {
+                return Err("missing blob index");
+            }
+            out[slot] = starts[i];
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+// The blob payments as they are in the square.
+#[total]
+fn indexed(payments: &[Paid], places: &[usize]) -> Vec<u8>
+    ensures { result ≡ spec.indexed places.now payments.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < payments.len() {
+        let p = &payments[i];
+        wire::frame(&mut out, &wire::indexed(p.tx, table::part(places, p.first, p.count)));
+        i += 1;
+    }
+    out
+}
+
+impl<'a> Plan<'a> {
+    // With `exact`, all transactions have to fit and to be in order.
+    // Otherwise leave out the ones that do not fit.
+    #[total]
+    pub fn new(rules: &Rules, data: &'a [u8], limit: usize, threshold: usize, exact: bool) -> Res<Self>
+        ensures { (plan : _) → result ≡ Ok plan → spec.Planned rules.now limit threshold exact data.now plan }
+    {
+        if limit == 0 || limit > WIDEST || limit & (limit - 1) != 0 || threshold == 0 {
+            return Err("invalid maximum width or threshold");
+        }
+        let mut plan = Plan {
+            ordinary: Vec::new(),
+            accepted: Vec::new(),
+            pff: Vec::new(),
+            payments: Vec::new(),
+            entries: Vec::new(),
+            slots: 0,
+            reserved: 0,
+            payload: 0,
+        };
+        let mut input = Reader { rest: data };
+        while !input.rest.is_empty() {
+            plan.add(rules, input.bytes()?, limit * limit, threshold, exact)?;
+        }
+        Ok(plan)
+    }
+
+    // The shares that the square needs at most. This only grows, so the plan
+    // of an exact square also fits every limit that is not below it.
+    #[total]
+    pub fn cells(&self) -> usize
+        ensures { result ≡ min (spec.total self.now) (2 ^ 64 - 1) }
+    {
+        lanes(self.ordinary.len(), self.reserved, self.pff.len()).saturating_add(self.payload)
+    }
+
+    #[total]
+    fn add(&mut self, rules: &Rules, tx: &'a [u8], limit: usize, threshold: usize, exact: bool) -> Res<()>
+        requires { limit ≤ 262144 }
+        ensures { (u : _) → result ≡ Ok u → spec.Step rules.now limit threshold exact self.old tx.now self.new }
+    {
+        if tx.is_empty() {
+            return Err("empty transaction");
+        }
+        if let Ok(parsed) = wire::wrapper(tx) {
+            if same(parsed.marker, b"BLOB") && !parsed.items.is_empty() {
+                return self.add_blobs(tx, parsed.tx, &parsed.items, limit, threshold, exact);
+            }
+        }
+        if let Some((ns, signer, data)) = fibre(rules, tx)? {
+            return self.add_fibre(tx, Entry { ns, body: Body::Fibre(signer, data), slot: None, cell: Cell { count: 1, width: 1 } }, limit, exact);
+        }
+        self.add_plain(tx, limit, exact)
+    }
+
+    #[total]
+    fn add_blobs(&mut self, tx: &[u8], inner: &'a [u8], items: &[&'a [u8]], limit: usize, threshold: usize, exact: bool) -> Res<()>
+        requires { limit ≤ 262144 }
+        ensures { (u : _) → result ≡ Ok u → spec.Fits limit exact (λ new. spec.Pays threshold exact self.old tx.now inner.now items.now new) self.old self.new }
+    {
+        if exact && !self.pff.is_empty() {
+            return Err("blob after fibre");
+        }
+        let mut worst = Vec::new();
+        wire::frame(&mut worst, &wire::indexed(inner, &vec![FAR; items.len()]));
+        let (mut entries, need) = blobs(items, threshold, self.slots)?;
+        let reserved = self.reserved.saturating_add(worst.len());
+        let payload = self.payload.saturating_add(need);
+        if lanes(self.ordinary.len(), reserved, self.pff.len()).saturating_add(payload) > limit {
+            return if exact { Err("square full") } else { Ok(()) };
+        }
+        let Some(slots) = self.slots.checked_add(items.len()) else {
+            return Err("too many blobs");
+        };
+        self.payments.push(Paid { tx: inner, first: self.slots, count: items.len() });
+        self.slots = slots;
+        self.reserved = reserved;
+        self.payload = payload;
+        self.entries.append(&mut entries);
+        if !exact {
+            wire::frame(&mut self.accepted, tx);
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn add_fibre(&mut self, tx: &[u8], entry: Entry<'a>, limit: usize, exact: bool) -> Res<()>
+        requires { limit ≤ 262144 }
+        ensures { (u : _) → result ≡ Ok u → spec.Fits limit exact (λ new. spec.Promised self.old tx.now entry new) self.old self.new }
+    {
+        let old = self.pff.len();
+        wire::frame(&mut self.pff, tx);
+        if self.cells() >= limit {
+            if exact {
+                return Err("square full");
+            }
+            self.pff.truncate(old);
+            return Ok(());
+        }
+        self.entries.push(entry);
+        self.payload += 1;
+        Ok(())
+    }
+
+    #[total]
+    fn add_plain(&mut self, tx: &[u8], limit: usize, exact: bool) -> Res<()>
+        requires { limit ≤ 262144 }
+        ensures { (u : _) → result ≡ Ok u → spec.Fits limit exact (λ new. spec.Plain exact self.old tx.now new) self.old self.new }
+    {
+        if exact && (!self.payments.is_empty() || !self.pff.is_empty()) {
+            return Err("ordinary transaction after blob");
+        }
+        let old = self.ordinary.len();
+        wire::frame(&mut self.ordinary, tx);
+        if self.cells() > limit {
+            if exact {
+                return Err("square full");
+            }
+            self.ordinary.truncate(old);
+        }
+        Ok(())
+    }
+
+    // The transactions that are in the square, in its order.
+    #[total]
+    pub fn included(mut self) -> Vec<u8>
+        ensures { result ≡ (self.ordinary ++ self.accepted) ++ self.pff }
+    {
+        self.ordinary.append(&mut self.accepted);
+        self.ordinary.append(&mut self.pff);
+        self.ordinary
+    }
+
+    // The shares of the square.
+    #[total]
+    pub fn square(mut self, threshold: usize) -> Res<Vec<u8>>
+        ensures { (out : _) → result ≡ Ok out → spec.Wide self.entries → spec.Apart self.entries → spec.Built self threshold out }
+    {
+        let need = self.cells();
+        let Some(shape) = layout::shape(if need == 0 { 1 } else { need }, threshold) else {
+            return Err("invalid share count or threshold");
+        };
+        if shape.side > WIDEST {
+            return Err("square too large");
+        }
+        arrange(&mut self.entries);
+        let cursor = lanes(self.ordinary.len(), self.reserved, self.pff.len());
+        let Some(starts) = layout::starts(&cells(&self.entries), cursor) else {
+            return Err("square placement overflow");
+        };
+        let places = places(&self.entries, &starts, self.slots)?;
+        let paid = indexed(&self.payments, &places);
+        let count = shape.side * shape.side;
+        let mut out = Vec::with_capacity(count * SIZE);
+        out.extend_from_slice(&shares::compact(1, &self.ordinary)?);
+        out.extend_from_slice(&shares::compact(4, &paid)?);
+        out.extend_from_slice(&shares::compact(5, &self.pff)?);
+        grid::fill(out, &spots(&self.entries, &starts)?, count)
+    }
+}
+
+// The square with exactly these transactions, and the shares that they need at
+// most.
+#[total]
+pub fn construct(rules: &Rules, data: &[u8], limit: usize, threshold: usize) -> Res<(usize, Vec<u8>)>
+    ensures { (need : ℕ) (out : _) → result ≡ Ok (need, out) → spec.Constructs rules.now limit threshold data.now need out }
+{
+    let plan = Plan::new(rules, data, limit, threshold, true)?;
+    let need = plan.cells();
+    Ok((need, plan.square(threshold)?))
+}
+
+// The transactions that fit in a square, in its order.
+#[total]
+pub fn select(rules: &Rules, data: &[u8], limit: usize, threshold: usize) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Selects rules.now limit threshold data.now out }
+{
+    Ok(Plan::new(rules, data, limit, threshold, false)?.included())
+}

@@ -1,275 +1,27 @@
-use crate::grid::Spot;
-use crate::layout::Cell;
 use crate::os::{Mutex, lock};
-use crate::shares::{NS, SIZE};
-use crate::table::{at, head, part, tail};
-use crate::{Res, shares, square, wire};
+pub use crate::plan::WIDEST;
+use crate::txdecode::rules;
+pub use crate::unpack::tx_range;
+use crate::plan::{self, Plan};
+use crate::shares::SIZE;
+use crate::table::{at, tail};
+use crate::{Res, square};
 use std::sync::OnceLock;
-
-enum Body<'a> {
-    Blob(shares::Blob<'a>),
-    // The signer and the data in the only share of a Fibre payment.
-    Fibre(Vec<u8>, Vec<u8>),
-}
-
-struct Entry<'a> {
-    ns: [u8; NS],
-    body: Body<'a>,
-    owner: Option<usize>,
-    start: usize,
-    slot: usize,
-    count: usize,
-    width: usize,
-}
-
-impl Entry<'_> {
-    fn spot(&self) -> Spot<'_> {
-        let blob = match &self.body {
-            Body::Blob(blob) => shares::Blob { ..*blob },
-            Body::Fibre(signer, data) => shares::Blob {
-                ns: self.ns,
-                version: 2,
-                signer,
-                data,
-            },
-        };
-        Spot {
-            blob,
-            start: self.start,
-        }
-    }
-}
-
-struct Payment<'a> {
-    tx: &'a [u8],
-    indexes: Vec<usize>,
-}
 
 pub fn count(bytes: usize) -> usize {
     crate::rules::shares(bytes)
 }
 
-// The namespace, the signer and the data of the blob for a Fibre payment.
-fn fibre(tx: &[u8]) -> Res<Option<([u8; NS], Vec<u8>, Vec<u8>)>> {
-    use crate::proto::Msg;
-    let Ok(raw) = Msg::parse(tx) else {
-        return Ok(None);
-    };
-    let Ok(body) = Msg::parse(raw.b(1)) else {
-        return Ok(None);
-    };
-    let msgs = body.many(1);
-    if msgs.len() != 1 {
-        return Ok(None);
-    }
-    let Ok(any) = Msg::parse(msgs[0]) else {
-        return Ok(None);
-    };
-    if any.b(1) != b"/celestia.fibre.v1.MsgPayForFibre" {
-        return Ok(None);
-    }
-    // The decoded message, as for the checks of the transaction.
-    let msg = crate::txdecode::repack(any.b(1), any.b(2))?;
-    let msg = Msg::parse(&msg)?;
-    let signer = crate::address::decode(msg.b(1))?;
-    let promise = Msg::parse(msg.b(2))?;
-    let ns = promise.b(3);
-    if ns.len() != NS || ns[0] != 0 || promise.n(5) > 0xffffffff {
-        return Err("invalid fibre promise");
-    }
-    let mut own = [0; NS];
-    crate::table::copy(&mut own, ns);
-    let mut data = (promise.n(5) as u32).to_be_bytes().to_vec();
-    data.extend_from_slice(promise.b(6));
-    let blob = shares::Blob {
-        ns: own,
-        version: 2,
-        signer: &signer,
-        data: &data,
-    };
-    blob.check()?;
-    Ok(Some((own, signer, data)))
-}
-
-// The upper bound of Go for all supported app versions. A governance parameter
-// can only lower it.
-pub const WIDEST: usize = 512;
-
-// The transactions of a square and where they go, before any share exists.
-struct Plan<'a> {
-    ordinary: Vec<u8>,
-    accepted: Vec<u8>,
-    pff: Vec<u8>,
-    payments: Vec<Payment<'a>>,
-    entries: Vec<Entry<'a>>,
-    reserved: usize,
-    payload: usize,
-}
-
-impl<'a> Plan<'a> {
-    // With `exact`, all transactions have to fit and to be in order.
-    // Otherwise leave out the ones that do not fit.
-    fn new(data: &'a [u8], limit: usize, threshold: usize, exact: bool) -> Res<Self> {
-        if limit == 0 || limit > WIDEST || limit & (limit - 1) != 0 || threshold == 0 {
-            return Err("invalid maximum width or threshold");
-        }
-        let mut plan = Plan {
-            ordinary: Vec::new(),
-            accepted: Vec::new(),
-            pff: Vec::new(),
-            payments: Vec::new(),
-            entries: Vec::new(),
-            reserved: 0,
-            payload: 0,
-        };
-        let mut input = wire::Reader { rest: data };
-        while !input.rest.is_empty() {
-            plan.add(input.bytes()?, limit * limit, threshold, exact)?;
-        }
-        Ok(plan)
-    }
-    // The compact shares, with this many more bytes of blob payments.
-    fn compact(&self, more: usize) -> usize {
-        let payments = count(self.reserved.saturating_add(more));
-        let compact = count(self.ordinary.len()).saturating_add(payments);
-        compact.saturating_add(count(self.pff.len()))
-    }
-    // The shares that the square needs at most. This only grows, so the plan
-    // of an exact square also fits every limit that is not below it.
-    fn cells(&self) -> usize {
-        self.compact(0).saturating_add(self.payload)
-    }
-    fn add(&mut self, tx: &'a [u8], limit: usize, threshold: usize, exact: bool) -> Res<()> {
-        if tx.is_empty() {
-            return Err("empty transaction");
-        }
-        let parsed = match wire::wrapper(tx) {
-            Ok(w) if w.marker == b"BLOB" && !w.items.is_empty() => w,
-            _ => return self.add_plain(tx, limit, exact),
-        };
-        if exact && !self.pff.is_empty() {
-            return Err("blob after fibre");
-        }
-        // Reserve three varint bytes per index before actual positions are known.
-        let indexes = vec![16384usize; parsed.items.len()];
-        let mut worst = Vec::new();
-        wire::frame(&mut worst, &wire::indexed(parsed.tx, &indexes));
-        let mut entries = Vec::new();
-        let mut payload = self.payload;
-        for (slot, raw) in parsed.items.iter().enumerate() {
-            let blob = wire::blob(raw)?;
-            let count = blob.count();
-            let (_, width) = square::dimensions(count, threshold)?;
-            payload = payload.saturating_add(count.saturating_add(width).saturating_sub(1));
-            entries.push(Entry {
-                ns: blob.ns,
-                body: Body::Blob(blob),
-                owner: Some(self.payments.len()),
-                start: 0,
-                slot,
-                count,
-                width,
-            });
-        }
-        if self.compact(worst.len()).saturating_add(payload) > limit {
-            return if exact { Err("square full") } else { Ok(()) };
-        }
-        self.reserved = self.reserved.saturating_add(worst.len());
-        self.payload = payload;
-        self.entries.append(&mut entries);
-        self.payments.push(Payment {
-            tx: parsed.tx,
-            indexes,
-        });
-        if !exact {
-            wire::frame(&mut self.accepted, tx);
-        }
-        Ok(())
-    }
-    fn add_plain(&mut self, tx: &[u8], limit: usize, exact: bool) -> Res<()> {
-        if let Some((ns, signer, data)) = fibre(tx)? {
-            let old = self.pff.len();
-            wire::frame(&mut self.pff, tx);
-            if self.cells() >= limit {
-                if exact {
-                    return Err("square full");
-                }
-                self.pff.truncate(old);
-                return Ok(());
-            }
-            self.entries.push(Entry {
-                ns,
-                body: Body::Fibre(signer, data),
-                owner: None,
-                start: 0,
-                slot: 0,
-                count: 1,
-                width: 1,
-            });
-            self.payload = self.payload.saturating_add(1);
-            return Ok(());
-        }
-        if exact && (!self.payments.is_empty() || !self.pff.is_empty()) {
-            return Err("ordinary transaction after blob");
-        }
-        let old = self.ordinary.len();
-        wire::frame(&mut self.ordinary, tx);
-        if self.cells() > limit {
-            if exact {
-                return Err("square full");
-            }
-            self.ordinary.truncate(old);
-        }
-        Ok(())
-    }
-    fn included(mut self) -> Vec<u8> {
-        self.ordinary.append(&mut self.accepted);
-        self.ordinary.append(&mut self.pff);
-        self.ordinary
-    }
-    fn shares(mut self, threshold: usize) -> Res<Vec<u8>> {
-        // Stable namespace order preserves transaction order for equal namespaces.
-        self.entries.sort_by(|a, b| a.ns.cmp(&b.ns));
-        let (side, _) = square::dimensions(self.cells().max(1), threshold)?;
-        let cells: Vec<Cell> = self
-            .entries
-            .iter()
-            .map(|e| Cell {
-                count: e.count,
-                width: e.width,
-            })
-            .collect();
-        let starts =
-            crate::layout::starts(&cells, self.compact(0)).ok_or("square placement overflow")?;
-        for (e, start) in self.entries.iter_mut().zip(starts) {
-            e.start = start;
-            if let Some(owner) = e.owner {
-                let payment = self.payments.get_mut(owner).ok_or("missing blob payment")?;
-                *payment
-                    .indexes
-                    .get_mut(e.slot)
-                    .ok_or("missing blob index")? = start;
-            }
-        }
-        let mut pfb = Vec::new();
-        for p in &self.payments {
-            wire::frame(&mut pfb, &wire::indexed(p.tx, &p.indexes));
-        }
-        let mut out = Vec::with_capacity(side.saturating_mul(side).saturating_mul(SIZE));
-        out.extend_from_slice(&shares::compact(1, &self.ordinary)?);
-        out.extend_from_slice(&shares::compact(4, &pfb)?);
-        out.extend_from_slice(&shares::compact(5, &self.pff)?);
-        let spots: Vec<Spot> = self.entries.iter().map(Entry::spot).collect();
-        crate::grid::fill(out, &spots, side.saturating_mul(side))
-    }
+pub fn deconstruct(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
+    crate::unpack::deconstruct(&rules(), raw, threshold)
 }
 
 pub fn build(data: &[u8], limit: usize, threshold: usize, mode: &str) -> Res<Vec<u8>> {
-    let plan = Plan::new(data, limit, threshold, mode == "construct")?;
-    if mode == "included" {
-        return Ok(plan.included());
+    match mode {
+        "included" => plan::select(&rules(), data, limit, threshold),
+        "construct" => Ok(plan::construct(&rules(), data, limit, threshold)?.1),
+        _ => Plan::new(&rules(), data, limit, threshold, false)?.square(threshold),
     }
-    plan.shares(threshold)
 }
 
 // The width and the data root of a square.
@@ -319,9 +71,7 @@ pub fn root(data: &[u8], limit: usize) -> Res<Root> {
             Ok(root)
         };
     }
-    let plan = Plan::new(data, limit, 64, true)?;
-    let cells = plan.cells();
-    let ods = plan.shares(64)?;
+    let (cells, ods) = plan::construct(&rules(), data, limit, 64)?;
     let root = Root {
         width: square::dimensions(ods.len() / SIZE, 64)?.0,
         hash: square::header(&ods, true)?,
@@ -336,120 +86,10 @@ pub fn root(data: &[u8], limit: usize) -> Res<Root> {
     Ok(root)
 }
 
-// A compact namespace forms a single sequence. Leave all padding in place
-// for the final byte-for-byte reconstruction check.
-fn read_compact(raw: &[u8], pos: &mut usize, id: u8) -> Res<Vec<u8>> {
-    let mut ns = [0u8; NS];
-    ns[28] = id;
-    let start = *pos;
-    while *pos < raw.len() && part(raw, *pos, NS) == ns {
-        *pos = pos.saturating_add(SIZE);
-    }
-    shares::decode(part(raw, start, pos.saturating_sub(start)), true)
-}
-
-fn recover_blob(raw: &[u8], index: usize) -> Res<Vec<u8>> {
-    if index >= raw.len() / SIZE {
-        return Err("index outside square");
-    }
-    let start = index.saturating_mul(SIZE);
-    let first = part(raw, start, SIZE);
-    let info = at(first, NS);
-    if info & 1 == 0 {
-        return Err("index points to continuation");
-    }
-    let mut end = start.saturating_add(SIZE);
-    while end < raw.len() && at(raw, end.saturating_add(NS)) & 1 == 0 {
-        end = end.saturating_add(SIZE);
-    }
-    let data = shares::decode(part(raw, start, end.saturating_sub(start)), false)?;
-    let mut blob = Vec::new();
-    wire::field(&mut blob, 10, part(first, 1, NS - 1));
-    wire::field(&mut blob, 18, &data);
-    let version = info >> 1;
-    if version != 0 {
-        blob.push(24);
-        wire::number(&mut blob, version as usize);
-    }
-    let kind = at(first, 0);
-    if kind != 0 {
-        blob.push(32);
-        wire::number(&mut blob, kind as usize);
-    }
-    if version != 0 {
-        let offset = shares::reserved(head(first, NS)).saturating_add(34);
-        wire::field(&mut blob, 42, part(first, offset, 20));
-    }
-    Ok(blob)
-}
-
-pub fn deconstruct(raw: &[u8], threshold: usize) -> Res<Vec<u8>> {
-    if raw.len() > 128 * 128 * SIZE {
-        return Err("square too large");
-    }
-    let (side, _) = square::dimensions(raw.len() / SIZE, threshold)?;
-    let cells = side.checked_mul(side).ok_or("square too large")?;
-    if raw.len() / SIZE != cells || raw.len() % SIZE != 0 {
-        return Err("invalid square dimensions");
-    }
-    let mut pos = 0;
-    let mut out = read_compact(raw, &mut pos, 1)?;
-    let payments = read_compact(raw, &mut pos, 4)?;
-    let pff = read_compact(raw, &mut pos, 5)?;
-    let mut r = wire::Reader { rest: &payments };
-    let mut used = vec![false; cells];
-    while !r.rest.is_empty() {
-        let w = wire::wrapper(r.bytes()?)?;
-        let (b"INDX", &[packed]) = (w.marker, w.items.as_slice()) else {
-            return Err("expected packed index wrapper");
-        };
-        let mut indexes = wire::Reader { rest: packed };
-        let mut tx = Vec::new();
-        wire::field(&mut tx, 10, w.tx);
-        while !indexes.rest.is_empty() {
-            let index = indexes.number()?;
-            if index < pos / SIZE || used.get(index) != Some(&false) {
-                return Err("invalid or repeated blob index");
-            }
-            crate::table::put(&mut used, index, true);
-            wire::field(&mut tx, 18, &recover_blob(raw, index)?);
-        }
-        wire::field(&mut tx, 26, b"BLOB");
-        wire::frame(&mut out, &tx);
-    }
-    out.extend_from_slice(&pff);
-    if build(&out, side, threshold, "construct")?.as_slice() != raw {
-        return Err("noncanonical square");
-    }
-    Ok(out)
-}
-
-// Locate the framed transaction in its compact lane. Blob payments have
-// already been wrapped with share indexes, so use their exported lengths.
-pub fn tx_range(raw: &[u8], index: usize) -> Res<(usize, usize)> {
-    let mut pos = 0;
-    let mut i = 0;
-    for id in [1, 4, 5] {
-        let base = pos / SIZE;
-        let lane = read_compact(raw, &mut pos, id)?;
-        let mut r = wire::Reader { rest: &lane };
-        while !r.rest.is_empty() {
-            let offset = lane.len().saturating_sub(r.rest.len());
-            r.bytes()?;
-            if i == index {
-                let first = count(offset.saturating_add(1)).saturating_sub(1);
-                let end = count(lane.len().saturating_sub(r.rest.len()));
-                return Ok((base.saturating_add(first), base.saturating_add(end)));
-            }
-            i = i.saturating_add(1);
-        }
-    }
-    Err("missing compact transaction")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{shares::{self, NS}, wire};
     use crate::proto::{bytes, message};
 
     fn payment(id: u8, size: usize) -> Vec<u8> {
