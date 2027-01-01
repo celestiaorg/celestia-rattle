@@ -1,191 +1,260 @@
-use crate::{Res, state::Tree};
-use crate::maps::BTreeMap;
-// Writes are kept in order for transaction rollback. At flush, coalesce
-// them by key in the same byte order used by SDK cachekv.
-#[derive(Clone)]
-pub struct Cache {
-    // Transfer rules for the bank overlay. Each ABCI request sets them.
-    pub frozen: Option<&'static crate::frozen::Network>,
-    // Version 9 of Mainnet has no Fibre module, so its address is ordinary.
-    pub no_fibre: bool,
-    historical: Option<usize>,
-    keys: Vec<Vec<u8>>,
-    values: Vec<Option<Vec<u8>>>,
-    // The last write of each key, and the write of the same key before it.
-    latest: BTreeMap<Vec<u8>, usize>,
-    earlier: Vec<Option<usize>>,
-}
+// Ordered reads of the overlay, and the write to the tree. The writes are in
+// `overlay.rt`.
+use crate::iavl::{below, less};
+use crate::state::{Range, Tree, prefix_end};
+ghost { from Prim.Native.Nat use ◌<◌, ◌^◌, ◌≤◌ };
+ghost { use Rattle.app.specs.Cache as spec };
+ghost { use Rattle.app.specs.Iavl as iavl };
+ghost { use Rattle.app.specs.KeyScan as scan };
+ghost { use Rattle.app.specs.Links as links };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+ghost { use Rattle.app.specs.Writes as writes };
+ghost { from Rattle.std.specs.Collections.BTree use Ascends };
+ghost { from native.List use take };
+
+pub use crate::overlay::Cache;
+
+type Res<T> = Result<T, &'static str>;
 
 impl Cache {
-    pub fn new() -> Self {
-        Self {
-            frozen: None,
-            no_fibre: false,
-            historical: None,
-            keys: Vec::new(),
-            values: Vec::new(),
-            latest: BTreeMap::new(),
-            earlier: Vec::new(),
+    // The value that a write left. None deletes its key.
+    #[total]
+    fn written(&self, write: usize) -> Option<&[u8]>
+        ensures { iavl.now result ≡ spec.valued self.now.values write }
+    {
+        match self.values.get(write) {
+            Some(Some(value)) => Some(value),
+            _ => None,
         }
-    }
-    pub fn historical(root: usize) -> Self {
-        let mut c = Self::new();
-        c.historical = Some(root);
-        c
-    }
-    // The root of the tree that this cache is over.
-    pub fn root(&self, tree: &Tree) -> usize {
-        self.historical.unwrap_or(tree.root)
-    }
-    pub fn mark(&self) -> usize {
-        self.keys.len()
-    }
-    pub fn revert(&mut self, mark: usize) {
-        while self.keys.len() > mark {
-            let Some(key) = self.keys.pop() else {
-                return;
-            };
-            self.values.pop();
-            match self.earlier.pop().flatten() {
-                Some(i) => self.latest.insert(key, i),
-                None => self.latest.remove(&key),
-            };
-        }
-    }
-    // Later module imports override gentx writes before the first sorted flush.
-    pub(crate) fn overlay(mut self, later: Cache) -> Self {
-        for (k, v) in later.keys.into_iter().zip(later.values) {
-            self.set(k, v);
-        }
-        self
-    }
-    pub fn set(&mut self, k: Vec<u8>, v: Option<Vec<u8>>) {
-        let earlier = self.latest.insert(k.clone(), self.keys.len());
-        self.earlier.push(earlier);
-        self.keys.push(k);
-        self.values.push(v);
-    }
-    pub fn read<'a>(&'a self, tree: &'a Tree, k: &[u8]) -> Option<&'a [u8]> {
-        if let Some(i) = self.latest.get(k) {
-            return self.values.get(*i)?.as_deref();
-        }
-        tree.at(self.historical.unwrap_or(tree.root), k)
-    }
-    // The write of a key that an iterator sees: the last one before a mark.
-    pub fn before(&self, k: &[u8], mark: usize) -> Option<Option<&[u8]>> {
-        let mut at = self.latest.get(k).copied();
-        while let Some(i) = at {
-            if i < mark {
-                return Some(self.values.get(i)?.as_deref());
-            }
-            at = *self.earlier.get(i)?;
-        }
-        None
     }
     // The next written key of a range, in either direction.
-    pub fn seek(&self, lower: &[u8], upper: Option<&[u8]>, reverse: bool) -> Option<&Vec<u8>> {
-        let found = match (reverse, upper) {
-            (false, _) => self.latest.range(lower.to_vec()..).next(),
-            (true, Some(end)) => self.latest.range(..end.to_vec()).next_back(),
-            (true, None) => self.latest.last_key_value(),
+    #[total]
+    pub fn seek(&self, lower: &[u8], upper: Option<&[u8]>, reverse: bool) -> Option<&Vec<u8>>
+        ensures { spec.Finds self.now.keys lower.now (iavl.now upper) reverse (elim result [ None ↦ None | Some key ↦ Some key.now ]) }
+    {
+        let found = if !reverse {
+            self.latest.range(lower.to_vec()..).next()
+        } else if let Some(end) = upper {
+            self.latest.range(..end.to_vec()).next_back()
+        } else {
+            self.latest.iter().next_back()
         };
         let (key, _) = found?;
-        let inside = key.as_slice() >= lower && upper.is_none_or(|end| key.as_slice() < end);
-        inside.then_some(key)
-    }
-    // Written keys below a prefix, in order.
-    fn pending<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a Vec<u8>> {
-        self.latest
-            .range(prefix.to_vec()..)
-            .map(|(k, _)| k)
-            .take_while(move |k| k.starts_with(prefix))
-    }
-    // Merge pending writes with committed keys in SDK iterator order.
-    pub fn prefix_keys(&self, tree: &Tree, prefix: &[u8]) -> Vec<Vec<u8>> {
-        let mut keys: Vec<Vec<u8>> = tree
-            .prefix(self.historical.unwrap_or(tree.root), prefix)
-            .map(|(k, _)| k.to_vec())
-            .collect();
-        let committed = keys.len();
-        keys.extend(self.pending(prefix).cloned());
-        if keys.len() > committed {
-            keys.sort();
-            keys.dedup();
+        if less(key, lower) || !below(key, upper) {
+            return None;
         }
-        keys.retain(|k| self.read(tree, k).is_some());
-        keys
+        Some(key)
     }
-    // A bounded ordered scan can stop after the first limit live tree
-    // keys. Overlay inserts can only displace entries from that prefix.
-    pub fn first_before(
-        &self,
-        tree: &Tree,
-        prefix: &[u8],
-        end: &[u8],
-        limit: usize,
-    ) -> Vec<Vec<u8>> {
-        let mut keys = tree
-            .prefix(self.historical.unwrap_or(tree.root), prefix)
-            .take_while(|(k, _)| *k < end)
-            .filter(|(k, _)| self.read(tree, k).is_some())
-            .take(limit)
-            .map(|(k, _)| k.to_vec())
-            .collect::<Vec<_>>();
-        for key in self.pending(prefix) {
-            if key.as_slice() < end && self.read(tree, key).is_some() {
-                keys.push(key.clone())
+    // The first live keys of a range, in SDK iterator order. This merges the
+    // written keys with the committed ones, and stops at the limit.
+    #[never_panics]
+    fn live(&self, tree: &Tree, lower: Vec<u8>, upper: Option<Vec<u8>>, limit: usize) -> Vec<Vec<u8>>
+        total_if { spec.CanScan self.now tree.now }
+        ensures { spec.Scans self.now tree.now lower upper limit result }
+    {
+        let mut writes = self.latest.range(lower.clone()..);
+        let mut rows = Range::between(tree, self.root(tree), lower, upper.clone(), false);
+        let end = upper.as_deref();
+        let mut row = rows.advance();
+        let mut write = writes.next();
+        let mut keys = Vec::new();
+        while keys.len() < limit {
+            let Some((key, i)) = write else {
+                let Some((stored, _)) = row else {
+                    break;
+                };
+                keys.push(stored.to_vec());
+                row = rows.advance();
+                continue;
+            };
+            if !below(key, end) {
+                write = None;
+                continue;
             }
+            if let Some((stored, _)) = row {
+                if less(stored, key) {
+                    keys.push(stored.to_vec());
+                    row = rows.advance();
+                    continue;
+                }
+                if !less(key, stored) {
+                    row = rows.advance();
+                }
+            }
+            if self.written(*i).is_some() {
+                keys.push(key.clone());
+            }
+            write = writes.next();
         }
-        keys.sort();
-        keys.dedup();
-        keys.truncate(limit);
         keys
+    }
+    // The live keys below a prefix.
+    #[never_panics]
+    pub fn prefix_keys(&self, tree: &Tree, prefix: &[u8]) -> Vec<Vec<u8>>
+        total_if { spec.CanScan self.now tree.now }
+        ensures { spec.Scans self.now tree.now prefix.now (state.ceiling prefix.now) (2 ^ 64 - 1) result }
+        ensures listed { (m : _) → state.Map tree.now.nodes (overlay.root self.now tree.now) m → scan.Lists self.now m prefix.now result }
+    {
+        self.live(tree, prefix.to_vec(), prefix_end(prefix), usize::MAX)
+    }
+    // The first live key below a prefix, if there is one.
+    #[never_panics]
+    pub fn first(&self, tree: &Tree, prefix: &[u8]) -> Vec<Vec<u8>>
+        total_if { spec.CanScan self.now tree.now }
+        ensures { spec.Scans self.now tree.now prefix.now (state.ceiling prefix.now) 1 result }
+        ensures listed { (m : _) → state.Map tree.now.nodes (overlay.root self.now tree.now) m → (keys : _) × scan.Lists self.now m prefix.now keys × (result ≡ take 1 keys) }
+    {
+        self.live(tree, prefix.to_vec(), prefix_end(prefix), 1)
+    }
+    // The first live keys below a prefix and an end.
+    #[never_panics]
+    pub fn first_before(&self, tree: &Tree, prefix: &[u8], end: &[u8], limit: usize) -> Vec<Vec<u8>>
+        total_if { spec.CanScan self.now tree.now }
+        ensures { spec.Scans self.now tree.now prefix.now (Some (spec.sooner (state.ceiling prefix.now) end.now)) limit result }
+    {
+        let upper = match prefix_end(prefix) {
+            Some(last) => {
+                if less(&last, end) {
+                    last
+                } else {
+                    end.to_vec()
+                }
+            }
+            None => end.to_vec(),
+        };
+        self.live(tree, prefix.to_vec(), Some(upper), limit)
     }
     // The same from a key on. The start is the key without the prefix.
-    pub fn first_from(
-        &self,
-        tree: &Tree,
-        prefix: &[u8],
-        start: &[u8],
-        limit: usize,
-    ) -> Vec<Vec<u8>> {
-        let root = self.historical.unwrap_or(tree.root);
-        let first = [prefix, start].concat();
-        let mut keys = tree
-            .window(root, prefix, start, false)
-            .filter(|(k, _)| self.read(tree, k).is_some())
-            .take(limit)
-            .map(|(k, _)| k.to_vec())
-            .collect::<Vec<_>>();
-        for key in self.pending(prefix) {
-            if *key >= first && self.read(tree, key).is_some() {
-                keys.push(key.clone())
-            }
-        }
-        keys.sort();
-        keys.dedup();
-        keys.truncate(limit);
-        keys
+    #[never_panics]
+    pub fn first_from(&self, tree: &Tree, prefix: &[u8], start: &[u8], limit: usize) -> Vec<Vec<u8>>
+        total_if { spec.CanScan self.now tree.now }
+        ensures { spec.Scans self.now tree.now (prefix.now ++ start.now) (state.ceiling prefix.now) limit result }
+    {
+        let mut first = prefix.to_vec();
+        first.extend_from_slice(start);
+        self.live(tree, first, prefix_end(prefix), limit)
     }
-    pub fn flush(&self, tree: &mut Tree, version: usize) -> Res<()> {
-        if self.historical.is_some() {
+    #[never_panics]
+    pub fn flush(&self, tree: &mut Tree, version: usize) -> Res<()>
+        total_if { spec.CanFlush self.now tree.old (spec.is_genesis self.now tree.old version) }
+        ensures flushed { result ≡ Ok tt → spec.Flushes self.now tree.old (spec.is_genesis self.now tree.old version) version tree.new }
+        ensures accepted { spec.Accepts self.now tree.old (spec.is_genesis self.now tree.old version) version → result ≡ Ok tt }
+        ensures refused { (root : _) → self.now.historical ≡ Some root → tree.new ≡ tree.old }
+        ensures counted { links.Tends tree.old.nodes tree.new.nodes }
+    {
+        if self.is_historical() {
             return Err("cannot flush historical query");
         }
         // Genesis and block one form a single sorted cachekv batch. Some
         // keepers materialize genesis early so handlers can read parameters.
         if version == 1 && !tree.genesis_flushed && tree.root != 0 && !self.keys.is_empty() {
-            let mut merged = Self::new();
-            for (k, v) in tree.prefix(tree.root, b"") {
-                merged.set(k.to_vec(), Some(v.to_vec()));
-            }
-            let merged = merged.overlay(self.clone());
+            let merged = self.over(tree);
             tree.root = 0;
-            return merged.flush(tree, version);
+            return merged.commit(tree, version);
         }
-        for (key, i) in &self.latest {
-            let value = self.values.get(*i).ok_or("missing cached value")?;
-            tree.write(key, value.as_deref(), version)?;
+        self.commit(tree, version)
+    }
+    // The pairs of a tree and then these writes, as one batch.
+    #[never_panics]
+    fn over(&self, tree: &Tree) -> Self
+        total_if { (m : _) × state.Map tree.now.nodes tree.now.root m }
+        ensures keys { (m : _) → state.Map tree.now.nodes tree.now.root m → result.keys ≡ spec.names m ++ self.now.keys }
+        ensures values { (m : _) → state.Map tree.now.nodes tree.now.root m → result.values ≡ spec.inserted m ++ self.now.values }
+    {
+        let mut merged = Self::new();
+        let mut rows = Range::between(tree, tree.root, Vec::new(), None, false);
+        while let Some((key, value)) = rows.advance() {
+            merged.set(key.to_vec(), Some(value.to_vec()));
+        }
+        merged.overlay(self.clone())
+    }
+    // Write the last value of each key, in the order of the keys.
+    #[never_panics]
+    fn commit(&self, tree: &mut Tree, version: usize) -> Res<()>
+        total_if { spec.CanCommit tree.old.nodes tree.old.root self.now.values self.now.latest }
+        ensures order { Ascends writes.order self.now.latest }
+        ensures stored { result ≡ Ok tt → spec.Stores tree.old.nodes tree.old.root (spec.rows_of self.now.values self.now.latest) version tree.new.nodes tree.new.root }
+        ensures accepted { spec.Named (spec.rows_of self.now.values self.now.latest) → 1 ≤ version → version < 2 ^ 63 → result ≡ Ok tt }
+        ensures counted { links.Tends tree.old.nodes tree.new.nodes }
+    {
+        for (key, i) in self.latest.iter() {
+            tree.write(key, self.written(*i), version)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Tree;
+
+    fn tree(keys: &[&[u8]]) -> Tree {
+        let mut tree = Tree::new();
+        for key in keys {
+            tree.write(key, Some(b"old"), 1).unwrap();
+        }
+        tree
+    }
+    fn set(c: &mut Cache, key: &[u8], value: Option<&[u8]>) {
+        c.set(key.to_vec(), value.map(<[u8]>::to_vec));
+    }
+
+    #[test]
+    fn a_read_gives_the_last_write_and_else_the_tree() {
+        let tree = tree(&[b"a", b"b"]);
+        let mut c = Cache::new();
+        set(&mut c, b"a", Some(b"1"));
+        set(&mut c, b"b", None);
+        let mark = c.mark();
+        set(&mut c, b"a", Some(b"2"));
+        set(&mut c, b"b", Some(b"3"));
+        assert_eq!(c.read(&tree, b"a"), Some(&b"2"[..]));
+        assert_eq!(c.before(b"a", mark), Some(Some(&b"1"[..])));
+        assert_eq!(c.before(b"b", mark), Some(None));
+        assert_eq!(c.before(b"b", 1), None);
+        c.revert(mark);
+        assert_eq!(c.read(&tree, b"a"), Some(&b"1"[..]));
+        assert_eq!(c.read(&tree, b"b"), None);
+        c.revert(0);
+        assert_eq!(c.read(&tree, b"b"), Some(&b"old"[..]));
+        assert_eq!(c.seek(b"", None, false), None);
+    }
+
+    #[test]
+    fn ranges_have_each_live_key_once_and_in_order() {
+        let tree = tree(&[b"a", b"p", b"p1", b"p3", b"p5", b"q"]);
+        let mut c = Cache::new();
+        for (key, value) in [(&b"p0"[..], true), (b"p1", false), (b"p2", false), (b"p3", true), (b"p9", true), (b"q", true)] {
+            set(&mut c, key, value.then_some(&b"new"[..]));
+        }
+        let all: Vec<&[u8]> = vec![b"p", b"p0", b"p3", b"p5", b"p9"];
+        assert_eq!(c.prefix_keys(&tree, b"p"), all);
+        for prefix in [&b"p"[..], b"p1", b"p2", b"p3", b"p9", b"q", b"r", b""] {
+            assert_eq!(c.first(&tree, prefix), c.prefix_keys(&tree, prefix)[..].iter().take(1).cloned().collect::<Vec<_>>());
+        }
+        assert_eq!(c.first_before(&tree, b"p", b"p5", 9), all[..3]);
+        assert_eq!(c.first_before(&tree, b"p", b"z", 2), all[..2]);
+        assert_eq!(c.first_before(&tree, b"p", b"a", 2), all[..0]);
+        assert_eq!(c.first_from(&tree, b"p", b"3", 2), all[2..4]);
+        assert!(c.first_from(&tree, b"p", b"", 0).is_empty());
+        assert_eq!(c.seek(b"p", Some(b"q"), true), Some(&b"p9".to_vec()));
+        assert_eq!(c.seek(b"p2", None, false), Some(&b"p2".to_vec()));
+        assert_eq!(c.seek(b"r", None, false), None);
+    }
+
+    #[test]
+    fn a_flush_writes_what_a_read_saw() {
+        for version in [1, 2] {
+            let mut tree = tree(&[b"a", b"b", b"c"]);
+            let mut c = Cache::new();
+            set(&mut c, b"d", Some(b"1"));
+            set(&mut c, b"b", None);
+            set(&mut c, b"d", Some(b"2"));
+            c.flush(&mut tree, version).unwrap();
+            let rows: Vec<_> = tree.prefix(tree.root, b"").collect();
+            assert_eq!(rows, [(&b"a"[..], &b"old"[..]), (b"c", b"old"), (b"d", b"2")]);
+        }
     }
 }

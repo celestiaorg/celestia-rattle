@@ -1,0 +1,410 @@
+// The record of a validator in the staking store, and the entries that lead to
+// it: one for its consensus address, and one for its rank if it is not in jail.
+use crate::minting::amount;
+use crate::multikey::{ED, SINGLE};
+use crate::overlay::Cache;
+use crate::proto::Msg;
+use crate::queue_keys::pair_key;
+use crate::fixed::Value;
+use crate::rules::same;
+use crate::sha256::hash;
+use crate::stake::{self, Change};
+use crate::stake_record::revised;
+use crate::stakes::{delegation, index_key, named, rank_key};
+use crate::state::Tree;
+use crate::table::{head, tail};
+use crate::unbonding::shown;
+ghost { use Rattle.app.specs.Iavl as iavl };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+ghost { use Rattle.app.specs.ValidatorRows as spec };
+ghost { from std.List use [], ◌++◌, ◌∷◌ };
+
+type Res<T> = Result<T, &'static str>;
+
+// The address of a consensus key. The one of a secp256k1 key comes from the Rust
+// library, which is not proved.
+#[total]
+pub fn consensus_address(raw: &[u8]) -> Res<Vec<u8>>
+    ensures { (addr : _) → result ≡ Ok addr → spec.Owns raw.now addr }
+{
+    let any = Msg::parse(raw)?;
+    let pk = Msg::parse(any.b(2))?;
+    let key = pk.b(1);
+    if key.len() == 32 && same(any.b(1), &ED) {
+        return Ok(head(&hash(key.to_vec()), 20).to_vec());
+    }
+    let mut addr = vec![0; 20];
+    if key.len() == 33 && same(any.b(1), &SINGLE) && crate::cosmos_address(key, &mut addr) {
+        return Ok(addr);
+    }
+    Err("invalid consensus key")
+}
+
+// The key of the entry for the consensus address of a validator.
+#[total]
+pub fn consensus_key(record: &Msg) -> Res<Vec<u8>>
+    ensures { (k : _) → result ≡ Ok k → spec.Place record.now.fields k }
+{
+    let mut key = vec![0x22, 20];
+    key.extend_from_slice(&consensus_address(record.b(2))?);
+    Ok(key)
+}
+
+#[total]
+fn parsed(raw: Option<&[u8]>) -> Res<Option<Msg<'_>>>
+    ensures { (r : _) → result ≡ Ok r → spec.Parsed (iavl.now raw) r }
+{
+    match raw {
+        None => Ok(None),
+        Some(raw) => Ok(Some(Msg::parse(raw)?)),
+    }
+}
+
+#[total]
+fn placed(record: &Option<Msg>) -> Res<Option<Vec<u8>>>
+    ensures { (k : _) → result ≡ Ok k → spec.Placed record.now k }
+{
+    match record {
+        None => Ok(None),
+        Some(record) => Ok(Some(consensus_key(record)?)),
+    }
+}
+
+// The entry of a validator in the ranking. In jail it has none.
+#[total]
+pub fn seat(record: &Msg, op: &[u8]) -> Res<Option<Vec<u8>>>
+    ensures { (k : _) → result ≡ Ok k → spec.Seat record.now.fields op.now k }
+{
+    if record.n(3) != 0 {
+        return Ok(None);
+    }
+    Ok(Some(rank_key(record, op)?))
+}
+
+#[total]
+fn listed(record: &Option<Msg>, op: &[u8]) -> Res<Option<Vec<u8>>>
+    ensures { (k : _) → result ≡ Ok k → spec.Listed record.now op.now k }
+{
+    match record {
+        None => Ok(None),
+        Some(record) => seat(record, op),
+    }
+}
+
+#[total]
+fn equal(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    match (a, b) {
+        (Some(a), Some(b)) => same(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+// Both records have the same jail, status, tokens and shares.
+#[total]
+fn alike(a: &Option<Msg>, b: &Option<Msg>) -> bool
+    ensures { result ≡ true ↔ spec.Alike a.now b.now }
+{
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.n(3) == b.n(3) && a.n(4) == b.n(4) && same(a.b(5), b.b(5)) && same(a.b(6), b.b(6))
+        }
+        _ => false,
+    }
+}
+
+// Delete one entry and write another one, which leads to the validator.
+#[total]
+pub fn swap(cache: &mut Cache, old: Option<Vec<u8>>, new: Option<Vec<u8>>, op: &[u8])
+    ensures { spec.Wrote cache.old cache.new (spec.swapped old new op.now) }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    if let Some(key) = old {
+        cache.set(key, None);
+    }
+    if let Some(key) = new {
+        cache.set(key, Some(op.to_vec()));
+    }
+}
+
+// Update the entries that lead to a record before the record itself changes.
+#[never_panics]
+pub fn indexes(cache: &mut Cache, tree: &Tree, key: &[u8], value: Option<&[u8]>) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok tt → spec.Indexes cache.old cache.new m key.now (iavl.now value) }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    let kind = match key.first() {
+        Some(kind) => *kind,
+        None => 0,
+    };
+    if kind == 0x31 {
+        let index = index_key(key)?;
+        cache.set(index, if value.is_some() { Some(Vec::new()) } else { None });
+        return Ok(());
+    }
+    if kind != 0x21 {
+        return Ok(());
+    }
+    let op = tail(key, 2);
+    let old = parsed(cache.read(tree, key))?;
+    let new = parsed(value)?;
+    let was = placed(&old)?;
+    let place = placed(&new)?;
+    // An edit to description or commission leaves the ranking untouched.
+    let ranks = if alike(&old, &new) {
+        None
+    } else {
+        Some((listed(&old, op)?, listed(&new, op)?))
+    };
+    if !equal(&was, &place) {
+        swap(cache, was, place, op);
+    }
+    if let Some((was, rank)) = ranks {
+        swap(cache, was, rank, op);
+    }
+    Ok(())
+}
+
+// A validator with fewer tokens goes to jail.
+#[never_panics]
+pub fn cut(cache: &mut Cache, tree: &Tree, op: &[u8], prior: &Msg, tokens: u128) -> Res<Vec<u8>>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (next : _) → result ≡ Ok next → spec.Cuts cache.old cache.new m op.now prior.now.fields tokens next }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    let key = named(0x21, op);
+    let next = revised(prior, true, &shown(tokens), &prior.many(6));
+    indexes(cache, tree, &key, Some(&next))?;
+    cache.set(key, Some(next.clone()));
+    Ok(next)
+}
+
+// The record and the rank of a validator that leaves the jail.
+#[total]
+pub fn freed(prior: &Msg, op: &[u8]) -> Res<(Vec<u8>, Vec<u8>)>
+    ensures { (next rank : _) → result ≡ Ok (next, rank) → spec.Freed prior.now.fields op.now next rank }
+{
+    let next = revised(prior, false, prior.b(5), &prior.many(6));
+    let rank = rank_key(&Msg::parse(&next)?, op)?;
+    Ok((next, rank))
+}
+
+// What a delegator asks for.
+pub enum Order {
+    // Buy shares for this many coins.
+    Join(u128),
+    // Give back the shares for this many coins.
+    Worth(u128),
+    // Give back these shares.
+    Shares(Value),
+}
+
+pub struct Outcome {
+    // The tokens, the shares and the status of the validator before.
+    pub tokens: u128,
+    pub shares: Value,
+    pub bonded: bool,
+    // The entry for the consensus address of the validator.
+    pub place: Vec<u8>,
+    // The new record. The validator goes away if `gone` is true.
+    pub next: Vec<u8>,
+    pub gone: bool,
+    // The shares and the coins that moved.
+    pub moved: Value,
+    pub coins: u128,
+}
+
+#[total]
+fn holding(raw: Option<&[u8]>) -> Res<Value>
+    ensures { (v : _) → result ≡ Ok v → spec.Holding (iavl.now raw) v }
+{
+    match raw {
+        None => Ok(Value::factor(0)),
+        Some(raw) => Value::stored(Msg::parse(raw)?.b(3)),
+    }
+}
+
+#[total]
+fn price(tokens: u128, shares: &Value, balance: &Value, order: Order) -> Res<Change>
+    ensures { (c : _) → result ≡ Ok c → spec.Priced tokens shares.now balance.now order c }
+{
+    match order {
+        Order::Join(n) => stake::join(tokens, shares, balance, n),
+        Order::Worth(n) => {
+            let moved = stake::bought(tokens, shares, n)?;
+            stake::leave(tokens, shares, balance, moved)
+        }
+        Order::Shares(moved) => stake::leave(tokens, shares, balance, moved),
+    }
+}
+
+// A validator goes to jail if its operator keeps less than the least own stake.
+#[total]
+fn jails(val: &Msg, own: bool, tokens: u128, left: &Value, shares: &Value) -> Res<bool>
+    ensures { (j : _) → result ≡ Ok j → spec.Jails val.now.fields own tokens left.now shares.now j }
+{
+    if val.n(3) != 0 {
+        return Ok(true);
+    }
+    if !own {
+        return Ok(false);
+    }
+    let least = stake::worth(tokens, left, shares)?;
+    Ok(least < amount(val.b(11))?)
+}
+
+// The shares of a delegation in the store. Without shares it goes away.
+#[total]
+fn hold(cache: &mut Cache, delegator: &[u8], op: &[u8], operator: &[u8], balance: &Value) -> Res<()>
+    ensures { (m : _) → result ≡ Ok tt → length delegator.now < 256 → spec.Holds cache.old cache.new m delegator.now op.now operator.now balance.now }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    if !balance.zero() {
+        return delegation(cache, delegator, operator, &balance.encode());
+    }
+    let key = pair_key(0x31, delegator, op);
+    cache.set(index_key(&key)?, None);
+    cache.set(key, None);
+    Ok(())
+}
+
+// The stake of a delegator changes, and with it the record of the validator.
+#[never_panics]
+pub fn restake(cache: &mut Cache, tree: &Tree, delegator: &[u8], op: &[u8], order: Order) -> Res<Outcome>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (out : _) → result ≡ Ok out → length delegator.now < 256 → spec.Restakes cache.old cache.new m delegator.now op.now order out }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    let key = named(0x21, op);
+    let val = Msg::parse(cache.read(tree, &key).ok_or("unknown validator")?)?;
+    let status = val.n(4);
+    if status == 0 || status > 3 {
+        return Err("invalid validator status");
+    }
+    let tokens = amount(val.b(5))?;
+    let shares = Value::stored(val.b(6))?;
+    let joins = matches!(order, Order::Join(_));
+    // Shares without tokens can leave, but no new stake can join them.
+    if tokens == 0 && joins && !shares.zero() {
+        return Err("invalid validator exchange rate");
+    }
+    let balance = holding(cache.read(tree, &pair_key(0x31, delegator, op)))?;
+    let change = price(tokens, &shares, &balance, order)?;
+    let own = !joins && same(delegator, op);
+    let jailed = jails(&val, own, tokens, &change.balance, &shares)?;
+    let next = revised(&val, jailed, &shown(change.tokens), &[&change.shares.encode()]);
+    let was = seat(&val, op)?;
+    let place = consensus_key(&val)?;
+    let operator = val.b(1).to_vec();
+    let gone = status == 1 && change.shares.zero();
+    if gone {
+        swap(cache, was, None, op);
+        cache.set(place.clone(), None);
+        cache.set(key, None);
+    } else {
+        let rank = seat(&Msg::parse(&next)?, op)?;
+        swap(cache, was, rank, op);
+        cache.set(key, Some(next.clone()));
+    }
+    hold(cache, delegator, op, &operator, &change.balance)?;
+    Ok(Outcome { tokens, shares, bonded: status == 3, place, next, gone, moved: change.moved, coins: change.coins })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, integer, message};
+
+    const ONE: u128 = 1_000_000_000_000_000_000;
+
+    fn key(byte: u8) -> Vec<u8> {
+        let mut any = message(1, &ED);
+        bytes(&mut any, 2, &message(1, &[byte; 32]));
+        any
+    }
+
+    fn validator(jailed: usize, status: usize, tokens: u128, shares: u128) -> Vec<u8> {
+        let mut raw = message(1, &crate::address::prefixed(&[5; 20], b"celestiavaloper"));
+        bytes(&mut raw, 2, &key(1));
+        integer(&mut raw, 3, jailed);
+        integer(&mut raw, 4, status);
+        bytes(&mut raw, 5, &shown(tokens));
+        bytes(&mut raw, 6, &Value::factor(shares).encode());
+        bytes(&mut raw, 11, b"3");
+        raw
+    }
+
+    fn shares(cache: &Cache, tree: &Tree, delegator: &[u8]) -> Option<Vec<u8>> {
+        let raw = cache.read(tree, &pair_key(0x31, delegator, &[5; 20]))?;
+        Some(Msg::parse(raw).unwrap().b(3).to_vec())
+    }
+
+    #[test]
+    fn a_key_has_one_address() {
+        let addr = consensus_address(&key(7)).unwrap();
+        assert_eq!(addr, hash(vec![7; 32])[..20]);
+        assert_eq!(consensus_key(&Msg::parse(&message(2, &key(7))).unwrap()).unwrap(), [&[0x22, 20][..], &addr].concat());
+        let mut bad = message(1, &ED);
+        bytes(&mut bad, 2, &message(1, &[7; 33]));
+        assert_eq!(consensus_address(&bad), Err("invalid consensus key"));
+    }
+
+    #[test]
+    fn the_entries_follow_the_record() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let op = [5u8; 20];
+        let at = named(0x21, &op);
+        let raw = validator(0, 3, 9_000_000, 9);
+        let place = consensus_key(&Msg::parse(&raw).unwrap()).unwrap();
+        let rank = rank_key(&Msg::parse(&raw).unwrap(), &op).unwrap();
+        indexes(&mut cache, &tree, &at, Some(&raw)).unwrap();
+        cache.set(at.clone(), Some(raw.clone()));
+        assert_eq!((cache.read(&tree, &place), cache.read(&tree, &rank)), (Some(&op[..]), Some(&op[..])));
+        // Without a change of the power there is no new write.
+        let count = cache.keys.len();
+        indexes(&mut cache, &tree, &at, Some(&raw)).unwrap();
+        assert_eq!(cache.keys.len(), count);
+        let next = cut(&mut cache, &tree, &op, &Msg::parse(&raw).unwrap(), 8_000_000).unwrap();
+        assert_eq!(next, validator(1, 3, 8_000_000, 9));
+        assert_eq!((cache.read(&tree, &place), cache.read(&tree, &rank)), (Some(&op[..]), None));
+        let (free, rank) = freed(&Msg::parse(&next).unwrap(), &op).unwrap();
+        assert_eq!(free, validator(0, 3, 8_000_000, 9));
+        assert_eq!(rank[8], 8);
+        indexes(&mut cache, &tree, &at, None).unwrap();
+        assert_eq!(cache.read(&tree, &place), None);
+        indexes(&mut cache, &tree, &[0x40], None).unwrap();
+    }
+
+    #[test]
+    fn stake_joins_and_leaves() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let op = [5u8; 20];
+        let at = named(0x21, &op);
+        let other = [6u8; 20];
+        assert_eq!(restake(&mut cache, &tree, &op, &op, Order::Join(4)).err(), Some("unknown validator"));
+        cache.set(at.clone(), Some(validator(0, 1, 0, 0)));
+        let out = restake(&mut cache, &tree, &op, &op, Order::Join(4)).ok().unwrap();
+        assert!(!out.gone && !out.bonded && out.coins == 4 && out.tokens == 0);
+        assert_eq!(cache.read(&tree, &at), Some(&validator(0, 1, 4, 4 * ONE)[..]));
+        assert_eq!(cache.read(&tree, &at), Some(&out.next[..]));
+        restake(&mut cache, &tree, &other, &op, Order::Join(2)).ok().unwrap();
+        assert_eq!(shares(&cache, &tree, &other), Some(shown(2 * ONE)));
+        assert_eq!(restake(&mut cache, &tree, &other, &op, Order::Worth(3)).err(), Some("insufficient delegation"));
+        // The operator keeps less than its least own stake.
+        restake(&mut cache, &tree, &op, &op, Order::Worth(2)).ok().unwrap();
+        assert_eq!(cache.read(&tree, &at), Some(&validator(1, 1, 4, 4 * ONE)[..]));
+        let out = restake(&mut cache, &tree, &other, &op, Order::Shares(Value::factor(2 * ONE))).ok().unwrap();
+        assert!(out.coins == 2 && !out.gone);
+        assert_eq!(shares(&cache, &tree, &other), None);
+        let out = restake(&mut cache, &tree, &op, &op, Order::Worth(2)).ok().unwrap();
+        assert!(out.gone && out.coins == 2);
+        assert_eq!((cache.read(&tree, &at), cache.read(&tree, &out.place)), (None, None));
+    }
+}

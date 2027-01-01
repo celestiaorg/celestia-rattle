@@ -1,11 +1,9 @@
 // Stateless Tendermint type checks and full signed commit verification.
 use crate::{
     Res, commits,
-    heads::{self, Flaw},
+    heads::{self, Broken, Flaw},
     median::Stamp,
     proto::{Msg, bytes, integer, message},
-    sha256::hash,
-    square::merkle,
     table::{copy, head},
     wire,
 };
@@ -229,27 +227,25 @@ pub fn quorum(
     all: bool,
 ) -> Res<()> {
     let ballot = commits::gather(set, c, chain, trust, full, all)?;
-    // The signatures take most of the time, so check them together. The first
-    // error still counts: a wrong signature comes before what stopped us.
-    let count = ballot.len();
-    let tasks = crate::parallel::cores().min(count / 8);
-    let valid = crate::parallel::map(count, tasks, |i| {
-        let ask = ballot.ask(i)?;
-        let doc = ballot.text(i);
-        Ok(if !ask.ed.is_empty() {
-            crate::validator_signature(ask.ed, doc, ask.signature)
+    let valid = check(&ballot.asks()?)?;
+    if ballot.settle(&valid)? { Ok(()) } else { Err("insufficient voting power") }
+}
+
+// Whether each signature is good. They take most of the time, so check them
+// together.
+pub fn check(asks: &[commits::Ask]) -> Res<Vec<bool>> {
+    let tasks = crate::parallel::cores().min(asks.len() / 8);
+    crate::parallel::map(asks.len(), tasks, |i| {
+        // No answer is not a yes.
+        let Some(ask) = asks.get(i) else {
+            return false;
+        };
+        if !ask.ed.is_empty() {
+            crate::validator_signature(ask.ed, ask.text, ask.signature)
         } else {
-            crate::verify_cosmos_direct(ask.other, ask.addr, doc, ask.signature)
-        })
-    })?;
-    let mut good = Vec::with_capacity(valid.len());
-    for valid in valid {
-        if !valid? {
-            return Err("invalid precommit");
+            crate::verify_cosmos_direct(ask.other, ask.addr, ask.text, ask.signature)
         }
-        good.push(true);
-    }
-    ballot.decide(&good)
+    })
 }
 
 fn commit_report(req: &Msg) -> Res<Vec<u8>> {
@@ -257,34 +253,16 @@ fn commit_report(req: &Msg) -> Res<Vec<u8>> {
     let c = Msg::parse(req.b(2))?;
     let trust = Msg::parse(req.b(5))?;
     let chain = req.b(6);
-    let leaves: Vec<Vec<u8>> = c.many(4).iter().map(|v| v.to_vec()).collect();
-    let mut report = message(
-        1,
-        &if leaves.is_empty() {
-            hash(vec![])
-        } else {
-            merkle(&leaves)
-        },
-    );
-    integer(&mut report, 2, commit(&c).is_ok() as usize);
-    let target = req.n(3) == c.n(1) && req.b(4) == c.b(3);
-    for mode in 0..5 {
-        let result = if mode < 3 {
-            target && quorum(&set, &c, chain, None, mode == 0, mode != 1).is_ok()
-        } else {
-            quorum(
-                &trust,
-                &c,
-                chain,
-                Some((req.n(7), req.n(8))),
-                false,
-                mode == 4,
-            )
-            .is_ok()
-        };
-        integer(&mut report, 3 + mode, result as usize);
+    let level = Some((req.n(7), req.n(8)));
+    let named = commits::named(req, &c);
+    let mut answers = vec![];
+    for (full, all) in [(true, true), (false, false), (false, true)] {
+        answers.push(named && quorum(&set, &c, chain, None, full, all).is_ok());
     }
-    Ok(report)
+    for all in [false, true] {
+        answers.push(quorum(&trust, &c, chain, level, false, all).is_ok());
+    }
+    Ok(commits::summary(&c, commit(&c).is_ok(), &answers))
 }
 
 fn hash_error(raw: &[u8], name: &str) -> String {
@@ -364,26 +342,20 @@ fn metadata(q: &Msg) -> Res<Vec<u8>> {
             let mut key = id.b(1).to_vec();
             key.extend_from_slice(id.b(2));
             bytes(&mut out, 2, &key);
-            let err = if !matches!(id.b(1).len(), 0 | 32) {
-                "wrong Hash".into()
-            } else if n > 2049 {
-                format!("wrong PartSetHeader: total {n} exceeds MaxBlockPartsCount 2049")
-            } else if !matches!(p.b(2).len(), 0 | 32) {
-                format!("wrong PartSetHeader: {}", hash_error(p.b(2), "Hash"))
-            } else {
-                String::new()
+            let kind = heads::kind(&id, &p);
+            let err = match kind.broken {
+                None => String::new(),
+                Some(Broken::Hash) => "wrong Hash".into(),
+                Some(Broken::Total) => {
+                    format!("wrong PartSetHeader: total {n} exceeds MaxBlockPartsCount 2049")
+                }
+                Some(Broken::Root) => {
+                    format!("wrong PartSetHeader: {}", hash_error(p.b(2), "Hash"))
+                }
             };
             bytes(&mut out, 3, err.as_bytes());
-            integer(
-                &mut out,
-                4,
-                (n == 0 && id.b(1).is_empty() && p.b(2).is_empty()) as usize,
-            );
-            integer(
-                &mut out,
-                5,
-                (n > 0 && id.b(1).len() == 32 && p.b(2).len() == 32) as usize,
-            );
+            integer(&mut out, 4, kind.nil as usize);
+            integer(&mut out, 5, kind.complete as usize);
         }
         2 => bytes(
             &mut out,
@@ -446,6 +418,7 @@ fn metadata(q: &Msg) -> Res<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sha256::hash;
 
     // The loop of CometBFT for app versions up to 11.
     fn first_past_half(mut times: Vec<(i64, usize, i64)>, total: i64) -> (i64, usize) {

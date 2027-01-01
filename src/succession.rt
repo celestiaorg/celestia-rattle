@@ -1,0 +1,531 @@
+// What a block changes for the next heights: the validators, the parameters and
+// the state that the next header must have. The updates of a block act two
+// heights later. state/execution.go and state/validation.go of celestia-core
+// have the rules. `chain.rt` runs the application and has the history.
+use crate::median::{Stamp, weighted_median};
+use crate::proposer::Committee;
+use crate::proto::{Msg, bytes, integer, message};
+use crate::rules::same;
+use crate::times::stamp;
+use crate::tip::{Head, Outcome, Tip};
+use crate::wire;
+ghost { use Rattle.app.specs.Succession as spec };
+
+type Res<T> = Result<T, &'static str>;
+
+pub struct Succession {
+    tip: Tip,
+    // The validators of the last height, of this one and of the next one.
+    voters: Option<Committee>,
+    current: Committee,
+    next: Committee,
+    // The first height with the present validators after `next`, and the first
+    // one with the present parameters.
+    changed_validators: usize,
+    changed_params: usize,
+    ghost roots: { spec.Known tip current next },
+}
+
+// What the application says after a block. `params` is the hash of the
+// parameters, and `changed` tells whether they are new.
+pub struct Facts<'a> {
+    pub app: &'a [u8],
+    pub results: Vec<u8>,
+    pub params: Vec<u8>,
+    pub changed: bool,
+}
+
+// The chain that a genesis names, and its time.
+pub struct Start<'a> {
+    pub chain: &'a [u8],
+    pub time: i128,
+    pub facts: Facts<'a>,
+}
+
+// A state after the block of `height`, from a verified snapshot.
+pub struct Saved<'a> {
+    pub height: usize,
+    pub time: i128,
+    // The hash of that block.
+    pub previous: Vec<u8>,
+    pub facts: Facts<'a>,
+    pub chain: &'a [u8],
+    pub changed_validators: usize,
+    pub changed_params: usize,
+}
+
+impl Succession {
+    // The first height and the second one have the validators of the genesis.
+    // An error in `start` comes after one in the validators.
+    #[total]
+    pub fn genesis(updates: Vec<&[u8]>, start: Res<Start>) -> Res<Succession>
+        ensures { spec.Begins updates start result }
+    {
+        let current = Committee::genesis(updates)?;
+        let mut next = current.clone();
+        next.advance(Vec::new())?;
+        let Start { chain, time, facts } = start?;
+        let last = Outcome { app: facts.app.to_vec(), results: facts.results, next: next.root(), params: facts.params };
+        let tip = Tip::new(1, chain.to_vec(), time, Vec::new(), current.root(), last);
+        Ok(Succession { tip, voters: None, current, next, changed_validators: 1, changed_params: 1 })
+    }
+
+    // The inverse of `state`. The sets are the ones of the last height, of this
+    // one and of the next one.
+    #[total]
+    pub fn restore(voters: &[u8], current: &[u8], next: &[u8], saved: Res<Saved>) -> Res<Succession>
+        ensures { spec.Restores voters.now current.now next.now saved result }
+    {
+        let current = Committee::restore(current)?;
+        let next = Committee::restore(next)?;
+        let Saved { height, time, previous, facts, chain, changed_validators, changed_params } = saved?;
+        let last = Outcome { app: facts.app.to_vec(), results: facts.results, next: next.root(), params: facts.params };
+        let tip = Tip::new(height.wrapping_add(1), chain.to_vec(), time, previous, current.root(), last);
+        let voters = Some(Committee::restore(voters)?);
+        Ok(Succession { tip, voters, current, next, changed_validators, changed_params })
+    }
+
+    #[total]
+    pub fn tip(&self) -> &Tip
+        ensures { result.now ≡ self.now.tip }
+    {
+        &self.tip
+    }
+    #[total]
+    pub fn voters(&self) -> &Option<Committee>
+        ensures { result.now ≡ self.now.voters }
+    {
+        &self.voters
+    }
+    #[total]
+    pub fn current(&self) -> &Committee
+        ensures { result.now ≡ self.now.current }
+    {
+        &self.current
+    }
+    #[total]
+    pub fn next(&self) -> &Committee
+        ensures { result.now ≡ self.now.next }
+    {
+        &self.next
+    }
+
+    // Whether a header can be the next one. Its proposer is a validator of this
+    // height. `last` has the votes of the last commit, as ABCI's CommitInfo.
+    #[total]
+    pub fn accepts(&self, head: &Head, named: &[u8], proposer: &[u8], last: &[u8]) -> Res<()>
+        ensures { spec.Accepts self.now head.now named.now proposer.now last.now result }
+    {
+        self.tip.accepts(head)?;
+        if !same(proposer, named) || !self.current.contains(proposer) {
+            return Err("invalid proposer");
+        }
+        let commit = Msg::parse(last)?;
+        match &self.voters {
+            Some(voters) => voters.check(&commit),
+            None => if commit.many(2).is_empty() { Ok(()) } else { Err("unexpected initial commit") },
+        }
+    }
+
+    // Whether the results of the last block are the ones in the header after it.
+    #[total]
+    pub fn confirms(&self, header: &Msg) -> Res<()>
+        ensures { spec.Confirms self.now header.now.fields result }
+    {
+        if header.n(3) != self.tip.height() || !same(header.b(11), self.tip.app()) {
+            return Err("wrong application commitment");
+        }
+        if !same(header.b(12), self.tip.results()) {
+            return Err("wrong transaction result root");
+        }
+        Ok(())
+    }
+
+    // Whether a block has the version of the parameters, the time of the genesis
+    // when it is the first one, and not too much evidence.
+    #[total]
+    pub fn conforms(&self, block: &Msg, params: &Msg, now: i128) -> Res<()>
+        ensures { spec.Conforms self.now block.now.fields params.now.fields now result }
+    {
+        let header = Msg::parse(block.b(1))?;
+        let version = Msg::parse(header.b(1))?;
+        if version.n(1) != 11 {
+            return Err("wrong consensus version");
+        }
+        if version.n(2) != Msg::parse(params.b(4))?.n(1) {
+            return Err("wrong consensus version");
+        }
+        if self.tip.height() == 1 && self.tip.time() != now {
+            return Err("wrong genesis time");
+        }
+        if block.b(3).len() > Msg::parse(params.b(2))?.n(3) {
+            return Err("evidence exceeds byte limit");
+        }
+        Ok(())
+    }
+
+    // Go behind the block with this hash and time. Its updates change the
+    // validators after `next`. An error in `facts` comes after one in the
+    // updates. Nothing changes with an error.
+    #[total]
+    pub fn step(&mut self, hash: Vec<u8>, time: i128, updates: Vec<&[u8]>, facts: Res<Facts>) -> Res<()>
+        ensures { spec.Moves self.old hash time updates facts self.new result }
+    {
+        let some = !updates.is_empty();
+        let mut next = self.next.clone();
+        next.advance(updates)?;
+        let facts = facts?;
+        let height = self.tip.height();
+        let last = Outcome { app: facts.app.to_vec(), results: facts.results, next: next.root(), params: facts.params };
+        if !self.tip.step(hash, time, last) {
+            return Err("last height");
+        }
+        let current = std::mem::replace(&mut self.next, next);
+        self.voters = Some(std::mem::replace(&mut self.current, current));
+        if some {
+            self.changed_validators = height.wrapping_add(2);
+        }
+        if facts.changed {
+            self.changed_params = height.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    // The state after the last block, as Go stores it. `id` is the one of that
+    // block, and `timeouts` is what the application sent.
+    #[total]
+    pub fn state(&self, id: &[u8], params: &[u8], timeouts: &[u8]) -> Res<Vec<u8>>
+        ensures { spec.States self.now id.now params.now timeouts.now result }
+    {
+        let mut protocol = Vec::new();
+        integer(&mut protocol, 1, 11);
+        integer(&mut protocol, 2, Msg::parse(Msg::parse(params)?.b(4))?.n(1));
+        let mut version = message(1, &protocol);
+        bytes(&mut version, 2, b"0.38.17");
+        let mut out = message(1, &version);
+        bytes(&mut out, 2, self.tip.chain());
+        integer(&mut out, 3, self.tip.height().wrapping_sub(1));
+        bytes(&mut out, 4, id);
+        bytes(&mut out, 5, &stamp(self.tip.time()));
+        bytes(&mut out, 6, &self.next.encode());
+        bytes(&mut out, 7, &self.current.encode());
+        if let Some(last) = &self.voters {
+            bytes(&mut out, 8, &last.encode());
+        }
+        integer(&mut out, 9, self.changed_validators);
+        bytes(&mut out, 10, params);
+        integer(&mut out, 11, self.changed_params);
+        bytes(&mut out, 12, self.tip.results());
+        wire::field(&mut out, 106, self.tip.app());
+        integer(&mut out, 14, 1);
+        bytes(&mut out, 15, &waits(&Msg::parse(timeouts)?));
+        Ok(out)
+    }
+}
+
+// The timeouts in the order of the disk. The one of the commit is field seven
+// from the application and field two on the disk.
+#[total]
+fn waits(t: &Msg) -> Vec<u8>
+    ensures { result ≡ spec.waits t.now.fields }
+{
+    let mut out = message(1, t.b(1));
+    bytes(&mut out, 2, t.b(7));
+    bytes(&mut out, 3, t.b(2));
+    bytes(&mut out, 4, t.b(3));
+    bytes(&mut out, 5, t.b(4));
+    bytes(&mut out, 6, t.b(5));
+    bytes(&mut out, 7, t.b(6));
+    bytes(&mut out, 8, t.b(8));
+    out
+}
+
+#[total]
+fn listed(types: &[&[u8]], kind: &[u8]) -> bool
+    ensures { result ≡ true ↔ spec.Listed kind.now types.now }
+{
+    let mut i = 0usize;
+    while i < types.len() {
+        if same(types[i], kind) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+// The parameters name the types of keys that a validator can have. One that
+// leaves can have any type.
+#[total]
+fn permit(update: &[u8], types: &[&[u8]]) -> Res<()>
+    ensures { spec.Permit update.now types.now result }
+{
+    let update = Msg::parse(update)?;
+    let key = Msg::parse(update.b(1))?;
+    if update.n(2) == 0 {
+        return Ok(());
+    }
+    let known = if key.b(1).is_empty() { listed(types, b"secp256k1") } else { listed(types, b"ed25519") };
+    if known { Ok(()) } else { Err("validator key type disabled") }
+}
+#[total]
+pub fn permitted(updates: &[&[u8]], types: &[&[u8]]) -> Res<()>
+    ensures { spec.Permits updates.now types.now result }
+{
+    let mut i = 0usize;
+    while i < updates.len() {
+        permit(updates[i], types)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+// The votes of the last commit, as the application gets them (CommitInfo).
+// `vals` has the validators that signed it, in the order of the signatures.
+#[total]
+pub fn voted(vals: &Msg, commit: &Msg) -> Res<Vec<u8>>
+    ensures { spec.Voted vals.now.fields commit.now.fields result }
+{
+    let vals = vals.many(1);
+    let sigs = commit.many(4);
+    let mut out = Vec::new();
+    integer(&mut out, 1, commit.n(2));
+    let mut i = 0usize;
+    while i < vals.len() && i < sigs.len() {
+        let val = Msg::parse(vals[i])?;
+        let mut who = message(1, val.b(1));
+        integer(&mut who, 3, val.n(3));
+        let mut vote = message(1, &who);
+        integer(&mut vote, 3, Msg::parse(sigs[i])?.n(1));
+        bytes(&mut out, 2, &vote);
+        i += 1;
+    }
+    Ok(out)
+}
+
+// The commit in an extended commit, and the extensions in the order of the
+// signatures. No signature is checked here.
+#[total]
+pub fn standard(ec: &Msg, height: usize) -> Res<(Vec<u8>, Vec<Vec<u8>>)>
+    ensures { spec.Standard ec.now.fields height result }
+{
+    let sigs = ec.many(4);
+    let mut commit = Vec::new();
+    integer(&mut commit, 1, height);
+    integer(&mut commit, 2, ec.n(2));
+    bytes(&mut commit, 3, ec.b(3));
+    let mut extensions = Vec::new();
+    let mut i = 0usize;
+    while i < sigs.len() {
+        let s = Msg::parse(sigs[i])?;
+        s.check_tags(&[8, 18, 26, 34, 42, 50], &[])?;
+        Msg::parse(s.b(3))?.check_tags(&[8, 16], &[])?;
+        let mut sig = Vec::new();
+        integer(&mut sig, 1, s.n(1));
+        wire::field(&mut sig, 18, s.b(2));
+        bytes(&mut sig, 3, s.b(3));
+        wire::field(&mut sig, 34, s.b(4));
+        bytes(&mut commit, 4, &sig);
+        let mut ext = message(1, s.b(5));
+        bytes(&mut ext, 2, s.b(6));
+        extensions.push(ext);
+        i += 1;
+    }
+    Ok((commit, extensions))
+}
+
+// The time that a commit gives the next block: the median of the times in it,
+// by power. Absent votes have no time.
+#[total]
+pub fn commit_time(vals: &Msg, commit: &Msg) -> Res<(i64, usize)>
+    ensures { spec.Dates vals.now.fields commit.now.fields result }
+{
+    let vals = vals.many(1);
+    let sigs = commit.many(4);
+    let mut times = Vec::new();
+    let mut total = 0i64;
+    let mut i = 0usize;
+    while i < vals.len() && i < sigs.len() {
+        let sig = Msg::parse(sigs[i])?;
+        if sig.n(1) != 1 {
+            let val = Msg::parse(vals[i])?;
+            if !same(sig.b(2), val.b(1)) {
+                return Err("wrong parent signer");
+            }
+            let t = Msg::parse(sig.b(3))?;
+            let power = val.n(3) as i64;
+            times.push(Stamp { seconds: t.n(1) as i64, nanos: t.n(2), power: power as usize });
+            total = total.wrapping_add(power);
+        }
+        i += 1;
+    }
+    Ok(weighted_median(&mut times, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An update of the validator with this ed25519 key. Power 0 removes it.
+    fn update(key: u8, power: usize) -> Vec<u8> {
+        let mut out = message(1, &message(1, &[key; 32]));
+        integer(&mut out, 2, power);
+        out
+    }
+    fn who(key: u8) -> Vec<u8> {
+        crate::sha256::hash(vec![key; 32])[..20].to_vec()
+    }
+    fn facts(app: &[u8], changed: bool) -> Res<Facts<'_>> {
+        Ok(Facts { app, results: vec![2; 32], params: vec![3; 32], changed })
+    }
+    fn begin() -> Succession {
+        let start = Start { chain: b"chain", time: 50, facts: facts(b"zero", false).unwrap() };
+        Succession::genesis(vec![&update(7, 10)], Ok(start)).unwrap()
+    }
+    fn head(s: &Succession) -> Head<'_> {
+        let t = s.tip();
+        let (validators, next) = (Box::leak(Box::new(s.current().root())), Box::leak(Box::new(s.next().root())));
+        let previous = if t.height() == 1 { &[][..] } else { &[9; 32] };
+        Head { height: t.height(), chain: b"chain", time: t.time() + 1, previous, app: t.app(), results: t.results(), validators, next, params: &[3; 32] }
+    }
+
+    #[test]
+    fn the_updates_of_a_block_act_two_heights_later() {
+        let mut s = begin();
+        assert_eq!((s.changed_validators, s.changed_params), (1, 1));
+        s.step(vec![9; 32], 60, vec![&update(8, 5)], facts(b"one", false)).unwrap();
+        // Height two has the validators of the genesis, and height three has the new one.
+        assert!(!s.current().contains(&who(8)) && s.next().contains(&who(8)));
+        assert_eq!((s.tip().height(), s.changed_validators, s.changed_params), (2, 3, 1));
+        s.step(vec![9; 32], 70, vec![], facts(b"two", true)).unwrap();
+        assert!(s.current().contains(&who(8)) && !s.voters().as_ref().unwrap().contains(&who(8)));
+        assert_eq!((s.tip().height(), s.changed_validators, s.changed_params), (3, 3, 3));
+        assert_eq!(s.tip().app(), b"two");
+    }
+
+    #[test]
+    fn an_error_changes_nothing() {
+        let mut s = begin();
+        let old = s.state(&[1], &[], &[]).unwrap();
+        let bad = [255];
+        assert!(s.step(vec![], 60, vec![&bad], Err("facts")).is_err_and(|e| e != "facts"));
+        assert_eq!(s.step(vec![], 60, vec![&update(8, 5)], Err("facts")), Err("facts"));
+        // The last validator cannot leave.
+        assert!(s.step(vec![], 60, vec![&update(7, 0)], facts(b"one", true)).is_err());
+        assert!(s.state(&[1], &[], &[]).unwrap() == old);
+    }
+
+    #[test]
+    fn a_state_that_was_stored_is_the_same_again() {
+        let mut s = begin();
+        s.step(vec![9; 32], 60, vec![&update(8, 5)], facts(b"one", true)).unwrap();
+        let sets = [s.voters().as_ref().unwrap().encode(), s.current().encode(), s.next().encode()];
+        let saved = Saved {
+            height: 1,
+            time: 60,
+            previous: vec![9; 32],
+            facts: facts(b"one", true).unwrap(),
+            chain: b"chain",
+            changed_validators: 3,
+            changed_params: 2,
+        };
+        let again = Succession::restore(&sets[0], &sets[1], &sets[2], Ok(saved)).unwrap();
+        let bytes = |s: &Succession| s.state(&[1], &message(4, &[8, 11]), &message(7, &[8, 6])).unwrap();
+        assert!(bytes(&again) == bytes(&s));
+        assert_eq!(again.accepts(&head(&again), &who(7), &who(7), &[]), s.accepts(&head(&s), &who(7), &who(7), &[]));
+    }
+
+    #[test]
+    fn a_header_must_fit_the_state() {
+        let mut s = begin();
+        assert_eq!(s.accepts(&head(&s), &who(7), &who(7), &[]), Ok(()));
+        assert_eq!(s.accepts(&head(&s), &who(7), &who(8), &[]), Err("invalid proposer"));
+        assert_eq!(s.accepts(&head(&s), &who(8), &who(8), &[]), Err("invalid proposer"));
+        assert_eq!(s.accepts(&head(&s), &who(7), &who(7), &message(2, &[])), Err("unexpected initial commit"));
+        assert!(s.accepts(&Head { app: b"one", ..head(&s) }, &who(7), &who(7), &[]).is_err());
+        s.step(vec![9; 32], 60, vec![], facts(b"one", false)).unwrap();
+        // The second block needs the votes of the first one.
+        assert!(s.accepts(&head(&s), &who(7), &who(7), &[]).is_err());
+        let mut val = message(1, &who(7));
+        integer(&mut val, 3, 10);
+        for (flag, good) in [(2, true), (1, false)] {
+            let mut vote = message(1, &val);
+            integer(&mut vote, 3, flag);
+            assert_eq!(s.accepts(&head(&s), &who(7), &who(7), &message(2, &vote)).is_ok(), good, "{flag}");
+        }
+        let header = |height: u8, app: &[u8], results: &[u8]| [&[24, height][..], &message(11, app), &message(12, results)].concat();
+        for (raw, want) in [
+            (header(2, b"one", &[2; 32]), Ok(())),
+            (header(3, b"one", &[2; 32]), Err("wrong application commitment")),
+            (header(2, b"two", &[2; 32]), Err("wrong application commitment")),
+            (header(2, b"one", &[1; 32]), Err("wrong transaction result root")),
+        ] {
+            assert_eq!(s.confirms(&Msg::parse(&raw).unwrap()), want);
+        }
+    }
+
+    #[test]
+    fn a_block_has_the_version_and_the_limits_of_the_parameters() {
+        let s = begin();
+        let params = [message(2, &[24, 3]), message(4, &[8, 5])].concat();
+        let block = |version: &[u8], evidence: usize| [message(1, &message(1, version)), message(3, &vec![1; evidence])].concat();
+        for (raw, now, want) in [
+            (block(&[8, 11, 16, 5], 3), 50, Ok(())),
+            (block(&[8, 10, 16, 5], 3), 50, Err("wrong consensus version")),
+            (block(&[8, 11, 16, 6], 3), 50, Err("wrong consensus version")),
+            (block(&[8, 11, 16, 5], 3), 51, Err("wrong genesis time")),
+            (block(&[8, 11, 16, 5], 4), 50, Err("evidence exceeds byte limit")),
+        ] {
+            assert_eq!(s.conforms(&Msg::parse(&raw).unwrap(), &Msg::parse(&params).unwrap(), now), want);
+        }
+    }
+
+    #[test]
+    fn only_a_listed_type_of_key_can_join() {
+        let mut other = message(1, &message(2, &[2; 33]));
+        let leaves = other.clone();
+        integer(&mut other, 2, 5);
+        let (ed, secp) = (&b"ed25519"[..], &b"secp256k1"[..]);
+        let no = Err("validator key type disabled");
+        assert_eq!(permitted(&[&update(7, 1)], &[ed]), Ok(()));
+        assert_eq!(permitted(&[&update(7, 1)], &[secp]), no);
+        assert_eq!(permitted(&[&update(7, 1), &other], &[ed]), no);
+        assert_eq!(permitted(&[&update(7, 1), &other], &[secp, ed]), Ok(()));
+        assert_eq!(permitted(&[&leaves, &update(7, 0)], &[]), Ok(()));
+    }
+
+    // Three validators, of which the second one did not vote.
+    #[test]
+    fn a_commit_gives_the_votes_and_the_time() {
+        let val = |key: u8, power: u8| message(1, &[&message(1, &[key; 20])[..], &[24, power]].concat());
+        let vals = [val(1, 1), val(2, 9), val(3, 3)].concat();
+        let sig = |flag: u8, key: u8, second: u8| message(4, &[&[8, flag][..], &message(2, &[key; 20]), &message(3, &[8, second, 16, 4])].concat());
+        let commit = |last: Vec<u8>| [vec![16, 6], sig(2, 1, 100), message(4, &[8, 1]), last].concat();
+        let vals = Msg::parse(&vals).unwrap();
+        let good = commit(sig(3, 3, 20));
+        let good = Msg::parse(&good).unwrap();
+        // Three of the four units of power have second 20.
+        assert_eq!(commit_time(&vals, &good), Ok((20, 4)));
+        let vote = |key: u8, power: u8, flag: u8| message(2, &[&message(1, &[&message(1, &[key; 20])[..], &[24, power]].concat())[..], &[24, flag]].concat());
+        assert_eq!(voted(&vals, &good), Ok([vec![8, 6], vote(1, 1, 2), vote(2, 9, 1), vote(3, 3, 3)].concat()));
+        let bad = commit(sig(2, 2, 20));
+        assert_eq!(commit_time(&vals, &Msg::parse(&bad).unwrap()), Err("wrong parent signer"));
+    }
+
+    #[test]
+    fn an_extended_commit_has_a_commit_and_extensions() {
+        let plain = |key: u8| [&[8, 2][..], &message(2, &[key; 20]), &message(3, &[8, key]), &message(4, &[key; 64])].concat();
+        let more = |key: u8| [message(5, &[key, 1]), message(6, &[key; 64])].concat();
+        let absent = [&[8, 1][..], &message(3, &[])].concat();
+        let raw = |last: &[u8]| {
+            let first = [&[8, 9, 16, 1][..], &message(3, &[7])].concat();
+            [first, message(4, &[plain(1), more(1)].concat()), message(4, &absent), message(4, last)].concat()
+        };
+        let split = |raw: &[u8]| standard(&Msg::parse(raw).unwrap(), 9);
+        let want = [&[8, 9, 16, 1][..], &message(3, &[7]), &message(4, &plain(1)), &message(4, &absent), &message(4, &plain(3))].concat();
+        let none = [message(1, &[]), message(2, &[])].concat();
+        let own = |key: u8| [message(1, &[key, 1]), message(2, &[key; 64])].concat();
+        assert_eq!(split(&raw(&[plain(3), more(3)].concat())), Ok((want, vec![own(1), none, own(3)])));
+        assert!(split(&raw(&[plain(3), message(7, &[])].concat())).is_err());
+        assert!(split(&raw(&message(3, &message(3, &[])))).is_err());
+    }
+}

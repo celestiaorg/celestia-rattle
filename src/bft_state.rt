@@ -10,22 +10,25 @@
 use crate::{
     Res,
     bft_types::{
-        Block, BlockId, ChainState, Held, MAX_BLOCK, Message, PART_BYTES, PRECOMMIT, PREVOTE,
+        Block, BlockId, ChainState, Held, MAX_BLOCK, Message, PRECOMMIT, PREVOTE,
         PartHeader, PartSet, Proposal, Validators, Vote,
     },
     bft_votes::{self, HeightVotes, VoteError, VoteSet},
     bft_wal::{Record, Wal, WalError},
     choice::{self, Choice},
     hosts::{AnyClock, AnyExecutor, AnyPropagator, AnySigner, AnyWal},
-    lock::{Cast, Lock},
-    pace::Pace,
+    lock::Cast,
+    outbox::{Line, Outbox},
     sha256::hash,
-    ticker::{Ticker, Timeout},
+    stage::{self, Precommitted, Prevoted, Stage},
+    ticker::{self, Ticker, Timeout},
+    turns::{self, Extension, Pause},
+    voting,
 };
 pub use crate::pace::{
     COMMIT, NEW_HEIGHT, NEW_ROUND, PRECOMMIT_WAIT, PRECOMMITTED, PREVOTE_WAIT, PREVOTED, PROPOSE,
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::sync::Arc;
 
 const MS: i64 = 1_000_000;
 
@@ -295,37 +298,20 @@ pub struct Core {
 
     state: ChainState,
     chain: Arc<Vec<u8>>,
-    pace: Pace,
+    // The place, the lock, the proposal and the block.
+    stage: Stage,
     start_time: i128,
     commit_time: Option<i128>,
     validators: Arc<Validators>,
     votes: HeightVotes,
     last_commit: Option<VoteSet>,
-    proposal: Option<Arc<Proposal>>,
-    // The parts can be complete while the block is missing, when the block
-    // did not decode.
-    parts: Option<PartSet>,
-    block: Option<Held>,
-    // The block that we precommitted. We prevote only this block until a later
-    // round has a majority for another one.
-    lock: Lock,
-    // The block of the lock. A lock from the log has none when a peer sent it.
-    locked_block: Option<Held>,
-    // While we have a lock, votes must be later than this time.
-    locked_time: i128,
-    // The last block with a prevote majority, and its round.
-    valid: Option<(i32, Held)>,
-    commit_round: Option<i32>,
-    waited: bool,
 
     ticker: Ticker,
     delay: Option<Delay>,
-    // Our own messages. The first `logged` ones are durable in the log.
-    own: VecDeque<Message>,
-    logged: usize,
+    // Our own messages. It gives back only those that the log has.
+    own: Outbox,
     // Messages that wait for the delayed precommit.
-    queue: VecDeque<(String, Message)>,
-    queue_bytes: usize,
+    queue: Line<(String, Message)>,
     // The height, round and step for which we last asked the propagator.
     asked: (i64, i32, usize),
     events: Vec<Event>,
@@ -334,23 +320,12 @@ pub struct Core {
     failure: Option<String>,
 }
 
-// The application decides the timeouts. Zero means the configured value.
-fn timeout(app: (i64, i64), local: (i64, i64), round: i32) -> i128 {
-    let base = if app.0 == 0 { local.0 } else { app.0 };
-    let delta = if app.1 == 0 { local.1 } else { app.1 };
-    base as i128 + delta as i128 * round as i128
-}
 fn message_height(message: &Message) -> i64 {
     match message {
         Message::Proposal(p) => p.height,
         Message::Part(height, ..) => *height,
         Message::Vote(v) => v.height,
     }
-}
-fn matches(block: &Option<Held>, id: &BlockId) -> bool {
-    block
-        .as_ref()
-        .is_some_and(|b| b.block.hash == id.hash && b.parts.header == id.parts)
 }
 
 impl Core {
@@ -370,28 +345,17 @@ impl Core {
             signer: parts.signer,
             propagator: parts.propagator,
             executor: parts.executor,
-            pace: Pace::new(),
+            stage: Stage::new(),
             start_time: 0,
             commit_time: None,
             validators: empty.clone(),
             votes: HeightVotes::new(&chain, 0, false, &empty),
             chain,
             last_commit: None,
-            proposal: None,
-            parts: None,
-            block: None,
-            lock: Lock::default(),
-            locked_block: None,
-            locked_time: 0,
-            valid: None,
-            commit_round: None,
-            waited: false,
             ticker: Ticker::default(),
             delay: None,
-            own: VecDeque::new(),
-            logged: 0,
-            queue: VecDeque::new(),
-            queue_bytes: 0,
+            own: Outbox::new(),
+            queue: Line::new(),
             asked: (0, 0, 0),
             events: vec![],
             started: false,
@@ -453,7 +417,7 @@ impl Core {
         self.new_step();
         self.schedule(
             self.start_time.wrapping_sub(self.clock.now()),
-            self.pace.height(),
+            self.stage.height(),
             0,
             NEW_HEIGHT,
         );
@@ -464,17 +428,17 @@ impl Core {
 
     fn catch_up(&mut self) -> Result<(), WalError> {
         // The block store saves a block before the log marks its height.
-        if self.wal.after(self.pace.height())?.is_some() {
+        if self.wal.after(self.stage.height())?.is_some() {
             self.warn(format!(
                 "WAL already ends height {}, so there is no replay",
-                self.pace.height()
+                self.stage.height()
             ));
             return Ok(());
         }
-        let last = if self.pace.height() == self.state.initial_height {
+        let last = if self.stage.height() == self.state.initial_height {
             0
         } else {
-            self.pace.height().wrapping_sub(1)
+            self.stage.height().wrapping_sub(1)
         };
         let Some(mut records) = self.wal.after(last)? else {
             // Block sync does not write to the log. Go then never replays this
@@ -519,7 +483,7 @@ impl Core {
             Message::Proposal(p) if peer.is_empty() => p.round,
             _ => vote.as_ref().map_or(0, |v| v.round),
         };
-        if message_height(&message) == self.pace.height() {
+        if message_height(&message) == self.stage.height() {
             self.catch_round(round);
         }
         self.handle(peer, message);
@@ -528,40 +492,20 @@ impl Core {
         };
         if vote.kind != PRECOMMIT
             || vote.id.nil()
-            || vote.height != self.pace.height()
+            || vote.height != self.stage.height()
             || vote.address != self.address
-            || !self.lock.restore(vote.round as usize, &vote.id)
         {
             return;
         }
-        self.locked_block = None;
-        self.locked_time = vote.time;
-        if let Some(block) = self.block.clone() {
-            self.fill_lock(&block);
-        }
+        self.stage.restore(vote.round as usize, &vote.id, vote.time);
     }
 
     // The votes that moved us to a later round are usually not in the log. Go
     // then takes the round number from a timeout, but keeps the proposer of the
     // old round, and so refuses good proposals until the next height.
     fn catch_round(&mut self, round: i32) {
-        if self.replaying && round > self.pace.round() {
-            self.enter_new_round(self.pace.height(), round);
-        }
-    }
-
-    // Give a lock from the log its block, so that we can propose it again.
-    fn fill_lock(&mut self, block: &Held) {
-        let Some((round, id)) = self.locked() else {
-            return;
-        };
-        if self.locked_block.is_some() || *id != block.id() {
-            return;
-        }
-        self.locked_block = Some(block.clone());
-        self.locked_time = block.block.time;
-        if self.valid.as_ref().is_none_or(|v| v.0 < round) {
-            self.valid = Some((round, block.clone()));
+        if self.replaying && round > self.stage.round() {
+            self.enter_new_round(self.stage.height(), round);
         }
     }
 
@@ -569,9 +513,9 @@ impl Core {
         if self.address.is_empty() {
             return Ok(());
         }
-        let count = self.config.double_sign_check.min(self.pace.height().wrapping_sub(1));
+        let count = self.config.double_sign_check.min(self.stage.height().wrapping_sub(1));
         for back in 1..=count {
-            let height = self.pace.height().wrapping_sub(back);
+            let height = self.stage.height().wrapping_sub(back);
             let extended = self.state.extensions(height);
             let Some(raw) = self.executor.seen_commit(height, extended)? else {
                 continue;
@@ -603,17 +547,18 @@ impl Core {
             return true;
         }
         // Go does not read its queues while it waits before a precommit.
+        let vote = match &message {
+            Message::Vote(vote) => Some(vote.clone()),
+            _ => None,
+        };
         let size = message.size();
-        if self.queue.len() >= self.config.queue
-            || self.queue_bytes.wrapping_add(size) > self.config.queue_bytes
-        {
+        let item = (peer.to_string(), message);
+        if !self.queue.push(item, size, self.config.queue, self.config.queue_bytes) {
             return false;
         }
-        self.queue_bytes = self.queue_bytes.wrapping_add(size);
-        if let Message::Vote(vote) = &message {
-            self.hasten(vote);
+        if let Some(vote) = vote {
+            self.hasten(&vote);
         }
-        self.queue.push_back((peer.to_string(), message));
         true
     }
 
@@ -658,15 +603,15 @@ impl Core {
 
     // The mempool has a transaction.
     pub fn transactions(&mut self) {
-        if self.stopped() || self.pace.round() != 0 || self.delay.is_some() {
+        if self.stopped() || self.stage.round() != 0 || self.delay.is_some() {
             return;
         }
-        if self.pace.step() == NEW_HEIGHT && !self.need_proof_block() {
+        if self.stage.step() == NEW_HEIGHT && !self.need_proof_block() {
             // One millisecond more puts this timeout after the NewHeight one.
             let wait = self.start_time.wrapping_sub(self.clock.now()).wrapping_add(MS as i128);
-            self.schedule(wait, self.pace.height(), 0, NEW_ROUND);
-        } else if self.pace.step() == NEW_ROUND {
-            self.enter_propose(self.pace.height(), 0);
+            self.schedule(wait, self.stage.height(), 0, NEW_ROUND);
+        } else if self.stage.step() == NEW_ROUND {
+            self.enter_propose(self.stage.height(), 0);
         }
         self.drain();
     }
@@ -681,7 +626,7 @@ impl Core {
         kind: usize,
         id: &BlockId,
     ) -> Res<Option<crate::bits::Bits>> {
-        if height != self.pace.height() {
+        if height != self.stage.height() {
             return Ok(None);
         }
         self.votes.claim(round, kind, peer, id)?;
@@ -719,13 +664,13 @@ impl Core {
         }
     }
     pub fn position(&self) -> (i64, i32, usize) {
-        (self.pace.height(), self.pace.round(), self.pace.step())
+        (self.stage.height(), self.stage.round(), self.stage.step())
     }
     pub fn step(&self) -> Event {
         Event::Step {
-            height: self.pace.height(),
-            round: self.pace.round(),
-            step: self.pace.step(),
+            height: self.stage.height(),
+            round: self.stage.round(),
+            step: self.stage.step(),
             start: self.start_time,
             last_round: self.last_commit.as_ref().map_or(-1, |c| c.round()),
         }
@@ -734,10 +679,10 @@ impl Core {
         &self.state
     }
     pub fn proposal(&self) -> Option<&Arc<Proposal>> {
-        self.proposal.as_ref()
+        self.stage.proposal()
     }
     pub fn parts(&self) -> Option<&PartSet> {
-        self.parts.as_ref()
+        self.stage.parts()
     }
     pub fn votes(&self) -> &HeightVotes {
         &self.votes
@@ -750,16 +695,16 @@ impl Core {
             validators: Some(self.validators.clone()),
             last_validators: Some(self.state.last_validators.clone()),
             commit_time: self.commit_time,
-            block: self.block.clone(),
-            locked: self.locked().map(|l| (l.0, self.locked_block.clone())),
-            valid: self.valid.clone(),
-            commit_round: self.commit_round,
+            block: self.stage.block().cloned(),
+            locked: self.locked().map(|l| (l.0, self.stage.locked_block().cloned())),
+            valid: self.stage.valid().clone(),
+            commit_round: self.stage.commit_round(),
             last_round: self.votes.round(),
-            waited: self.waited,
+            waited: self.stage.waited(),
         }
     }
     pub fn locked(&self) -> Option<(i32, &BlockId)> {
-        self.lock.get().map(|(round, id)| (round as i32, id))
+        self.stage.locked()
     }
 
     // Helpers.
@@ -778,19 +723,16 @@ impl Core {
             height,
             round,
             step,
-            duration: wait.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            duration: turns::clamp(wait),
         };
         self.ticker.schedule(self.clock.now(), timeout);
     }
     fn majority(&self, round: i32, kind: usize) -> Option<BlockId> {
         self.votes.set(round, kind)?.majority().cloned()
     }
-    fn quorum(&self, round: i32, kind: usize) -> bool {
-        self.votes.set(round, kind).is_some_and(|s| s.quorum())
-    }
     // Whether an input for this round and step is too late.
     fn passed(&self, height: i64, round: i32, step: usize) -> bool {
-        self.failure.is_some() || self.pace.step() == COMMIT || self.pace.passed(height, round, step)
+        self.failure.is_some() || self.stage.passed(height, round, step)
     }
     fn leading(&self) -> bool {
         !self.address.is_empty()
@@ -801,7 +743,7 @@ impl Core {
     }
     fn announce_round(&mut self) {
         if let Some(leader) = self.validators.leader() {
-            self.propagator.round(self.pace.height(), self.pace.round(), &leader.key);
+            self.propagator.round(self.stage.height(), self.stage.round(), &leader.key);
         }
     }
     fn new_step(&mut self) {
@@ -809,7 +751,7 @@ impl Core {
         if !self.started || self.replaying {
             return;
         }
-        let record = Record::Step(self.pace.height(), self.pace.round(), step_name(self.pace.step()).to_string());
+        let record = Record::Step(self.stage.height(), self.stage.round(), step_name(self.stage.step()).to_string());
         if let Err(why) = self.wal.write(self.clock.now(), &[record]) {
             self.warn(format!("consensus WAL: {why}"));
         }
@@ -817,7 +759,7 @@ impl Core {
     }
 
     fn enter(&mut self, round: i32, step: usize) {
-        if self.pace.enter(round, step) {
+        if self.stage.enter(round, step) {
             self.new_step();
         }
     }
@@ -825,35 +767,31 @@ impl Core {
     // Handle our own messages and then the ones that waited.
     fn drain(&mut self) {
         while self.failure.is_none() {
-            if self.logged == 0 && !self.own.is_empty() {
+            let new = self.own.unlogged();
+            if !new.is_empty() {
                 // Go syncs the messages one by one. One sync for all of them
                 // has the same order in the log, and none is handled or sent
                 // before it is durable.
                 let now = self.clock.now();
-                let records: Vec<Record> = self
-                    .own
+                let records: Vec<Record> = new
                     .iter()
                     .map(|m| Record::Message(String::new(), m.clone()))
                     .collect();
                 if let Err(why) = self.wal.write(now, &records).and_then(|_| self.wal.sync()) {
                     return self.fail(format!("cannot log our own message: {why}"));
                 }
-                self.logged = self.own.len();
-                for message in &self.own {
-                    self.events.push(Event::Broadcast(message.clone()));
-                }
+                self.events.extend(new.iter().map(|m| Event::Broadcast(m.clone())));
+                self.own.logged();
             }
             // Go does not log our prevote while it waits, so a crash can lose a
             // vote that the signer does not sign again. Here it is safe.
             if self.delay.is_some() {
                 return;
             }
-            if let Some(message) = self.own.pop_front() {
-                self.logged -= 1;
+            if let Some(message) = self.own.pop() {
                 self.handle("", message);
             } else if self.ask() {
-            } else if let Some((peer, message)) = self.queue.pop_front() {
-                self.queue_bytes = self.queue_bytes.wrapping_sub(message.size());
+            } else if let Some((peer, message)) = self.queue.pop() {
                 self.from_peer(&peer, message);
             } else {
                 return;
@@ -870,24 +808,24 @@ impl Core {
         }
         self.asked = self.position();
         // In the commit step, the block can belong to an earlier round.
-        let round = self.commit_round.unwrap_or(self.pace.round());
+        let round = self.stage.commit_round().unwrap_or(self.stage.round());
         let missing = |p: &&PartSet| !p.complete();
-        let Some(have) = self.parts.as_ref().filter(missing) else {
+        let Some(have) = self.stage.parts().filter(missing) else {
             return false;
         };
-        let Some(found) = self.propagator.parts(self.pace.height(), round) else {
+        let Some(found) = self.propagator.parts(self.stage.height(), round) else {
             return false;
         };
         if found.header != have.header {
             return false;
         }
-        let height = self.pace.height();
+        let height = self.stage.height();
         for i in 0..found.header.total {
             if have.part(i).is_none() {
                 if let Some(part) = found.part(i) {
                     let message = Message::Part(height, round, part.clone());
-                    self.queue_bytes = self.queue_bytes.wrapping_add(message.size());
-                    self.queue.push_front((String::new(), message));
+                    let size = message.size();
+                    self.queue.hurry((String::new(), message), size);
                 }
             }
         }
@@ -918,7 +856,7 @@ impl Core {
             }
             Message::Part(height, _, part) => {
                 let added = self.add_part(height, &part);
-                if added && self.parts.as_ref().is_some_and(|p| p.complete()) {
+                if added && self.stage.parts().is_some_and(|p| p.complete()) {
                     self.complete(height);
                 }
                 added
@@ -934,11 +872,7 @@ impl Core {
     }
 
     fn timeout(&mut self, t: Timeout) {
-        if self.failure.is_some()
-            || t.height != self.pace.height()
-            || t.round < self.pace.round()
-            || (t.round == self.pace.round() && t.step < self.pace.step())
-        {
+        if self.failure.is_some() || !self.stage.expired(t.height, t.round, t.step) {
             return;
         }
         self.catch_round(t.round);
@@ -956,85 +890,54 @@ impl Core {
 
     // Go: updateToState.
     fn enter_height(&mut self, state: ChainState) {
-        if let Some(round) = self.commit_round {
-            if self.pace.height() != state.last_height {
+        if let Some(round) = self.stage.commit_round() {
+            if self.stage.height() != state.last_height {
                 return self.fail(format!(
                     "expected the state of height {}, got {}",
-                    self.pace.height(), state.last_height
+                    self.stage.height(), state.last_height
                 ));
             }
             self.last_commit = self.votes.take(round, PRECOMMIT);
         }
-        let height = if state.last_height == 0 {
-            state.initial_height
-        } else {
-            state.last_height.wrapping_add(1)
-        };
-        if !self.pace.begin(height) {
-            return self.fail(format!("height {height} is not after {}", self.pace.height()));
+        let height = turns::next_height(state.last_height, state.initial_height);
+        if !self.stage.begin(height) {
+            return self.fail(format!("height {height} is not after {}", self.stage.height()));
         }
-        // Go reads the timeout from the state before this one. At the first
-        // block it takes the new one.
-        let timeouts = if state.last_height == 0 {
-            state.timeouts
-        } else {
-            self.state.timeouts
-        };
-        let wait = if timeouts.commit == 0 {
-            self.config.commit
-        } else {
-            timeouts.commit
-        };
+        let wait = turns::commit_wait(
+            state.last_height == 0,
+            self.state.timeouts.commit,
+            state.timeouts.commit,
+            self.config.commit,
+        );
         let base = self.commit_time.unwrap_or(self.clock.now());
         self.start_time = base.wrapping_add(wait as i128);
         self.validators = state.validators.clone();
         self.votes = HeightVotes::new(
             &self.chain,
-            self.pace.height(),
-            state.extensions(self.pace.height()),
+            self.stage.height(),
+            state.extensions(self.stage.height()),
             &state.validators,
         );
-        self.proposal = None;
-        self.parts = None;
-        self.block = None;
-        self.lock = Lock::default();
-        self.locked_block = None;
-        self.valid = None;
-        self.commit_round = None;
-        self.waited = false;
         self.propagator.limit(state.max_bytes);
         self.state = state;
         self.new_step();
     }
 
     fn enter_new_round(&mut self, height: i64, round: i32) {
-        // Go can leave the commit step for a later round, and then waits for a
-        // block that it dropped. A commit is final, so stay in this step.
-        if self.failure.is_some()
-            || self.pace.height() != height
-            || round < self.pace.round()
-            || (self.pace.round() == round && self.pace.step() != NEW_HEIGHT)
-            || self.pace.step() == COMMIT
-        {
+        if self.failure.is_some() || !self.stage.starts(height, round) {
             return;
         }
-        if self.pace.round() < round {
-            match self.validators.rotate(round.wrapping_sub(self.pace.round())) {
+        if self.stage.round() < round {
+            match self.validators.rotate(round.wrapping_sub(self.stage.round())) {
                 Ok(set) => self.validators = Arc::new(set),
                 Err(why) => return self.fail(format!("cannot select a proposer: {why}")),
             }
         }
-        if !self.pace.enter(round, NEW_ROUND) {
+        if !self.stage.open(round) {
             return;
-        }
-        if round != 0 {
-            self.proposal = None;
-            self.parts = None;
-            self.block = None;
         }
         // The next round is open too, so that we can skip to it.
         self.votes.advance(round.saturating_add(1));
-        self.waited = false;
         self.announce_round();
         let interval = self.config.empty_blocks_interval;
         let wait = !self.config.empty_blocks || interval > 0;
@@ -1049,11 +952,14 @@ impl Core {
 
     // A block that changed the app hash needs a successor that commits to it.
     fn need_proof_block(&self) -> bool {
-        self.pace.height() == self.state.initial_height
-            || match self.executor.header_app_hash(self.pace.height().wrapping_sub(1)) {
-                Ok(Some(app_hash)) => app_hash != self.state.app_hash,
-                _ => true,
-            }
+        let height = self.stage.height();
+        let first = self.state.initial_height;
+        let header = if height == first {
+            None
+        } else {
+            self.executor.header_app_hash(height.wrapping_sub(1)).ok().flatten()
+        };
+        turns::needs_proof(height, first, header.as_deref(), &self.state.app_hash)
     }
 
     fn enter_propose(&mut self, height: i64, round: i32) {
@@ -1062,7 +968,7 @@ impl Core {
         }
         let t = &self.state.timeouts;
         let c = &self.config;
-        let wait = timeout(
+        let wait = ticker::wait(
             (t.propose, t.propose_delta),
             (c.propose, c.propose_delta),
             round,
@@ -1082,7 +988,7 @@ impl Core {
     fn propose(&mut self, height: i64, round: i32) -> Res<()> {
         // Go splits a valid block again. Its own parts got the majority, so
         // send those.
-        let (pol_round, held) = if let Some((round, held)) = &self.valid {
+        let (pol_round, held) = if let Some((round, held)) = self.stage.valid() {
             (*round, held.clone())
         } else {
             let commit = match &self.last_commit {
@@ -1103,38 +1009,24 @@ impl Core {
         };
         // After a crash we must be able to compute the same proposal again.
         self.wal.sync()?;
-        let unsigned = Proposal {
-            height,
-            round,
-            pol_round,
-            id: held.id(),
-            time: self.clock.now(),
-            signature: vec![],
-        };
+        let unsigned = voting::offer(height, round, pol_round, held.id(), self.clock.now());
         let signer = self.signer.as_mut().ok_or("no signer")?;
         let signed = Proposal::decode(&signer.sign(&unsigned.encode(), true)?)?;
-        let mut expected = unsigned;
-        expected.time = signed.time;
-        expected.signature = signed.signature.clone();
-        if expected != signed {
-            return Err("signer changed the proposal");
-        }
+        let signed = voting::accept_proposal(&unsigned, signed)?;
         self.propagator.propose(&signed, &held.parts, &held.block)?;
-        self.own.push_back(Message::Proposal(Arc::new(signed)));
+        self.own.push(Message::Proposal(Arc::new(signed)));
         for i in 0..held.parts.header.total {
             let part = held.parts.part(i).ok_or("incomplete block")?;
-            self.own
-                .push_back(Message::Part(height, round, part.clone()));
+            self.own.push(Message::Part(height, round, part.clone()));
         }
         Ok(())
     }
 
     // We have the block, and the prevote majority that the proposal claims.
     fn proposed(&self) -> bool {
-        let (Some(proposal), Some(_)) = (&self.proposal, &self.block) else {
-            return false;
-        };
-        proposal.pol_round < 0 || self.majority(proposal.pol_round, PREVOTE).is_some()
+        self.stage
+            .claims()
+            .is_some_and(|round| round < 0 || self.majority(round, PREVOTE).is_some())
     }
 
     fn enter_prevote(&mut self, height: i64, round: i32) {
@@ -1161,12 +1053,12 @@ impl Core {
         } else {
             BlockId::default()
         };
-        choice::prevote(&self.lock, round as usize, free)
+        self.stage.prevote(round, free)
     }
 
     // The proposed block when it is good, else nil.
     fn judge(&mut self) -> BlockId {
-        let Some(held) = self.block.clone() else {
+        let Some(held) = self.stage.block().cloned() else {
             return BlockId::default();
         };
         if let Err(why) = self.executor.validate(&self.state, &held.block) {
@@ -1192,7 +1084,7 @@ impl Core {
         }
         let t = &self.state.timeouts;
         let c = &self.config;
-        let wait = timeout(
+        let wait = ticker::wait(
             (t.prevote, t.prevote_delta),
             (c.prevote, c.prevote_delta),
             round,
@@ -1209,12 +1101,15 @@ impl Core {
             let wait = self.state.timeouts.delayed_precommit;
             let until = self.start_time.wrapping_add(wait as i128);
             // The start time is new after a restart, so do not wait again.
-            if wait != 0
-                && !self.replaying
-                && until > self.clock.now()
-                && !self.propagator.catching_up()
-                && !matches!(next, Next::Commit(_))
-            {
+            let pause = Pause {
+                wait,
+                until,
+                now: self.clock.now(),
+                replaying: self.replaying,
+                behind: self.propagator.catching_up(),
+                decided: matches!(next, Next::Commit(_)),
+            };
+            if pause.holds() {
                 let mut votes = self.votes.fresh(round, PRECOMMIT);
                 for vote in self.votes.set(round, PRECOMMIT).iter().flat_map(|s| s.votes()) {
                     votes.add(vote);
@@ -1241,7 +1136,7 @@ impl Core {
             Next::Commit(all) => {
                 self.enter_commit(height, round);
                 if self.config.skip_commit_wait && all {
-                    self.enter_new_round(self.pace.height(), 0);
+                    self.enter_new_round(self.stage.height(), 0);
                 }
             }
         }
@@ -1268,10 +1163,8 @@ impl Core {
         round: i32,
         id: &BlockId,
     ) -> Option<(Choice, Option<Held>)> {
-        let held = self.block.clone().filter(|b| b.id() == *id);
         let prevotes = self.votes.set(round, PREVOTE)?.ballots();
-        let moves = self.lock.moves(prevotes);
-        if let Some(held) = held.as_ref().filter(|_| moves)
+        if let Some(held) = self.stage.moves(prevotes)
             && let Err(why) = self.executor.validate(&self.state, &held.block)
         {
             self.fail(format!("majority prevoted for an invalid block: {why}"));
@@ -1279,74 +1172,54 @@ impl Core {
         }
         // The application needs the block for an extension. A precommit for nil
         // keeps the lock and lets the others start the next round.
-        let bare = self.locked_block.is_none() && self.state.extensions(height);
-        let prevotes = self.votes.set(round, PREVOTE)?.ballots();
-        let (cast, choice) = choice::precommit(&mut self.lock, prevotes, held.is_some(), bare);
-        if moves {
-            self.locked_time = held.as_ref().map_or(0, |b| b.block.time);
-            self.locked_block = held;
-        }
+        let (cast, choice) = self.stage.precommit(prevotes, self.state.extensions(height));
         let block = match cast {
-            Cast::Block => self.locked_block.clone(),
+            Cast::Block => self.stage.locked_block().cloned(),
             Cast::Nil => None,
             Cast::Fetch => {
-                self.expect(height, round, id);
+                if self.stage.collect(id) {
+                    self.fetch(height, round, id);
+                }
                 None
             }
         };
         Some((choice, block))
     }
 
-    // Collect the parts of this block, if we do not do that already.
-    fn expect(&mut self, height: i64, round: i32, id: &BlockId) -> bool {
-        if self.parts.as_ref().is_some_and(|p| p.header == id.parts) {
-            return false;
-        }
-        self.block = None;
-        self.parts = Some(PartSet::empty(&id.parts));
+    // The parts of this block must come from the others.
+    fn fetch(&mut self, height: i64, round: i32, id: &BlockId) {
         self.asked = (0, 0, 0);
         self.propagator.fetch(height, round, &id.parts);
-        true
     }
 
     fn enter_precommit_wait(&mut self, height: i64, round: i32) {
-        if self.failure.is_some()
-            || self.pace.height() != height
-            || round < self.pace.round()
-            || (self.pace.round() == round && self.waited)
-            || self.pace.step() == COMMIT
-        {
+        if self.failure.is_some() || !self.stage.waits(height, round) {
             return;
         }
         let t = &self.state.timeouts;
         let c = &self.config;
-        let wait = timeout(
+        let wait = ticker::wait(
             (t.precommit, t.precommit_delta),
             (c.precommit, c.precommit_delta),
             round,
         );
         self.schedule(wait, height, round, PRECOMMIT_WAIT);
-        self.waited = true;
-        self.enter(round, PRECOMMIT_WAIT);
+        if self.stage.wait(round) {
+            self.new_step();
+        }
     }
 
     fn enter_commit(&mut self, height: i64, round: i32) {
-        if self.failure.is_some() || self.pace.height() != height || self.pace.step() == COMMIT {
+        if self.failure.is_some() || self.stage.height() != height || self.stage.step() == COMMIT {
             return;
         }
-        let Some(id) = self.majority(round, PRECOMMIT) else {
+        let votes = self.votes.set(round, PRECOMMIT);
+        let Some(fetch) = votes.and_then(|votes| self.stage.commit(votes)) else {
             return self.fail("commit without a majority".to_string());
         };
-        let locked = self.locked_block.clone();
-        if matches(&locked, &id) {
-            self.parts = locked.as_ref().map(|b| (*b.parts).clone());
-            self.block = locked;
-        }
-        let fetch = !matches(&self.block, &id) && self.expect(height, round, &id);
-        self.pace.commit();
-        self.commit_round = Some(round);
         self.commit_time = Some(self.clock.now());
-        if fetch {
+        if fetch && let Some(id) = self.majority(round, PRECOMMIT) {
+            self.fetch(height, round, &id);
             self.valid_block();
         }
         self.new_step();
@@ -1354,13 +1227,13 @@ impl Core {
     }
 
     fn valid_block(&mut self) {
-        if let Some(parts) = &self.parts {
+        if let Some(parts) = self.stage.parts() {
             self.events.push(Event::ValidBlock {
-                height: self.pace.height(),
-                round: self.pace.round(),
+                height: self.stage.height(),
+                round: self.stage.round(),
                 parts: parts.header.clone(),
                 have: parts.bits(),
-                commit: self.pace.step() == COMMIT,
+                commit: self.stage.step() == COMMIT,
             });
         }
     }
@@ -1369,17 +1242,13 @@ impl Core {
     // the block, then the log marks the height, then the application runs. A
     // restart finds out from the store and the log what is still missing.
     fn finalize(&mut self, height: i64) {
-        let Some(round) = self.commit_round else {
+        let Some(round) = self.stage.commit_round() else {
             return;
         };
         let Some(set) = self.votes.set(round, PRECOMMIT) else {
             return;
         };
-        let Some(held) = self
-            .block
-            .clone()
-            .filter(|b| set.majority() == Some(&b.id()))
-        else {
+        let Some(held) = self.stage.decided(set).cloned() else {
             return;
         };
         let extended = self.state.extensions(height);
@@ -1398,7 +1267,7 @@ impl Core {
         self.propagator.prune(height);
         self.schedule(
             self.start_time.wrapping_sub(self.clock.now()),
-            self.pace.height(),
+            self.stage.height(),
             0,
             NEW_HEIGHT,
         );
@@ -1423,14 +1292,11 @@ impl Core {
     // Proposals and parts.
 
     fn set_proposal(&mut self, proposal: Arc<Proposal>) -> Res<()> {
-        if self.proposal.is_some() || proposal.height != self.pace.height() || proposal.round != self.pace.round()
-        {
+        if !self.stage.expects(&proposal) {
             // This is normal while peers are at another round.
             return Ok(());
         }
-        if proposal.pol_round < -1
-            || (proposal.pol_round >= 0 && proposal.pol_round >= proposal.round)
-        {
+        if !stage::sound(&proposal) {
             return Err("invalid majority round");
         }
         let leader = self.validators.leader().ok_or("no proposer")?;
@@ -1443,30 +1309,22 @@ impl Core {
         ) {
             return Err("invalid signature");
         }
-        let limit = (self.state.max_bytes().wrapping_sub(1)) / PART_BYTES as i64 + 1;
-        if proposal.id.parts.total as i64 > limit {
+        if !stage::fits(proposal.id.parts.total, self.state.max_bytes()) {
             return Err("too many block parts");
         }
-        // The parts already exist when we know the block from its votes.
-        if self.parts.is_none() {
-            self.parts = Some(PartSet::empty(&proposal.id.parts));
+        if self.stage.propose(proposal) {
             self.asked = (0, 0, 0);
         }
-        self.proposal = Some(proposal);
         Ok(())
     }
 
     fn add_part(&mut self, height: i64, part: &Arc<crate::bft_types::Part>) -> bool {
-        // A block can return in a later round, so the round may differ.
-        if height != self.pace.height() {
+        if !self.stage.part(height, part) {
             return false;
         }
-        let Some(parts) = &mut self.parts else {
+        let Some(parts) = self.stage.parts() else {
             return false;
         };
-        if !matches!(parts.add(part), Ok(true)) {
-            return false;
-        }
         if !parts.complete() {
             return true;
         }
@@ -1480,14 +1338,7 @@ impl Core {
                 .and_then(|raw| Block::decode(raw, self.state.limits()))
         };
         match decoded {
-            Ok(block) => {
-                let held = Held {
-                    block: Arc::new(block),
-                    parts: Arc::new(parts.clone()),
-                };
-                self.fill_lock(&held);
-                self.block = Some(held);
-            }
+            Ok(block) => self.stage.fill(block),
             Err(why) => self.warn(format!("cannot decode the proposed block: {why}")),
         }
         true
@@ -1495,28 +1346,20 @@ impl Core {
 
     // Go: handleCompleteProposal.
     fn complete(&mut self, height: i64) {
-        let round = self.pace.round();
+        let round = self.stage.round();
         let majority = self.majority(round, PREVOTE);
         if let Some(id) = &majority {
             if !id.nil() {
-                self.set_valid(round, id);
+                self.stage.confirm(round, id);
             }
         }
-        if self.pace.step() <= PROPOSE && self.proposed() {
+        if self.stage.step() <= PROPOSE && self.proposed() {
             self.enter_prevote(height, round);
             if majority.is_some() {
                 self.enter_precommit(height, round, Next::Nothing);
             }
-        } else if self.pace.step() == COMMIT {
+        } else if self.stage.step() == COMMIT {
             self.finalize(height);
-        }
-    }
-    fn set_valid(&mut self, round: i32, id: &BlockId) {
-        if self.valid.as_ref().is_some_and(|v| v.0 >= round) {
-            return;
-        }
-        if let Some(held) = self.block.clone().filter(|b| b.id() == *id) {
-            self.valid = Some((round, held));
         }
     }
 
@@ -1544,8 +1387,8 @@ impl Core {
 
     fn add_vote(&mut self, vote: &Arc<Vote>, peer: &str) -> bft_votes::Added {
         // A late precommit for the last height goes into the next block.
-        if vote.height.checked_add(1) == Some(self.pace.height()) && vote.kind == PRECOMMIT {
-            if self.pace.step() != NEW_HEIGHT {
+        if turns::late(vote, self.stage.height()) {
+            if self.stage.step() != NEW_HEIGHT {
                 return (false, None);
             }
             let Some(last) = &mut self.last_commit else {
@@ -1556,12 +1399,12 @@ impl Core {
             if result.0 {
                 self.events.push(Event::Vote(vote.clone()));
                 if self.config.skip_commit_wait && all {
-                    self.enter_new_round(self.pace.height(), 0);
+                    self.enter_new_round(self.stage.height(), 0);
                 }
             }
             return result;
         }
-        if vote.height != self.pace.height() {
+        if vote.height != self.stage.height() {
             return (false, None);
         }
         if let Some(error) = self.check_extension(vote) {
@@ -1580,12 +1423,10 @@ impl Core {
     }
 
     fn check_extension(&mut self, vote: &Vote) -> Option<VoteError> {
-        if !self.state.extensions(vote.height) {
-            let empty = vote.extension.is_empty() && vote.extension_signature.is_empty();
-            return (!empty).then_some(VoteError::Extension);
-        }
-        if vote.kind != PRECOMMIT || vote.id.nil() || vote.address == self.address {
-            return None;
+        match turns::extension(vote, self.state.extensions(vote.height), &self.address) {
+            Extension::Fine => return None,
+            Extension::Wrong => return Some(VoteError::Extension),
+            Extension::Check => {}
         }
         let member = usize::try_from(vote.index)
             .ok()
@@ -1608,55 +1449,53 @@ impl Core {
     }
 
     fn prevoted(&mut self, round: i32) {
-        let height = self.pace.height();
-        let majority = self.majority(round, PREVOTE);
-        if let Some(id) = &majority {
-            // A later majority for another block releases the lock.
-            if round <= self.pace.round()
-                && let Some(set) = self.votes.set(round, PREVOTE)
-                && self.lock.release(set.ballots())
-            {
-                self.locked_block = None;
+        let height = self.stage.height();
+        let Some(set) = self.votes.set(round, PREVOTE) else {
+            return;
+        };
+        self.stage.release(round, set.ballots());
+        if let Some(id) = set.majority().cloned()
+            && self.stage.learns(round, &id)
+        {
+            self.stage.confirm(round, &id);
+            if self.stage.prefer(&id) {
+                self.fetch(height, round, &id);
             }
-            if !id.nil() && round == self.pace.round() && self.valid.as_ref().is_none_or(|v| v.0 < round) {
-                self.set_valid(round, id);
-                if !matches(&self.block, id) {
-                    self.block = None;
-                }
-                self.expect(height, round, id);
-                self.valid_block();
-            }
+            self.valid_block();
         }
-        if self.pace.round() < round {
-            if self.quorum(round, PREVOTE) {
-                self.enter_new_round(height, round);
-            }
-        } else if self.pace.round() == round && self.pace.step() >= PREVOTED {
-            let ready = majority.is_some_and(|id| id.nil() || self.proposed());
-            if ready {
-                self.enter_precommit(height, round, Next::Nothing);
-            } else if self.quorum(round, PREVOTE) {
-                self.enter_prevote_wait(height, round);
-            }
-        } else if self.proposal.as_ref().is_some_and(|p| p.pol_round == round) && self.proposed() {
-            self.enter_prevote(height, self.pace.round());
+        let ready = self.proposed();
+        let Some(set) = self.votes.set(round, PREVOTE) else {
+            return;
+        };
+        match self.stage.prevoted(set, ready) {
+            Prevoted::Stay => {}
+            Prevoted::Skip => self.enter_new_round(height, round),
+            Prevoted::Prevote => self.enter_prevote(height, self.stage.round()),
+            Prevoted::Wait => self.enter_prevote_wait(height, round),
+            Prevoted::Precommit => self.enter_precommit(height, round, Next::Nothing),
         }
     }
 
     fn precommitted(&mut self, round: i32) {
-        let height = self.pace.height();
-        if let Some(id) = self.majority(round, PRECOMMIT) {
-            let all = self.votes.set(round, PRECOMMIT).is_some_and(|s| s.all());
-            self.enter_new_round(height, round);
-            let next = if id.nil() {
-                Next::Wait
-            } else {
-                Next::Commit(all)
-            };
-            self.enter_precommit(height, round, next);
-        } else if self.pace.round() <= round && self.quorum(round, PRECOMMIT) {
-            self.enter_new_round(height, round);
-            self.enter_precommit_wait(height, round);
+        let height = self.stage.height();
+        let Some(set) = self.votes.set(round, PRECOMMIT) else {
+            return;
+        };
+        let all = set.all();
+        match self.stage.precommitted(set) {
+            Precommitted::Stay => {}
+            Precommitted::Wait => {
+                self.enter_new_round(height, round);
+                self.enter_precommit_wait(height, round);
+            }
+            Precommitted::Nil => {
+                self.enter_new_round(height, round);
+                self.enter_precommit(height, round, Next::Wait);
+            }
+            Precommitted::Commit => {
+                self.enter_new_round(height, round);
+                self.enter_precommit(height, round, Next::Commit(all));
+            }
         }
     }
 
@@ -1677,57 +1516,27 @@ impl Core {
             return false;
         }
         if let Err(why) = self.sign(choice, index, block) {
-            let height = self.pace.height();
+            let height = self.stage.height();
             self.warn(format!("no vote in {height}/{round}: {why}"));
             return false;
         }
         true
     }
     fn sign(&mut self, choice: Choice, index: usize, block: Option<Held>) -> Res<()> {
-        let (kind, round, id) = choice.parts();
         // After a crash we must be able to compute the same vote again.
         self.wal.sync()?;
-        let extended = self.state.extensions(self.pace.height()) && kind == PRECOMMIT && !id.nil();
-        let mut vote = Vote {
-            kind,
-            height: self.pace.height(),
-            round: round as i32,
-            id,
-            time: self.vote_time(),
-            address: self.address.clone(),
-            index: index as i32,
-            ..Vote::default()
-        };
+        let height = self.stage.height();
+        let time = self.stage.vote_time(self.clock.now());
+        let mut vote = voting::ask(choice, height, time, &self.address, index);
+        let extended = voting::extended(&vote, self.state.extensions(height));
         if extended {
             let block = block.ok_or("no block for the extension")?;
             vote.extension = self.executor.extend(&self.state, &vote, &block.block)?;
         }
         let signer = self.signer.as_mut().ok_or("no signer")?;
-        let mut signed = Vote::decode(&signer.sign(&vote.encode(), false)?)?;
-        if extended != !signed.extension_signature.is_empty() {
-            // The signer extends each precommit for a block. Go drops this
-            // signature when extensions are not enabled.
-            if extended || kind != PRECOMMIT || vote.id.nil() {
-                return Err("wrong extension signature");
-            }
-            signed.extension_signature = vec![];
-        }
-        vote.time = signed.time;
-        vote.signature = signed.signature.clone();
-        vote.extension_signature = signed.extension_signature.clone();
-        if vote != signed {
-            return Err("signer changed the vote");
-        }
-        self.own.push_back(Message::Vote(Arc::new(signed)));
+        let signed = Vote::decode(&signer.sign(&vote.encode(), false)?)?;
+        let signed = voting::accept(&vote, signed, extended)?;
+        self.own.push(Message::Vote(Arc::new(signed)));
         Ok(())
-    }
-    // The block time is the median vote time, and it must increase.
-    fn vote_time(&self) -> i128 {
-        let last = match (self.locked(), &self.block) {
-            (Some(_), _) => self.locked_time.wrapping_add(MS as i128),
-            (None, Some(held)) => held.block.time.wrapping_add(MS as i128),
-            _ => i128::MIN,
-        };
-        self.clock.now().max(last)
     }
 }

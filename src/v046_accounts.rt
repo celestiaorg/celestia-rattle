@@ -1,0 +1,579 @@
+// The accounts of cosmos-sdk v0.46 in their store, with the module accounts and
+// vesting. A write goes to the store of the accounts only, so no function here
+// can change a balance.
+use crate::{
+    address,
+    proto::{Msg, bytes, integer, message},
+    rules::same,
+    sha256::hash,
+    table::{head, tail},
+    v046_store::{Ctx, Go, Stop},
+    v046_purse::Coin,
+    v046_vault::number,
+    v046_vesting::{self as rules, Vesting},
+};
+ghost { from Prim.Native.Nat use ◌<◌, ◌≤◌ };
+ghost { from native.List use get_elem?, length, take };
+ghost { from RattleIntegers.Integer use ◌<ℤ◌, ◌≤ℤ◌ };
+ghost { use Rattle.app.specs.Address as bech };
+ghost { use Rattle.app.specs.Proto as proto };
+ghost { use Rattle.app.specs.Sha256 as sha };
+ghost { use Rattle.app.specs.V046Accounts as spec };
+ghost { use Rattle.app.specs.V046Store as store };
+ghost { use Rattle.app.specs.V046Vesting as schedule };
+
+const STORE: &[u8] = b"acc";
+const GLOBAL: &[u8] = b"globalAccountNumber";
+const UNKNOWN: &[u8] = b": unknown address";
+pub const COLLECTOR: &str = "fee_collector";
+
+pub const BASE: &[u8] = b"/cosmos.auth.v1beta1.BaseAccount";
+pub const MODULE: &[u8] = b"/cosmos.auth.v1beta1.ModuleAccount";
+pub const CONTINUOUS: &[u8] = b"/cosmos.vesting.v1beta1.ContinuousVestingAccount";
+pub const DELAYED: &[u8] = b"/cosmos.vesting.v1beta1.DelayedVestingAccount";
+pub const PERIODIC: &[u8] = b"/cosmos.vesting.v1beta1.PeriodicVestingAccount";
+pub const PERMANENT: &[u8] = b"/cosmos.vesting.v1beta1.PermanentLockedAccount";
+pub const INTERCHAIN: &[u8] = b"/ibc.applications.interchain_accounts.v1.InterchainAccount";
+
+type Row = (&'static str, &'static [&'static str]);
+const PERMISSIONS: &[Row] = &[
+    (COLLECTOR, &[]),
+    ("distribution", &[]),
+    ("gov", &["burner"]),
+    ("mint", &["minter"]),
+    ("bonded_tokens_pool", &["burner", "staking"]),
+    ("not_bonded_tokens_pool", &["burner", "staking"]),
+    ("transfer", &["minter", "burner"]),
+    ("interchainaccounts", &[]),
+];
+
+// sdk.AccAddressFromBech32 and sdk.ValAddressFromBech32
+#[total]
+fn parsed(found: Result<Vec<u8>, String>) -> Go<Vec<u8>>
+    ensures { (a : _) → result ≡ Ok a → found ≡ Ok a }
+{
+    let why = match found {
+        Ok(a) => return Ok(a),
+        Err(why) => why,
+    };
+    let text = why.as_bytes();
+    if same(tail(text, text.len().saturating_sub(UNKNOWN.len())), UNKNOWN) {
+        return Err(Stop::Error(9, b"sdk", why));
+    }
+    Err(Stop::Error(1, b"undefined", why))
+}
+#[total]
+pub fn account(text: &[u8]) -> Go<Vec<u8>>
+    ensures { (a : _) → result ≡ Ok a → bech.Account bech.celestia text.now a }
+{
+    parsed(address::multi_account(text))
+}
+#[total]
+pub fn operator(text: &[u8]) -> Go<Vec<u8>>
+    ensures { (a : _) → result ≡ Ok a → bech.Account bech.operator text.now a }
+{
+    parsed(address::operator_address(text))
+}
+// An address that ValidateBasic of a message refuses.
+#[total]
+pub fn check(found: Go<Vec<u8>>, label: &str) -> Go<Vec<u8>>
+    ensures { (a : _) → result ≡ Ok a → found ≡ Ok a }
+{
+    match found {
+        Err(Stop::Error(_, _, log)) => {
+            let mut text = String::from(label);
+            text.push_str(": ");
+            text.push_str(&log);
+            text.push_str(": invalid address");
+            Err(Stop::Error(7, b"sdk", text))
+        }
+        other => other,
+    }
+}
+
+// All account types in one, with the type URL to tell them apart.
+#[derive(Clone, PartialEq)]
+pub struct Account {
+    pub url: Vec<u8>,
+    pub address: Vec<u8>,
+    // google.protobuf.Any with the public key, or empty.
+    pub key: Vec<u8>,
+    pub number: usize,
+    pub sequence: usize,
+    pub schedule: Vesting,
+    pub start: i64,
+    pub periods: Vec<(i64, Vec<Coin>)>,
+    // The name of a module account, or the owner of an interchain account.
+    pub name: Vec<u8>,
+    pub permissions: Vec<Vec<u8>>,
+}
+
+#[total]
+fn row(rows: &[Row], name: &[u8]) -> Option<usize>
+    ensures { (i : _) → result ≡ Some i → (i < length rows.now) × spec.Named rows.now i name.now }
+{
+    let mut i = 0usize;
+    while i < rows.len() {
+        if same(rows[i].0.as_bytes(), name) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+#[total]
+pub fn permissions(name: &str) -> Option<&'static [&'static str]> {
+    match row(PERMISSIONS, name.as_bytes()) {
+        Some(i) if i < PERMISSIONS.len() => Some(PERMISSIONS[i].1),
+        _ => None,
+    }
+}
+#[total]
+pub fn module_address(name: &str) -> Vec<u8>
+    ensures { (result ≡ take 20 (sha.hash name.now)) × (length result ≡ 20) }
+{
+    head(&hash(name.as_bytes().to_vec()), 20).to_vec()
+}
+#[total]
+fn owned(rows: &[Row], addr: &[u8]) -> bool
+    ensures { result ≡ true → length addr.now ≡ 20 }
+{
+    let mut i = 0usize;
+    while i < rows.len() {
+        if same(&module_address(rows[i].0), addr) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+// The address of a module can not receive coins from a user.
+#[total]
+pub fn blocked(addr: &[u8]) -> bool
+    ensures { result ≡ true → length addr.now ≡ 20 }
+{
+    owned(PERMISSIONS, addr)
+}
+
+#[total]
+pub fn parse(raw: &[u8]) -> Go<Msg<'_>>
+    ensures { (m : _) → result ≡ Ok m → spec.Reads raw.now m }
+{
+    match Msg::parse(raw) {
+        Ok(m) => Ok(m),
+        Err(why) => Err(Stop::Broken(why)),
+    }
+}
+// The nanoseconds of a time or a duration in a record.
+#[total]
+pub fn moment(raw: &[u8]) -> Go<i128>
+    ensures { (v : _) → result ≡ Ok v → spec.Moment raw.now v }
+{
+    let m = parse(raw)?;
+    Ok(m.n(1) as i64 as i128 * 1_000_000_000 + m.n(2) as i32 as i128)
+}
+// The panics of Go for the arithmetic of vesting coins.
+#[total]
+fn counted<T>(done: Result<T, rules::Stop>, refused: &str) -> Go<T>
+    ensures { (v : _) → result ≡ Ok v → done ≡ Ok v }
+{
+    match done {
+        Ok(v) => Ok(v),
+        Err(rules::Stop::Overflow) => Err(Stop::Panic(String::from("Int overflow"))),
+        Err(rules::Stop::Below) => Err(Stop::Panic(String::from("negative coin amount"))),
+        Err(rules::Stop::Refused) => Err(Stop::Panic(String::from(refused))),
+    }
+}
+// The coins of a record, which has canonical numbers.
+#[total]
+fn coins(list: &[&[u8]]) -> Go<Vec<Coin>>
+    ensures { (out : _) → result ≡ Ok out → length out ≡ length list.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < list.len() {
+        let m = parse(list[i])?;
+        out.push(Coin { denom: m.b(1).to_vec(), amount: number(m.b(2))? });
+        i += 1;
+    }
+    Ok(out)
+}
+#[total]
+fn periods(list: &[&[u8]]) -> Go<Vec<(i64, Vec<Coin>)>>
+    ensures { (out : _) → result ≡ Ok out → length out ≡ length list.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < list.len() {
+        let m = parse(list[i])?;
+        out.push((m.n(1) as i64, coins(&m.many(2))?));
+        i += 1;
+    }
+    Ok(out)
+}
+#[total]
+pub fn texts(list: &[&[u8]]) -> Vec<Vec<u8>>
+    ensures { result ≡ spec.contents list.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < list.len() {
+        out.push(list[i].to_vec());
+        i += 1;
+    }
+    out
+}
+
+// A field that Go leaves out when it is empty.
+#[total]
+pub fn some(out: &mut Vec<u8>, field: usize, data: &[u8])
+    ensures { out.new ≡ out.old ++ spec.some_bytes field data.now }
+{
+    if !data.is_empty() {
+        bytes(out, field, data);
+    }
+}
+#[total]
+pub fn any(url: &[u8], value: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.any url.now value.now }
+{
+    let mut out = message(1, url);
+    some(&mut out, 2, value);
+    out
+}
+#[total]
+pub fn each(out: &mut Vec<u8>, field: usize, list: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ spec.each field list.now }
+{
+    let mut i = 0usize;
+    while i < list.len() {
+        bytes(out, field, &list[i]);
+        i += 1;
+    }
+}
+#[total]
+pub fn write(out: &mut Vec<u8>, field: usize, coins: &[Coin])
+    ensures { (more : _) × (out.new ≡ out.old ++ more) × spec.Coined field coins.now more }
+{
+    let mut i = 0usize;
+    while i < coins.len() {
+        let mut coin = Vec::new();
+        some(&mut coin, 1, &coins[i].denom);
+        bytes(&mut coin, 2, &coins[i].amount.encode());
+        bytes(out, field, &coin);
+        i += 1;
+    }
+}
+#[total]
+fn write_periods(out: &mut Vec<u8>, periods: &[(i64, Vec<Coin>)])
+    ensures { (more : _) × (out.new ≡ out.old ++ more) × spec.Parted periods.now more }
+{
+    let mut i = 0usize;
+    while i < periods.len() {
+        let mut p = Vec::new();
+        integer(&mut p, 1, periods[i].0 as usize);
+        write(&mut p, 2, &periods[i].1);
+        bytes(out, 3, &p);
+        i += 1;
+    }
+}
+
+impl Account {
+    // An account with only its type.
+    #[total]
+    fn empty(url: &[u8]) -> Self
+        ensures { (result.url ≡ url.now) × (result.permissions ≡ []) × (result.name ≡ []) × (result.key ≡ []) × (result.sequence ≡ 0) }
+    {
+        Self {
+            url: url.to_vec(),
+            address: Vec::new(),
+            key: Vec::new(),
+            number: 0,
+            sequence: 0,
+            schedule: Vesting { original: Vec::new(), free: Vec::new(), vesting: Vec::new(), end: 0 },
+            start: 0,
+            periods: Vec::new(),
+            name: Vec::new(),
+            permissions: Vec::new(),
+        }
+    }
+    #[total]
+    pub fn new(addr: &[u8], number: usize) -> Self
+        ensures { (result.url ≡ spec.base_url) × (result.number ≡ number) × (result.sequence ≡ 0) × bech.Written bech.celestia addr.now result.address }
+    {
+        let mut acc = Self::empty(BASE);
+        acc.address = address::encode(addr);
+        acc.number = number;
+        acc
+    }
+    #[total]
+    pub fn vests(&self) -> bool
+        ensures { result ≡ true ↔ spec.Vests self.now }
+    {
+        same(head(&self.url, 16), b"/cosmos.vesting.")
+    }
+    #[total]
+    pub fn permits(&self, action: &str) -> bool
+        ensures { result ≡ true → (i : _) × (get_elem? self.now.permissions i ≡ Some action.now) }
+    {
+        let mut i = 0usize;
+        while i < self.permissions.len() {
+            if same(&self.permissions[i], action.as_bytes()) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    #[total]
+    pub fn decode(raw: &[u8]) -> Go<Self>
+        ensures { (acc : _) → result ≡ Ok acc → (m : _) × spec.Reads raw.now m × (acc.url ≡ proto.last_bytes (proto.key 1) m.fields) }
+    {
+        let outer = parse(raw)?;
+        let url = outer.b(1);
+        let body = parse(outer.b(2))?;
+        let mut acc = Self::empty(url);
+        let base;
+        if same(url, BASE) {
+            base = outer.b(2);
+        } else if same(url, MODULE) || same(url, INTERCHAIN) {
+            acc.name = body.b(2).to_vec();
+            acc.permissions = texts(&body.many(3));
+            base = body.b(1);
+        } else if same(url, CONTINUOUS) || same(url, DELAYED) || same(url, PERIODIC) || same(url, PERMANENT) {
+            let vesting = parse(body.b(1))?;
+            acc.schedule = Vesting {
+                original: coins(&vesting.many(2))?,
+                free: coins(&vesting.many(3))?,
+                vesting: coins(&vesting.many(4))?,
+                end: vesting.n(5) as i64,
+            };
+            acc.start = body.n(2) as i64;
+            acc.periods = periods(&body.many(3))?;
+            base = vesting.b(1);
+        } else {
+            return Err(Stop::Broken("unknown account type"));
+        }
+        let m = parse(base)?;
+        acc.address = m.b(1).to_vec();
+        acc.key = m.b(2).to_vec();
+        acc.number = m.n(3);
+        acc.sequence = m.n(4);
+        Ok(acc)
+    }
+    #[total]
+    fn base(&self) -> Vec<u8>
+        ensures { result ≡ spec.base self.now }
+    {
+        let mut out = Vec::new();
+        some(&mut out, 1, &self.address);
+        some(&mut out, 2, &self.key);
+        integer(&mut out, 3, self.number);
+        integer(&mut out, 4, self.sequence);
+        out
+    }
+    #[total]
+    pub fn encode(&self) -> Vec<u8>
+        ensures own { self.now.url ≡ spec.base_url → result ≡ spec.any spec.base_url (spec.base self.now) }
+        ensures other { (self.now.url ≡ spec.base_url → ⊥) → (spec.Vests self.now → ⊥) → result ≡ spec.any self.now.url (spec.body self.now) }
+        ensures vests { (self.now.url ≡ spec.base_url → ⊥) → spec.Vests self.now → spec.Vested self.now result }
+    {
+        let base = self.base();
+        if same(&self.url, BASE) {
+            return any(BASE, &base);
+        }
+        let mut body = Vec::new();
+        if !self.vests() {
+            bytes(&mut body, 1, &base);
+            some(&mut body, 2, &self.name);
+            each(&mut body, 3, &self.permissions);
+            return any(&self.url, &body);
+        }
+        let mut vesting = message(1, &base);
+        write(&mut vesting, 2, &self.schedule.original);
+        write(&mut vesting, 3, &self.schedule.free);
+        write(&mut vesting, 4, &self.schedule.vesting);
+        integer(&mut vesting, 5, self.schedule.end as usize);
+        bytes(&mut body, 1, &vesting);
+        if same(&self.url, CONTINUOUS) || same(&self.url, PERIODIC) {
+            integer(&mut body, 2, self.start as usize);
+        }
+        write_periods(&mut body, &self.periods);
+        any(&self.url, &body)
+    }
+
+    #[total]
+    fn vested(&self, now: i64) -> Go<Vec<Coin>>
+        ensures all { (v : _) → result ≡ Ok v → self.now.schedule.end ≤ℤ now → self.now.start <ℤ now → (self.now.url ≡ spec.permanent_url → ⊥) → v ≡ self.now.schedule.original }
+        ensures none { (v : _) → result ≡ Ok v → now ≤ℤ self.now.start → (self.now.url ≡ spec.delayed_url → ⊥) → v ≡ [] }
+    {
+        let s = &self.schedule;
+        if same(&self.url, DELAYED) {
+            if now >= s.end {
+                return Ok(s.original.clone());
+            }
+            return Ok(Vec::new());
+        }
+        if same(&self.url, PERMANENT) || now <= self.start {
+            return Ok(Vec::new());
+        }
+        if now >= s.end {
+            return Ok(s.original.clone());
+        }
+        if same(&self.url, CONTINUOUS) {
+            let start = self.start as i128;
+            return counted(rules::portion(&s.original, now as i128 - start, s.end as i128 - start), "");
+        }
+        counted(rules::over(&self.periods, self.start, now), "")
+    }
+    #[total]
+    fn vesting(&self, now: i64) -> Go<Vec<Coin>>
+        ensures { (v : _) → result ≡ Ok v → schedule.NoneBelow v }
+    {
+        let vested = self.vested(now)?;
+        counted(rules::minus(&self.schedule.original, &vested), "")
+    }
+    // What the account cannot spend now.
+    #[total]
+    pub fn locked(&self, now: i64) -> Go<Vec<Coin>>
+        ensures { (v : _) → result ≡ Ok v → (spec.Vests self.now → ⊥) → v ≡ [] }
+    {
+        if !self.vests() {
+            return Ok(Vec::new());
+        }
+        let vesting = self.vesting(now)?;
+        counted(rules::locked(&vesting, &self.schedule.vesting), "")
+    }
+    // Vesting coins are delegated first.
+    #[total]
+    pub fn track_delegation(&mut self, now: i64, balance: &[Coin], amount: &[Coin]) -> Go<()>
+        ensures { result ≡ Ok tt → spec.Rest self.old self.new × schedule.Delegates self.old.schedule amount.now self.new.schedule }
+    {
+        let vesting = self.vesting(now)?;
+        let done = rules::delegate(&self.schedule, &vesting, balance, amount);
+        self.schedule = counted(done, "delegation attempt with zero coins or insufficient funds")?;
+        Ok(())
+    }
+    // Free coins come back first.
+    #[total]
+    pub fn track_undelegation(&mut self, amount: &[Coin]) -> Go<()>
+        ensures { result ≡ Ok tt → spec.Rest self.old self.new × schedule.Returns self.old.schedule amount.now self.new.schedule }
+    {
+        let done = rules::give_back(&self.schedule, amount);
+        self.schedule = counted(done, "undelegation attempt with zero coins")?;
+        Ok(())
+    }
+}
+
+#[total]
+pub fn account_key(addr: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.key addr.now }
+{
+    let mut key = Vec::with_capacity(addr.len() + 1);
+    key.push(1u8);
+    key.extend_from_slice(addr);
+    key
+}
+#[total]
+fn number_key(number: usize) -> Vec<u8>
+    ensures { result ≡ spec.number_key number }
+{
+    let mut key = b"accountNumber".to_vec();
+    key.extend_from_slice(&(number as u64).to_be_bytes());
+    key
+}
+#[never_panics]
+pub fn get(ctx: &mut Ctx, addr: &[u8]) -> Go<Option<Account>>
+    total_if { store.Ready ctx.old }
+    ensures { (v : _) → result ≡ Ok v → (w m : _) → store.Opens ctx.old spec.name w m → v ≡ None ↔ spec.Missing w m (spec.key addr.now) }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    match ctx.get(STORE, &account_key(addr))? {
+        Some(raw) => Ok(Some(Account::decode(&raw)?)),
+        None => Ok(None),
+    }
+}
+#[never_panics]
+pub fn has(ctx: &mut Ctx, addr: &[u8]) -> Go<bool>
+    total_if { store.Ready ctx.old }
+    ensures { (v : _) → result ≡ Ok v → (w m : _) → store.Opens ctx.old spec.name w m → v ≡ false ↔ spec.Missing w m (spec.key addr.now) }
+    ensures quiet { store.Quiet ctx.old ctx.new }
+{
+    ctx.has(STORE, &account_key(addr))
+}
+#[total]
+pub fn set(ctx: &mut Ctx, acc: &Account) -> Go<()>
+    ensures { result ≡ Ok tt → (prefix addr raw : _) × bech.Bech32 acc.now.address prefix addr × spec.Encodes acc.now raw × spec.Saves ctx.old ctx.new addr acc.now.number raw }
+    ensures keeps { result ≡ Ok tt → spec.Keeps ctx.old ctx.new }
+    ensures ready { store.Ready ctx.old → store.Ready ctx.new }
+{
+    let addr = match address::decode(&acc.address) {
+        Ok(addr) => addr,
+        Err(why) => return Err(Stop::Broken(why)),
+    };
+    ctx.set(STORE, &account_key(&addr), &acc.encode())?;
+    ctx.set(STORE, &number_key(acc.number), &addr)
+}
+#[never_panics]
+pub fn next_number(ctx: &mut Ctx) -> Go<usize>
+    total_if { store.Ready ctx.old }
+    ensures { (n : _) → result ≡ Ok n → spec.Keeps ctx.old ctx.new }
+    ensures ready { store.Ready ctx.old → store.Ready ctx.new }
+{
+    let n = match ctx.get(STORE, GLOBAL)? {
+        Some(raw) => parse(&raw)?.n(1),
+        None => 0,
+    };
+    let mut next = Vec::new();
+    integer(&mut next, 1, n.wrapping_add(1));
+    ctx.set(STORE, GLOBAL, &next)?;
+    Ok(n)
+}
+// NewAccountWithAddress, which does not store the account.
+#[never_panics]
+pub fn create(ctx: &mut Ctx, addr: &[u8]) -> Go<Account>
+    total_if { store.Ready ctx.old }
+    ensures { (acc : _) → result ≡ Ok acc → (acc.url ≡ spec.base_url) × bech.Written bech.celestia addr.now acc.address }
+    ensures keeps { (acc : _) → result ≡ Ok acc → spec.Keeps ctx.old ctx.new }
+    ensures ready { store.Ready ctx.old → store.Ready ctx.new }
+{
+    let number = next_number(ctx)?;
+    Ok(Account::new(addr, number))
+}
+#[total]
+fn permitted(list: &[&'static str]) -> Vec<Vec<u8>>
+    ensures { length result ≡ length list.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < list.len() {
+        out.push(list[i].as_bytes().to_vec());
+        i += 1;
+    }
+    out
+}
+// The account of a module, which is made when it is not there.
+#[never_panics]
+pub fn module(ctx: &mut Ctx, name: &str) -> Go<Option<Account>>
+    total_if { store.Ready ctx.old }
+    ensures { (acc : _) → result ≡ Ok (Some acc) → acc.url ≡ spec.module_url }
+    ensures keeps { (v : _) → result ≡ Ok v → spec.Keeps ctx.old ctx.new }
+    ensures ready { store.Ready ctx.old → store.Ready ctx.new }
+{
+    let Some(permissions) = permissions(name) else {
+        return Ok(None);
+    };
+    let addr = module_address(name);
+    if let Some(acc) = get(ctx, &addr)? {
+        if !same(&acc.url, MODULE) {
+            return Err(Stop::Panic(String::from("account is not a module account")));
+        }
+        return Ok(Some(acc));
+    }
+    let mut acc = create(ctx, &addr)?;
+    acc.url = MODULE.to_vec();
+    acc.name = name.as_bytes().to_vec();
+    acc.permissions = permitted(permissions);
+    set(ctx, &acc)?;
+    Ok(Some(acc))
+}

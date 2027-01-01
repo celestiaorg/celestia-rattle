@@ -1,0 +1,278 @@
+// What a slash and a cancellation do to the coins that a queue holds.
+use crate::address::decode;
+use crate::coins::account;
+use crate::completions::Queue;
+use crate::go_text::go_string;
+use crate::meter::Meter;
+use crate::minting::amount;
+use crate::overlay::Cache;
+use crate::pending::{append, slash_each, withdraw};
+use crate::proto::Msg;
+use crate::queue_keys::{date_key, pair_key, validator_queue};
+use crate::rank::compare;
+use crate::rules::same;
+use crate::state::Tree;
+use crate::table::{at, part};
+use crate::unbonding::{Refusal, Time, due, time_of};
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.KeyScan as scan };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+ghost { use Rattle.app.specs.Strikes as spec };
+ghost { use Rattle.core.specs.Sequences.Sort as sorting };
+ghost { from std.List use ◌++◌ };
+
+type Res<T> = Result<T, &'static str>;
+
+#[total]
+fn sort(keys: &mut [Vec<u8>])
+    ensures moves { sorting.Moves keys }
+    ensures sorted { spec.InOrder keys.new }
+{
+    keys.sort_by(|a, b| compare(0, a, 0, b));
+}
+
+// The same keys in order, each of them once.
+#[total]
+fn once(mut keys: Vec<Vec<u8>>) -> Vec<Vec<u8>>
+    ensures { scan.Rising result × ((k : _) → scan.Among k result ↔ scan.Among k keys) }
+{
+    sort(&mut keys);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < keys.len() {
+        if i == 0 || !same(&keys[i - 1], &keys[i]) {
+            out.push(keys[i].clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+// The delegator in the key of a pair.
+#[total]
+fn owner(key: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.owner key.now }
+{
+    part(key, 2, at(key, 1) as usize).to_vec()
+}
+
+#[total]
+fn owners(keys: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ spec.map spec.owner keys.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < keys.len() {
+        out.push(owner(&keys[i]));
+        i += 1;
+    }
+    out
+}
+
+// The record of one pair, if it is of this validator.
+#[total]
+fn pick(item: &[u8], operator: &[u8]) -> Res<Option<Vec<u8>>>
+    ensures { (k : _) → result ≡ Ok k → spec.Picks operator.now item.now k }
+{
+    let p = Msg::parse(item)?;
+    let op = decode(p.b(2))?;
+    if !same(&op, operator) {
+        return Ok(None);
+    }
+    Ok(Some(pair_key(0x32, &account(p.b(1))?, operator)))
+}
+
+// The records of this validator that end at a time.
+#[never_panics]
+fn listed(cache: &Cache, tree: &Tree, t: Time, operator: &[u8], all: &mut Vec<Vec<u8>>) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → result ≡ Ok tt → (new : _) × (all.new ≡ all.old ++ new) × spec.Listed cache.now m operator.now t new }
+{
+    let q = date_key(t)?;
+    let items = Msg::parse(cache.read(tree, &q).ok_or("missing unbonding queue")?)?.many(1);
+    let mut i = 0usize;
+    while i < items.len() {
+        if let Some(key) = pick(items[i], operator)? {
+            all.push(key);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+impl Queue {
+    // The delegators whose coins leave this validator later than now, each of
+    // them once. The queue can have a pair at many times.
+    #[never_panics]
+    fn struck(&self, cache: &Cache, tree: &Tree, operator: &[u8]) -> Res<Vec<Vec<u8>>>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → (who : _) → result ≡ Ok who → spec.Struck self.now cache.now m operator.now who }
+    {
+        let mut all = Vec::new();
+        let mut i = 0usize;
+        while i < self.times.len() {
+            let t = self.times[i];
+            if !due(t, self.now) {
+                listed(cache, tree, t, operator, &mut all)?;
+            }
+            i += 1;
+        }
+        Ok(owners(&once(all)))
+    }
+
+    // Slash the coins that leave a validator: the penalty, what each record
+    // loses, and the sum of that.
+    #[never_panics]
+    pub fn strike(&self, cache: &mut Cache, tree: &Tree, operator: &[u8], factor: u128, infraction: usize) -> Res<(u128, Vec<u128>, u128)>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (assessed : _) (burns : _) (burned : _) → result ≡ Ok (assessed, burns, burned) → spec.Slashes self.now m operator.now factor infraction cache.old cache.new assessed burns burned }
+        ensures rest { overlay.Same cache.old cache.new }
+    {
+        if factor == 0 {
+            return Ok((0, Vec::new(), 0));
+        }
+        let who = self.struck(cache, tree, operator)?;
+        slash_each(cache, tree, who, operator, factor, infraction, self.now)
+    }
+
+    // A validator of the genesis that leaves already.
+    #[never_panics]
+    pub fn enroll(&mut self, cache: &mut Cache, tree: &Tree, key: &[u8], v: &Msg) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok tt → spec.Enrolls self.old self.new m key.now v.now.fields cache.old cache.new }
+        ensures rest { overlay.Same cache.old cache.new }
+    {
+        let t = time_of(v.b(9))?;
+        let q = validator_queue(t, v.n(8))?;
+        append(cache, tree, q, v.b(1));
+        self.validators.push((t, v.n(8), key.to_vec()));
+        Ok(())
+    }
+
+    // Coins that unbond go back to their validator. The list of the time keeps
+    // the pair, and `payouts` skips a pair without a record.
+    #[never_panics]
+    pub fn cancel(&self, cache: &mut Cache, tree: &Tree, msg: &Msg, op: &[u8], meter: &mut Meter) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → length op.now < 256 → result ≡ Ok tt → spec.Cancels m msg.now.fields op.now cache.old cache.new meter.old meter.new }
+        ensures rest { overlay.Same cache.old cache.new }
+    {
+        let del = account(msg.b(1))?;
+        let coin = Msg::parse(msg.b(3))?;
+        let n = asked(coin.b(2));
+        let key = pair_key(0x32, &del, op);
+        let Some(old) = cache.read(tree, &key) else {
+            meter.read(key.len(), 0)?;
+            return Err(meter.reject(1, format!("rpc error: code = NotFound desc = unbonding delegation with delegator {} not found for validator {}", go_string(msg.b(1)), go_string(msg.b(2)))));
+        };
+        meter.read(key.len(), old.len())?;
+        match withdraw(cache, tree, &del, op, msg.n(4), n, self.now) {
+            Ok(Some(())) => Ok(()),
+            Ok(None) => Err(meter.reject(38, format!("unbonding delegation entry is not found at block height {}: not found", msg.n(4)))),
+            Err(Refusal::TooMuch) => Err(meter.reject(18, "amount is greater than the unbonding delegation entry balance: invalid request".into())),
+            Err(Refusal::Complete) => Err(meter.reject(18, "unbonding delegation is already processed: invalid request".into())),
+            Err(Refusal::Bad(reason)) => Err(reason),
+        }
+    }
+}
+
+// The coins of a message. An amount that is too large is more than any entry has.
+#[total]
+fn asked(text: &[u8]) -> u128
+    ensures { spec.Asked text.now result }
+{
+    match amount(text) {
+        Ok(n) => n,
+        Err(_) => u128::MAX,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::{encode, prefixed};
+    use crate::proto::{bytes, integer, message};
+
+    const OPERATOR: &[u8] = b"celestiavaloper";
+
+    fn time(seconds: usize) -> Vec<u8> {
+        let mut t = Vec::new();
+        integer(&mut t, 1, seconds);
+        t
+    }
+
+    fn unbond(q: &mut Queue, cache: &mut Cache, tree: &Tree, del: u8, op: u8, n: u128) {
+        let mut params = message(1, &time(10));
+        integer(&mut params, 3, 7);
+        let mut msg = message(1, &encode(&[del; 20]));
+        bytes(&mut msg, 2, &prefixed(&[op; 20], OPERATOR));
+        q.add(cache, tree, &params, &Msg::parse(&msg).unwrap(), n).unwrap();
+    }
+
+    fn cancellation(del: u8, op: u8, n: &[u8], height: usize) -> Vec<u8> {
+        let mut coin = message(1, b"utia");
+        bytes(&mut coin, 2, n);
+        let mut msg = message(1, &encode(&[del; 20]));
+        bytes(&mut msg, 2, &prefixed(&[op; 20], OPERATOR));
+        bytes(&mut msg, 3, &coin);
+        integer(&mut msg, 4, height);
+        msg
+    }
+
+    #[test]
+    fn each_record_is_slashed_once() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let mut q = Queue::default();
+        for (h, now) in [(3, 100), (4, 101)] {
+            q.begin(h, &time(now)).unwrap();
+            for del in [3, 1] {
+                unbond(&mut q, &mut cache, &tree, del, 2, 1000);
+                unbond(&mut q, &mut cache, &tree, del, 9, 1000);
+            }
+        }
+        q.begin(5, &time(110)).unwrap();
+        let half = 500_000_000_000_000_000;
+        // The entries of the first time are over, and those of the second lose half.
+        assert_eq!(q.strike(&mut cache, &tree, &[2; 20], half, 3), Ok((1000, vec![500, 500], 1000)));
+        assert_eq!(q.strike(&mut cache, &tree, &[2; 20], 0, 3), Ok((0, vec![], 0)));
+        assert_eq!(q.strike(&mut cache, &tree, &[4; 20], half, 3), Ok((0, vec![], 0)));
+    }
+
+    #[test]
+    fn a_cancellation_takes_coins_from_its_entry() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let mut q = Queue::default();
+        q.begin(3, &time(100)).unwrap();
+        unbond(&mut q, &mut cache, &tree, 1, 2, 10);
+        for (del, n, height, code) in [
+            (5, b"4".as_slice(), 3, Some(1)),
+            (1, b"4", 9, Some(38)),
+            (1, b"11", 3, Some(18)),
+            (1, b"999999999999999999999999999999999999999999", 3, Some(18)),
+            (1, b"4", 3, None),
+            (1, b"6", 3, None),
+            (1, b"1", 3, Some(1)),
+        ] {
+            let msg = cancellation(del, 2, n, height);
+            let mut failure = None;
+            let mut meter = Meter { used: 0, limit: 1_000_000, failure: &mut failure };
+            let done = q.cancel(&mut cache, &tree, &Msg::parse(&msg).unwrap(), &[2; 20], &mut meter);
+            assert_eq!(done.is_err(), code.is_some());
+            assert!(meter.used >= 1000);
+            assert_eq!(failure.map(|f| f.code), code);
+        }
+        q.begin(4, &time(110)).unwrap();
+        unbond(&mut q, &mut cache, &tree, 1, 2, 10);
+        q.begin(5, &time(121)).unwrap();
+        let msg = cancellation(1, 2, b"1", 4);
+        let mut failure = None;
+        let mut meter = Meter { used: 0, limit: 1_000_000, failure: &mut failure };
+        assert!(q.cancel(&mut cache, &tree, &Msg::parse(&msg).unwrap(), &[2; 20], &mut meter).is_err());
+        assert_eq!(failure.unwrap().code, 18);
+    }
+}

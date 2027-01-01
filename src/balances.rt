@@ -1,0 +1,528 @@
+// Balances and supplies in the store of the bank. A transfer, an issue and a
+// burn change them together, so no coin appears or is lost.
+use crate::{
+    coins::denom_key,
+    fee::DELETE,
+    go_text::go_string,
+    limits,
+    meter::{HAS, Meter, TxFailure},
+    money,
+    overlay::Cache,
+    proto::Msg,
+    rules::same,
+    state::Tree,
+};
+ghost { from std.List use map };
+ghost { use Rattle.app.specs.Balances as spec };
+ghost { use Rattle.app.specs.Coins as bank };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Limbs as limbs };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+
+type Res<T> = Result<T, &'static str>;
+
+#[total]
+pub fn key(addr: &[u8], denom: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.key addr.now denom.now }
+{
+    let mut k = Vec::with_capacity(addr.len().saturating_add(denom.len()).saturating_add(2));
+    k.push(2);
+    k.push(addr.len() as u8);
+    k.extend_from_slice(addr);
+    k.extend_from_slice(denom);
+    k
+}
+
+#[total]
+pub fn index_key(addr: &[u8], denom: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.index addr.now denom.now }
+{
+    let mut k = Vec::with_capacity(addr.len().saturating_add(denom.len()).saturating_add(3));
+    k.push(3);
+    k.extend_from_slice(denom);
+    k.push(0);
+    k.push(addr.len() as u8);
+    k.extend_from_slice(addr);
+    k
+}
+
+// What a payer has left. The locked coins stay, and with fewer free coins the
+// failure is code 5 of the SDK.
+#[total]
+pub fn debit(old: &[u8], locked: Vec<u8>, denom: &[u8], due: &[u8], gas: usize, failure: &mut Option<TxFailure>) -> Res<Vec<u8>>
+    ensures some { (left : _) → result ≡ Ok left → (limbs.decimal due.now + limbs.decimal left ≡ limbs.decimal old.now) × (limbs.decimal locked ≤ limbs.decimal left) }
+    ensures kept { (left : _) → result ≡ Ok left → failure.new ≡ failure.old }
+    ensures short { (e : _) → result ≡ Err e → (failure.new ≡ failure.old) ⊎ (limbs.decimal old.now < limbs.decimal due.now + limbs.decimal locked) }
+{
+    let balance = if old.is_empty() { b"0" } else { old };
+    if let Some(left) = money::spent(balance, &locked, due, limits::UNLIMITED)? {
+        return Ok(left);
+    }
+    let (name, due, held) = (go_string(denom), go_string(due), go_string(&locked));
+    let reason = match limits::balance_difference(balance, &locked)? {
+        Some(v) => format!("spendable balance {}{name} is smaller than {due}{name}: insufficient funds", go_string(&v)),
+        None => format!(
+            "locked amount exceeds account balance funds: {held}{name} > {}{name}: insufficient funds",
+            go_string(balance)
+        ),
+    };
+    *failure = Some(TxFailure { gas_wanted: true, space: b"sdk", code: 5, gas, reason });
+    Err("insufficient funds")
+}
+
+// A coin that a payer sends, and the coins of the same kind that must stay.
+pub struct Due<'a> {
+    pub denom: &'a [u8],
+    pub amount: Vec<u8>,
+    pub locked: Res<Vec<u8>>,
+}
+
+// An amount after a voucher is made or burned.
+#[total]
+fn turned(old: &[u8], n: &[u8], mint: bool, meter: &mut Meter) -> Res<Vec<u8>>
+    ensures { (v : _) → result ≡ Ok v → spec.Turns mint (limbs.decimal old.now) (limbs.decimal v) (limbs.decimal n.now) }
+{
+    if mint {
+        return match limits::add(old, n) {
+            Ok(total) => Ok(total),
+            Err(e) => Err(meter.reject(111222, e.to_string())),
+        };
+    }
+    let old = if old.is_empty() { b"0" } else { old };
+    match limits::balance_difference(old, n)? {
+        Some(left) => Ok(left),
+        None => Err("invalid voucher supply"),
+    }
+}
+
+impl Cache {
+    // The amount below a key, which is zero when there is none.
+    #[never_panics]
+    fn amount<'a>(&'a self, tree: &'a Tree, k: &[u8]) -> &'a [u8]
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.now tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root self.now tree.now) m → limbs.decimal result.now ≡ spec.at self.now m k.now }
+    {
+        match self.read(tree, k) {
+            Some(n) => n,
+            None => b"0",
+        }
+    }
+    // The digits below a key, or none.
+    #[never_panics]
+    fn stored<'a>(&'a self, tree: &'a Tree, k: &[u8]) -> &'a [u8]
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.now tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root self.now tree.now) m → limbs.decimal result.now ≡ spec.at self.now m k.now }
+    {
+        match self.read(tree, k) {
+            Some(n) => n,
+            None => &[],
+        }
+    }
+    // Zero coins have no entry.
+    #[total]
+    fn put(&mut self, k: Vec<u8>, n: Vec<u8>)
+        ensures { (m : _) → spec.at self.new m k ≡ limbs.decimal n }
+        ensures others { spec.Only [ k ] self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        if same(&n, b"0") {
+            self.set(k, None);
+        } else {
+            self.set(k, Some(n));
+        }
+    }
+    #[total]
+    pub fn set_digits(&mut self, addr: &[u8], denom: &[u8], n: Vec<u8>)
+        ensures { (m : _) → spec.balance self.new m addr.now denom.now ≡ limbs.decimal n }
+        ensures others { spec.Only [ spec.key addr.now denom.now, spec.index addr.now denom.now ] self.old self.new }
+        ensures grows { spec.Grows self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        if same(&n, b"0") {
+            self.set(index_key(addr, denom), None);
+            self.set(key(addr, denom), None);
+        } else {
+            self.set(index_key(addr, denom), Some(Vec::new()));
+            self.set(key(addr, denom), Some(n));
+        }
+    }
+    // The payer of `n` coins has `left` of them, and the receiver gets them. One
+    // account can be both. A refusal changes nothing.
+    #[never_panics]
+    fn credit(&mut self, tree: &Tree, from: &[u8], to: &[u8], denom: &[u8], left: Vec<u8>, n: &[u8]) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures moves { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → limbs.decimal n.now + limbs.decimal left ≡ spec.balance self.old m from.now denom.now → result ≡ Ok tt → spec.Moves self.old self.new m from.now to.now denom.now (limbs.decimal n.now) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → limbs.decimal n.now + limbs.decimal left ≡ spec.balance self.old m from.now denom.now → spec.Conserves self.old self.new m from.now to.now denom.now }
+        ensures refused { (result ≡ Ok tt → ⊥) → spec.Untouched self.old self.new }
+        ensures others { spec.Only [ spec.key from.now denom.now, spec.index from.now denom.now, spec.key to.now denom.now, spec.index to.now denom.now ] self.old self.new }
+        ensures grows { spec.Grows self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let held: &[u8] = if same(from, to) { &left } else { self.amount(tree, &key(to, denom)) };
+        let received = limits::add(held, n)?;
+        self.set_digits(from, denom, left);
+        self.set_digits(to, denom, received);
+        Ok(())
+    }
+    // Move `n` coins from one account to another, or answer that the first has
+    // too few. A refusal changes nothing.
+    #[never_panics]
+    pub fn transfer(&mut self, tree: &Tree, from: &[u8], to: &[u8], denom: &[u8], n: &[u8]) -> Res<bool>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures moves { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok true → spec.Moves self.old self.new m from.now to.now denom.now (limbs.decimal n.now) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → spec.Conserves self.old self.new m from.now to.now denom.now }
+        ensures short { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok false → spec.balance self.old m from.now denom.now < limbs.decimal n.now }
+        ensures refused { (result ≡ Ok true → ⊥) → spec.Untouched self.old self.new }
+        ensures others { spec.Only [ spec.key from.now denom.now, spec.index from.now denom.now, spec.key to.now denom.now, spec.index to.now denom.now ] self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let payer = self.amount(tree, &key(from, denom));
+        let Some(left) = limits::balance_difference(payer, n)? else {
+            return Ok(false);
+        };
+        self.credit(tree, from, to, denom, left, n)?;
+        Ok(true)
+    }
+    // Make `n` new coins for an account. The supply grows by the same number.
+    #[never_panics]
+    pub fn mint(&mut self, tree: &Tree, to: &[u8], denom: &[u8], n: &[u8]) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures supply { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.supply self.new m denom.now ≡ spec.supply self.old m denom.now + limbs.decimal n.now }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.balance self.new m to.now denom.now ≡ spec.balance self.old m to.now denom.now + limbs.decimal n.now }
+        ensures refused { (result ≡ Ok tt → ⊥) → spec.Untouched self.old self.new }
+        ensures others { spec.Only [ spec.supply_key denom.now, spec.key to.now denom.now, spec.index to.now denom.now ] self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        if same(n, b"0") {
+            return Ok(());
+        }
+        let supply = denom_key(0, denom);
+        let all = self.amount(tree, &supply);
+        let held = self.amount(tree, &key(to, denom));
+        let (new, funds) = money::issued(all, held, n, limits::UNLIMITED)?;
+        self.set(supply, Some(new));
+        self.set_digits(to, denom, funds);
+        Ok(())
+    }
+    // Take `n` coins from an account and from the supply. A refusal changes
+    // nothing.
+    #[never_panics]
+    pub fn destroy(&mut self, tree: &Tree, from: &[u8], denom: &[u8], n: &[u8]) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures supply { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.supply self.new m denom.now + limbs.decimal n.now ≡ spec.supply self.old m denom.now }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.balance self.new m from.now denom.now + limbs.decimal n.now ≡ spec.balance self.old m from.now denom.now }
+        ensures refused { (result ≡ Ok tt → ⊥) → spec.Untouched self.old self.new }
+        ensures others { spec.Only [ spec.supply_key denom.now, spec.key from.now denom.now, spec.index from.now denom.now ] self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        if same(n, b"0") {
+            return Ok(());
+        }
+        let supply_key = denom_key(0, denom);
+        let Some(supply) = self.read(tree, &supply_key) else {
+            return Err("missing supply");
+        };
+        let held = self.amount(tree, &key(from, denom));
+        let Some((all, left)) = money::burned(supply, held, n, limits::UNLIMITED)? else {
+            return Err(match limits::difference(supply, n)? {
+                None => "insufficient supply",
+                Some(_) => "insufficient pool",
+            });
+        };
+        self.set_digits(from, denom, left);
+        self.put(supply_key, all);
+        Ok(())
+    }
+    // Take `n` coins from the payer of a transfer, and charge the gas.
+    #[never_panics]
+    pub fn take(&mut self, tree: &Tree, from: &[u8], denom: &[u8], n: &[u8], locked: Res<Vec<u8>>, meter: &mut Meter) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → limbs.decimal n.now + spec.balance self.new m from.now denom.now ≡ spec.balance self.old m from.now denom.now }
+        ensures free { (m v : _) → locked ≡ Ok v → result ≡ Ok tt → limbs.decimal v ≤ spec.balance self.new m from.now denom.now }
+        ensures refused { (result ≡ Ok tt → ⊥) → spec.Untouched self.old self.new }
+        ensures others { spec.Only [ spec.key from.now denom.now, spec.index from.now denom.now ] self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let k = key(from, denom);
+        let old = self.stored(tree, &k);
+        meter.read(k.len(), old.len())?;
+        let left = debit(old, locked?, denom, n, meter.used, meter.failure)?;
+        meter.balance_bytes(k.len(), &left)?;
+        self.set_digits(from, denom, left);
+        Ok(())
+    }
+    // Give `n` coins to a receiver of a transfer, and charge the gas.
+    #[never_panics]
+    pub fn give(&mut self, tree: &Tree, to: &[u8], denom: &[u8], n: &[u8], meter: &mut Meter) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.balance self.new m to.now denom.now ≡ spec.balance self.old m to.now denom.now + limbs.decimal n.now }
+        ensures refused { (result ≡ Ok tt → ⊥) → spec.Untouched self.old self.new }
+        ensures others { spec.Only [ spec.key to.now denom.now, spec.index to.now denom.now ] self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let k = key(to, denom);
+        let old = self.stored(tree, &k);
+        meter.read(k.len(), old.len())?;
+        let total = match limits::add(old, n) {
+            Ok(total) => total,
+            Err(e) => return Err(meter.reject(111222, e.to_string())),
+        };
+        meter.balance_bytes(k.len(), &total)?;
+        self.set_digits(to, denom, total);
+        Ok(())
+    }
+    // Make or burn vouchers of a bridge in the account of its module.
+    #[never_panics]
+    pub fn voucher(&mut self, tree: &Tree, module: &[u8], denom: &[u8], n: &[u8], mint: bool, meter: &mut Meter) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures supply { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Turns mint (spec.supply self.old m denom.now) (spec.supply self.new m denom.now) (limbs.decimal n.now) }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Turns mint (spec.balance self.old m module.now denom.now) (spec.balance self.new m module.now denom.now) (limbs.decimal n.now) }
+        ensures others { spec.Only [ spec.supply_key denom.now, spec.key module.now denom.now, spec.index module.now denom.now ] self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let k = key(module, denom);
+        let old = self.stored(tree, &k);
+        meter.read(k.len(), old.len())?;
+        let total = turned(old, n, mint, meter)?;
+        meter.balance_bytes(k.len(), &total)?;
+        self.set_digits(module, denom, total);
+        let k = denom_key(0, denom);
+        let old = self.stored(tree, &k);
+        meter.read(k.len(), old.len())?;
+        let supply = turned(old, n, mint, meter)?;
+        if same(&supply, b"0") {
+            meter.charge(DELETE, "Delete")?;
+        } else {
+            meter.write(k.len(), supply.len())?;
+        }
+        self.put(k, supply);
+        Ok(())
+    }
+    // Pay the coins of a message from one account to another. Say if there were
+    // any.
+    #[never_panics]
+    pub fn pay(&mut self, tree: &Tree, from: &[u8], to: &[u8], coins: Vec<&[u8]>) -> Res<bool>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → spec.Even self.old self.new m from.now to.now }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → (some : _) → result ≡ Ok some → (rows : _) × spec.Payments (map (λ it. it.now) coins) rows × spec.Settles self.old self.new m from.now to.now (λ d. bank.sum d rows) }
+        ensures supply { spec.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let mut sent = false;
+        for item in coins {
+            let c = Msg::parse(item)?;
+            let n = c.b(2);
+            if same(n, b"0") {
+                continue;
+            }
+            if !self.transfer(tree, from, to, c.b(1), n)? {
+                return Err("insufficient distribution funds");
+            }
+            sent = true;
+        }
+        Ok(sent)
+    }
+    #[never_panics]
+    pub fn take_all(&mut self, tree: &Tree, from: &[u8], coins: Vec<Due>, meter: &mut Meter) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Loses self.old self.new m from.now (λ d. bank.sum d (spec.dues coins)) }
+        ensures supply { spec.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        for coin in coins {
+            self.take(tree, from, coin.denom, &coin.amount, coin.locked, meter)?;
+        }
+        Ok(())
+    }
+    #[never_panics]
+    pub fn give_all(&mut self, tree: &Tree, to: &[u8], coins: Vec<(&[u8], Vec<u8>)>, meter: &mut Meter) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Gains self.old self.new m to.now (λ d. bank.sum d (spec.gifts coins)) }
+        ensures supply { spec.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        for (d, n) in coins {
+            self.give(tree, to, d, &n, meter)?;
+        }
+        Ok(())
+    }
+    // Everything that one account has goes to another.
+    #[never_panics]
+    pub fn sweep(&mut self, tree: &Tree, from: &[u8], to: &[u8], coins: &[(Vec<u8>, Vec<u8>)]) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → spec.Even self.old self.new m from.now to.now }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Settles self.old self.new m from.now to.now (λ d. bank.sum d coins.now) }
+        ensures supply { spec.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        for (d, n) in coins.iter() {
+            if !same(n, b"0") && !self.transfer(tree, from, to, d, n)? {
+                return Err("insufficient funds");
+            }
+        }
+        Ok(())
+    }
+    #[never_panics]
+    fn settle_one(&mut self, tree: &Tree, from: &[u8], to: &[u8], denom: &[u8], n: &[u8], locked: Res<Vec<u8>>) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures moves { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Moves self.old self.new m from.now to.now denom.now (limbs.decimal n.now) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → spec.Conserves self.old self.new m from.now to.now denom.now }
+        ensures free { (m v : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → locked ≡ Ok v → result ≡ Ok tt → limbs.decimal v + limbs.decimal n.now ≤ spec.balance self.old m from.now denom.now }
+        ensures refused { (result ≡ Ok tt → ⊥) → spec.Untouched self.old self.new }
+        ensures others { spec.Only [ spec.key from.now denom.now, spec.index from.now denom.now, spec.key to.now denom.now, spec.index to.now denom.now ] self.old self.new }
+        ensures grows { spec.Grows self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let payer = self.amount(tree, &key(from, denom));
+        let left = debit(payer, locked?, denom, n, 0, &mut None)?;
+        self.credit(tree, from, to, denom, left, n)
+    }
+    // Pay a fee. The locked coins of the payer stay.
+    #[never_panics]
+    pub fn settle(&mut self, tree: &Tree, from: &[u8], to: &[u8], coins: Vec<Due>) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → spec.Even self.old self.new m from.now to.now }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Settles self.old self.new m from.now to.now (λ d. bank.sum d (spec.dues coins)) }
+        ensures supply { spec.Fixed self.old self.new }
+        ensures grows { spec.Grows self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        for coin in coins {
+            self.settle_one(tree, from, to, coin.denom, &coin.amount, coin.locked)?;
+        }
+        Ok(())
+    }
+    // Whether the coins of this denomination can be sent. Its own entry comes
+    // before the parameters of the bank.
+    #[never_panics]
+    pub fn sendable(&self, tree: &Tree, params: &[u8], denom: &[u8], meter: &mut Meter) -> Res<bool>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.now tree.now) }
+        ensures { (m sent : _) → state.Map tree.now.nodes (overlay.root self.now tree.now) m → result ≡ Ok sent → (sent ≡ true) ↔ spec.Sendable self.now m params.now denom.now }
+    {
+        meter.charge(HAS, "Has")?;
+        let k = denom_key(4, denom);
+        match self.read(tree, &k) {
+            Some(v) => {
+                meter.read(k.len(), v.len())?;
+                Ok(same(v, &[8, 1]))
+            }
+            None => Ok(same(params, &[16, 1])),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(bank: &Cache, k: &[u8]) -> u128 {
+        let tree = Tree::new();
+        let raw = bank.read(&tree, k).unwrap_or(b"0");
+        std::str::from_utf8(raw).unwrap().parse().unwrap()
+    }
+
+    // Move, make and destroy coins at random, and compare with plain numbers.
+    #[test]
+    fn no_coin_is_made_or_lost() {
+        let tree = Tree::new();
+        let mut bank = Cache::new();
+        let who: Vec<Vec<u8>> = (1..5u8).map(|i| vec![i; 20]).collect();
+        let supply = denom_key(0, b"utia");
+        let mut model = [100u128; 4];
+        for account in &who {
+            bank.mint(&tree, account, b"utia", b"100").unwrap();
+        }
+        let mut seed = 7usize;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..20_000 {
+            let (a, b, n) = (next(4), next(4), next(90) as u128);
+            let digits = n.to_string();
+            let digits = digits.as_bytes();
+            let enough = model[a] >= n;
+            match next(12) {
+                0 => {
+                    bank.mint(&tree, &who[a], b"utia", digits).unwrap();
+                    model[a] += n;
+                }
+                1 => {
+                    assert_eq!(bank.destroy(&tree, &who[a], b"utia", digits).is_ok(), enough);
+                    model[a] -= if enough { n } else { 0 };
+                }
+                2..6 => {
+                    let mut failure = None;
+                    let mut meter = Meter { used: 0, limit: usize::MAX, failure: &mut failure };
+                    let due = Due { denom: b"utia", amount: digits.to_vec(), locked: Ok(b"0".to_vec()) };
+                    let taken = bank.take_all(&tree, &who[a], vec![due], &mut meter);
+                    assert_eq!(taken.is_ok(), enough);
+                    if enough {
+                        let coins = vec![(&b"utia"[..], digits.to_vec())];
+                        bank.give_all(&tree, &who[b], coins, &mut meter).unwrap();
+                        model[a] -= n;
+                        model[b] += n;
+                    }
+                }
+                6..9 => {
+                    let moved = bank.transfer(&tree, &who[a], &who[b], b"utia", digits);
+                    assert_eq!(moved, Ok(enough));
+                    if enough {
+                        model[a] -= n;
+                        model[b] += n;
+                    }
+                }
+                _ => {
+                    let due = Due { denom: b"utia", amount: digits.to_vec(), locked: Ok(b"5".to_vec()) };
+                    let paid = bank.settle(&tree, &who[a], &who[b], vec![due]);
+                    let enough = model[a] >= n + 5;
+                    assert_eq!(paid.is_ok(), enough);
+                    if enough {
+                        model[a] -= n;
+                        model[b] += n;
+                    }
+                }
+            }
+            for (account, n) in who.iter().zip(model) {
+                assert_eq!(held(&bank, &key(account, b"utia")), n);
+                let index = bank.read(&tree, &index_key(account, b"utia"));
+                assert_eq!(index.is_some(), n > 0);
+            }
+            assert_eq!(held(&bank, &supply), model.iter().sum());
+        }
+    }
+
+    #[test]
+    fn a_sum_that_does_not_fit_is_a_failure() {
+        let tree = Tree::new();
+        let (module, most) = ([1; 20], limits::UNLIMITED);
+        for k in [key(&module, b"abc"), denom_key(0, b"abc")] {
+            let mut bank = Cache::new();
+            bank.set(k, Some(most.to_vec()));
+            let mut failure = None;
+            let mut meter = Meter { used: 0, limit: usize::MAX, failure: &mut failure };
+            let made = bank.voucher(&tree, &module, b"abc", b"1", true, &mut meter);
+            assert_eq!(made, Err("ante rejected"));
+            let failure = failure.expect("a failure");
+            assert_eq!((failure.code, failure.space), (111222, &b"undefined"[..]));
+            assert_eq!(failure.reason, limits::add(most, b"1").unwrap_err());
+        }
+    }
+
+    #[test]
+    fn locked_coins_stay() {
+        let tree = Tree::new();
+        let mut bank = Cache::new();
+        bank.set_digits(&[1; 20], b"utia", b"100".to_vec());
+        let mut failure = None;
+        let mut meter = Meter { used: 0, limit: usize::MAX, failure: &mut failure };
+        let mut take = |n: &[u8]| {
+            bank.take(&tree, &[1; 20], b"utia", n, Ok(b"40".to_vec()), &mut meter)
+        };
+        assert_eq!(take(b"61"), Err("insufficient funds"));
+        assert_eq!(take(b"60"), Ok(()));
+        assert_eq!(take(b"1"), Err("insufficient funds"));
+        assert_eq!(held(&bank, &key(&[1; 20], b"utia")), 40);
+    }
+}

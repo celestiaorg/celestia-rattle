@@ -1,15 +1,13 @@
 // IBC Tendermint light client for Ed25519 and secp256k1 validator sets.
-use crate::table::{at, head};
 use crate::{
     Res,
-    canonical::{self, PRECOMMIT, Vote},
-    heads::block_id,
+    client_rules::{self, Refusal},
+    client_votes::{Poll, Rule, Stop, poll},
     light_basic::{Failure, hex, plain},
-    promise::timestamp,
-    proto::{Msg, bytes, integer, message},
-    signers::{Signers, needed},
-    wire,
+    proto::Msg,
+    table::head,
 };
+pub use crate::client_votes::vote;
 pub use crate::heads::header_hash;
 pub const HEADER: &[u8] = b"/ibc.lightclients.tendermint.v1.Header";
 pub const EVIDENCE: &[u8] = b"/ibc.lightclients.tendermint.v1.Misbehaviour";
@@ -101,33 +99,6 @@ pub fn signature(key: &[u8], address: &[u8], doc: &[u8], sig: &[u8]) -> bool {
     }
 }
 
-fn stamp(raw: &[u8]) -> Res<Vec<u8>> {
-    let m = Msg::parse(raw)?;
-    let mut out = vec![];
-    integer(&mut out, 1, m.n(1));
-    integer(&mut out, 2, m.n(2) as i32 as usize);
-    Ok(out)
-}
-
-pub fn vote(commit: &Msg, sig: &Msg, chain: &[u8]) -> Res<Vec<u8>> {
-    let time = if sig.many(3).is_empty() {
-        let mut zero = vec![];
-        integer(&mut zero, 1, -62135596800i64 as usize);
-        zero
-    } else {
-        stamp(sig.b(3))?
-    };
-    let vote = Vote {
-        kind: PRECOMMIT,
-        height: commit.n(1),
-        round: commit.n(2),
-        lock: 0,
-        id: block_id(commit.b(3))?,
-        time,
-    };
-    Ok(canonical::document(&vote, chain))
-}
-
 // The text that Go prints for a signature that fails in a batch.
 fn signature_text(sig: &Msg) -> Res<String> {
     let short = |raw: &[u8]| {
@@ -148,24 +119,66 @@ fn signature_text(sig: &Msg) -> Res<String> {
     ))
 }
 
-// Report the first wrong signature. Each entry has its index in the commit,
-// the validator, the signed bytes and the signature.
-fn verify_batch(batched: &[(usize, &Msg, Vec<u8>, Msg)]) -> Result<Vec<bool>, String> {
-    let tasks = crate::parallel::cores().min(batched.len() / 8);
-    let valid = crate::parallel::map(batched.len(), tasks, |i| {
-        let (_, v, doc, sig) = batched.get(i).ok_or("missing signature")?;
-        Ok(signature(crate::light_basic::key(v)?, v.b(1), doc, sig.b(4)))
+// Report the first wrong signature of a batch.
+fn verify_batch(poll: &Poll) -> Result<Vec<bool>, String> {
+    let count = poll.size();
+    let tasks = crate::parallel::cores().min(count / 8);
+    let valid = crate::parallel::map(count, tasks, |i| {
+        let (v, doc) = poll.ask(i).ok_or("missing signature")?;
+        Ok(signature(crate::light_basic::key(v)?, v.b(1), &doc.text, doc.sig.b(4)))
     })?;
-    let mut good = Vec::with_capacity(batched.len());
-    for ((idx, _, _, sig), valid) in batched.iter().zip(valid) {
+    let mut good = Vec::with_capacity(count);
+    for (i, valid) in valid.into_iter().enumerate() {
         let valid: Result<bool, String> = valid;
         if !valid? {
-            let text = signature_text(sig)?;
-            return Err(format!("wrong signature (#{idx}): {}", hex(text.as_bytes())));
+            let (_, doc) = poll.ask(i).ok_or("missing signature")?;
+            let text = signature_text(&doc.sig)?;
+            return Err(format!("wrong signature (#{}): {}", doc.place, hex(text.as_bytes())));
         }
         good.push(true);
     }
     Ok(good)
+}
+
+// Report the first wrong signature, one at a time.
+fn verify_each(poll: &Poll) -> Result<Vec<bool>, String> {
+    let mut good = Vec::with_capacity(poll.size());
+    for i in 0..poll.size() {
+        let (v, doc) = poll.ask(i).ok_or("missing signature")?;
+        if !signature(crate::light_basic::key(v)?, v.b(1), &doc.text, doc.sig.b(4)) {
+            return Err(format!("wrong signature (#{}): {}", doc.place, hex(doc.sig.b(4))));
+        }
+        good.push(true);
+    }
+    Ok(good)
+}
+
+// The text of Go for a commit that does not count.
+fn stopped(stop: &Stop, members: &[Msg]) -> Result<String, String> {
+    Ok(match stop {
+        Stop::Text(why) => (*why).into(),
+        Stop::Size(vals, sigs) => format!("Invalid commit -- wrong set size: {vals} vs {sigs}"),
+        Stop::Address(i, own, got) => format!(
+            "validator address mismatch at index {i}: expected {}, got {}",
+            hex(own),
+            hex(got)
+        ),
+        Stop::Twice(member, first, second) => {
+            let v = members.get(*member).ok_or("missing validator")?;
+            let key = crate::light_basic::key(v)?;
+            let kind = if key.len() == 33 { "Secp256k1" } else { "Ed25519" };
+            format!(
+                "double vote from Validator{{{} PubKey{kind}{{{}}} VP:{} A:{}}} ({first} and {second})",
+                hex(v.b(1)),
+                hex(key),
+                v.n(3) as i64,
+                v.n(4) as i64
+            )
+        }
+        Stop::Short(power, least) => format!(
+            "invalid commit -- insufficient voting power: got {power}, needed more than {least}"
+        ),
+    })
 }
 
 // Both sets have passed ValidateBasic. Check the current set by index,
@@ -174,130 +187,115 @@ pub fn verify_power(
     raw: &[u8],
     commit: &Msg,
     chain: &[u8],
-    trust: Option<&Msg>,
+    trust: Option<(i64, i64)>,
 ) -> Result<(), String> {
-    let vals = Msg::parse(raw)?
-        .many(1)
-        .into_iter()
-        .map(Msg::parse)
-        .collect::<Res<Vec<_>>>()?;
-    let sigs = commit.many(4);
-    let mut total = 0i64;
-    for v in &vals {
-        total = total.checked_add(v.n(3) as i64).ok_or("total voting power overflow")?;
-    }
-    let mut addresses = crate::maps::BTreeMap::new();
-    let needed = if let Some(t) = trust {
-        for (i, v) in vals.iter().enumerate() {
-            addresses.entry(v.b(1)).or_insert(i);
-        }
-        if t.n(2) == 0 {
-            return Err("trustLevel has zero Denominator".into());
-        }
-        needed(total, t.n(1) as i64, t.n(2) as i64).ok_or("int64 overflow while calculating voting power needed. please provide smaller trustLevel numerator")?
-    } else {
-        if vals.len() != sigs.len() {
-            return Err(format!(
-                "Invalid commit -- wrong set size: {} vs {}",
-                vals.len(),
-                sigs.len()
-            ));
-        }
-        total.checked_mul(2).ok_or("total voting power overflow")? / 3
+    let rule = Rule {
+        batches: crate::release::verifies_batches(),
+        addresses: crate::release::checks_commit_addresses(),
     };
-    let powers = vals.iter().map(|v| v.n(3)).collect();
-    let mut signers = Signers::new(powers, needed).ok_or("invalid validator power")?;
-    // The place in the commit of each signer.
-    let mut places = vec![];
-    // Go verifies Ed25519 signatures in a batch, after it counts the power.
-    let batch = crate::release::verifies_batches()
-        && sigs.len() >= 2
-        && vals
-            .iter()
-            .all(|v| crate::light_basic::key(v).is_ok_and(|k| k.len() == 32));
-    let mut batched = vec![];
-    let mut good = vec![];
-    for (idx, item) in sigs.into_iter().enumerate() {
-        let sig = Msg::parse(item)?;
-        if sig.n(1) as u8 != 2 {
-            continue;
-        }
-        let i = if trust.is_some() {
-            let Some(&i) = addresses.get(sig.b(2)) else {
-                continue;
-            };
-            i
-        } else {
-            let v = vals.get(idx).ok_or("missing validator")?;
-            if v.b(1) != sig.b(2) && crate::release::checks_commit_addresses() {
-                return Err(format!(
-                    "validator address mismatch at index {idx}: expected {}, got {}",
-                    hex(v.b(1)),
-                    hex(sig.b(2))
-                ));
-            }
-            idx
-        };
-        let v = vals.get(i).ok_or("missing validator")?;
-        if !signers.pick(i, true) {
-            let first = (0..places.len())
-                .find(|k| signers.member(*k) == Some(i))
-                .map_or(idx, |k| at(&places, k));
-            let key = crate::light_basic::key(v)?;
-            let kind = if key.len() == 33 {
-                "Secp256k1"
-            } else {
-                "Ed25519"
-            };
-            return Err(format!(
-                "double vote from Validator{{{} PubKey{kind}{{{}}} VP:{} A:{}}} ({first} and {idx})",
-                hex(v.b(1)),
-                hex(key),
-                v.n(3) as i64,
-                v.n(4) as i64
-            ));
-        }
-        places.push(idx);
-        if batch && sig.b(4).len() != 64 {
-            return Err("invalid signature".into());
-        }
-        let doc = vote(commit, &sig, chain)?;
-        if batch {
-            batched.push((idx, v, doc, sig));
-        } else if !signature(crate::light_basic::key(v)?, v.b(1), &doc, sig.b(4)) {
-            return Err(format!("wrong signature (#{idx}): {}", hex(sig.b(4))));
-        } else {
-            good.push(true);
-        }
-        if signers.enough() {
-            let good = if batch {
-                verify_batch(&batched)?
-            } else {
-                good
-            };
-            if signers.accept(&good) {
-                return Ok(());
-            }
-            return Err("unverified signature".into());
-        }
+    let poll = match poll(raw, commit, chain, trust, rule) {
+        Ok(poll) => poll,
+        Err(stop) => return Err(stopped(&stop, &[])?),
+    };
+    // Go verifies a batch after it counts the power.
+    let early = if poll.batch { vec![] } else { verify_each(&poll)? };
+    if let Some(stop) = &poll.stopped {
+        return Err(stopped(stop, &poll.members)?);
     }
-    let tallied = signers.power();
-    Err(format!(
-        "invalid commit -- insufficient voting power: got {tallied}, needed more than {needed}"
-    ))
+    let good = if poll.batch { verify_batch(&poll)? } else { early };
+    if poll.settle(&good) {
+        Ok(())
+    } else {
+        Err("unverified signature".into())
+    }
 }
 
-// A chain ID with another revision, if it has one.
-fn with_revision(chain: &[u8], rev: usize) -> Res<Vec<u8>> {
-    let mut id = chain.to_vec();
-    if crate::ibc::revision(chain)? != 0 {
-        if let Some(i) = id.iter().rposition(|x| *x == b'-') {
-            id.truncate(i + 1);
-            // Go writes the revision as a signed number.
-            id.extend_from_slice((rev as i64).to_string().as_bytes());
-        }
-    }
-    Ok(id)
+// The text of Go for a header that breaks a rule.
+fn refused(why: Refusal, trusted: &Msg, update: &Msg, now: i128, evidence: bool) -> Failure {
+    let failed = |why: String| plain(format!("failed to verify header: {why}"));
+    let invalid = |why: String| failed(format!("invalid header: {why}"));
+    let stamp = |t| crate::ibc::utc(t).map_err(plain);
+    let chain = || -> Vec<u8> {
+        let inner = |raw| -> Res<Vec<u8>> {
+            Ok(Msg::parse(Msg::parse(raw)?.b(1))?.b(2).to_vec())
+        };
+        inner(update.b(1)).unwrap_or_default()
+    };
+    let text = || -> Result<Failure, Failure> {
+        Ok(match why {
+            Refusal::Text(why) => plain(why),
+            Refusal::Set(e) => {
+                let e = crate::light_basic::fault(e);
+                if let Some(panic) = crate::light_basic::overflow(&e) {
+                    return Ok(panic);
+                }
+                let word = if evidence { "is" } else { "in" };
+                plain(format!(
+                    "trusted validator set {word} not tendermint validator set type: {e}"
+                ))
+            }
+            Refusal::Root(root) => (
+                14,
+                b"07-tendermint",
+                format!(
+                    "trusted validators {}, does not hash to latest trusted validators. Expected: {}, got: {}: invalid validator set",
+                    crate::txdecode::go_string(&crate::compact::render(
+                        b"/tendermint.types.ValidatorSet",
+                        update.b(4),
+                        false
+                    )),
+                    hex(trusted.b(3)),
+                    hex(&root)
+                ),
+            ),
+            Refusal::Revision => crate::ibc::revision_failure(&chain()),
+            Refusal::Trust(passed, period) => (
+                11,
+                b"07-tendermint",
+                format!(
+                    "current timestamp minus the latest consensus state timestamp is greater than or equal to the trusting period ({} >= {period}): time since latest trusted state has passed the trusting period",
+                    passed.min(i64::MAX as i128)
+                ),
+            ),
+            Refusal::Height(own, old) => (
+                5,
+                b"07-tendermint",
+                format!(
+                    "header height revision {own} does not match trusted header revision {old}: invalid header height"
+                ),
+            ),
+            Refusal::Expired(at) => failed(format!(
+                "old header has expired at {} (now: {})",
+                stamp(at)?,
+                stamp(now)?
+            )),
+            Refusal::Chain(wanted) => {
+                use crate::query_args::quote;
+                invalid(format!(
+                    "untrustedHeader.ValidateBasic failed: header belongs to another chain {}, not {}",
+                    quote(&chain()),
+                    quote(&wanted)
+                ))
+            }
+            Refusal::Early(proposed, old) => invalid(format!(
+                "expected new header time {} to be after old header time {}",
+                stamp(proposed)?,
+                stamp(old)?
+            )),
+            Refusal::Future(proposed, drift) => invalid(format!(
+                "new header has a time from the future {} (now: {}; max clock drift: {})",
+                stamp(proposed)?,
+                stamp(now)?,
+                crate::params::duration_text(drift)
+            )),
+            Refusal::Next(next) => failed(format!(
+                "expected old header next validators ({}) to match those from new header ({})",
+                hex(trusted.b(3)),
+                hex(&next)
+            )),
+        })
+    };
+    text().unwrap_or_else(|failure| failure)
 }
 
 pub fn verify(
@@ -307,135 +305,26 @@ pub fn verify(
     now: i128,
     evidence: bool,
 ) -> Result<(), Failure> {
-    use crate::{
-        ibc::{revision, utc},
-        query_args::quote,
-    };
-    let parse = |raw| Msg::parse(raw).map_err(plain);
-    let signed = parse(update.b(1))?;
-    let h = parse(signed.b(1))?;
-    let commit = parse(signed.b(2))?;
-    let th = parse(update.b(3))?;
-    let root = if update.many(4).is_empty() {
-        Err("nil validator set".to_owned())
-    } else {
-        crate::light_basic::validator_hash(update.b(4))
-    }
-    .map_err(|e| {
-        if let Some(panic) = crate::light_basic::overflow(&e) {
-            return panic;
-        }
-        let word = if evidence { "is" } else { "in" };
-        plain(format!(
-            "trusted validator set {word} not tendermint validator set type: {e}"
-        ))
-    })?;
-    if root != trusted.b(3) {
-        return Err((
-            14,
-            b"07-tendermint",
-            format!(
-                "trusted validators {}, does not hash to latest trusted validators. Expected: {}, got: {}: invalid validator set",
-                crate::txdecode::go_string(&crate::compact::render(
-                    b"/tendermint.types.ValidatorSet",
-                    update.b(4),
-                    false
-                )),
-                hex(trusted.b(3)),
-                hex(&root)
-            ),
-        ));
-    }
-    if let Some(panic) = crate::ibc::revision_panic(h.b(2)) {
-        return Err(panic);
-    }
-    let rev = revision(h.b(2)).map_err(plain)?;
-    let time = |raw| timestamp(&parse(raw)?).map_err(plain);
-    let old = time(trusted.b(1))?;
-    let expiry = old.saturating_add(time(client.b(3))?);
-    let trust = parse(client.b(2))?;
-    let chain = client.b(1);
-    if evidence {
-        if now >= expiry {
-            return Err((
-                11,
-                b"07-tendermint",
-                format!(
-                    "current timestamp minus the latest consensus state timestamp is greater than or equal to the trusting period ({} >= {}): time since latest trusted state has passed the trusting period",
-                    now.saturating_sub(old).min(i64::MAX as i128),
-                    expiry.saturating_sub(old)
-                ),
-            ));
-        }
-        let id = with_revision(chain, rev).map_err(plain)?;
-        return verify_power(update.b(4),&commit,&id,Some(&trust)).map_err(|e|(13,b"client".as_slice(),format!("validator set in header has too much change from trusted validator set: {e}: invalid light client misbehaviour")));
-    }
-    if rev != th.n(1) {
-        return Err((
-            5,
-            b"07-tendermint",
-            format!(
-                "header height revision {rev} does not match trusted header revision {}: invalid header height",
-                th.n(1)
-            ),
-        ));
-    }
-    let own = with_revision(chain, rev).map_err(plain)?;
-    let chain = if crate::release::follows_header_revision() {
-        &own
-    } else {
-        chain
+    let own = crate::release::follows_header_revision();
+    let plan = match client_rules::plan(client, trusted, update, now, evidence, own) {
+        Ok(plan) => plan,
+        Err(why) => return Err(refused(why, trusted, update, now, evidence)),
     };
     let failed = |why: String| plain(format!("failed to verify header: {why}"));
-    let invalid = |why: String| failed(format!("invalid header: {why}"));
-    let stamp = |t| utc(t).map_err(plain);
-    if now >= expiry {
-        return Err(failed(format!(
-            "old header has expired at {} (now: {})",
-            stamp(expiry)?,
-            stamp(now)?
-        )));
-    }
-    if h.b(2) != chain {
-        return Err(invalid(format!(
-            "untrustedHeader.ValidateBasic failed: header belongs to another chain {}, not {}",
-            quote(h.b(2)),
-            quote(chain)
-        )));
-    }
-    let proposed = time(h.b(4))?;
-    let drift = time(client.b(5))?;
-    if proposed <= old {
-        return Err(invalid(format!(
-            "expected new header time {} to be after old header time {}",
-            stamp(proposed)?,
-            stamp(old)?
-        )));
-    }
-    if proposed >= now.saturating_add(drift) {
-        return Err(invalid(format!(
-            "new header has a time from the future {} (now: {}; max clock drift: {})",
-            stamp(proposed)?,
-            stamp(now)?,
-            crate::params::duration_text(drift)
-        )));
-    }
-    if h.n(3) == th.n(2).wrapping_add(1) {
-        if h.b(8) != trusted.b(3) {
-            return Err(failed(format!(
-                "expected old header next validators ({}) to match those from new header ({})",
-                hex(trusted.b(3)),
-                hex(h.b(8))
-            )));
-        }
-    } else {
-        verify_power(update.b(4), &commit, chain, Some(&trust)).map_err(|e| {
-            if e.starts_with("invalid commit -- insufficient voting power") {
+    if plan.overlap {
+        verify_power(update.b(4), &plan.commit, &plan.chain, Some(plan.trust)).map_err(|e| {
+            if evidence {
+                (13, b"client".as_slice(), format!("validator set in header has too much change from trusted validator set: {e}: invalid light client misbehaviour"))
+            } else if e.starts_with("invalid commit -- insufficient voting power") {
                 failed(format!("cant trust new val set: {e}"))
             } else {
                 failed(e)
             }
         })?;
     }
-    verify_power(update.b(2), &commit, chain, None).map_err(invalid)
+    if !plan.own {
+        return Ok(());
+    }
+    verify_power(update.b(2), &plan.commit, &plan.chain, None)
+        .map_err(|why| failed(format!("invalid header: {why}")))
 }

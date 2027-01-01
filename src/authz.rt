@@ -4,16 +4,15 @@ use crate::{
     Res, auth, bank,
     cache::Cache,
     gas,
-    proto::{Msg, bytes, integer, message},
+    proto::{Msg, bytes, integer, message, scalar},
     state::Tree,
 };
 
 pub const GRANT: &[u8] = b"/cosmos.authz.v1beta1.MsgGrant";
 pub const REVOKE: &[u8] = b"/cosmos.authz.v1beta1.MsgRevoke";
 pub const EXEC: &[u8] = b"/cosmos.authz.v1beta1.MsgExec";
-const GENERIC: &[u8] = b"/cosmos.authz.v1beta1.GenericAuthorization";
-const SEND: &[u8] = b"/cosmos.bank.v1beta1.SendAuthorization";
-const STAKE: &[u8] = b"/cosmos.staking.v1beta1.StakeAuthorization";
+use crate::authz_rules::{GENERIC, SEND, STAKE, contains, key, split as first};
+const QUEUE: u8 = 2;
 
 pub fn supports(url: &[u8]) -> bool {
     url == GRANT || url == REVOKE || url == EXEC
@@ -79,20 +78,8 @@ pub fn mutate(
     Ok(None)
 }
 
-fn key(from: &[u8], to: &[u8], url: &[u8]) -> Vec<u8> {
-    let mut k = crate::unbond::pair_key(1, from, to);
-    k.extend_from_slice(url);
-    k
-}
 fn queue(raw: &[u8], pair: &[u8]) -> Res<Vec<u8>> {
-    let t = Msg::parse(raw)?;
-    let mut k = vec![2];
-    k.extend_from_slice(&crate::unbond::sortable_time(
-        t.n(1) as i64 as i128,
-        t.n(2),
-    )?);
-    k.extend_from_slice(pair);
-    Ok(k)
+    crate::authz_rules::queue(QUEUE, raw, pair)
 }
 // Authz expires before transaction delivery and feegrant afterwards.
 // Both queues use the same sortable timestamp and account-pair suffix.
@@ -200,20 +187,7 @@ fn update_queue(
     Ok(())
 }
 fn target<'a>(any: &Msg<'a>) -> Res<&'a [u8]> {
-    let body = Msg::parse(any.b(2))?;
-    match any.b(1) {
-        GENERIC => Ok(body.b(1)),
-        SEND => Ok(bank::SEND),
-        crate::transfer_auth::URL => Ok(crate::ibc::SEND),
-        STAKE => match body.n(4) {
-            1 => Ok(crate::staking::DELEGATE),
-            2 => Ok(crate::staking::UNDELEGATE),
-            3 => Ok(crate::redelegate::URL),
-            4 => Ok(crate::unbond::CANCEL),
-            _ => Err("unknown stake authorization"),
-        },
-        _ => Err("unknown authorization"),
-    }
+    crate::authz_rules::target(any.b(1), any.b(2))
 }
 
 fn timestamp(raw: &[u8]) -> Res<String> {
@@ -228,58 +202,9 @@ fn invalid(code: usize, space: &'static [u8], reason: &str) -> Option<crate::gov
     Some((code, space, reason.as_bytes().to_vec()))
 }
 fn validate(any: &Msg) -> Res<Option<crate::gov::Failure>> {
-    let url = any.b(1);
-    let m = Msg::parse(any.b(2))?;
-    if url == GENERIC && m.b(1).is_empty() {
-        return Ok(invalid(1, b"undefined", "msg type cannot be empty"));
-    }
-    if url == SEND || url == STAKE {
-        let limits = m.many(1);
-        if url == SEND && limits.is_empty() {
-            return Ok(invalid(
-                10,
-                b"sdk",
-                "spend limit cannot be nil: invalid coins",
-            ));
-        }
-        for item in limits {
-            let coin = Msg::parse(item)?;
-            if coin.b(2).is_empty() {
-                return Ok(invalid(
-                    111222,
-                    b"undefined",
-                    "runtime error: invalid memory address or nil pointer dereference",
-                ));
-            }
-            let n = crate::txdecode::canonical_int(coin.b(2))?;
-            if url == SEND && (n.starts_with(b"-") || n == b"0") {
-                return Ok(invalid(
-                    10,
-                    b"sdk",
-                    "spend limit must be positive: invalid coins",
-                ));
-            }
-            if url == STAKE && n.starts_with(b"-") {
-                return Ok(invalid(
-                    12,
-                    b"authz",
-                    &format!(
-                        "negative coin amount: {}{}: max tokens should be positive",
-                        crate::txdecode::go_string(&n),
-                        crate::txdecode::go_string(coin.b(1))
-                    ),
-                ));
-            }
-        }
-        if url == STAKE && m.n(4) == 0 {
-            return Ok(invalid(4, b"authz", "unknown authorization type"));
-        }
-        if url == SEND {
-            let mut seen = crate::maps::BTreeSet::new();
-            if m.many(2).into_iter().any(|addr| !seen.insert(addr)) {
-                return Ok(invalid(8, b"bank", "duplicate entry"));
-            }
-        }
+    let wrong = crate::authz_rules::validate(any.b(1), any.b(2))?;
+    if wrong.is_some() {
+        return Ok(wrong);
     }
     crate::transfer_auth::validate(any)
 }
@@ -288,26 +213,6 @@ fn validate(any: &Msg) -> Res<Option<crate::gov::Failure>> {
 // whether this particular grantee can successfully execute it.
 fn registered(url: &[u8], fibre: bool) -> bool {
     crate::txdecode::sdk_message(url, !fibre).is_some() && !crate::ante::missing_handler(url)
-}
-
-// NewGrant serializes the decoded authorization and timestamp again.
-// Gas, expiry indexes and subsequent execution all use this encoding.
-fn repack(grant: &Msg) -> Res<Vec<u8>> {
-    let auth = Msg::parse(grant.b(1))?;
-    let mut packed = message(1, auth.b(1));
-    let body = crate::txdecode::repack(auth.b(1), auth.b(2))?;
-    if !body.is_empty() {
-        bytes(&mut packed, 2, &body);
-    }
-    let mut out = message(1, &packed);
-    if !grant.many(2).is_empty() {
-        let exp = Msg::parse(grant.b(2))?;
-        let mut t = vec![];
-        integer(&mut t, 1, exp.n(1));
-        integer(&mut t, 2, exp.n(2) as i32 as usize);
-        bytes(&mut out, 2, &t);
-    }
-    Ok(out)
 }
 
 pub fn change(
@@ -409,7 +314,7 @@ pub fn change(
     }
     let k = key(&from, &to, url);
     let packed = if add {
-        Some(repack(&Msg::parse(m.b(3))?)?)
+        Some(crate::authz_rules::repack(&crate::txdecode::rules(), m.b(3))?)
     } else {
         None
     };
@@ -456,23 +361,6 @@ fn save(
     Ok(None)
 }
 
-// What a limit leaves after a request.
-fn remainder(limit: &[u8], n: &[u8]) -> Res<Option<Vec<u8>>> {
-    match n.strip_prefix(b"-") {
-        Some(size) => Ok(Some(crate::limits::add(limit, size)?)),
-        None => crate::limits::difference(limit, n),
-    }
-}
-
-fn contains(list: Vec<&[u8]>, who: &[u8], gas: &mut gas::Meter, desc: &str) -> Res<bool> {
-    for addr in list {
-        gas.charge(10, desc)?;
-        if addr == who {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
 pub fn authorize(
     cache: &mut Cache,
     tree: &Tree,
@@ -570,24 +458,10 @@ pub fn authorize(
             // SendAuthorization uses SDK NewCoins before SafeSub. Only the
             // authorization sees this sorted, zero-free copy. The bank must
             // still validate the original coin list after authorization.
-            let mut items = Vec::new();
-            for raw in m.many(3) {
-                let coin = Msg::parse(raw)?;
-                let n = crate::txdecode::canonical_int(coin.b(2))?;
-                if n == b"0" {
-                    continue;
-                }
-                let denom = coin.b(1);
-                items.push((denom, n));
-            }
-            items.sort_by_key(|v| v.0);
-            if let Some(why) = crate::limits::coin_error(&items) {
-                return Ok(invalid(111222, b"undefined", &why));
-            }
-            let mut amounts = crate::maps::BTreeMap::new();
-            for (denom, n) in items {
-                amounts.insert(denom.to_vec(), n);
-            }
+            let amounts = match crate::grant_use::summed(m.many(3))? {
+                Ok(amounts) => amounts,
+                Err(why) => return Ok(invalid(111222, b"undefined", &why)),
+            };
             let balance = match crate::limits::limit(a.many(1)) {
                 Ok(v) => v,
                 Err(e) => return Ok(invalid(111222, b"undefined", e)),
@@ -599,7 +473,7 @@ pub fn authorize(
                     b"requested amount is more than spend limit: insufficient funds".to_vec(),
                 )));
             };
-            if !a.many(2).is_empty() && !contains(a.many(2), m.b(2), gas, "send authorization")? {
+            if !a.many(2).is_empty() && !contains(&a.many(2), m.b(2), gas, "send authorization")? {
                 let mut why = b"cannot send to ".to_vec();
                 why.extend_from_slice(m.b(2));
                 why.extend_from_slice(b" address: unauthorized");
@@ -616,7 +490,7 @@ pub fn authorize(
             for tag in 2..=3 {
                 let list = Msg::parse(a.b(tag))?.many(1);
                 if !list.is_empty()
-                    && contains(list, m.b(i), gas, "stake authorization")? != (tag == 2)
+                    && contains(&list, m.b(i), gas, "stake authorization")? != (tag == 2)
                 {
                     let why = format!(
                         "cannot delegate/undelegate to {} validator: unauthorized",
@@ -638,10 +512,10 @@ pub fn authorize(
                 }
                 let cap = max.b(2);
                 let n = crate::txdecode::canonical_int(requested.b(2))?;
-                if n.starts_with(b"-") && remainder(cap, &n).is_err() {
+                if n.starts_with(b"-") && crate::grant_rest::remainder(cap, &n).is_err() {
                     return Ok(invalid(111222, b"undefined", "integer overflow"));
                 }
-                let Some(left) = remainder(cap, &n)? else {
+                let Some(left) = crate::grant_rest::remainder(cap, &n)? else {
                     let diff =
                         crate::limits::difference(&n, cap)?.ok_or("invalid grant balance")?;
                     return Ok(invalid(
@@ -673,8 +547,8 @@ pub fn authorize(
         cache.set(k, None);
         result.authorization(false, &granter, grantee, url);
     } else {
-        let mut packed = message(1, authorization.b(1));
-        bytes(&mut packed, 2, &next);
+        let mut packed = crate::proto::first(1, authorization.b(1));
+        scalar(&mut packed, 2, &next);
         let mut grant = message(1, &packed);
         if !exp.is_empty() {
             bytes(&mut grant, 2, &exp);
@@ -702,14 +576,6 @@ pub fn wrap_error(any: &Msg, index: usize, reason: &[u8], legacy: bool) -> Res<V
             .unwrap_or(reason),
     );
     Ok(out)
-}
-
-fn first(raw: &[u8]) -> Res<(&[u8], &[u8])> {
-    let n = *raw.first().ok_or("missing grant address")? as usize;
-    if raw.len() <= n {
-        return Err("truncated grant address");
-    }
-    Ok((&raw[1..1 + n], &raw[1 + n..]))
 }
 
 pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>> {

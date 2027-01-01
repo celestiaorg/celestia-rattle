@@ -1,0 +1,228 @@
+// The iterators over a store of app versions 1 to 3. An iterator sees the
+// writes from before it was made, and no later ones.
+use crate::{
+    cache::Cache,
+    iavl::less,
+    rules::same,
+    state::{Tree, prefix_end},
+    v046_store::{Ctx, Go},
+};
+ghost { use Rattle.app.specs.Iavl as iavl };
+ghost { use Rattle.app.specs.State as state };
+ghost { use Rattle.app.specs.V046Iter as spec };
+ghost { use Rattle.app.specs.V046Store as stores };
+
+// The part of a range that an iterator did not show yet.
+pub struct Rest {
+    // The count of the writes that the iterator sees.
+    mark: usize,
+    stack: Vec<usize>,
+    // The next row of the tree, if it was found but not used.
+    row: Option<(Vec<u8>, Vec<u8>)>,
+    lower: Vec<u8>,
+    upper: Option<Vec<u8>>,
+    reverse: bool,
+}
+
+// The key that comes first: that of the row, or a written one.
+#[total]
+fn first(row: &Option<(Vec<u8>, Vec<u8>)>, written: Option<&Vec<u8>>, reverse: bool) -> Option<Vec<u8>>
+    ensures { result ≡ spec.first reverse (spec.key_of row.now) (spec.shown written) }
+{
+    let Some((key, _)) = row else {
+        return match written {
+            Some(other) => Some(other.clone()),
+            None => None,
+        };
+    };
+    let Some(other) = written else {
+        return Some(key.clone());
+    };
+    let before = if reverse { less(other, key) } else { less(key, other) };
+    if before { Some(key.clone()) } else { Some(other.clone()) }
+}
+
+// Take the value of the row if it has this key.
+#[total]
+fn used(row: &mut Option<(Vec<u8>, Vec<u8>)>, key: &[u8]) -> Option<Vec<u8>>
+    ensures { spec.Uses row.old key.now result row.new }
+{
+    let Some((found, _)) = &*row else {
+        return None;
+    };
+    if !same(found, key) {
+        return None;
+    }
+    let (_, value) = row.take()?;
+    Some(value)
+}
+
+impl Rest {
+    // Find the next row of the tree, if there is none.
+    #[never_panics]
+    fn fill(&mut self, tree: &Tree)
+        total_if { spec.Stacked tree.now.nodes self.old.stack }
+        ensures { spec.Fills tree.now.nodes self.old self.new }
+    {
+        if self.row.is_some() {
+            return;
+        }
+        let Some(i) = tree.step(&mut self.stack, &self.lower, self.upper.as_deref(), self.reverse) else {
+            self.stack = Vec::new();
+            return;
+        };
+        self.row = Some((tree.low(i).to_vec(), tree.node(i).value().to_vec()));
+    }
+    // The first key that is left. A later write or a deletion can have made it.
+    #[never_panics]
+    fn nearest(&mut self, cache: &Cache, tree: &Tree) -> Option<Vec<u8>>
+        total_if { spec.Stacked tree.now.nodes self.old.stack }
+        ensures { spec.Nears tree.now.nodes cache.now self.old result self.new }
+    {
+        self.fill(tree);
+        first(&self.row, cache.seek(&self.lower, self.upper.as_deref(), self.reverse), self.reverse)
+    }
+    // Go past a key, and give the value that the iterator sees there.
+    #[total]
+    fn pass(&mut self, cache: &Cache, key: &[u8]) -> Option<Vec<u8>>
+        ensures { spec.Passes cache.now self.old key.now result self.new }
+    {
+        let stored = used(&mut self.row, key);
+        let value = match cache.before(key, self.mark) {
+            Some(Some(value)) => Some(value.to_vec()),
+            Some(None) => None,
+            None => stored,
+        };
+        // Room for the zero that can follow.
+        let mut end = Vec::with_capacity(key.len() + 1);
+        end.extend_from_slice(key);
+        if self.reverse {
+            self.upper = Some(end);
+        } else {
+            end.push(0);
+            self.lower = end;
+        }
+        value
+    }
+    // Take the next pair.
+    #[never_panics]
+    fn step(&mut self, cache: &Cache, tree: &Tree) -> Option<(Vec<u8>, Vec<u8>)>
+        total_if { (m : _) × spec.Stands cache.now tree.now.nodes self.old m }
+        ensures { (m : _) → spec.Stands cache.now tree.now.nodes self.old m → spec.Steps cache.now tree.now.nodes m self.old result self.new }
+    {
+        while let Some(key) = self.nearest(cache, tree) {
+            if let Some(value) = self.pass(cache, &key) {
+                return Some((key, value));
+            }
+        }
+        None
+    }
+}
+
+pub struct Iter {
+    slot: usize,
+    rest: Rest,
+    current: Option<(Vec<u8>, Vec<u8>)>,
+    started: bool,
+}
+impl Iter {
+    // Go charges the pair it stands on when it is made and at each step.
+    #[total]
+    fn charge(&self, ctx: &mut Ctx) -> Go<()>
+        ensures { stores.Quiet ctx.old ctx.new }
+    {
+        let prices = ctx.prices(self.slot)?;
+        if let Some((k, v)) = &self.current {
+            ctx.gas.bytes(prices.read_byte, k.len(), "ValuePerByte")?;
+            ctx.gas.bytes(prices.read_byte, v.len(), "ValuePerByte")?;
+        }
+        ctx.gas.charge(prices.next, "IterNextFlat")
+    }
+    #[never_panics]
+    fn advance(&mut self, ctx: &Ctx) -> Go<()>
+        total_if { spec.Ready self.old ctx.now }
+        ensures { result ≡ Ok tt → spec.Advances ctx.now self.old self.new }
+    {
+        let (cache, tree) = ctx.part(self.slot)?;
+        self.current = self.rest.step(cache, tree);
+        Ok(())
+    }
+    #[never_panics]
+    pub fn next(&mut self, ctx: &mut Ctx) -> Go<Option<(Vec<u8>, Vec<u8>)>>
+        total_if { spec.Ready self.old ctx.old }
+        ensures { (r : _) → result ≡ Ok r → spec.Nexts ctx.old ctx.new self.old r self.new }
+        ensures quiet { stores.Quiet ctx.old ctx.new }
+    {
+        if self.started {
+            if self.current.is_none() {
+                return Ok(None);
+            }
+            self.charge(ctx)?;
+            self.advance(ctx)?;
+        }
+        self.started = true;
+        Ok(self.current.clone())
+    }
+    // The pair under the iterator, before the first step or after one.
+    #[total]
+    pub fn valid(&self) -> bool
+        ensures { result ≡ spec.there self.now.current }
+    {
+        self.current.is_some()
+    }
+}
+
+impl<'a> Ctx<'a> {
+    // Iterate over the keys from lower up to, but without, upper.
+    #[never_panics]
+    pub fn range(&mut self, store: &[u8], lower: &[u8], upper: Option<&[u8]>, reverse: bool) -> Go<Iter>
+        total_if { stores.Ready self.old }
+        ensures { (it : _) → result ≡ Ok it → spec.Ranges self.old self.new store.now lower.now (iavl.now upper) reverse it }
+        ensures opened { stores.Ready self.old → (it : _) → result ≡ Ok it → spec.Opened self.old store.now }
+        ensures quiet { stores.Quiet self.old self.new }
+    {
+        let slot = self.slot(store)?;
+        let (cache, tree) = self.part(slot)?;
+        let upper = match upper {
+            Some(end) => Some(end.to_vec()),
+            None => None,
+        };
+        let rest = Rest { mark: cache.mark(), stack: vec![cache.root(tree)], row: None, lower: lower.to_vec(), upper, reverse };
+        let mut iter = Iter { slot, rest, current: None, started: false };
+        iter.advance(self)?;
+        iter.charge(self)?;
+        Ok(iter)
+    }
+    #[never_panics]
+    pub fn iter(&mut self, store: &[u8], prefix: &[u8]) -> Go<Iter>
+        total_if { stores.Ready self.old }
+        ensures { (it : _) → result ≡ Ok it → spec.Ranges self.old self.new store.now prefix.now (state.ceiling prefix.now) false it }
+        ensures opened { stores.Ready self.old → (it : _) → result ≡ Ok it → spec.Opened self.old store.now }
+        ensures quiet { stores.Quiet self.old self.new }
+    {
+        self.range(store, prefix, prefix_end(prefix).as_deref(), false)
+    }
+    #[never_panics]
+    pub fn iter_back(&mut self, store: &[u8], prefix: &[u8]) -> Go<Iter>
+        total_if { stores.Ready self.old }
+        ensures { (it : _) → result ≡ Ok it → spec.Ranges self.old self.new store.now prefix.now (state.ceiling prefix.now) true it }
+        ensures opened { stores.Ready self.old → (it : _) → result ≡ Ok it → spec.Opened self.old store.now }
+        ensures quiet { stores.Quiet self.old self.new }
+    {
+        self.range(store, prefix, prefix_end(prefix).as_deref(), true)
+    }
+    // All pairs below a prefix, with the gas of a full iteration.
+    #[never_panics]
+    pub fn pairs(&mut self, store: &[u8], prefix: &[u8]) -> Go<Vec<(Vec<u8>, Vec<u8>)>>
+        total_if { stores.Ready self.old }
+        ensures { (out : _) → result ≡ Ok out → (w m : _) → stores.Opens self.old store.now w m → spec.rows out ≡ spec.section false prefix.now (state.ceiling prefix.now) w m }
+        ensures quiet { stores.Quiet self.old self.new }
+    {
+        let mut iter = self.iter(store, prefix)?;
+        let mut out = Vec::new();
+        while let Some(pair) = iter.next(self)? {
+            out.push(pair);
+        }
+        Ok(out)
+    }
+}

@@ -1,0 +1,273 @@
+// A transfer message, from its bytes to the coins of its accounts.
+use crate::{
+    accounts,
+    balances::Due,
+    go_text::go_string,
+    meter::{Meter, TxFailure},
+    overlay::Cache,
+    proto::Msg,
+    rules::same,
+    send::Share,
+    state::Tree,
+    transfers::{MULTI, Payment, Transfer, transfer},
+    vesting,
+};
+ghost { use Rattle.app.specs.Accounts as holder };
+ghost { use Rattle.app.specs.Balances as bank };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Limbs as limbs };
+ghost { use Rattle.app.specs.Carry as spec };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+ghost { use Rattle.app.specs.Transfers as transfers };
+ghost { use Rattle.app.specs.Vesting as vests };
+
+type Res<T> = Result<T, &'static str>;
+
+// The addresses of the module accounts that cannot receive funds. The last one
+// is that of x/fibre, which some networks do not have.
+const BLOCKED: [[u8; 20]; 11] = [
+    // fee_collector
+    [241, 130, 150, 118, 219, 87, 118, 130, 233, 68,
+        252, 52, 147, 212, 81, 182, 127, 243, 226, 159],
+    // distribution
+    [147, 53, 72, 69, 3, 2, 116, 205, 75, 241,
+        104, 106, 189, 96, 171, 40, 236, 82, 225, 167],
+    // mint
+    [220, 111, 23, 187, 236, 130, 79, 255, 143, 134,
+        88, 121, 102, 178, 4, 125, 182, 171, 115, 103],
+    // bonded_tokens_pool
+    [79, 234, 118, 66, 123, 131, 69, 134, 30, 128,
+        163, 84, 10, 138, 157, 147, 111, 211, 147, 145],
+    // not_bonded_tokens_pool
+    [89, 17, 184, 68, 215, 188, 34, 70, 84, 254,
+        13, 205, 22, 186, 189, 45, 37, 63, 47, 223],
+    // transfer
+    [39, 245, 118, 202, 251, 178, 99, 237, 68, 190,
+        139, 208, 148, 246, 97, 20, 218, 38, 135, 119],
+    // interchainaccounts
+    [103, 215, 116, 116, 202, 142, 58, 88, 18, 222,
+        50, 58, 40, 215, 198, 218, 107, 62, 79, 41],
+    // hyperlane
+    [216, 49, 1, 59, 169, 29, 125, 163, 68, 124,
+        105, 192, 78, 37, 185, 68, 252, 134, 26, 229],
+    // warp
+    [218, 158, 150, 180, 1, 218, 120, 236, 9, 67,
+        46, 45, 45, 57, 190, 120, 105, 159, 81, 103],
+    // forwarding
+    [139, 117, 35, 236, 235, 222, 122, 39, 172, 170,
+        235, 235, 209, 50, 153, 78, 198, 116, 24, 136],
+    // fibre
+    [20, 45, 49, 234, 213, 79, 195, 56, 142, 230,
+        203, 251, 136, 117, 119, 76, 37, 193, 218, 218],
+];
+
+// Whether an address is one of these accounts.
+#[total]
+pub fn closed(addr: &[u8], fibre: bool) -> bool
+    ensures { result ≡ true ↔ spec.Closed fibre addr.now }
+{
+    let known = if fibre { BLOCKED.len() } else { BLOCKED.len() - 1 };
+    let mut i = 0usize;
+    while i < known {
+        if same(&BLOCKED[i], addr) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// The coins of a vesting account that cannot leave it yet.
+#[total]
+pub fn locked_of(account: Option<&[u8]>, now: usize, denom: &[u8]) -> Res<Vec<u8>>
+    ensures { (v : _) → result ≡ Ok v → spec.Locks account now denom.now (limbs.decimal v) }
+{
+    match account {
+        Some(raw) => vesting::locked_digits(raw, now, denom),
+        None => Ok(vec![48]),
+    }
+}
+
+#[total]
+fn dues<'a>(coins: &'a [(&'a [u8], String)], record: Option<&[u8]>, now: usize) -> Vec<Due<'a>>
+    ensures { bank.dues result ≡ transfers.rows coins.now }
+{
+    let mut out = Vec::with_capacity(coins.len());
+    for (denom, n) in coins {
+        out.push(Due { denom, amount: n.as_bytes().to_vec(), locked: locked_of(record, now, denom) });
+    }
+    out
+}
+
+#[total]
+fn share<'a>(output: &'a Payment<'_>) -> Share<'a>
+    ensures { spec.Part output.now result }
+{
+    let mut coins = Vec::with_capacity(output.coins.len());
+    for (denom, n) in &output.coins {
+        coins.push((*denom, n.as_bytes().to_vec()));
+    }
+    Share { to: &output.addr, coins }
+}
+
+#[total]
+fn shares<'a>(outputs: &'a [Payment<'_>]) -> Vec<Share<'a>>
+    ensures { spec.Parts outputs.now result }
+{
+    let mut out = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        out.push(share(output));
+    }
+    out
+}
+
+impl Cache {
+    // Whether each of these denominations can be sent.
+    #[never_panics]
+    pub fn check_metered(&self, tree: &Tree, coins: &[(&[u8], String)], meter: &mut Meter) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.now tree.now) }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root self.now tree.now) m → result ≡ Ok tt → spec.AllSendable self.now m (transfers.rows coins.now) }
+    {
+        let params = self.read(tree, &[5]).ok_or("missing bank params")?;
+        meter.read(1, params.len())?;
+        for (denom, _) in coins {
+            if !self.sendable(tree, params, denom, meter)? {
+                let denom = std::str::from_utf8(denom).map_err(|_| "invalid denomination")?;
+                let reason = format!("{denom} transfers are currently disabled: send transactions are disabled");
+                *meter.failure = Some(TxFailure { code: 5, space: b"bank", gas: meter.used, gas_wanted: true, reason });
+                return Err("send disabled");
+            }
+        }
+        Ok(())
+    }
+    // Send the coins of a message. A receiver without an account gets one if the
+    // caller gives the accounts.
+    #[never_panics]
+    pub fn move_metered(&mut self, tree: &Tree, tx: &Transfer<'_>, record: Option<&[u8]>, now: usize, meter: &mut Meter, receiver: Option<(&mut Cache, &Tree)>) -> Res<()>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) × ((c t : _) → receiver ≡ Some (c, t) → ends.CanRead t.now.nodes (overlay.root c.old t.now)) }
+        ensures moves { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok tt → spec.Carries self.old self.new m tx.now }
+        ensures frozen { (n : _) → self.old.frozen ≡ Some n → result ≡ Ok tt → spec.Recovers n.now tx.now }
+        ensures supply { bank.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+        ensures accounts { (c t : _) → receiver ≡ Some (c, t) → overlay.Same c.old c.new }
+    {
+        let from = &tx.input.addr;
+        let size = match record {
+            Some(raw) => raw.len(),
+            None => 0,
+        };
+        meter.read(from.len().saturating_add(1), size)?;
+        let paid = dues(&tx.input.coins, record, now);
+        let shares = shares(&tx.outputs);
+        match receiver {
+            Some((auth, accounts)) => self.send(tree, from, paid, shares, meter, auth, Some(accounts)),
+            None => self.send(tree, from, paid, shares, meter, &mut Cache::new(), None),
+        }
+    }
+}
+
+// Make the vesting account of a message. The address had no account before.
+#[never_panics]
+pub fn create_vesting(cache: &mut Cache, tree: &Tree, addr: &[u8], m: &Msg, meter: &mut Meter) -> Res<()>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures fresh { (map : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) map → result ≡ Ok tt → holder.view cache.old map (holder.account_key addr.now) ≡ None }
+    ensures own { (map : _) → result ≡ Ok tt → spec.Vests (holder.view cache.new map (holder.account_key addr.now)) m.now.fields }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let old = cache.read(tree, &accounts::account_key(addr));
+    let size = match old {
+        Some(raw) => raw.len(),
+        None => 0,
+    };
+    let known = old.is_some();
+    meter.read(addr.len().saturating_add(1), size)?;
+    if known {
+        return Err(meter.reject(18, format!("account {} already exists: invalid request", go_string(m.b(2)))));
+    }
+    let number = match cache.read(tree, &[2]) {
+        Some(raw) => raw.len(),
+        None => 0,
+    };
+    meter.read(1, number)?;
+    meter.write(1, 8)?;
+    accounts::receive(cache, tree, addr)?;
+    let base = accounts::base(accounts::signer_record(cache, tree, addr)?)?;
+    let record = vesting::create(base, m)?;
+    meter.account(addr.len(), 0, record.len())?;
+    cache.set(accounts::account_key(addr), Some(record));
+    Ok(())
+}
+
+// The address of a receiver, as the message writes it.
+#[total]
+fn receiver<'a>(any: &Msg, raw: &Msg<'a>, index: usize) -> Res<&'a [u8]> {
+    if !same(any.b(1), MULTI) {
+        return Ok(raw.b(2));
+    }
+    let outputs = raw.many(2);
+    match outputs.get(index) {
+        Some(output) => Ok(Msg::parse(output)?.b(1)),
+        None => Err("missing output"),
+    }
+}
+
+// Whether an account that cannot receive funds is among the receivers.
+#[total]
+fn first_closed(outputs: &[Payment<'_>], fibre: bool) -> Option<usize>
+    ensures { result ≡ None → spec.AllOpen fibre outputs.now }
+{
+    let mut i = 0usize;
+    while i < outputs.len() {
+        if closed(&outputs[i].addr, fibre) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// Read a transfer message and move its coins. `closes` says that some accounts
+// cannot receive funds, which older releases did not enforce.
+#[never_panics]
+pub fn execute<'a>(bank: &mut Cache, tree: &Tree, any: &Msg<'a>, now: usize, auth: Option<(&mut Cache, &Tree)>, closes: bool, meter: &mut Meter) -> Res<Transfer<'a>>
+    total_if { ends.CanRead tree.now.nodes (overlay.root bank.old tree.now) × ((c t : _) → auth ≡ Some (c, t) → ends.CanRead t.now.nodes (overlay.root c.old t.now)) }
+    ensures reads { (t : _) → result ≡ Ok t → transfers.Reads any.now.fields t }
+    ensures whole { (m t : _) → state.Map tree.now.nodes (overlay.root bank.old tree.now) m → result ≡ Ok t → spec.Whole bank.old bank.new m t }
+    ensures moves { (m t : _) → state.Map tree.now.nodes (overlay.root bank.old tree.now) m → result ≡ Ok t → spec.Carries bank.old bank.new m t }
+    ensures enabled { (m t : _) → state.Map tree.now.nodes (overlay.root bank.old tree.now) m → result ≡ Ok t → spec.AllSendable bank.old m (transfers.rows t.input.coins) }
+    ensures open { (t : _) → closes ≡ true → result ≡ Ok t → spec.AllOpen (not bank.old.no_fibre) t.outputs }
+    ensures frozen { (n t : _) → bank.old.frozen ≡ Some n → result ≡ Ok t → spec.Recovers n.now t }
+    ensures supply { spec.Steady bank.old bank.new }
+    ensures rest { overlay.Same bank.old bank.new }
+{
+    let tx = match transfer(any) {
+        Ok(tx) => tx,
+        Err((code, space, reason)) => {
+            *meter.failure = Some(TxFailure { code, space, reason, gas: meter.used, gas_wanted: true });
+            return Err("invalid transfer");
+        }
+    };
+    bank.check_metered(tree, &tx.input.coins, meter)?;
+    let raw = Msg::parse(any.b(2))?;
+    if closes {
+        if let Some(index) = first_closed(&tx.outputs, !bank.no_fibre) {
+            let addr = go_string(receiver(any, &raw, index)?);
+            return Err(meter.reject(4, format!("{addr} is not allowed to receive funds: unauthorized")));
+        }
+    }
+    match auth {
+        Some((cache, accounts)) => {
+            if same(any.b(1), vesting::CREATE) {
+                match tx.outputs.first() {
+                    Some(output) => create_vesting(cache, accounts, &output.addr, &raw, meter)?,
+                    None => return Err("missing output"),
+                }
+            }
+            let record = accounts::signer_record(cache, accounts, &tx.input.addr)?.to_vec();
+            bank.move_metered(tree, &tx, Some(&record), now, meter, Some((cache, accounts)))?;
+        }
+        None => bank.move_metered(tree, &tx, None, now, meter, None)?,
+    }
+    Ok(tx)
+}

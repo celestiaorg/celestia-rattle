@@ -4,153 +4,40 @@ use crate::sdk_math::Value;
 use crate::{
     Res, bank,
     cache::Cache,
-    cursor::Cursor,
     gas::Meter,
-    proto::{Msg, bytes, integer, message},
+    proto::{Msg, bytes, first, integer, message, scalar},
     staking::{self, operator},
+    stakes::named,
     state::Tree,
-    unbond::{id_key, pair_key, sortable_time},
+    unbond::pair_key,
+    stake_gas,
 };
+// `completions.rt` has the queue, with proofs.
+pub use crate::completions::keys;
+use crate::completions::arrivals;
+// `redelegations.rt` has the entries, with proofs.
+pub use crate::redelegations::{encode_response, source_parts, triple};
+use crate::redelegations::schedule;
+// `pursuit.rt` has the steps of a slash and their sums, with proofs.
+use crate::pursuit::{Burns, claim, find};
+// `relocate.rt` has the checks and the end of a redelegation, with proofs.
+use crate::relocate::{Gate, Wait, gate, wait};
 pub const URL: &[u8] = b"/cosmos.staking.v1beta1.MsgBeginRedelegate";
 
-pub fn triple(prefix: u8, a: &[u8], b: &[u8], c: &[u8]) -> Vec<u8> {
-    let mut key = pair_key(prefix, a, b);
-    key.push(c.len() as u8);
-    key.extend_from_slice(c);
-    key
-}
-pub fn keys(m: &Msg) -> Res<[Vec<u8>; 3]> {
-    let del = bank::account(m.b(1))?;
-    let src = operator(m.b(2))?;
-    let dst = operator(m.b(3))?;
-    Ok([
-        triple(0x34, &del, &src, &dst),
-        triple(0x35, &src, &del, &dst),
-        triple(0x36, &dst, &del, &src),
-    ])
-}
-pub fn val(op: &[u8]) -> Vec<u8> {
-    let mut k = vec![0x21, op.len() as u8];
-    k.extend_from_slice(op);
-    k
-}
-fn schedule(
-    cache: &mut Cache,
-    tree: &Tree,
-    msg: &Msg,
-    height: usize,
-    time: &[u8],
-    amount: u128,
-    shares: Value,
-    gas: &mut Meter,
-) -> Res<Vec<u8>> {
-    let [k, src, dst] = keys(msg)?;
-    let mut addresses = message(1, msg.b(1));
-    bytes(&mut addresses, 2, msg.b(2));
-    bytes(&mut addresses, 3, msg.b(3));
-    let last = cache.read(tree, &[0x37]).unwrap_or(&[]);
-    gas.read(1, last.len())?;
-    gas.write(1, 8)?;
-    let id = if last.is_empty() {
-        1
-    } else {
-        usize::from_be_bytes(last.try_into().map_err(|_| "bad staking ID")?)
-            .checked_add(1)
-            .ok_or("staking ID overflow")?
-    };
-    let mut entry = Vec::new();
-    integer(&mut entry, 1, height);
-    bytes(&mut entry, 2, time);
-    bytes(&mut entry, 3, amount.to_string().as_bytes());
-    bytes(&mut entry, 4, &shares.encode());
-    integer(&mut entry, 5, id);
-    let old = cache.read(tree, &k);
-    gas.read(k.len(), old.unwrap_or(&[]).len())?;
-    let mut record = old.unwrap_or(&addresses).to_vec();
-    bytes(&mut record, 4, &entry);
-    gas.write(k.len(), record.len())?;
-    gas.write(src.len(), 0)?;
-    gas.write(dst.len(), 0)?;
-    gas.write(9, k.len())?;
-    gas.write(9, 8)?;
-    cache.set(vec![0x37], Some(id.to_be_bytes().to_vec()));
-    cache.set(id_key(0x38, id), Some(k.clone()));
-    cache.set(id_key(0x39, id), Some(2usize.to_be_bytes().to_vec()));
-    cache.set(k, Some(record));
-    cache.set(src, Some(Vec::new()));
-    cache.set(dst, Some(Vec::new()));
-    let t = Msg::parse(time)?;
-    let mut q = vec![0x42];
-    q.extend_from_slice(&sortable_time(t.n(1) as i64 as i128, t.n(2))?);
-    let mut slice = cache.read(tree, &q).unwrap_or(&[]).to_vec();
-    gas.read(q.len(), slice.len())?;
-    bytes(&mut slice, 1, &addresses);
-    gas.write(q.len(), slice.len())?;
-    let mut stamp = crate::table::part(&q, 1, 19).to_vec();
-    stamp.push(90);
-    cache.set(q, Some(slice));
-    Ok(stamp)
-}
-
 pub fn mature(cache: &mut Cache, tree: &Tree, now: (i64, usize), out: &mut Vec<u8>) -> Res<()> {
-    let limit = sortable_time(now.0 as i128, now.1)?;
-    // The queue up to this time, and this time too.
-    let end = [&[0x42], limit.as_slice(), &[0]].concat();
-    let due = Cursor::between(cache, tree, vec![0x42], Some(end), false);
-    let due: Vec<Vec<u8>> = due.map(|(q, _)| q.to_vec()).collect();
-    for q in due {
-        let raw = cache.read(tree, &q).ok_or("missing queue")?.to_vec();
-        cache.set(q, None);
-        for item in Msg::parse(&raw)?.many(1) {
-            let [k, src, dst] = keys(&Msg::parse(item)?)?;
-            let Some(old) = cache.read(tree, &k) else {
-                continue;
-            };
-            let mut record = item.to_vec();
-            let mut sum = 0u128;
-            let mut ids = Vec::new();
-            for raw in Msg::parse(old)?.many(4) {
-                let e = Msg::parse(raw)?;
-                let t = Msg::parse(e.b(2))?;
-                if (t.n(1) as i64, t.n(2)) <= now && e.n(6) == 0 {
-                    ids.push(e.n(5));
-                    sum = sum
-                        .checked_add(crate::mint::amount(e.b(3))?)
-                        .ok_or("redelegation overflow")?;
-                } else {
-                    bytes(&mut record, 4, raw);
-                }
-            }
-            let m = Msg::parse(item)?;
-            let value = if sum == 0 {
-                String::new()
-            } else {
-                format!("{}utia", sum)
-            };
-            crate::events::block(
-                out,
-                crate::events::END,
-                b"complete_redelegation",
-                &[
-                    (b"amount", value.as_bytes()),
-                    (b"delegator", m.b(1)),
-                    (b"source_validator", m.b(2)),
-                    (b"destination_validator", m.b(3)),
-                ],
-            );
-            for id in ids {
-                cache.set(id_key(0x38, id), None);
-            }
-            if record.len() == item.len() {
-                for key in [k, src, dst] {
-                    cache.set(key, None);
-                }
-            } else {
-                cache.set(k, Some(record));
-                cache.set(src, Some(Vec::new()));
-                cache.set(dst, Some(Vec::new()));
-            }
-        }
+    for done in arrivals(cache, tree, now)? {
+        let m = Msg::parse(&done.pair)?;
+        crate::events::block(
+            out,
+            crate::events::END,
+            b"complete_redelegation",
+            &[
+                (b"amount", crate::unbond::coins(done.sum).as_bytes()),
+                (b"delegator", m.b(1)),
+                (b"source_validator", m.b(2)),
+                (b"destination_validator", m.b(3)),
+            ],
+        );
     }
     Ok(())
 }
@@ -205,53 +92,12 @@ pub fn begin(
     let mut request = message(1, msg.b(1));
     bytes(&mut request, 2, msg.b(2));
     bytes(&mut request, 3, msg.b(4));
-    staking::check_delegate(stake, tree, &Msg::parse(&request)?, URL, &set.queue, gas)?;
-    if src == dst {
-        return Err(reject(gas, 29, "cannot redelegate to the same validator"));
-    }
+    staking::check_delegate(stake, tree, &Msg::parse(&request)?, URL, &set.roll.queue, gas)?;
     let params = stake.read(tree, &[0x51]).ok_or("missing params")?.to_vec();
-    let p = Msg::parse(&params)?;
-    let source = val(&src);
-    let dest = val(&dst);
-    let target = stake.read(tree, &dest);
-    gas.read(dest.len(), target.unwrap_or_default().len())?;
-    let Some(target) = target else {
-        return Err(reject(
-            gas,
-            31,
-            "redelegation destination validator not found",
-        ));
+    let no_rate = match gate(stake, tree, &params, &del, &src, &dst, gas)? {
+        Gate::Shut(code, reason) => return Err(reject(gas, code, reason)),
+        Gate::Open(empty) => empty,
     };
-    let target = Msg::parse(target)?;
-    let no_rate = target.b(5) == b"0" && target.b(6) != b"0";
-    gas.read(
-        source.len(),
-        stake.read(tree, &source).unwrap_or_default().len(),
-    )?;
-    let mut incoming = Cursor::below(stake, tree, &pair_key(0x36, &src, &del));
-    if let Some((k, _)) = incoming.next() {
-        gas.charge(k.len().saturating_mul(3), "ValuePerByte")?;
-        gas.charge(30, "IterNextFlat")?;
-        return Err(reject(
-            gas,
-            32,
-            "redelegation to this validator already in progress; first redelegation to this validator must complete before next redelegation",
-        ));
-    }
-    gas.charge(30, "IterNextFlat")?;
-    let key = triple(0x34, &del, &src, &dst);
-    let pending = stake.read(tree, &key);
-    gas.read(key.len(), pending.unwrap_or_default().len())?;
-    if let Some(raw) = pending {
-        gas.read(1, params.len())?;
-        if Msg::parse(raw)?.many(4).len() >= p.n(3) {
-            return Err(reject(
-                gas,
-                33,
-                "too many redelegation entries for (delegator, src-validator, dst-validator) tuple",
-            ));
-        }
-    }
     let mut paid = [None, None];
     let mut bonded = [false; 2];
     let mut n = 0u128;
@@ -264,15 +110,11 @@ pub fn begin(
                 "cannot delegate to validators with invalid (zero) ex-rate",
             ));
         }
-        let mut body = message(1, msg.b(1));
-        bytes(&mut body, 2, msg.b(i.saturating_add(2)));
-        if i == 0 {
-            bytes(&mut body, 3, msg.b(4));
+        let body = if i == 0 {
+            request.clone()
         } else {
-            let mut coin = message(1, b"utia");
-            bytes(&mut coin, 2, n.to_string().as_bytes());
-            bytes(&mut body, 3, &coin);
-        }
+            crate::unbonding::onward(msg.b(1), msg.b(3), n)
+        };
         let d = pair_key(0x31, &del, op);
         gas.read(d.len(), stake.read(tree, &d).unwrap_or_default().len())?;
         let old = stake.clone();
@@ -280,7 +122,7 @@ pub fn begin(
         if crate::distribution::before(rewards, dist, stake, tree, &body, height)? {
             crate::table::put(&mut paid, i, Some(staking::operator_name(stake, tree, op)?));
         }
-        let change = set.delegate(stake, tree, &body, i == 0, true)?;
+        let change = set.roll.change_shares(stake, tree, &body, i == 0, true, None)?;
         n = change.amount;
         issued = change.shares;
         crate::table::put(&mut bonded, i, change.bonded);
@@ -299,16 +141,7 @@ pub fn begin(
             gas,
             |meter| {
                 if i == 0 {
-                    staking::write_unbond(
-                        &old,
-                        stake,
-                        tree,
-                        op,
-                        &del,
-                        change.removed.as_deref(),
-                        meter,
-                        true,
-                    )
+                    stake_gas::unbond_shares(&old, stake, tree, op, &del, change.removed.as_deref(), meter)
                 } else {
                     if bonded[0] != bonded[1] {
                         meter.read(1, params.len())?;
@@ -318,21 +151,12 @@ pub fn begin(
                             )?;
                         }
                     }
-                    staking::write_delegate(stake, tree, op, &del, meter)
+                    stake_gas::delegate(stake, tree, op, &del, meter)
                 }
             },
         )?;
         if i == 0 {
-            staking::write_unbond(
-                &old,
-                stake,
-                tree,
-                op,
-                &del,
-                change.removed.as_deref(),
-                gas,
-                false,
-            )?;
+            stake_gas::unbond_validator(stake, tree, op, change.removed.as_deref(), gas)?;
             if change.removed.is_some() {
                 crate::distribution::charge_removal(
                     gas,
@@ -355,38 +179,20 @@ pub fn begin(
             }
         }
     }
-    let raw = stake.read(tree, &source);
-    gas.read(source.len(), raw.unwrap_or_default().len())?;
-    let raw = raw.ok_or_else(|| reject(gas, 3, "validator does not exist"))?;
-    gas.read(1, params.len())?;
-    let v = Msg::parse(raw)?;
     let mut time = Vec::new();
-    let stamp = if v.n(4) == 1 {
-        integer(&mut time, 1, (-62135596800i64) as usize);
-        b"0001-01-01T00:00:00Z".to_vec()
-    } else {
-        let h = if v.n(4) == 2 {
-            time = v.b(9).to_vec();
-            v.n(8)
-        } else {
-            let (seconds, nanos) = set.queue.completion(p.b(1))?;
-            integer(&mut time, 1, seconds as usize);
-            integer(&mut time, 2, nanos);
-            height
-        };
-        let mut canonical = message(1, &crate::address::encode(&del));
-        bytes(&mut canonical, 2, &msg.b(2).to_ascii_lowercase());
-        bytes(&mut canonical, 3, &msg.b(3).to_ascii_lowercase());
-        schedule(
-            stake,
-            tree,
-            &Msg::parse(&canonical)?,
-            h,
-            &time,
-            n,
-            issued,
-            gas,
-        )?
+    let stamp = match wait(stake, tree, &params, &src, &set.roll.queue, height, gas)? {
+        Wait::Gone => return Err(reject(gas, 3, "validator does not exist")),
+        Wait::Never => {
+            integer(&mut time, 1, (-62135596800i64) as usize);
+            b"0001-01-01T00:00:00Z".to_vec()
+        }
+        Wait::Until(h, end) => {
+            time = end;
+            let mut addresses = message(1, &crate::address::encode(&del));
+            bytes(&mut addresses, 2, &msg.b(2).to_ascii_lowercase());
+            bytes(&mut addresses, 3, &msg.b(3).to_ascii_lowercase());
+            schedule(stake, tree, &del, &src, &dst, &addresses, h, &time, n, &issued, gas)?
+        }
     };
     let asked = Msg::parse(msg.b(4))?;
     let mut coin = crate::txdecode::canonical_int(asked.b(2))?;
@@ -416,56 +222,26 @@ pub fn slash(
     factor: u128,
     out: &mut Vec<u8>,
 ) -> Res<(u128, u128, u128)> {
-    use crate::{
-        events::{BEGIN, block, block_burn},
-        mint::amount,
-    };
-    const SCALE: u128 = 1_000_000_000_000_000_000;
+    use crate::events::{BEGIN, block, block_burn};
     if factor == 0 || infraction >= height {
         return Ok((0, 0, 0));
     }
     let mut prefix = vec![0x35, src.len() as u8];
     prefix.extend_from_slice(src);
-    let mut assessed = 0u128;
-    let mut active = 0u128;
-    let mut pending = 0u128;
+    let mut burns = Burns::new();
     for index in stake.prefix_keys(tree, &prefix) {
-        let tail = crate::table::tail(&index, prefix.len());
-        let (del, dst) = source_parts(tail)?;
-        let k = triple(0x34, del, src, dst);
-        let record = stake.read(tree, &k).ok_or("missing redelegation")?.to_vec();
-        let red = Msg::parse(&record)?;
-        let mut bonded = 0u128;
-        let mut waiting = 0u128;
+        let moved = find(stake, tree, src, &index)?;
+        let red = Msg::parse(&moved.record)?;
         for raw in red.many(4) {
-            let e = Msg::parse(raw)?;
-            let t = Msg::parse(e.b(2))?;
-            if e.n(1) < infraction || ((t.n(1) as i64, t.n(2)) <= set.queue.now() && e.n(6) == 0) {
-                continue;
-            }
-            let charge = staking::mul_div(amount(e.b(3))?, factor, SCALE)?.0;
-            assessed = assessed.checked_add(charge).ok_or("penalty overflow")?;
-            let released =
-                slash_pending(stake, tree, del, dst, infraction, set.queue.now(), charge)?;
-            waiting = waiting.checked_add(released).ok_or("burn overflow")?;
-            if released == charge {
-                continue;
-            }
-            let Some(old) = stake.read(tree, &pair_key(0x31, del, dst)) else {
+            let Some(due) = claim(stake, tree, &moved, raw, factor, infraction, set.roll.queue.now())? else {
                 continue;
             };
-            let balance = Value::stored(Msg::parse(old)?.b(3))?;
-            let reduction = Value::stored(e.b(4))?.fixed(factor, true)?;
-            let shares = if balance.cmp(&reduction).is_lt() {
-                balance
-            } else {
-                reduction
-            };
-            if shares.zero() {
+            burns.claim(due.charge, due.released)?;
+            let Some(shares) = due.shares else {
                 continue;
-            }
-            let mut body = message(1, red.b(1));
-            bytes(&mut body, 2, red.b(3));
+            };
+            let mut body = first(1, red.b(1));
+            scalar(&mut body, 2, red.b(3));
             if let Some(store) = dist {
                 if crate::distribution::before(rewards, store, stake, tree, &body, height)? {
                     block(
@@ -480,7 +256,7 @@ pub fn slash(
                     );
                 }
             }
-            let change = set.change_shares(stake, tree, &body, true, true, Some(shares))?;
+            let change = set.roll.change_shares(stake, tree, &body, true, true, Some(shares))?;
             if let Some(store) = dist {
                 crate::distribution::after(
                     rewards,
@@ -492,76 +268,13 @@ pub fn slash(
                     change.prior_rate,
                 )?
             }
-            let bucket = if change.bonded {
-                &mut bonded
-            } else {
-                &mut waiting
-            };
-            *bucket = bucket.checked_add(change.amount).ok_or("burn overflow")?;
+            burns.pay(change.bonded, change.amount)?;
         }
+        let (bonded, waiting) = burns.close()?;
         block_burn(out, BEGIN, b"bonded_tokens_pool", bonded);
         block_burn(out, BEGIN, b"not_bonded_tokens_pool", waiting);
-        active = active.checked_add(bonded).ok_or("burn overflow")?;
-        pending = pending.checked_add(waiting).ok_or("burn overflow")?;
     }
-    Ok((assessed, active, pending))
-}
-
-// Destination unbondings are charged before live delegation shares.
-fn slash_pending(
-    stake: &mut Cache,
-    tree: &Tree,
-    del: &[u8],
-    dst: &[u8],
-    infraction: usize,
-    now: (i64, usize),
-    mut remaining: u128,
-) -> Res<u128> {
-    let k = pair_key(0x32, del, dst);
-    let Some(raw) = stake.read(tree, &k) else {
-        return Ok(0);
-    };
-    let d = Msg::parse(raw)?;
-    let charge = remaining;
-    let mut next = message(1, d.b(1));
-    bytes(&mut next, 2, d.b(2));
-    for item in d.many(3) {
-        let e = Msg::parse(item)?;
-        let end = Msg::parse(e.b(2))?;
-        let balance = crate::mint::amount(e.b(4))?;
-        if remaining == 0
-            || balance == 0
-            || e.n(1) < infraction
-            || ((end.n(1) as i64, end.n(2)) <= now && e.n(6) == 0)
-        {
-            bytes(&mut next, 3, item);
-            continue;
-        }
-        let taken = remaining.min(balance);
-        remaining -= taken;
-        let mut entry = vec![];
-        integer(&mut entry, 1, e.n(1));
-        bytes(&mut entry, 2, e.b(2));
-        bytes(&mut entry, 3, e.b(3));
-        bytes(&mut entry, 4, (balance - taken).to_string().as_bytes());
-        integer(&mut entry, 5, e.n(5));
-        integer(&mut entry, 6, e.n(6));
-        bytes(&mut next, 3, &entry);
-    }
-    if charge != remaining {
-        stake.set(k, Some(next));
-        stake.set(pair_key(0x33, dst, del), Some(vec![]))
-    }
-    Ok(charge.saturating_sub(remaining))
-}
-pub fn source_parts(tail: &[u8]) -> Res<(&[u8], &[u8])> {
-    let n = *tail.first().ok_or("missing redelegator")? as usize;
-    let del = tail.get(1..1 + n).ok_or("bad redelegator")?;
-    let dst = tail.get(2 + n..).ok_or("bad destination")?;
-    if tail[1 + n] as usize != dst.len() {
-        return Err("invalid redelegation index");
-    }
-    Ok((del, dst))
+    Ok((burns.assessed, burns.active, burns.pending))
 }
 
 fn response(tree: &Tree, root: usize, raw: &[u8]) -> Res<Vec<u8>> {
@@ -569,38 +282,10 @@ fn response(tree: &Tree, root: usize, raw: &[u8]) -> Res<Vec<u8>> {
     let op = operator(r.b(3))?;
     encode_response(
         raw,
-        tree.at(root, &val(&op))
+        tree.at(root, &named(0x21, &op))
             .ok_or("missing destination validator")?,
     )
 }
-pub fn encode_response(raw: &[u8], validator: &[u8]) -> Res<Vec<u8>> {
-    let r = Msg::parse(raw)?;
-    let v = Msg::parse(validator)?;
-    let mut addresses = vec![];
-    for k in 1..=3 {
-        bytes(&mut addresses, k, r.b(k))
-    }
-    let mut out = message(1, &addresses);
-    for item in r.many(4) {
-        let e = Msg::parse(item)?;
-        let tokens = staking::tokens_from_shares(
-            crate::mint::amount(v.b(5))?,
-            &Value::stored(e.b(4))?,
-            &Value::stored(v.b(6))?,
-        )?;
-        let mut entry = vec![];
-        integer(&mut entry, 1, e.n(1));
-        for k in 2..=4 {
-            bytes(&mut entry, k, e.b(k))
-        }
-        integer(&mut entry, 5, e.n(5));
-        let mut converted = message(1, &entry);
-        bytes(&mut converted, 4, tokens.to_string().as_bytes());
-        bytes(&mut out, 2, &converted);
-    }
-    Ok(out)
-}
-
 pub fn query(tree: &Tree, root: usize, req: &Msg, addresses: &[Vec<u8>; 3]) -> Res<Vec<u8>> {
     if (1..=3).all(|k| !req.b(k).is_empty()) {
         let k = triple(0x34, &addresses[0], &addresses[1], &addresses[2]);

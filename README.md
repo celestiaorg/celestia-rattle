@@ -14,20 +14,21 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | | celestia-app (Go) | celestia-rs (Rust) | celestia-rattle |
 | --- | --- | --- | --- |
 | Memory safety | Garbage collector. Data races are possible. | Compiler checks, except `unsafe` code. | Proved for all sources and all inputs. |
-| Proofs of behaviour | None | None | 122 modules do what their specification says. No code of the application or the node panics. |
+| Proofs of behaviour | None | None | 190 modules do what their specification says. No code of the application or the node panics. |
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
 `python3 tests/proof_coverage.py` prints how much of the code has a proof. On
-2026-12-31, 1,408 of 5,618 functions (25.06%) are proved to return without a
-panic, and 1,366 of them (24.31%) have a contract that says what the result is.
+2026-12-31, 2,230 of 6,225 functions (35.82%) are proved to return without a
+panic, and 2,142 of them (34.41%) have a contract that says what the result is.
 Add `--files` for the modules without one.
 
-The 125 proved modules cover:
+The 251 proved modules cover:
 
 - **Consensus:** the steps, the lock and the choice of each vote, the count of
   votes, the checks of a block and of a commit, the turns of the proposers, the rules of
   evidence, the messages and timeouts, and the consensus log.
-- **Light client:** which headers and commits it trusts, and when trust ends.
+- **Light client:** which headers and commits it trusts, when trust ends, and how
+  it searches for a block and handles a conflict between its sources.
 - **Transactions:** the decoding of a transaction and its blobs, addresses, and
   the members of a multisig account.
 - **Signing:** the exact bytes that a validator signs, and the guard of its key.
@@ -35,7 +36,11 @@ The 125 proved modules cover:
   roots, and the commitment of a blob.
 - **State:** the state tree (IAVL), the stores of the application and of the
   consensus, the app hash and the proofs of another chain.
-- **Coins:** exact arithmetic, fees, gas, rewards, inflation, stakes and vesting.
+- **Other chains:** an IBC packet is received at most once, the steps of the IBC
+  handshakes, and the messages and the message tree of Hyperlane.
+- **Coins:** exact arithmetic, moves between accounts, fees, fee grants, gas, rewards,
+  inflation, stakes and vesting.
+- **Governance:** the count of votes, the deposits, and the voting periods.
 - **Network:** packets between peers, the mesh of peers, and the messages
   between the consensus and the application.
 - **Formats:** protobuf, JSON, SHA-256, Merkle trees, zlib and peer addresses.

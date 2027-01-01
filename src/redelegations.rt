@@ -1,0 +1,281 @@
+// Redelegations in the staking store. The destination gets the shares at once, and
+// the entry of a redelegation lets a slash of the source find them.
+use crate::fixed::Value;
+use crate::meter::Meter;
+use crate::minting::amount;
+use crate::money::share;
+use crate::overlay::Cache;
+use crate::pending::{append, fresh_id, number};
+use crate::proto::{Msg, bytes, integer, message};
+use crate::queue_keys::{pair_key, sortable_time};
+use crate::stake;
+use crate::state::Tree;
+use crate::table::{head, part, tail};
+use crate::unbonding::{Time, due, shown, time_of};
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.Redelegations as spec };
+ghost { use Rattle.app.specs.State as state };
+ghost { from std.List use [], ◌∷◌, ◌++◌, map };
+ghost { from native.List use length };
+
+type Res<T> = Result<T, &'static str>;
+const SCALE: u128 = 1_000_000_000_000_000_000;
+
+#[total]
+pub fn triple(prefix: u8, a: &[u8], b: &[u8], c: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.triple prefix a.now b.now c.now }
+{
+    let mut key = pair_key(prefix, a, b);
+    key.push(c.len() as u8);
+    key.extend_from_slice(c);
+    key
+}
+
+// The delegator and the destination in an entry of the index of a source, without
+// the prefix and the source.
+#[total]
+pub fn source_parts(rest: &[u8]) -> Res<(&[u8], &[u8])>
+    ensures { (delegator target : _) → result ≡ Ok (delegator, target) → rest.now ≡ length delegator.now ∷ (delegator.now ++ (length target.now ∷ target.now)) }
+{
+    if rest.is_empty() {
+        return Err("missing redelegator");
+    }
+    let n = rest[0] as usize;
+    let more = tail(rest, 1);
+    if more.len() <= n {
+        return Err("bad redelegator");
+    }
+    let target = tail(more, n + 1);
+    if more[n] as usize != target.len() {
+        return Err("invalid redelegation index");
+    }
+    Ok((head(more, n), target))
+}
+
+// Record a redelegation: its entry, its places in the indexes of both validators,
+// and its place in the queue. The result is the text of the end.
+#[never_panics]
+pub fn schedule(
+    cache: &mut Cache,
+    tree: &Tree,
+    delegator: &[u8],
+    source: &[u8],
+    target: &[u8],
+    addresses: &[u8],
+    height: usize,
+    time: &[u8],
+    coins: u128,
+    shares: &Value,
+    gas: &mut Meter,
+) -> Res<Vec<u8>>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (stamp : _) → result ≡ Ok stamp → spec.Schedules cache.old cache.new m delegator.now source.now target.now addresses.now height time.now coins shares.now }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    let k = triple(0x34, delegator, source, target);
+    let from = triple(0x35, source, delegator, target);
+    let to = triple(0x36, target, delegator, source);
+    let last = cache.read(tree, &[0x37]).unwrap_or(&[]);
+    gas.read(1, last.len())?;
+    gas.write(1, 8)?;
+    let id = fresh_id(cache, tree)?;
+    let mut entry = Vec::new();
+    integer(&mut entry, 1, height);
+    bytes(&mut entry, 2, time);
+    bytes(&mut entry, 3, &shown(coins));
+    bytes(&mut entry, 4, &shares.encode());
+    integer(&mut entry, 5, id);
+    let old = cache.read(tree, &k);
+    let size = match old {
+        Some(raw) => raw.len(),
+        None => 0,
+    };
+    gas.read(k.len(), size)?;
+    let mut record = old.unwrap_or(addresses).to_vec();
+    bytes(&mut record, 4, &entry);
+    gas.write(k.len(), record.len())?;
+    gas.write(from.len(), 0)?;
+    gas.write(to.len(), 0)?;
+    gas.write(9, k.len())?;
+    gas.write(9, 8)?;
+    let end = time_of(time)?;
+    let text = sortable_time(end.0 as i128, end.1)?;
+    let mut q = vec![0x42];
+    q.extend_from_slice(&text);
+    number(cache, id, k.clone(), 2);
+    cache.set(k, Some(record));
+    cache.set(from, Some(Vec::new()));
+    cache.set(to, Some(Vec::new()));
+    let before = cache.read(tree, &q).unwrap_or(&[]).len();
+    gas.read(q.len(), before)?;
+    append(cache, tree, q.clone(), addresses);
+    let after = cache.read(tree, &q).unwrap_or(&[]).len();
+    gas.write(q.len(), after)?;
+    let mut stamp = part(&text, 0, 19).to_vec();
+    stamp.push(90);
+    Ok(stamp)
+}
+
+// The part of the first coins of an entry that a slash takes. None if the slash
+// does not reach the entry: it is older than the fault, or complete and not held.
+#[total]
+pub fn penalty(raw: &[u8], factor: u128, infraction: usize, now: Time) -> Res<Option<u128>>
+    ensures { (n : _) → result ≡ Ok n → spec.Penalty raw.now factor infraction now n }
+{
+    let e = Msg::parse(raw)?;
+    let end = time_of(e.b(2))?;
+    if e.n(1) < infraction || (due(end, now) && e.n(6) == 0) {
+        return Ok(None);
+    }
+    Ok(Some(share(amount(e.b(3))?, factor, SCALE)?.0))
+}
+
+// The shares that a slash takes from the delegation at the destination. It can
+// have less than the entry says.
+#[total]
+pub fn reduction(raw: &[u8], factor: u128, delegation: &[u8]) -> Res<Value>
+    ensures { (v : _) → result ≡ Ok v → spec.Reduction raw.now factor delegation.now v }
+{
+    let balance = Value::stored(Msg::parse(delegation)?.b(3))?;
+    let part = Value::stored(Msg::parse(raw)?.b(4))?.fixed(factor, true)?;
+    Ok(if balance.cmp(&part).is_lt() { balance } else { part })
+}
+
+// An entry with the coins that its shares are worth now.
+#[total]
+fn answer(raw: &[u8], tokens: u128, shares: &Value) -> Res<Vec<u8>>
+    ensures { (p : _) → result ≡ Ok p → spec.Answer raw.now tokens shares.now p }
+{
+    let e = Msg::parse(raw)?;
+    let coins = stake::worth(tokens, &Value::stored(e.b(4))?, shares)?;
+    let mut entry = Vec::new();
+    integer(&mut entry, 1, e.n(1));
+    bytes(&mut entry, 2, e.b(2));
+    bytes(&mut entry, 3, e.b(3));
+    bytes(&mut entry, 4, e.b(4));
+    integer(&mut entry, 5, e.n(5));
+    let mut converted = message(1, &entry);
+    bytes(&mut converted, 4, &shown(coins));
+    Ok(message(2, &converted))
+}
+
+#[total]
+fn answers(items: Vec<&[u8]>, tokens: u128, shares: &Value) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Rows (spec.Answered tokens shares.now) (map (λ it. it.now) items) out [] }
+{
+    let mut out = Vec::new();
+    for item in items {
+        out.extend_from_slice(&answer(item, tokens, shares)?);
+    }
+    Ok(out)
+}
+
+// The answer to a query: the record of a redelegation, and the validator that got
+// the shares.
+#[total]
+pub fn encode_response(raw: &[u8], validator: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Response raw.now validator.now out }
+{
+    let r = Msg::parse(raw)?;
+    let v = Msg::parse(validator)?;
+    let tokens = amount(v.b(5))?;
+    let shares = Value::stored(v.b(6))?;
+    let mut addresses = message(1, r.b(1));
+    bytes(&mut addresses, 2, r.b(2));
+    bytes(&mut addresses, 3, r.b(3));
+    let list = answers(r.many(4), tokens, &shares)?;
+    let mut out = message(1, &addresses);
+    out.extend_from_slice(&list);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue_keys::id_key;
+
+    const DEL: [u8; 20] = [4; 20];
+    const FROM: [u8; 20] = [5; 20];
+    const TO: [u8; 32] = [6; 32];
+    const TENTH: u128 = 100_000_000_000_000_000;
+
+    fn end(seconds: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        integer(&mut out, 1, seconds);
+        out
+    }
+
+    #[test]
+    fn an_entry_is_in_each_index() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let addresses = message(1, b"me");
+        let mut failure = None;
+        let mut gas = Meter { used: 0, limit: usize::MAX, failure: &mut failure };
+        for (height, coins) in [(3, 70), (4, 30)] {
+            let shares = Value::factor(coins * 2);
+            let stamp = schedule(&mut cache, &tree, &DEL, &FROM, &TO, &addresses, height, &end(0), coins, &shares, &mut gas);
+            assert_eq!(stamp.unwrap(), b"1970-01-01T00:00:00Z");
+        }
+        let key = triple(0x34, &DEL, &FROM, &TO);
+        let record = Msg::parse(cache.read(&tree, &key).unwrap()).unwrap();
+        assert_eq!(record.b(1), b"me");
+        let entries = record.many(4);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(Msg::parse(entries[1]).unwrap().b(3), b"30");
+        for other in [triple(0x35, &FROM, &DEL, &TO), triple(0x36, &TO, &DEL, &FROM)] {
+            assert_eq!(cache.read(&tree, &other), Some(&[][..]));
+        }
+        assert_eq!(cache.read(&tree, &id_key(0x38, 2)), Some(&key[..]));
+        let queue = cache.prefix_keys(&tree, &[0x42]);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(cache.read(&tree, &queue[0]), Some(&[&message(1, &addresses)[..], &message(1, &addresses)[..]].concat()[..]));
+
+        // The fault must not be younger than the entry, and the entry must wait.
+        let first = entries[0];
+        assert_eq!(penalty(first, TENTH, 3, (-1, 0)), Ok(Some(7)));
+        assert_eq!(penalty(first, TENTH, 4, (-1, 0)), Ok(None));
+        assert_eq!(penalty(first, TENTH, 3, (0, 0)), Ok(None));
+        let mut held = first.to_vec();
+        integer(&mut held, 6, 1);
+        assert_eq!(penalty(&held, TENTH, 3, (0, 0)), Ok(Some(7)));
+
+        let mut delegation = Vec::new();
+        for (balance, taken) in [(5, 5), (14, 14), (90, 14)] {
+            delegation.clear();
+            bytes(&mut delegation, 3, &Value::factor(balance).encode());
+            let got = reduction(first, TENTH, &delegation).unwrap();
+            assert_eq!(got.encode(), Value::factor(taken).encode());
+        }
+    }
+
+    #[test]
+    fn the_index_of_a_source_reads_back() {
+        let key = triple(0x35, &FROM, &DEL, &TO);
+        assert_eq!(source_parts(&key[22..]), Ok((&DEL[..], &TO[..])));
+        for bad in [&[][..], &[0], &[2, 1, 1], &[1, 1, 3, 4], &[1, 1, 0, 4]] {
+            assert!(source_parts(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(source_parts(&[0, 0]), Ok((&[][..], &[][..])));
+    }
+
+    #[test]
+    fn the_answer_has_the_worth_of_the_shares() {
+        let mut entry = Vec::new();
+        integer(&mut entry, 1, 3);
+        bytes(&mut entry, 3, b"70");
+        bytes(&mut entry, 4, &Value::factor(140).encode());
+        let mut record = message(1, b"me");
+        bytes(&mut record, 4, &entry);
+        let mut validator = Vec::new();
+        bytes(&mut validator, 5, b"90");
+        bytes(&mut validator, 6, &Value::factor(200).encode());
+        let raw = encode_response(&record, &validator).unwrap();
+        let answer = Msg::parse(&raw).unwrap();
+        assert_eq!(Msg::parse(answer.b(1)).unwrap().b(1), b"me");
+        let row = Msg::parse(answer.b(2)).unwrap();
+        assert_eq!(row.b(4), b"63");
+        assert_eq!(Msg::parse(row.b(1)).unwrap().b(3), b"70");
+    }
+}

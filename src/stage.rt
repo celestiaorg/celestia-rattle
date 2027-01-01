@@ -1,0 +1,814 @@
+// What a validator knows about the height that it works on: its place, its
+// lock, the proposal and the block. All fields are private, so only the
+// functions here can change them. consensus/state.go of celestia-core has the
+// rules. `bft_state.rt` does the work around it: the log, the clock, the
+// signer and the application.
+use crate::ballots::Ballots;
+use crate::blocks::Block;
+use crate::choice::{self, Choice};
+use crate::lock::{Cast, Lock, PartHeader, same};
+use crate::messages::{BlockId, PART_BYTES, PRECOMMIT, Part, Proposal};
+use crate::pace::{COMMIT, NEW_HEIGHT, NEW_ROUND, PRECOMMIT_WAIT, PREVOTED, Pace};
+use crate::parts::PartSet;
+use crate::vote_box::VoteBox;
+use std::sync::Arc;
+ghost { use Rattle.app.specs.Stage as spec };
+ghost { use Rattle.app.specs.Pace as paces };
+ghost { use Rattle.app.specs.Choice as choices };
+ghost { use Rattle.app.specs.Ballots as ballots };
+
+// A block together with the parts it was decoded from.
+#[derive(Clone)]
+pub struct Held {
+    pub block: Arc<Block>,
+    pub parts: Arc<PartSet>,
+}
+impl Held {
+    #[total]
+    pub fn id(&self) -> BlockId
+        ensures { result ≡ spec.id self.now }
+    {
+        BlockId {
+            hash: self.block.hash.clone(),
+            parts: self.parts.header.clone(),
+        }
+    }
+
+    #[total]
+    fn is(&self, id: &BlockId) -> bool
+        ensures { result ≡ true ↔ spec.id self.now ≡ id.now }
+    {
+        same(&self.id(), id)
+    }
+}
+
+#[total]
+fn matching<'a>(held: &'a Option<Held>, id: &BlockId) -> Option<&'a Held>
+    ensures { spec.Matches held.now id.now (spec.seen result) }
+{
+    match held {
+        Some(held) if held.is(id) => Some(held),
+        _ => None,
+    }
+}
+
+// What the prevotes of a round lead to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Prevoted {
+    Stay,
+    // Most of the others are in this later round.
+    Skip,
+    // The proposal shows the majority of an earlier round, and it is here now.
+    Prevote,
+    Wait,
+    Precommit,
+}
+
+// What the precommits of a round lead to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Precommitted {
+    Stay,
+    Wait,
+    Nil,
+    Commit,
+}
+
+pub struct Stage {
+    pace: Pace,
+    // The block that we precommitted. We prevote only this block until a later
+    // round has a majority for another one.
+    lock: Lock,
+    // The block of the lock. A lock from the log has none when a peer sent it.
+    locked: Option<Held>,
+    // While we have a lock, votes must be later than this time.
+    locked_time: i128,
+    proposal: Option<Arc<Proposal>>,
+    // The parts can be complete while the block is missing, when the block
+    // did not decode.
+    parts: Option<PartSet>,
+    block: Option<Held>,
+    // The last block with a prevote majority, and its round.
+    valid: Option<(i32, Held)>,
+    commit_round: Option<i32>,
+    // Whether the wait for more precommits of this round began.
+    waited: bool,
+    ghost decided: { spec.Decided pace commit_round },
+    ghost kept: { spec.Kept lock locked },
+}
+
+impl Stage {
+    #[total]
+    pub fn new() -> Stage
+        ensures { spec.Fresh paces.start result }
+    {
+        Stage {
+            pace: Pace::new(),
+            lock: Lock::empty(),
+            locked: None,
+            locked_time: 0,
+            proposal: None,
+            parts: None,
+            block: None,
+            valid: None,
+            commit_round: None,
+            waited: false,
+        }
+    }
+
+    #[total]
+    pub fn height(&self) -> i64
+        ensures { result ≡ self.now.pace.height }
+    {
+        self.pace.height()
+    }
+    #[total]
+    pub fn round(&self) -> i32
+        ensures { result ≡ self.now.pace.round }
+    {
+        self.pace.round()
+    }
+    #[total]
+    pub fn step(&self) -> usize
+        ensures { result ≡ self.now.pace.step }
+    {
+        self.pace.step()
+    }
+    #[total]
+    pub fn proposal(&self) -> Option<&Arc<Proposal>>
+        ensures { spec.seen_proposal result ≡ self.now.proposal }
+    {
+        self.proposal.as_ref()
+    }
+    #[total]
+    pub fn parts(&self) -> Option<&PartSet>
+        ensures { spec.seen_parts result ≡ self.now.parts }
+    {
+        self.parts.as_ref()
+    }
+    #[total]
+    pub fn block(&self) -> Option<&Held>
+        ensures { spec.seen result ≡ self.now.block }
+    {
+        self.block.as_ref()
+    }
+    #[total]
+    pub fn valid(&self) -> &Option<(i32, Held)>
+        ensures { result.now ≡ self.now.valid }
+    {
+        &self.valid
+    }
+    #[total]
+    pub fn commit_round(&self) -> Option<i32>
+        ensures { result ≡ self.now.commit_round }
+    {
+        self.commit_round
+    }
+    #[total]
+    pub fn waited(&self) -> bool
+        ensures { result ≡ self.now.waited }
+    {
+        self.waited
+    }
+    // The round and the ID of the lock.
+    #[total]
+    pub fn locked(&self) -> Option<(i32, &BlockId)>
+        ensures { spec.Shows self.now.lock result }
+    {
+        match self.lock.get() {
+            Some((round, id)) => Some((round as i32, id)),
+            None => None,
+        }
+    }
+    #[total]
+    pub fn locked_block(&self) -> Option<&Held>
+        ensures { spec.seen result ≡ self.now.locked }
+    {
+        self.locked.as_ref()
+    }
+
+    // ---- The place
+
+    // A new height keeps nothing of the last one. False means that the height
+    // is not a later one.
+    #[total]
+    pub fn begin(&mut self, height: i64) -> bool
+        ensures moves { result ≡ true → (p : _) × paces.Begins self.old.pace height p × spec.Fresh p self.new }
+        ensures stays { result ≡ false → self.new ≡ self.old }
+    {
+        if !self.pace.begin(height) {
+            return false;
+        }
+        self.lock = Lock::empty();
+        self.locked = None;
+        self.locked_time = 0;
+        self.proposal = None;
+        self.parts = None;
+        self.block = None;
+        self.valid = None;
+        self.commit_round = None;
+        self.waited = false;
+        true
+    }
+
+    // Whether a round can start. Go can leave the commit step for a later
+    // round, and then waits for a block that it dropped. A commit is final, so
+    // stay in this step.
+    #[total]
+    pub fn starts(&self, height: i64, round: i32) -> bool
+        ensures { result ≡ true ↔ spec.Starts self.now height round }
+    {
+        self.pace.height() == height
+            && round >= self.pace.round()
+            && (self.pace.round() != round || self.pace.step() == NEW_HEIGHT)
+            && self.pace.step() != COMMIT
+    }
+
+    // A new round keeps the lock and the last valid block. Its proposal is
+    // another one. The first round keeps a proposal that came early.
+    #[total]
+    pub fn open(&mut self, round: i32) -> bool
+        ensures moves { result ≡ true → spec.Opens self.old round self.new }
+        ensures stays { result ≡ false → self.new ≡ self.old }
+    {
+        if !self.pace.enter(round, NEW_ROUND) {
+            return false;
+        }
+        if round != 0 {
+            self.proposal = None;
+            self.parts = None;
+            self.block = None;
+        }
+        self.waited = false;
+        true
+    }
+
+    // Whether an input for this round and step is too late.
+    #[total]
+    pub fn passed(&self, height: i64, round: i32, step: usize) -> bool
+        ensures { result ≡ false ↔ spec.Open self.now height round step }
+    {
+        self.pace.step() == COMMIT || self.pace.passed(height, round, step)
+    }
+
+    // A timeout for the present step still counts.
+    #[total]
+    pub fn expired(&self, height: i64, round: i32, step: usize) -> bool
+        ensures { result ≡ true ↔ spec.Due self.now height round step }
+    {
+        self.pace.height() == height
+            && round >= self.pace.round()
+            && (round != self.pace.round() || step >= self.pace.step())
+    }
+
+    // A step changes only the place.
+    #[total]
+    pub fn enter(&mut self, round: i32, step: usize) -> bool
+        ensures moves { result ≡ true → (p : _) × paces.Enters self.old.pace round step p × spec.At p self.old self.new }
+        ensures stays { result ≡ false → self.new ≡ self.old }
+    {
+        self.pace.enter(round, step)
+    }
+
+    // The wait for more precommits can start once in each round.
+    #[total]
+    pub fn waits(&self, height: i64, round: i32) -> bool
+        ensures { result ≡ true ↔ spec.Waits self.now height round }
+    {
+        self.pace.height() == height
+            && round >= self.pace.round()
+            && (self.pace.round() != round || !self.waited)
+            && self.pace.step() != COMMIT
+    }
+    #[total]
+    pub fn wait(&mut self, round: i32) -> bool
+        ensures same { spec.SameLock self.old self.new × spec.SameBlock self.old self.new }
+        ensures waited { self.new.waited ≡ true }
+    {
+        self.waited = true;
+        self.pace.enter(round, PRECOMMIT_WAIT)
+    }
+
+    // ---- The proposal and its block
+
+    // Whether a proposal is for this round, and is the first one.
+    #[total]
+    pub fn expects(&self, p: &Proposal) -> bool
+        ensures { result ≡ true ↔ spec.Expects self.now p.now }
+    {
+        self.proposal.is_none() && p.height == self.pace.height() && p.round == self.pace.round()
+    }
+
+    // The proposal must have a good signature. True means that its parts are
+    // new. They exist already when we know the block from its votes.
+    #[total]
+    pub fn propose(&mut self, p: Arc<Proposal>) -> bool
+        ensures { spec.Proposes self.old p result self.new }
+        ensures lock { (self.new.pace ≡ self.old.pace) × spec.SameLock self.old self.new }
+    {
+        let fresh = self.parts.is_none();
+        if fresh {
+            self.parts = Some(PartSet::empty(&p.id.parts));
+        }
+        self.proposal = Some(p);
+        fresh
+    }
+
+    // Collect the parts of this block. False means that we do that already.
+    #[total]
+    pub fn collect(&mut self, id: &BlockId) -> bool
+        ensures fresh { result ≡ true → (self.new.block ≡ None) × spec.Collects id.now self.new.parts }
+        ensures stays { result ≡ false → (self.new ≡ self.old) × spec.Collects id.now self.old.parts }
+        ensures rest { spec.Rest self.old self.new × (self.new.proposal ≡ self.old.proposal) }
+        ensures lock { (self.new.pace ≡ self.old.pace) × spec.SameLock self.old self.new }
+    {
+        if let Some(parts) = &self.parts {
+            if wanted(&parts.header, &id.parts) {
+                return false;
+            }
+        }
+        self.block = None;
+        self.parts = Some(PartSet::empty(&id.parts));
+        true
+    }
+
+    // True means that the part is new, and that its proof is right. A block can
+    // return in a later round, so the round of a part does not matter.
+    #[total]
+    pub fn part(&mut self, height: i64, part: &Arc<Part>) -> bool
+        ensures added { result ≡ true → (height ≡ self.old.pace.height) × spec.Adds self.old.parts part.now self.new.parts }
+        ensures lock { (self.new.pace ≡ self.old.pace) × spec.SameLock self.old self.new }
+        ensures block { (self.new.block ≡ self.old.block) × (self.new.proposal ≡ self.old.proposal) }
+    {
+        if height != self.pace.height() {
+            return false;
+        }
+        match &mut self.parts {
+            Some(parts) => matches!(parts.add(part), Ok(true)),
+            None => false,
+        }
+    }
+
+    // The block of the parts. A lock from the log gets its block back, so that
+    // we can propose it again.
+    #[total]
+    pub fn fill(&mut self, block: Block)
+        ensures lock { (self.new.pace ≡ self.old.pace) × (self.new.lock ≡ self.old.lock) × (self.new.parts ≡ self.old.parts) }
+        ensures block { spec.Fills block self.old self.new }
+    {
+        let Some(parts) = &self.parts else {
+            return;
+        };
+        self.block = Some(Held { block: Arc::new(block), parts: Arc::new(parts.clone()) });
+        self.regain();
+    }
+    #[total]
+    fn regain(&mut self)
+        ensures lock { (self.new.pace ≡ self.old.pace) × (self.new.lock ≡ self.old.lock) }
+        ensures block { (self.new.parts ≡ self.old.parts) × (self.new.block ≡ self.old.block) × (self.new.proposal ≡ self.old.proposal) }
+        ensures held { spec.Regains self.old self.new }
+    {
+        if self.locked.is_some() {
+            return;
+        }
+        let Some((round, id)) = self.lock.get() else {
+            return;
+        };
+        let Some(held) = matching(&self.block, id) else {
+            return;
+        };
+        let round = round as i32;
+        let held = held.clone();
+        self.locked_time = held.block.time;
+        if self.newer(round) {
+            self.valid = Some((round, held.clone()));
+        }
+        self.locked = Some(held);
+    }
+
+    // Whether this round is later than the one of the last valid block.
+    #[total]
+    fn newer(&self, round: i32) -> bool
+        ensures { result ≡ true ↔ spec.Newer self.now.valid round }
+    {
+        match &self.valid {
+            Some((at, _)) => *at < round,
+            None => true,
+        }
+    }
+
+    // Whether the prevote majority of this round is news.
+    #[total]
+    pub fn learns(&self, round: i32, id: &BlockId) -> bool
+        ensures { result ≡ true ↔ spec.Learns self.now round id.now }
+    {
+        !id.nil() && round == self.pace.round() && self.newer(round)
+    }
+
+    // The block with the prevote majority of a round is the last valid block,
+    // if we have it.
+    #[total]
+    pub fn confirm(&mut self, round: i32, id: &BlockId)
+        ensures same { (self.new.pace ≡ self.old.pace) × spec.SameLock self.old self.new × spec.SameBlock self.old self.new }
+        ensures valid { spec.Confirms self.old round id.now self.new }
+    {
+        if !self.newer(round) {
+            return;
+        }
+        if let Some(held) = matching(&self.block, id) {
+            self.valid = Some((round, held.clone()));
+        }
+    }
+
+    // Drop a block that is not the one with the majority, and collect that one.
+    // True means that its parts must come from the others.
+    #[total]
+    pub fn prefer(&mut self, id: &BlockId) -> bool
+        ensures lock { (self.new.pace ≡ self.old.pace) × spec.SameLock self.old self.new }
+        ensures parts { spec.Collects id.now self.new.parts }
+        ensures block { (h : _) → self.new.block ≡ Some h → (spec.id h ≡ id.now) × (self.old.block ≡ Some h) }
+    {
+        if matching(&self.block, id).is_none() {
+            self.block = None;
+        }
+        self.collect(id)
+    }
+
+    // The round with the majority that the proposal claims, or -1. None means
+    // that the proposal or its block is missing.
+    #[total]
+    pub fn claims(&self) -> Option<i32>
+        ensures { spec.Claims self.now result }
+    {
+        match (&self.proposal, &self.block) {
+            (Some(p), Some(_)) => Some(p.pol_round),
+            _ => None,
+        }
+    }
+
+    // ---- The votes
+
+    // A validator with a lock prevotes for its lock, else for `free`.
+    #[total]
+    pub fn prevote(&self, round: i32, free: BlockId) -> Choice
+        ensures { choices.Prevotes self.now.lock (spec.unsigned 64 round) free result }
+    {
+        choice::prevote(&self.lock, round as usize, free)
+    }
+
+    // The block that a precommit after these prevotes would lock anew. It must
+    // be valid.
+    #[total]
+    pub fn moves(&self, prevotes: &Ballots) -> Option<&Held>
+        ensures { (h : _) → result ≡ Some h → spec.Moves self.now prevotes.now h.now }
+    {
+        let id = prevotes.majority()?;
+        let held = matching(&self.block, id)?;
+        if self.lock.moves(prevotes) { Some(held) } else { None }
+    }
+
+    // Change the lock after the prevotes of a round, and precommit as it says.
+    // `extended` means that a precommit for a block needs the block itself.
+    #[total]
+    pub fn precommit(&mut self, prevotes: &Ballots, extended: bool) -> (Cast, Choice)
+        ensures rule { choices.Precommitted prevotes.now self.old.lock self.new.lock result.1 }
+        ensures later { choices.Later prevotes.now.round self.old.lock self.new.lock }
+        ensures won { choices.Justified prevotes.now result.1 }
+        ensures block { (self.new.pace ≡ self.old.pace) × spec.SameBlock self.old self.new }
+    {
+        let bare = extended && self.locked.is_none();
+        let held = match prevotes.majority() {
+            Some(id) => matching(&self.block, id).cloned(),
+            None => None,
+        };
+        let old = self.locked.take();
+        let (cast, choice) = choice::precommit(&mut self.lock, prevotes, held.is_some(), bare);
+        self.follow(old, held);
+        (cast, choice)
+    }
+
+    // The block of the lock is the one that we had, or this new one. A lock
+    // from the log keeps the time of its vote.
+    #[total]
+    fn follow(&mut self, old: Option<Held>, held: Option<Held>)
+        requires empty { self.old.locked ≡ None }
+        ensures same { (self.new.pace ≡ self.old.pace) × (self.new.lock ≡ self.old.lock) × spec.SameBlock self.old self.new }
+        ensures locked { spec.Follows old held self.new }
+    {
+        let Some((_, id)) = self.lock.get() else {
+            return;
+        };
+        if let Some(old) = matching(&old, id) {
+            self.locked = Some(old.clone());
+        } else if let Some(held) = matching(&held, id) {
+            self.locked_time = held.block.time;
+            self.locked = Some(held.clone());
+        }
+    }
+
+    // A later majority for another block releases the lock. The majority of a
+    // round that we are not in yet has to wait.
+    #[total]
+    pub fn release(&mut self, round: i32, prevotes: &Ballots) -> bool
+        ensures kept { result ≡ false → self.new ≡ self.old }
+        ensures freed { result ≡ true → spec.Frees prevotes.now self.old.lock self.new.lock × (round ≤ℤ self.old.pace.round) }
+        ensures same { (self.new.pace ≡ self.old.pace) × spec.SameBlock self.old self.new }
+    {
+        if round > self.pace.round() || !self.lock.release(prevotes) {
+            return false;
+        }
+        self.locked = None;
+        true
+    }
+
+    // Our own precommit in the log proves a lock. Its block can be here.
+    #[total]
+    pub fn restore(&mut self, round: usize, id: &BlockId, time: i128) -> bool
+        ensures kept { result ≡ false → self.new ≡ self.old }
+        ensures taken { result ≡ true → spec.view self.new.lock ≡ Some (round, id.now) }
+        ensures same { (self.new.pace ≡ self.old.pace) × spec.SameBlock self.old self.new }
+    {
+        if !self.lock.restore(round, id) {
+            return false;
+        }
+        self.locked = None;
+        self.locked_time = time;
+        self.regain();
+        true
+    }
+
+    // A vote is later than the block that it is for, because the time of the
+    // next block is the median of these times, and it must increase.
+    #[total]
+    pub fn vote_time(&self, now: i128) -> i128
+        ensures { spec.Times self.now now result }
+    {
+        let last = match (self.lock.get(), &self.block) {
+            (Some(_), _) => self.locked_time.wrapping_add(1_000_000),
+            (None, Some(held)) => held.block.time.wrapping_add(1_000_000),
+            _ => return now,
+        };
+        if now < last { last } else { now }
+    }
+
+    // ---- What the votes lead to
+
+    // `ready` tells whether we have the proposal, its block and the majority
+    // that it claims.
+    #[total]
+    pub fn prevoted(&self, votes: &VoteBox, ready: bool) -> Prevoted
+        ensures { spec.AfterPrevotes self.now votes.now ready result }
+    {
+        let round = votes.round();
+        if self.pace.round() < round {
+            return if votes.quorum() { Prevoted::Skip } else { Prevoted::Stay };
+        }
+        if self.pace.round() == round && self.pace.step() >= PREVOTED {
+            let known = match votes.majority() {
+                Some(id) => ready || id.nil(),
+                None => false,
+            };
+            return if known {
+                Prevoted::Precommit
+            } else if votes.quorum() {
+                Prevoted::Wait
+            } else {
+                Prevoted::Stay
+            };
+        }
+        match &self.proposal {
+            Some(p) if p.pol_round == round && ready => Prevoted::Prevote,
+            _ => Prevoted::Stay,
+        }
+    }
+
+    #[total]
+    pub fn precommitted(&self, votes: &VoteBox) -> Precommitted
+        ensures { spec.AfterPrecommits self.now votes.now result }
+    {
+        match votes.majority() {
+            Some(id) => if id.nil() { Precommitted::Nil } else { Precommitted::Commit },
+            None => if self.pace.round() <= votes.round() && votes.quorum() { Precommitted::Wait } else { Precommitted::Stay },
+        }
+    }
+
+    // ---- The decision
+
+    // Two thirds of the precommits of a round are for a block, so the height is
+    // decided. None means that they are not, or that it was decided before.
+    // True means that the parts of the block must come from the others.
+    #[total]
+    pub fn commit(&mut self, votes: &VoteBox) -> Option<bool>
+        ensures done { (fetch : _) → result ≡ Some fetch → spec.Commits self.old votes.now self.new }
+        ensures stays { result ≡ None → self.new ≡ self.old }
+        ensures lock { spec.SameLock self.old self.new }
+    {
+        let id = votes.majority()?;
+        if votes.kind() != PRECOMMIT || id.nil() || !self.pace.commit() {
+            return None;
+        }
+        self.commit_round = Some(votes.round());
+        if let Some(held) = matching(&self.locked, id) {
+            self.parts = Some((*held.parts).clone());
+            self.block = Some(held.clone());
+        }
+        let fetch = matching(&self.block, id).is_none() && self.collect(id);
+        Some(fetch)
+    }
+
+    // The block to store and execute. The votes are the precommits of the round
+    // of the commit.
+    #[total]
+    pub fn decided(&self, votes: &VoteBox) -> Option<&Held>
+        ensures { (h : _) → result ≡ Some h → spec.Final self.now votes.now h.now }
+    {
+        let id = votes.majority()?;
+        let round = self.commit_round?;
+        if votes.kind() != PRECOMMIT || id.nil() || round != votes.round() {
+            return None;
+        }
+        matching(&self.block, id)
+    }
+}
+
+#[total]
+fn wanted(a: &PartHeader, b: &PartHeader) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    a.total == b.total && crate::rules::same(&a.root, &b.root)
+}
+
+// The majority that a proposal claims is from an earlier round, or -1 is for none.
+#[total]
+pub fn sound(p: &Proposal) -> bool
+    ensures { result ≡ true ↔ spec.Sound p.now }
+{
+    p.pol_round == -1 || p.pol_round >= 0 && p.pol_round < p.round
+}
+
+// A block with this many parts can be inside the limit in bytes.
+#[total]
+pub fn fits(total: usize, max_bytes: i64) -> bool
+    ensures { spec.Roomy total max_bytes result }
+{
+    total as i64 <= max_bytes.wrapping_sub(1) / PART_BYTES as i64 + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tally::Tally;
+    use crate::times::stamp;
+    use crate::messages::{PREVOTE, Vote};
+
+    fn block(n: u8) -> Block {
+        Block { raw: vec![n], hash: vec![n; 32], height: 7, time: 100 * n as i128 }
+    }
+    fn parts(n: u8) -> PartSet {
+        PartSet::split(&[n; 9]).expect("parts")
+    }
+    fn id(n: u8) -> BlockId {
+        BlockId { hash: vec![n; 32], parts: parts(n).header }
+    }
+    // The votes of four members, each for one of these blocks. 0 is nil.
+    fn votes(kind: usize, round: i32, blocks: &[u8]) -> VoteBox {
+        let tally = Tally::new(vec![1; 4]).expect("powers");
+        let mut set = VoteBox::new(7, round, kind, &tally);
+        for (i, n) in blocks.iter().enumerate() {
+            let vote = Vote {
+                kind,
+                height: 7,
+                round,
+                id: if *n == 0 { BlockId::default() } else { id(*n) },
+                address: vec![i as u8; 20],
+                index: i as i32,
+                signature: vec![1; 64],
+                ..Vote::default()
+            };
+            let vote = Arc::new(vote);
+            let claim = crate::checked::claim(b"c", i, (kind, 7, round as usize), &vote.id, stamp(0));
+            let checked = claim.and_then(|c| c.accept(true)).expect("a vote");
+            assert!(set.count(&vote, &checked).0);
+        }
+        set
+    }
+    fn at(round: i32) -> Stage {
+        let mut stage = Stage::new();
+        assert!(stage.begin(7) && !stage.begin(7) && stage.open(round));
+        stage
+    }
+    fn give(stage: &mut Stage, n: u8) {
+        assert!(stage.collect(&id(n)));
+        assert!(!stage.part(6, parts(n).part(0).unwrap()) && stage.part(7, parts(n).part(0).unwrap()));
+        stage.fill(block(n));
+    }
+    fn lock(stage: &mut Stage, round: i32, n: u8) -> (Cast, Choice) {
+        stage.precommit(votes(PREVOTE, round, &[n; 3]).ballots(), true)
+    }
+
+    #[test]
+    fn a_round_keeps_the_lock_and_a_height_does_not() {
+        let mut stage = at(0);
+        give(&mut stage, 1);
+        stage.confirm(0, &id(1));
+        assert!(matches!(lock(&mut stage, 0, 1).0, Cast::Block));
+        assert!(stage.starts(7, 1) && !stage.starts(7, 0) && !stage.starts(8, 1));
+        assert!(stage.open(1) && stage.block().is_none() && stage.parts().is_none());
+        assert_eq!(stage.valid().as_ref().map(|v| v.0), Some(0));
+        assert!(stage.locked().is_some_and(|l| l.0 == 0 && *l.1 == id(1)));
+        assert!(stage.locked_block().is_some_and(|b| b.id() == id(1)));
+        assert!(stage.prevote(1, id(2)).parts().2 == id(1));
+        assert_eq!((stage.vote_time(5), stage.vote_time(2_000_000)), (1_000_100, 2_000_000));
+        assert!(stage.begin(8) && stage.locked().is_none() && stage.locked_block().is_none());
+        assert!(stage.valid().is_none() && stage.vote_time(5) == 5);
+    }
+
+    #[test]
+    fn only_two_thirds_of_the_prevotes_lock_a_block() {
+        let mut stage = at(0);
+        give(&mut stage, 1);
+        for few in [&[1u8, 1, 2, 0][..], &[1, 1], &[]] {
+            let (cast, choice) = stage.precommit(votes(PREVOTE, 0, few).ballots(), false);
+            assert!(matches!(cast, Cast::Nil) && choice.parts().2.nil() && stage.locked().is_none());
+        }
+        // The block is not here, so there is no lock.
+        let (cast, choice) = lock(&mut stage, 0, 2);
+        assert!(matches!(cast, Cast::Fetch) && choice.parts().2.nil() && stage.locked().is_none());
+        assert!(stage.moves(votes(PREVOTE, 0, &[1; 3]).ballots()).is_some());
+        assert!(lock(&mut stage, 0, 1).1.parts().2 == id(1));
+        // An earlier or later round without a majority changes nothing.
+        assert!(!stage.release(0, votes(PREVOTE, 0, &[2; 2]).ballots()));
+        assert!(stage.open(1) && !stage.release(2, votes(PREVOTE, 2, &[2; 3]).ballots()));
+        assert!(stage.release(1, votes(PREVOTE, 1, &[2; 3]).ballots()));
+        assert!(stage.locked().is_none() && stage.locked_block().is_none());
+    }
+
+    #[test]
+    fn a_decision_needs_two_thirds_of_the_precommits() {
+        let mut stage = at(0);
+        give(&mut stage, 1);
+        for few in [votes(PRECOMMIT, 0, &[1, 1, 0]), votes(PRECOMMIT, 0, &[0; 3]), votes(PREVOTE, 0, &[1; 3])] {
+            assert!(stage.commit(&few).is_none() && stage.decided(&few).is_none());
+        }
+        let won = votes(PRECOMMIT, 0, &[1; 3]);
+        assert!(stage.decided(&won).is_none());
+        assert_eq!(stage.commit(&won), Some(false));
+        assert!(stage.commit(&won).is_none() && stage.step() == COMMIT && stage.commit_round() == Some(0));
+        assert!(stage.decided(&won).is_some_and(|b| b.id() == id(1)));
+        assert!(stage.decided(&votes(PRECOMMIT, 1, &[1; 3])).is_none());
+        // The decision is final.
+        assert!(!stage.starts(7, 1) && !stage.waits(7, 1) && stage.passed(7, 1, PREVOTED));
+
+        // Another block than ours won. Its parts must come first.
+        let mut stage = at(0);
+        give(&mut stage, 1);
+        let won = votes(PRECOMMIT, 0, &[2; 3]);
+        assert_eq!(stage.commit(&won), Some(true));
+        assert!(stage.block().is_none() && stage.decided(&won).is_none());
+        assert!(stage.part(7, parts(2).part(0).unwrap()));
+        stage.fill(block(2));
+        assert!(stage.decided(&won).is_some_and(|b| b.id() == id(2)));
+    }
+
+    #[test]
+    fn a_lock_from_the_log_gets_its_block_back() {
+        let mut stage = at(3);
+        assert!(stage.restore(3, &id(1), 900) && stage.locked_block().is_none());
+        assert_eq!(stage.vote_time(5), 1_000_900);
+        give(&mut stage, 2);
+        assert!(stage.locked_block().is_none());
+        assert!(stage.collect(&id(1)) && stage.part(7, parts(1).part(0).unwrap()));
+        stage.fill(block(1));
+        assert!(stage.locked_block().is_some_and(|b| b.id() == id(1)));
+        assert_eq!(stage.valid().as_ref().map(|v| v.0), Some(3));
+    }
+
+    #[test]
+    fn the_votes_tell_the_next_step() {
+        let mut stage = at(1);
+        let after = |stage: &Stage, round, blocks: &[u8], ready| stage.prevoted(&votes(PREVOTE, round, blocks), ready);
+        assert_eq!(after(&stage, 2, &[1, 2, 0], true), Prevoted::Skip);
+        assert_eq!(after(&stage, 2, &[1, 1], true), Prevoted::Stay);
+        assert_eq!(after(&stage, 1, &[1; 3], true), Prevoted::Stay);
+        let proposal = |pol_round, round| Proposal { height: 7, round, pol_round, id: id(1), ..Proposal::default() };
+        assert!(!stage.expects(&proposal(0, 0)) && stage.expects(&proposal(0, 1)));
+        assert!(stage.propose(Arc::new(proposal(0, 1))) && !stage.expects(&proposal(0, 1)));
+        assert_eq!(after(&stage, 0, &[1; 3], true), Prevoted::Prevote);
+        assert_eq!(after(&stage, 0, &[1; 3], false), Prevoted::Stay);
+        assert!(stage.enter(1, PREVOTED));
+        assert_eq!(after(&stage, 0, &[1; 3], true), Prevoted::Prevote);
+        assert_eq!(after(&stage, 1, &[1; 3], true), Prevoted::Precommit);
+        assert_eq!(after(&stage, 1, &[1; 3], false), Prevoted::Wait);
+        assert_eq!(after(&stage, 1, &[0; 3], false), Prevoted::Precommit);
+        assert_eq!(after(&stage, 1, &[1; 2], true), Prevoted::Stay);
+        let after = |round, blocks: &[u8]| stage.precommitted(&votes(PRECOMMIT, round, blocks));
+        assert_eq!(after(0, &[1; 3]), Precommitted::Commit);
+        assert_eq!(after(1, &[0; 3]), Precommitted::Nil);
+        assert_eq!(after(1, &[0, 1, 2]), Precommitted::Wait);
+        assert_eq!(after(0, &[0, 1, 2]), Precommitted::Stay);
+        assert_eq!(after(1, &[1; 2]), Precommitted::Stay);
+        for (pol, round, good) in [(-1, 0, true), (-2, 3, false), (0, 0, false), (0, 1, true), (4, 3, false)] {
+            assert_eq!(sound(&proposal(pol, round)), good);
+        }
+        assert!(fits(1, 65536) && !fits(2, 65536) && fits(2, 65537) && !fits(3, 131072));
+    }
+}

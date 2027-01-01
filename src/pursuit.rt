@@ -1,0 +1,200 @@
+// A slash of a validator also reaches the stake that left it after the fault. The
+// steps of this for one redelegation, and the sums of what they take.
+use crate::fixed::Value;
+use crate::overlay::Cache;
+use crate::pending::take;
+use crate::queue_keys::pair_key;
+use crate::redelegations::{penalty, reduction, source_parts, triple};
+use crate::state::Tree;
+use crate::table::tail;
+use crate::unbonding::Time;
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use ◌+◌, ◌≤◌ };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.Pursuit as spec };
+ghost { use Rattle.app.specs.State as state };
+
+type Res<T> = Result<T, &'static str>;
+
+// A redelegation: who moved the stake, to which validator, and its record.
+pub struct Moved {
+    pub delegator: Vec<u8>,
+    pub target: Vec<u8>,
+    pub record: Vec<u8>,
+}
+
+// What one entry owes. The coins that leave the new validator pay first, and then
+// the shares there.
+pub struct Due {
+    pub charge: u128,
+    pub released: u128,
+    pub shares: Option<Value>,
+}
+
+// The redelegation of an entry in the index of the first validator.
+#[never_panics]
+pub fn find(cache: &Cache, tree: &Tree, source: &[u8], index: &[u8]) -> Res<Moved>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → (r : _) → result ≡ Ok r → spec.Finds cache.now m source.now index.now r }
+{
+    let (delegator, target) = source_parts(tail(index, source.len().saturating_add(2)))?;
+    let key = triple(0x34, delegator, source, target);
+    let record = cache.read(tree, &key).ok_or("missing redelegation")?.to_vec();
+    Ok(Moved { delegator: delegator.to_vec(), target: target.to_vec(), record })
+}
+
+// None if the slash does not reach the entry.
+#[never_panics]
+pub fn claim(cache: &mut Cache, tree: &Tree, r: &Moved, raw: &[u8], factor: u128, infraction: usize, now: Time) -> Res<Option<Due>>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (d : _) → result ≡ Ok d → spec.Claims cache.old cache.new m r.now raw.now factor infraction now d }
+    ensures same { overlay.Same cache.old cache.new }
+{
+    let Some(charge) = penalty(raw, factor, infraction, now)? else {
+        return Ok(None);
+    };
+    let released = take(cache, tree, &r.delegator, &r.target, charge, infraction, now)?;
+    let shares = if released == charge {
+        None
+    } else {
+        shares_of(cache, tree, r, raw, factor)?
+    };
+    Ok(Some(Due { charge, released, shares }))
+}
+
+#[never_panics]
+fn shares_of(cache: &Cache, tree: &Tree, r: &Moved, raw: &[u8], factor: u128) -> Res<Option<Value>>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.now tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.now tree.now) m → (v : _) → result ≡ Ok v → spec.Owes cache.now m r.now raw.now factor v }
+{
+    let Some(old) = cache.read(tree, &pair_key(0x31, &r.delegator, &r.target)) else {
+        return Ok(None);
+    };
+    let shares = reduction(raw, factor, old)?;
+    if shares.zero() {
+        return Ok(None);
+    }
+    Ok(Some(shares))
+}
+
+// The sums of a slash: the penalties, and the coins that each pool burns. The last
+// two are those of the redelegation that is open.
+pub struct Burns {
+    pub assessed: u128,
+    pub active: u128,
+    pub pending: u128,
+    pub bonded: u128,
+    pub waiting: u128,
+}
+
+impl Burns {
+    #[total]
+    pub fn new() -> Self
+        ensures { spec.Fresh result }
+    {
+        Self { assessed: 0, active: 0, pending: 0, bonded: 0, waiting: 0 }
+    }
+
+    // Coins that already leave the validator pay a penalty.
+    #[total]
+    pub fn claim(&mut self, charge: u128, released: u128) -> Res<()>
+        ensures { result ≡ Ok tt → spec.Claimed charge released self.old self.new }
+    {
+        self.assessed = self.assessed.checked_add(charge).ok_or("penalty overflow")?;
+        self.waiting = self.waiting.checked_add(released).ok_or("burn overflow")?;
+        Ok(())
+    }
+
+    // Shares pay the rest, at a validator that is bonded or not.
+    #[total]
+    pub fn pay(&mut self, bonded: bool, coins: u128) -> Res<()>
+        ensures { result ≡ Ok tt → spec.Paid bonded coins self.old self.new }
+    {
+        if bonded {
+            self.bonded = self.bonded.checked_add(coins).ok_or("burn overflow")?;
+        } else {
+            self.waiting = self.waiting.checked_add(coins).ok_or("burn overflow")?;
+        }
+        Ok(())
+    }
+
+    // The end of a redelegation: what each pool burns for it.
+    #[total]
+    pub fn close(&mut self) -> Res<(u128, u128)>
+        ensures { (bonded waiting : _) → result ≡ Ok (bonded, waiting) → spec.Closed bonded waiting self.old self.new }
+    {
+        let (bonded, waiting) = (self.bonded, self.waiting);
+        self.active = self.active.checked_add(bonded).ok_or("burn overflow")?;
+        self.pending = self.pending.checked_add(waiting).ok_or("burn overflow")?;
+        self.bonded = 0;
+        self.waiting = 0;
+        Ok((bonded, waiting))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, integer, message};
+
+    const HALF: u128 = 500_000_000_000_000_000;
+
+    fn entry(height: usize, coins: &[u8], shares: &[u8]) -> Vec<u8> {
+        let mut time = Vec::new();
+        integer(&mut time, 1, 200);
+        let mut e = Vec::new();
+        integer(&mut e, 1, height);
+        bytes(&mut e, 2, &time);
+        bytes(&mut e, 3, coins);
+        bytes(&mut e, 4, shares);
+        e
+    }
+
+    #[test]
+    fn a_redelegation_is_found_by_its_first_validator() {
+        let tree = Tree::new();
+        let mut cache = Cache::new();
+        let (del, src, dst) = ([1; 20], [2; 20], [3; 32]);
+        cache.set(triple(0x34, &del, &src, &dst), Some(b"record".to_vec()));
+        let r = find(&cache, &tree, &src, &triple(0x35, &src, &del, &dst)).unwrap();
+        assert_eq!((&r.delegator[..], &r.target[..], &r.record[..]), (&del[..], &dst[..], &b"record"[..]));
+        assert_eq!(find(&cache, &tree, &src, &triple(0x35, &src, &dst, &del)).err(), Some("missing redelegation"));
+        assert_eq!(find(&cache, &tree, &src, &[0x35, 20]).err(), Some("missing redelegator"));
+    }
+
+    #[test]
+    fn shares_pay_what_the_queue_does_not() {
+        let tree = Tree::new();
+        let r = Moved { delegator: vec![1; 20], target: vec![3; 20], record: vec![] };
+        let (all, part) = (b"100000000000000000000", b"30000000000000000000");
+        let run = |cache: &mut Cache, e: &[u8]| {
+            let d = claim(cache, &tree, &r, e, HALF, 5, (100, 0)).unwrap();
+            d.map(|d| (d.charge, d.released, d.shares.map(|v| v.encode())))
+        };
+        let mut cache = Cache::new();
+        assert_eq!(run(&mut cache, &entry(4, b"100", all)), None);
+        assert_eq!(run(&mut cache, &entry(5, b"100", all)), Some((50, 0, None)));
+        cache.set(pair_key(0x31, &[1; 20], &[3; 20]), Some(message(3, part)));
+        assert_eq!(run(&mut cache, &entry(5, b"100", all)), Some((50, 0, Some(part.to_vec()))));
+        let mut record = message(1, b"d");
+        let mut e = entry(6, b"20", b"");
+        bytes(&mut e, 4, b"20");
+        bytes(&mut record, 3, &e);
+        cache.set(pair_key(0x32, &[1; 20], &[3; 20]), Some(record));
+        assert_eq!(run(&mut cache, &entry(5, b"100", all)), Some((50, 20, Some(part.to_vec()))));
+    }
+
+    #[test]
+    fn each_pool_burns_its_own_coins() {
+        let mut b = Burns::new();
+        b.claim(10, 4).unwrap();
+        b.pay(true, 5).unwrap();
+        b.pay(false, 1).unwrap();
+        assert_eq!(b.close(), Ok((5, 5)));
+        b.claim(7, 7).unwrap();
+        assert_eq!(b.close(), Ok((0, 7)));
+        assert_eq!((b.assessed, b.active, b.pending), (17, 5, 12));
+        assert_eq!(b.claim(u128::MAX, 0), Err("penalty overflow"));
+    }
+}

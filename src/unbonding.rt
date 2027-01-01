@@ -1,0 +1,394 @@
+// The entries of an unbonding or a redelegation, and what a change makes of them.
+// `unbond.rt` and `redelegate.rt` read and write the store.
+use crate::fixed::Value;
+use crate::minting::amount;
+use crate::money::share;
+use crate::proto::{Msg, bytes, integer, message};
+use crate::queue_keys;
+use crate::rules::same;
+ghost { use Rattle.app.specs.Unbonding as spec };
+ghost { from native.List use length };
+ghost { from std.Bool use cond, true };
+ghost { from std.List use [], map };
+
+type Res<T> = Result<T, &'static str>;
+pub type Time = (i64, usize);
+
+const SCALE: u128 = 1_000_000_000_000_000_000;
+
+// The digits of an amount.
+#[total]
+pub fn shown(n: u128) -> Vec<u8>
+    ensures { spec.Amount result n }
+{
+    Value::factor(n).encode()
+}
+
+#[total]
+pub fn time_of(raw: &[u8]) -> Res<Time>
+    ensures { (t : _) → result ≡ Ok t → spec.TimeOf raw.now t }
+{
+    let t = Msg::parse(raw)?;
+    Ok((t.n(1) as i64, t.n(2)))
+}
+
+// Whether a time has come.
+#[total]
+pub fn due(t: Time, now: Time) -> bool
+    ensures { result ≡ true ↔ spec.Due t now }
+{
+    t.0 < now.0 || (t.0 == now.0 && t.1 <= now.1)
+}
+
+// The first of the sorted times that has not come.
+#[total]
+pub fn first_later(times: &[Time], now: Time) -> usize
+    ensures { spec.Splits times.now now result }
+{
+    let mut i = 0usize;
+    while i < times.len() {
+        if !due(times[i], now) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+// Put a time in its place in the sorted times. It stays the only one.
+#[total]
+pub fn enqueue(times: &mut Vec<Time>, t: Time)
+    ensures { spec.Sorted times.old → spec.Enqueued times.old t times.new }
+{
+    let mut i = 0usize;
+    while i < times.len() && !due(t, times[i]) {
+        i += 1;
+    }
+    if i < times.len() && due(times[i], t) {
+        return;
+    }
+    times.insert(i, t);
+}
+
+// The id of the next unbonding or redelegation.
+#[total]
+pub fn next_id(stored: Option<&[u8]>) -> Res<usize>
+    ensures { (n : _) → result ≡ Ok n → spec.Follows (elim stored [ None ↦ None | Some it ↦ Some it.now ]) n }
+{
+    let last = match stored {
+        None => 0,
+        Some(raw) => crate::delivery::sequence(raw).ok_or("bad unbonding ID")?,
+    };
+    last.checked_add(1).ok_or("unbonding ID overflow")
+}
+
+// An entry with another balance.
+#[total]
+fn revised(e: &Msg, initial: &[u8], balance: u128, hold: usize) -> Vec<u8>
+    ensures { (text : _) × spec.Amount text balance × (result ≡ spec.revised e.now.fields initial.now text hold) }
+{
+    let mut out = Vec::new();
+    integer(&mut out, 1, e.n(1));
+    bytes(&mut out, 2, e.b(2));
+    bytes(&mut out, 3, initial);
+    bytes(&mut out, 4, &shown(balance));
+    integer(&mut out, 5, e.n(5));
+    integer(&mut out, 6, hold);
+    out
+}
+
+// What a slash takes from one entry, and the penalty for it, which can be more.
+#[total]
+fn slash_row(raw: &[u8], factor: u128, infraction: usize, now: Time) -> Res<(Vec<u8>, u128, u128)>
+    ensures { (p : _) (t c : _) → result ≡ Ok (p, t, c) → spec.Slashed factor infraction now raw.now p [ (t, c) ] }
+{
+    let e = Msg::parse(raw)?;
+    let end = time_of(e.b(2))?;
+    if e.n(1) < infraction || due(end, now) {
+        return Ok((message(3, raw), 0, 0));
+    }
+    let (charge, _) = share(amount(e.b(3))?, factor, SCALE)?;
+    let balance = amount(e.b(4))?;
+    let taken = charge.min(balance);
+    if taken == 0 {
+        return Ok((message(3, raw), 0, charge));
+    }
+    Ok((message(3, &revised(&e, e.b(3), balance - taken, 0)), taken, charge))
+}
+
+// Slash the entries of an unbonding: the new entries, the penalty, and the coins
+// to burn.
+#[total]
+pub fn slash(items: Vec<&[u8]>, factor: u128, infraction: usize, now: Time) -> Res<(Vec<u8>, u128, u128)>
+    ensures { (out : _) (assessed burned : _) → result ≡ Ok (out, assessed, burned) → (rows : _) × spec.Rows (spec.Slashed factor infraction now) (map (λ it. it.now) items) out rows × (assessed ≡ spec.total (λ r. r.1) rows) × (burned ≡ spec.total (λ r. r.0) rows) }
+{
+    let mut out = Vec::new();
+    let mut assessed = 0u128;
+    let mut burned = 0u128;
+    for raw in items {
+        let (piece, taken, charge) = slash_row(raw, factor, infraction, now)?;
+        assessed = assessed.checked_add(charge).ok_or("slash overflow")?;
+        burned = burned.checked_add(taken).ok_or("burn overflow")?;
+        out.extend_from_slice(&piece);
+    }
+    Ok((out, assessed, burned))
+}
+
+#[total]
+fn take_row(raw: &[u8], remaining: u128, infraction: usize, now: Time) -> Res<(Vec<u8>, u128)>
+    ensures { (p : _) (t : _) → result ≡ Ok (p, t) → spec.Taken raw.now p [ t ] × (t ≤ remaining) }
+{
+    let e = Msg::parse(raw)?;
+    let end = time_of(e.b(2))?;
+    let balance = amount(e.b(4))?;
+    if remaining == 0 || balance == 0 || e.n(1) < infraction || (due(end, now) && e.n(6) == 0) {
+        return Ok((message(3, raw), 0));
+    }
+    let taken = remaining.min(balance);
+    Ok((message(3, &revised(&e, e.b(3), balance - taken, e.n(6))), taken))
+}
+
+// Take a penalty from the entries of an unbonding, the first one first: the new
+// entries and the coins to burn.
+#[total]
+pub fn take(items: Vec<&[u8]>, charge: u128, infraction: usize, now: Time) -> Res<(Vec<u8>, u128)>
+    ensures { (out : _) (burned : _) → result ≡ Ok (out, burned) → (rows : _) × spec.Rows spec.Taken (map (λ it. it.now) items) out rows × (burned ≡ spec.total (λ r. r) rows) × (burned ≤ charge) }
+{
+    let mut out = Vec::new();
+    let mut remaining = charge;
+    for raw in items {
+        let (piece, taken) = take_row(raw, remaining, infraction, now)?;
+        remaining -= taken;
+        out.extend_from_slice(&piece);
+    }
+    Ok((out, charge - remaining))
+}
+
+// An entry that is complete leaves, with its id and its coins, which are in the
+// field `coins`. The record has its entries in the field `field`.
+#[total]
+fn settle_row(raw: &[u8], field: usize, coins: usize, now: Time) -> Res<Option<(usize, u128)>>
+    ensures { (o : _) → result ≡ Ok o → spec.Settled field coins now raw.now (spec.piece field raw.now o) (spec.leaves o) }
+{
+    let e = Msg::parse(raw)?;
+    if due(time_of(e.b(2))?, now) && e.n(6) == 0 {
+        return Ok(Some((e.n(5), amount(e.b(coins))?)));
+    }
+    Ok(None)
+}
+
+// The entries that stay, those that leave, and the sum of their coins.
+#[total]
+pub fn settle(items: Vec<&[u8]>, field: usize, coins: usize, now: Time, full: &'static str) -> Res<(Vec<u8>, Vec<(usize, u128)>, u128)>
+    ensures { (out : _) (paid : _) (sum : _) → result ≡ Ok (out, paid, sum) → spec.Rows (spec.Settled field coins now) (map (λ it. it.now) items) out paid × (sum ≡ spec.total (λ r. r.1) paid) }
+{
+    let mut out = Vec::new();
+    let mut paid = Vec::new();
+    let mut sum = 0u128;
+    for raw in items {
+        match settle_row(raw, field, coins, now)? {
+            Some((id, n)) => {
+                sum = sum.checked_add(n).ok_or(full)?;
+                paid.push((id, n));
+            }
+            None => bytes(&mut out, field, raw),
+        }
+    }
+    Ok((out, paid, sum))
+}
+
+// An entry of the same block and time takes the new coins.
+#[total]
+fn join_row(raw: &[u8], height: usize, time: &[u8], n: u128) -> Res<Option<Vec<u8>>>
+    ensures { (o : _) → result ≡ Ok o → spec.Joined height time.now n raw.now (elim o [ None ↦ raw.now | Some it ↦ it ]) (elim o [ None ↦ [] | Some _ ↦ [ n ] ]) }
+{
+    let e = Msg::parse(raw)?;
+    if e.n(1) != height || !same(e.b(2), time) {
+        return Ok(None);
+    }
+    let sum = amount(e.b(4))?.checked_add(n).ok_or("unbonding overflow")?;
+    Ok(Some(queue_keys::entry(height, time, sum, e.n(5))))
+}
+
+// Add coins to the entries of an unbonding. Without an entry of the same block
+// and time there is a new one, and the second result is true.
+#[total]
+pub fn join(items: Vec<&[u8]>, height: usize, time: &[u8], n: u128, id: usize) -> Res<(Vec<u8>, bool)>
+    ensures { (out : _) (new : _) → result ≡ Ok (out, new) → (old : _) × (rows : _) × spec.Rows (spec.JoinedField height time.now n) (map (λ it. it.now) items) old rows × spec.Added height time.now n id old rows out new }
+{
+    let mut out = Vec::new();
+    let mut new = true;
+    for raw in items {
+        match join_row(raw, height, time, n)? {
+            Some(e) => {
+                bytes(&mut out, 3, &e);
+                new = false;
+            }
+            None => bytes(&mut out, 3, raw),
+        }
+    }
+    if new {
+        bytes(&mut out, 3, &queue_keys::entry(height, time, n, id));
+    }
+    Ok((out, new))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    // The entry has fewer coins.
+    TooMuch,
+    Complete,
+    Bad(&'static str),
+}
+
+// Coins that go back to the validator leave the entry. An empty one goes away.
+#[total]
+fn cancel_row(raw: &[u8], n: u128, now: Time) -> Result<Vec<u8>, Refusal>
+    ensures { (p : _) → result ≡ Ok p → spec.Cancelled raw.now p n }
+{
+    let bad = Refusal::Bad;
+    let e = Msg::parse(raw).map_err(bad)?;
+    let Some(left) = amount(e.b(4)).map_err(bad)?.checked_sub(n) else {
+        return Err(Refusal::TooMuch);
+    };
+    let t = time_of(e.b(2)).map_err(bad)?;
+    if t.0 < now.0 || (t.0 == now.0 && t.1 < now.1) {
+        return Err(Refusal::Complete);
+    }
+    if left == 0 {
+        return Ok(Vec::new());
+    }
+    let initial = amount(e.b(3)).map_err(bad)?.checked_sub(n).ok_or(bad("invalid unbonding balance"))?;
+    Ok(message(3, &revised(&e, &shown(initial), left, e.n(6))))
+}
+
+// Cancel a part of the first entry of a height. None if there is no such entry.
+#[total]
+pub fn cancel(items: Vec<&[u8]>, height: usize, n: u128, now: Time) -> Result<Option<Vec<u8>>, Refusal>
+    ensures { (out : _) → result ≡ Ok (Some out) → spec.Rows (spec.Withdrawn height n) (map (λ it. it.now) items) out [ n ] }
+{
+    let mut out = Vec::new();
+    let mut found = false;
+    for raw in items {
+        let e = Msg::parse(raw).map_err(Refusal::Bad)?;
+        if found || e.n(1) != height {
+            bytes(&mut out, 3, raw);
+            continue;
+        }
+        found = true;
+        out.extend_from_slice(&cancel_row(raw, n, now)?);
+    }
+    Ok(if found { Some(out) } else { None })
+}
+
+// The delegation to the second validator of a redelegation, with the coins that
+// left the first one.
+#[total]
+pub fn onward(delegator: &[u8], operator: &[u8], n: u128) -> Vec<u8>
+    ensures { (text : _) × spec.Amount text n × (result ≡ spec.onward delegator.now operator.now text) }
+{
+    let mut coin = message(1, b"utia");
+    bytes(&mut coin, 2, &shown(n));
+    let mut body = message(1, delegator);
+    bytes(&mut body, 2, operator);
+    bytes(&mut body, 3, &coin);
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::message;
+
+    fn stamp(seconds: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        integer(&mut out, 1, seconds);
+        out
+    }
+    fn item(height: usize, seconds: usize, initial: u128, balance: u128, id: usize, hold: usize) -> Vec<u8> {
+        let mut e = Vec::new();
+        integer(&mut e, 1, height);
+        bytes(&mut e, 2, &stamp(seconds));
+        bytes(&mut e, 3, &shown(initial));
+        bytes(&mut e, 4, &shown(balance));
+        integer(&mut e, 5, id);
+        integer(&mut e, 6, hold);
+        e
+    }
+    fn refs(items: &[Vec<u8>]) -> Vec<&[u8]> {
+        items.iter().map(|i| &i[..]).collect()
+    }
+    fn fields(items: &[Vec<u8>]) -> Vec<u8> {
+        items.iter().flat_map(|i| message(3, i)).collect()
+    }
+
+    #[test]
+    fn each_time_has_one_place() {
+        let mut times = Vec::new();
+        for t in [(5, 0), (3, 9), (5, 0), (-7, 1), (5, 1), (3, 8), (9, 0)] {
+            enqueue(&mut times, t);
+        }
+        assert_eq!(times, [(-7, 1), (3, 8), (3, 9), (5, 0), (5, 1), (9, 0)]);
+        for (now, n) in [((-8, 0), 0), ((3, 8), 2), ((5, 0), 4), ((8, 0), 5), ((9, 0), 6)] {
+            assert_eq!(first_later(&times, now), n);
+        }
+        assert_eq!(next_id(None), Ok(1));
+        assert_eq!(next_id(Some(&[0, 0, 0, 0, 0, 0, 1, 255])), Ok(512));
+        assert_eq!(next_id(Some(&[255; 8])), Err("unbonding ID overflow"));
+        assert_eq!(next_id(Some(&[])), Err("bad unbonding ID"));
+    }
+
+    #[test]
+    fn a_slash_takes_no_more_than_the_balance() {
+        // Too old, complete, slashed before, and without coins.
+        let old = [item(4, 90, 100, 100, 1, 0), item(5, 50, 100, 100, 2, 0), item(5, 90, 1001, 30, 3, 0), item(6, 90, 80, 80, 4, 0), item(6, 91, 80, 0, 5, 0)];
+        let new = [old[0].clone(), old[1].clone(), item(5, 90, 1001, 0, 3, 0), item(6, 90, 80, 72, 4, 0), old[4].clone()];
+        assert_eq!(slash(refs(&old), SCALE / 10, 5, (50, 0)), Ok((fields(&new), 116, 38)));
+        assert_eq!(slash(refs(&old), 0, 5, (50, 0)), Ok((fields(&old), 0, 0)));
+        // A penalty of a redelegation takes the first entries, also one on hold.
+        let old = [item(4, 90, 100, 100, 1, 0), item(5, 50, 100, 60, 2, 1), item(5, 50, 9, 9, 3, 0), item(6, 90, 80, 80, 4, 0)];
+        let new = [old[0].clone(), item(5, 50, 100, 0, 2, 1), old[2].clone(), item(6, 90, 80, 75, 4, 0)];
+        assert_eq!(take(refs(&old), 65, 5, (50, 0)), Ok((fields(&new), 65)));
+        assert_eq!(take(refs(&old), 200, 5, (50, 0)).map(|r| r.1), Ok(140));
+        assert_eq!(take(refs(&old), 0, 5, (50, 0)), Ok((fields(&old), 0)));
+    }
+
+    #[test]
+    fn complete_entries_leave_once() {
+        let old = [item(1, 50, 9, 7, 1, 0), item(1, 51, 9, 8, 2, 0), item(2, 40, 9, 9, 3, 2), item(3, 50, 5, 0, 4, 0)];
+        let (rest, paid, sum) = settle(refs(&old), 3, 4, (50, 0), "full").unwrap();
+        assert_eq!((paid, sum), (vec![(1, 7), (4, 0)], 7));
+        assert_eq!(rest, fields(&old[1..3]));
+        let again = settle(Msg::parse(&rest).unwrap().many(3), 3, 4, (50, 0), "full");
+        assert_eq!(again, Ok((rest.clone(), vec![], 0)));
+        let big = [item(1, 5, 1, u128::MAX, 1, 0), item(1, 5, 1, 1, 2, 0)];
+        assert_eq!(settle(refs(&big), 3, 4, (50, 0), "full"), Err("full"));
+    }
+
+    #[test]
+    fn coins_join_the_entry_of_their_block() {
+        let old = [item(4, 90, 10, 10, 1, 0), item(5, 90, 10, 10, 2, 0)];
+        let one = [old[0].clone(), item(5, 90, 13, 13, 2, 0)];
+        assert_eq!(join(refs(&old), 5, &stamp(90), 3, 8), Ok((fields(&one), false)));
+        let two = [old[0].clone(), old[1].clone(), item(5, 91, 3, 3, 8, 0)];
+        assert_eq!(join(refs(&old), 5, &stamp(91), 3, 8), Ok((fields(&two), true)));
+        assert_eq!(join(refs(&old), 5, &stamp(90), u128::MAX, 8), Err("unbonding overflow"));
+        // And they can go back, from the first entry of the height.
+        let cut = [old[0].clone(), item(5, 90, 6, 6, 2, 0)];
+        assert_eq!(cancel(refs(&old), 5, 4, (90, 0)), Ok(Some(fields(&cut))));
+        assert_eq!(cancel(refs(&old), 5, 10, (90, 0)), Ok(Some(fields(&old[..1]))));
+        assert_eq!(cancel(refs(&old), 5, 11, (90, 0)), Err(Refusal::TooMuch));
+        assert_eq!(cancel(refs(&old), 5, 4, (91, 0)), Err(Refusal::Complete));
+        assert_eq!(cancel(refs(&old), 7, 4, (90, 0)), Ok(None));
+        let odd = [item(5, 90, 3, 10, 2, 0)];
+        assert_eq!(cancel(refs(&odd), 5, 4, (90, 0)), Err(Refusal::Bad("invalid unbonding balance")));
+    }
+
+    #[test]
+    fn a_redelegation_hands_the_coins_on() {
+        let raw = onward(b"me", b"you", 120);
+        let m = Msg::parse(&raw).unwrap();
+        let coin = Msg::parse(m.b(3)).unwrap();
+        assert_eq!((m.b(1), m.b(2), coin.b(1), coin.b(2)), (&b"me"[..], &b"you"[..], &b"utia"[..], &b"120"[..]));
+    }
+}

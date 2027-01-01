@@ -1,0 +1,151 @@
+// The fee of a transaction, and the payments of the module that shares the fees.
+use crate::{
+    balances::{Due, key},
+    carry::{closed, locked_of},
+    coins::account,
+    fee::required_fee,
+    fee_coins::fee_coins,
+    fixed::Value,
+    overlay::Cache,
+    proto::Msg,
+    rules::same,
+    state::Tree,
+    table::tail,
+    treasury::module,
+};
+ghost { use Rattle.app.specs.Balances as bank };
+ghost { use Rattle.app.specs.Cache as cached };
+ghost { use Rattle.app.specs.Carry as carry };
+ghost { use Rattle.app.specs.Coins as coins };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Limbs as limbs };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+ghost { use Rattle.app.specs.Tolls as spec };
+ghost { from std.List use [], map, ◌∷◌ };
+
+type Res<T> = Result<T, &'static str>;
+
+// The lowest priority of a coin counts, as in version 9. Later versions accept
+// only one coin.
+#[total]
+fn lowest(rows: &[(&[u8], &[u8])], gas: usize) -> Res<usize>
+    ensures { (p : _) → result ≡ Ok p → spec.Amounts (map (λ it. (it.0.now, it.1.now)) rows.now) → spec.Ranked (map (λ it. (it.0.now, it.1.now)) rows.now) gas p }
+{
+    let mut priority = 0usize;
+    for (_, value) in rows {
+        if let Ok(Some(own)) = Value::digits(value, false)?.priority(gas) {
+            priority = if priority == 0 || own < priority { own } else { priority };
+        }
+    }
+    Ok(priority)
+}
+
+#[total]
+fn dues<'a>(rows: &[(&'a [u8], &'a [u8])], record: Option<&[u8]>, now: usize) -> Vec<Due<'a>>
+    ensures { bank.dues result ≡ map (λ it. (it.0.now, it.1.now)) rows.now }
+{
+    let mut out = Vec::with_capacity(rows.len());
+    for (denom, value) in rows {
+        out.push(Due { denom, amount: value.to_vec(), locked: locked_of(record, now, denom) });
+    }
+    out
+}
+
+impl Cache {
+    // Take the fee of a transaction. The answer is the gas limit and the
+    // priority. A fee that fails leaves no write of its first coins. `closes`
+    // says that some accounts cannot pay, which older releases did not enforce.
+    #[never_panics]
+    pub fn charge_fee(&mut self, tree: &Tree, addr: &[u8], raw: &[u8], minimum: &Value, record: Option<&[u8]>, now: usize, closes: bool) -> Res<(usize, usize)>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures charged { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → (gas priority : _) → result ≡ Ok (gas, priority) → spec.Charges self.old self.new m addr.now raw.now minimum.now gas priority }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → (gas priority : _) → result ≡ Ok (gas, priority) → bank.Even self.old self.new m addr.now spec.collected_by }
+        ensures open { (gas priority : _) → closes ≡ true → result ≡ Ok (gas, priority) → bank.Untouched self.old self.new ⊎ (carry.Closed true addr.now → ⊥) }
+        ensures refused { (e : _) → result ≡ Err e → bank.Untouched self.old self.new }
+        ensures supply { bank.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let fee = Msg::parse(raw)?;
+        if !fee.b(4).is_empty() || (!fee.b(3).is_empty() && !same(&account(fee.b(3))?, addr)) {
+            return Err("unsupported fee payer");
+        }
+        let list = fee.many(1);
+        let gas = fee.n(2);
+        if gas == 0 {
+            return Err("invalid gas limit");
+        }
+        let (coins, n) = fee_coins(list)?;
+        let required = required_fee(minimum, gas)?;
+        if Value::digits(n, false)?.less(&required) {
+            return Err("insufficient fee");
+        }
+        if coins.is_empty() {
+            return Ok((gas, 0));
+        }
+        if closes && closed(addr, true) {
+            return Err("invalid fee payer");
+        }
+        let priority = lowest(&coins, gas)?;
+        let mark = self.mark();
+        if let Err(e) = self.settle(tree, addr, &module(b"fee_collector"), dues(&coins, record, now)) {
+            self.revert(mark);
+            return Err(e);
+        }
+        Ok((gas, priority))
+    }
+    // What the collector of the fees has, with one row for each denomination.
+    // The new coins of the block can still be in the cache. Without coins there
+    // is one row with nothing, because the shares are written in any case.
+    #[never_panics]
+    pub fn fees(&self, tree: &Tree) -> Res<Vec<(Vec<u8>, Vec<u8>)>>
+        total_if { cached.CanScan self.now tree.now }
+        ensures { (m : _) → state.Map tree.now.nodes (overlay.root self.now tree.now) m → (rows : _) → result ≡ Ok rows → spec.Collected self.now m rows }
+    {
+        let prefix = key(&module(b"fee_collector"), b"");
+        let mut coins = Vec::new();
+        for k in self.prefix_keys(tree, &prefix) {
+            let value = self.read(tree, &k).ok_or("missing collector balance")?;
+            coins.push((tail(&k, prefix.len()).to_vec(), value.to_vec()));
+        }
+        if coins.is_empty() {
+            coins.push((b"utia".to_vec(), b"0".to_vec()));
+        }
+        Ok(coins)
+    }
+    // Everything that the collector has goes to the module that shares it.
+    #[never_panics]
+    pub fn distribute(&mut self, tree: &Tree) -> Res<Vec<(Vec<u8>, Vec<u8>)>>
+        total_if { cached.CanScan self.old tree.now × ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures collected { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → (rows : _) → result ≡ Ok rows → spec.Collected self.old m rows × bank.Settles self.old self.new m spec.collected_by spec.shared_by (λ d. coins.sum d rows) }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → bank.Even self.old self.new m spec.collected_by spec.shared_by }
+        ensures supply { bank.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let fees = self.fees(tree)?;
+        self.sweep(tree, &module(b"fee_collector"), &module(b"distribution"), &fees)?;
+        Ok(fees)
+    }
+    // Pay a reward. The answer says if there were coins. `closes` says that some
+    // accounts cannot receive funds, which older releases did not enforce.
+    #[never_panics]
+    pub fn pay_out(&mut self, tree: &Tree, to: &[u8], paid: &[u8], closes: bool) -> Res<bool>
+        total_if { ends.CanRead tree.now.nodes (overlay.root self.old tree.now) }
+        ensures paid { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → result ≡ Ok true → spec.PaysOut self.old self.new m to.now paid.now }
+        ensures total { (m : _) → state.Map tree.now.nodes (overlay.root self.old tree.now) m → bank.Even self.old self.new m spec.shared_by to.now }
+        ensures open { closes ≡ true → carry.Closed (not self.old.no_fibre) to.now → (result ≡ Ok true → ⊥) × bank.Untouched self.old self.new }
+        ensures supply { bank.Fixed self.old self.new }
+        ensures rest { overlay.Same self.old self.new }
+    {
+        let coins = Msg::parse(paid)?.many(1);
+        if closes && closed(to, !self.no_fibre) {
+            for item in &coins {
+                if !same(Msg::parse(item)?.b(2), b"0") {
+                    return Err("unauthorized payout");
+                }
+            }
+            return Ok(false);
+        }
+        self.pay(tree, &module(b"distribution"), to, coins)
+    }
+}

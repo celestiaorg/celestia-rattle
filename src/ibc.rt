@@ -1,12 +1,15 @@
 // IBC client keeper. All client paths share the same transactional store.
 use crate::{
-    Res,
+    Res, access,
     cache::Cache,
     cursor::Cursor,
+    delivery::{self, Arrival},
     events::Results,
     gas,
+    handshake::{self, Step},
+    host::{self, Fault},
     promise::timestamp,
-    proto::{Msg, bytes, integer, message},
+    proto::{Msg, bytes, first, integer, message, scalar},
     state::Tree,
 };
 pub const CREATE: &[u8] = b"/ibc.core.client.v1.MsgCreateClient";
@@ -318,26 +321,17 @@ pub fn utc(ns: i128) -> Res<String> {
     ))
 }
 pub fn revision(chain: &[u8]) -> Res<usize> {
-    let Some(at) = chain.iter().rposition(|&b| b == b'-') else {
-        return Ok(0);
-    };
-    let (head, tail) = (&chain[..at], &chain[at + 1..]);
-    if matches!(head.last(), None | Some(b'-'))
-        || head.contains(&b'\n')
-        || tail.is_empty()
-        || tail[0] == b'0'
-        || !tail.iter().all(|b| b.is_ascii_digit())
-    {
-        return Ok(0);
-    }
-    text(tail)?.parse().map_err(|_| "chain revision overflow")
+    host::revision(chain).ok_or("chain revision overflow")
 }
 // Go panics when the revision in a chain ID does not fit in 64 bits.
 pub fn revision_panic(chain: &[u8]) -> Option<(usize, &'static [u8], String)> {
     revision(chain).err()?;
+    Some(revision_failure(chain))
+}
+pub fn revision_failure(chain: &[u8]) -> (usize, &'static [u8], String) {
     let id = crate::show::lossy(chain);
     let why = format!("regex allowed non-number value as last split element for chainID: {id}");
-    Some((111222, b"undefined", why))
+    (111222, b"undefined", why)
 }
 fn latest(c: &Msg) -> Res<String> {
     Ok(height_text(&Msg::parse(c.b(7))?))
@@ -576,18 +570,14 @@ impl Keeper<'_> {
         self.now as usize
     }
     fn read(&mut self, k: &[u8]) -> Option<Vec<u8>> {
-        let raw = self.cache.read(self.tree, k);
-        self.gas.read(k.len(), raw.unwrap_or_default().len()).ok()?;
-        raw.map(|v| v.to_vec())
+        access::read(self.cache, self.tree, &mut self.gas, k).ok()?.map(|v| v.to_vec())
     }
     fn get(&mut self, k: &[u8]) -> Res<Vec<u8>> {
         self.read(k).ok_or("missing IBC record")
     }
     fn set(&mut self, k: &[u8], v: &[u8]) {
-        if self.gas.write(k.len(), v.len()).is_err() {
-            return;
-        }
-        self.cache.set(k.to_vec(), Some(v.to_vec()));
+        // The meter keeps the failure.
+        let _ = access::set(self.cache, &mut self.gas, k.to_vec(), v.to_vec());
     }
     fn next(&mut self, k: &[u8]) -> Res<usize> {
         let n = usize::from_be_bytes(
@@ -759,8 +749,8 @@ fn client_path(id: &str) -> Vec<u8> {
     format!("clients/{id}/clientState").into_bytes()
 }
 fn wrapped(url: &[u8], raw: &[u8]) -> Vec<u8> {
-    let mut v = message(1, url);
-    bytes(&mut v, 2, raw);
+    let mut v = first(1, url);
+    scalar(&mut v, 2, raw);
     v
 }
 // RecoverClient runs in the proposal cache. Check all prerequisites before
@@ -914,7 +904,7 @@ fn encode_client(c: &Msg, height: &[u8], freeze: bool) -> Vec<u8> {
 }
 
 fn encode_tm(c: &Msg, chain: &[u8], trust: &[u8], frozen: &[u8], height: &[u8]) -> Vec<u8> {
-    let mut raw = message(1, chain);
+    let mut raw = first(1, chain);
     bytes(&mut raw, 2, c.b(2));
     bytes(&mut raw, 3, trust);
     bytes(&mut raw, 4, c.b(4));
@@ -1347,9 +1337,9 @@ impl Keeper<'_> {
         }
         let mut next = message(1, h.b(4));
         let mut root = vec![];
-        optional(&mut root, 1, h.b(11));
+        scalar(&mut root, 1, h.b(11));
         bytes(&mut next, 2, &root);
-        optional(&mut next, 3, h.b(9));
+        scalar(&mut next, 3, h.b(9));
         let v = wrapped(TM_CONS, &next);
         let mut height = vec![];
         integer(&mut height, 1, th.n(1));
@@ -1466,7 +1456,7 @@ impl Keeper<'_> {
         let mut paths = self.read(index.as_bytes()).unwrap_or_default();
         bytes(&mut paths, 1, connection.as_bytes());
         self.set(index.as_bytes(), &paths);
-        let mut end = message(1, m.b(1));
+        let mut end = first(1, m.b(1));
         bytes(&mut end, 2, &version);
         integer(&mut end, 3, 1);
         bytes(&mut end, 4, m.b(2));
@@ -1693,10 +1683,10 @@ impl Keeper<'_> {
         Err("invalid tendermint proof")
     }
     fn handshake_connection(&mut self, id: &str, confirm: bool) -> Res<Vec<u8>> {
-        let (action, expected, label) = if confirm {
-            ("confirm", 2, "TRYOPEN")
+        let (action, step, label) = if confirm {
+            ("confirm", Step::Confirm, "TRYOPEN")
         } else {
-            ("ack", 1, "INIT")
+            ("ack", Step::Ack, "INIT")
         };
         let Some(raw) = self.read(format!("connections/{id}").as_bytes()) else {
             self.failure = Some((
@@ -1707,7 +1697,7 @@ impl Keeper<'_> {
             return Err("connection not found");
         };
         let state = Msg::parse(&raw)?.n(3);
-        if state != expected {
+        if state != handshake::own(step) {
             let got = if state <= 3 {
                 channel_state(state)
             } else {
@@ -1725,6 +1715,7 @@ impl Keeper<'_> {
         Ok(raw)
     }
     fn handshake(&mut self, m: &Msg, out: &mut Results, confirm: bool) -> Res<()> {
+        let step = if confirm { Step::Confirm } else { Step::Try };
         let (id, raw, height, proof) = if confirm {
             let id = text(m.b(1))?;
             (
@@ -1752,7 +1743,7 @@ impl Keeper<'_> {
                 ));
                 return Err("unsupported connection negotiation");
             };
-            let mut end = message(1, m.b(1));
+            let mut end = first(1, m.b(1));
             bytes(&mut end, 2, &version);
             integer(&mut end, 3, 2);
             bytes(&mut end, 4, m.b(4));
@@ -1768,17 +1759,17 @@ impl Keeper<'_> {
         {
             return Err("invalid TRYOPEN connection");
         }
-        let mut peer = message(1, conn.b(1));
+        let mut peer = first(1, conn.b(1));
         if confirm {
-            bytes(&mut peer, 2, id.as_bytes());
+            scalar(&mut peer, 2, id.as_bytes());
         }
         bytes(&mut peer, 3, &message(1, b"ibc"));
-        let mut expected = message(1, cp.b(1));
+        let mut expected = first(1, cp.b(1));
         // The proof authenticates the complete offer, before negotiation.
         for v in if confirm { conn.many(2) } else { m.many(6) } {
             bytes(&mut expected, 2, v);
         }
-        integer(&mut expected, 3, if confirm { 3 } else { 1 });
+        integer(&mut expected, 3, handshake::other(step));
         bytes(&mut expected, 4, &peer);
         integer(&mut expected, 5, conn.n(5));
         self.verify_ibc_proof(
@@ -1790,11 +1781,11 @@ impl Keeper<'_> {
             &expected,
             false,
         )?;
-        let mut end = message(1, conn.b(1));
+        let mut end = first(1, conn.b(1));
         for v in conn.many(2) {
             bytes(&mut end, 2, v);
         }
-        integer(&mut end, 3, if confirm { 3 } else { 2 });
+        integer(&mut end, 3, handshake::after(step));
         bytes(&mut end, 4, conn.b(4));
         integer(&mut end, 5, conn.n(5));
         if !confirm {
@@ -1838,12 +1829,12 @@ impl Keeper<'_> {
             return Err("unexpected connection ack");
         }
         let cp = Msg::parse(conn.b(4))?;
-        let mut peer = message(1, conn.b(1));
-        bytes(&mut peer, 2, m.b(1));
+        let mut peer = first(1, conn.b(1));
+        scalar(&mut peer, 2, m.b(1));
         bytes(&mut peer, 3, &message(1, b"ibc"));
-        let mut expected = message(1, cp.b(1));
+        let mut expected = first(1, cp.b(1));
         bytes(&mut expected, 2, m.b(3));
-        integer(&mut expected, 3, 2);
+        integer(&mut expected, 3, handshake::other(Step::Ack));
         bytes(&mut expected, 4, &peer);
         integer(&mut expected, 5, conn.n(5));
         self.verify_ibc_proof(
@@ -1855,12 +1846,12 @@ impl Keeper<'_> {
             &expected,
             false,
         )?;
-        let mut other = message(1, cp.b(1));
-        bytes(&mut other, 2, m.b(2));
+        let mut other = first(1, cp.b(1));
+        scalar(&mut other, 2, m.b(2));
         bytes(&mut other, 3, cp.b(3));
-        let mut end = message(1, conn.b(1));
+        let mut end = first(1, conn.b(1));
         bytes(&mut end, 2, m.b(3));
-        integer(&mut end, 3, 3);
+        integer(&mut end, 3, handshake::after(Step::Ack));
         bytes(&mut end, 4, &other);
         integer(&mut end, 5, conn.n(5));
         self.set(path.as_bytes(), &end);
@@ -1880,25 +1871,20 @@ impl Keeper<'_> {
 
 pub const SOLO_HEADER: &[u8] = b"/ibc.lightclients.solomachine.v3.Header";
 pub const SOLO_EVIDENCE: &[u8] = b"/ibc.lightclients.solomachine.v3.Misbehaviour";
-fn optional(out: &mut Vec<u8>, field: usize, v: &[u8]) {
-    if !v.is_empty() {
-        bytes(out, field, v)
-    }
-}
 fn solo_document(cons: &Msg, seq: usize, time: usize, path: &[u8], data: &[u8]) -> Vec<u8> {
     let mut doc = vec![];
     integer(&mut doc, 1, seq);
     integer(&mut doc, 2, time);
-    optional(&mut doc, 3, cons.b(2));
-    optional(&mut doc, 4, path);
-    optional(&mut doc, 5, data);
+    scalar(&mut doc, 3, cons.b(2));
+    scalar(&mut doc, 4, path);
+    scalar(&mut doc, 5, data);
     doc
 }
 impl Keeper<'_> {
     // Store the next consensus state of a solo machine.
     fn solo_store(&mut self, id: &str, c: &Msg, key: &[u8], diversifier: &[u8], time: usize) {
         let mut next = message(1, key);
-        optional(&mut next, 2, diversifier);
+        scalar(&mut next, 2, diversifier);
         integer(&mut next, 3, time);
         let mut raw = vec![];
         // The sequence starts again at zero, as in Go.
@@ -1958,7 +1944,7 @@ impl Keeper<'_> {
                 }
                 let key = crate::txdecode::original(h.b(3))?;
                 let mut data = message(1, &key);
-                optional(&mut data, 2, h.b(4));
+                scalar(&mut data, 2, h.b(4));
                 let doc = solo_document(&cons, c.n(1), h.n(1), b"solomachine:header", &data);
                 let verify = |sig| match crate::solo::verify(cons.b(1), &doc, sig) {
                     Err((code, _, reason)) if code != 111222 => {
@@ -2045,28 +2031,19 @@ fn channel_end(
     hop: &[u8],
     version: &[u8],
 ) -> Vec<u8> {
-    let mut cp = message(1, port);
-    optional(&mut cp, 2, id);
+    let mut cp = first(1, port);
+    scalar(&mut cp, 2, id);
     let mut v = vec![];
     integer(&mut v, 1, state);
     integer(&mut v, 2, order);
     bytes(&mut v, 3, &cp);
     bytes(&mut v, 4, hop);
-    optional(&mut v, 5, version);
+    scalar(&mut v, 5, version);
     v
 }
 pub fn channel_path(port: &[u8], id: &[u8]) -> Res<String> {
-    for part in [port, id] {
-        if part.is_empty()
-            || part.len() > 128
-            || !part
-                .iter()
-                .all(|c| c.is_ascii_alphanumeric() || b"._+-#[]<>".contains(c))
-        {
-            return Err("invalid channel identifier");
-        }
-    }
-    Ok(format!("ports/{}/channels/{}", text(port)?, text(id)?))
+    let path = host::channel(port, id).ok_or("invalid channel identifier")?;
+    String::from_utf8(path).map_err(|_| "invalid IBC text")
 }
 impl Keeper<'_> {
     fn owner(name: &[u8]) -> &'static [u8] {
@@ -2295,7 +2272,7 @@ impl Keeper<'_> {
         let ch = Msg::parse(m.b(if trying { 3 } else { 2 }))?;
         let cp = Msg::parse(ch.b(3))?;
         if (port != TRANSFER && port != HOST)
-            || ch.n(1) != (if trying { 2 } else { 1 })
+            || ch.n(1) != (if trying { handshake::after(Step::Try) } else { 1 })
             || !matches!(ch.n(2), 1 | 2)
             || ch.many(4).len() != 1
             || cp.b(2).is_empty() == trying
@@ -2315,7 +2292,7 @@ impl Keeper<'_> {
         let end = Msg::parse(&conn)?;
         if trying {
             let peer = channel_path(cp.b(1), cp.b(2))?;
-            let expected = channel_end(1, ch.n(2), port, b"", Msg::parse(end.b(4))?.b(2), m.b(4));
+            let expected = channel_end(handshake::other(Step::Try), ch.n(2), port, b"", Msg::parse(end.b(4))?.b(2), m.b(4));
             self.verify_ibc_proof(
                 CHAN_TRY,
                 &end,
@@ -2388,11 +2365,11 @@ impl Keeper<'_> {
         out.emit(b"message", &[(b"module", b"ibc_channel")]);
         if trying {
             let mut response = message(1, &version);
-            bytes(&mut response, 2, id.as_bytes());
+            scalar(&mut response, 2, id.as_bytes());
             out.response(CHAN_TRY, &response);
         } else {
-            let mut response = message(1, id.as_bytes());
-            bytes(&mut response, 2, &version);
+            let mut response = first(1, id.as_bytes());
+            scalar(&mut response, 2, &version);
             out.response(CHAN_INIT, &response);
         }
         Ok(())
@@ -2413,6 +2390,7 @@ impl Keeper<'_> {
         Err("missing channel")
     }
     fn chan_ack(&mut self, m: &Msg, out: &mut Results, confirm: bool) -> Res<()> {
+        let step = if confirm { Step::Confirm } else { Step::Ack };
         let path = channel_path(m.b(1), m.b(2))?;
         self.packet_capability(&path)?;
         if m.b(1) != TRANSFER && m.b(1) != HOST {
@@ -2429,7 +2407,7 @@ impl Keeper<'_> {
             },
         )?;
         let ch = Msg::parse(&raw)?;
-        if ch.n(1) != (if confirm { 2 } else { 1 }) {
+        if ch.n(1) != handshake::own(step) {
             let reason = if confirm {
                 "confirm failed: channel state is not TRYOPEN"
             } else {
@@ -2456,7 +2434,7 @@ impl Keeper<'_> {
         }
         let version = if confirm { ch.b(5) } else { m.b(4) };
         let expected = channel_end(
-            if confirm { 3 } else { 2 },
+            handshake::other(step),
             ch.n(2),
             m.b(1),
             m.b(2),
@@ -2475,7 +2453,7 @@ impl Keeper<'_> {
         self.get(key.as_bytes())?;
         self.set(
             key.as_bytes(),
-            &channel_end(3, ch.n(2), cp.b(1), remote, ch.b(4), version),
+            &channel_end(handshake::after(step), ch.n(2), cp.b(1), remote, ch.b(4), version),
         );
         if m.b(1) == HOST {
             let id = text(m.b(2))?;
@@ -2607,11 +2585,7 @@ fn transfer_error(m: &Msg) -> Res<Validation> {
 }
 pub const SEND: &[u8] = b"/ibc.applications.transfer.v1.MsgTransfer";
 pub fn commitment(data: &[u8], height: &Msg, timeout: usize) -> Vec<u8> {
-    let mut input = timeout.to_be_bytes().to_vec();
-    input.extend_from_slice(&height.n(1).to_be_bytes());
-    input.extend_from_slice(&height.n(2).to_be_bytes());
-    input.extend_from_slice(&hash(data.to_vec()));
-    hash(input)
+    delivery::commitment(data, height.n(1), height.n(2), timeout)
 }
 use crate::deadline::Moment;
 fn elapsed(height: &Msg, timeout: usize, latest: (usize, usize), ts: usize) -> bool {
@@ -2707,23 +2681,14 @@ pub fn escrow(id: &[u8]) -> Vec<u8> {
     port_escrow(TRANSFER, id)
 }
 pub fn port_escrow(port: &[u8], id: &[u8]) -> Vec<u8> {
-    let mut seed = b"ics20-1\0".to_vec();
-    seed.extend_from_slice(port);
-    seed.push(b'/');
-    seed.extend_from_slice(id);
-    crate::table::head(&hash(seed), 20).to_vec()
+    host::escrow(port, id)
 }
 impl Keeper<'_> {
     fn transfer_read(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        let v = self.transfer.read(self.transfer_tree, key);
-        self.gas.read(key.len(), v.unwrap_or_default().len()).ok()?;
-        v.map(|v| v.to_vec())
+        access::read(self.transfer, self.transfer_tree, &mut self.gas, key).ok()?.map(|v| v.to_vec())
     }
     fn transfer_set(&mut self, key: Vec<u8>, v: Vec<u8>) {
-        if self.gas.write(key.len(), v.len()).is_err() {
-            return;
-        }
-        self.transfer.set(key, Some(v))
+        let _ = access::set(self.transfer, &mut self.gas, key, v);
     }
     fn total_escrow(&mut self, denom: &[u8], n: &str, add: bool) -> Res<()> {
         let mut k = b"totalEscrowForDenom/".to_vec();
@@ -2753,7 +2718,7 @@ impl Keeper<'_> {
             self.gas.deletes(1)?;
             self.transfer.set(k, None);
         } else {
-            self.transfer_set(k, message(1, &next));
+            self.transfer_set(k, first(1, &next));
         }
         Ok(())
     }
@@ -2772,7 +2737,7 @@ impl Keeper<'_> {
         };
         let payment = |addr: &[u8]| bank::Payment {
             addr: addr.to_vec(),
-            coins: if n == "0" { Vec::new() } else { vec![(d, n)] },
+            coins: if n == "0" { Vec::new() } else { vec![(d, n.to_string())] },
             display: display.as_bytes().to_vec(),
         };
         let tx = bank::Transfer {
@@ -2888,7 +2853,7 @@ impl Keeper<'_> {
         let h = Msg::parse(m.b(6))?;
         if let Err(err) = self
             .bank
-            .check_metered(self.balances, &[(d, 0)], &mut self.gas)
+            .check_metered(self.balances, &[(d, String::new())], &mut self.gas)
         {
             if self.gas.used <= self.gas.limit {
                 self.gas.failure.take();
@@ -3110,123 +3075,19 @@ const CLOSE_CONFIRM: &[u8] = b"/ibc.core.channel.v1.MsgChannelCloseConfirm";
 const TIMEOUT_CLOSE: &[u8] = b"/ibc.core.channel.v1.MsgTimeoutOnClose";
 const TIMEOUT: &[u8] = b"/ibc.core.channel.v1.MsgTimeout";
 const SUCCESS: &[u8] = br#"{"result":"AQ=="}"#;
-// The channel checks canonical encoding only if decoding succeeded. A
-// decode error is reported later by ICS20, after commitment verification.
-pub enum Ack {
-    Empty,
-    Result(Vec<u8>),
-    Error(Vec<u8>),
-    Noncanonical,
-}
-pub fn decode_ack(ack: &[u8]) -> Result<Ack, String> {
-    use crate::json::go_unescape as unescape;
-    let doc = crate::json_compact::first(ack)?;
-    let object = doc.raw(0);
-    if object == b"null" {
-        return Ok(Ack::Noncanonical);
-    }
-    if object.first() != Some(&123) {
-        return Err("cannot unmarshal into Acknowledgement".into());
-    }
-    let (mut error, mut result, mut response) = (None, None, None);
-    let mut unknown = None;
-    for &i in doc.children(0) {
-        let key = unescape(doc.key(i))?;
-        let value = doc.raw(i);
-        match key.as_slice() {
-            b"error" => error = Some(value),
-            b"result" => result = Some(i),
-            b"response" => response = Some(value),
-            _ => {
-                if unknown.as_ref().is_none_or(|old| &key < old) {
-                    unknown = Some(key)
-                }
-            }
-        }
-    }
-    if response.is_some_and(|v| v != b"null") {
-        return Err("cannot unmarshal into types.isAcknowledgement_Response".into());
-    }
-    let mut decoded = Ack::Empty;
-    let mut canonical = "{}".to_string();
-    if let Some(raw) = error {
-        let value = if raw == b"null" {
-            vec![]
-        } else {
-            unescape(raw).map_err(|_| "invalid value for field error")?
-        };
-        canonical = format!("{{\"error\":{}}}", quote(&value));
-        decoded = Ack::Error(value);
-    }
-    if let Some(index) = result {
-        let raw = doc.raw(index);
-        let kind = |value: &[u8]| match value.first() {
-            Some(34) => "string",
-            Some(123) => "object",
-            Some(91) => "array",
-            Some(116 | 102) => "bool",
-            _ => "number",
-        };
-        if raw == b"null" {
-            canonical = "{\"result\":null}".into();
-            decoded = Ack::Result(vec![]);
-        } else if raw.first() == Some(&91) {
-            for &item in doc.children(index) {
-                let value = doc.raw(item);
-                if value == b"null" {
-                    continue;
-                }
-                if kind(value) != "number" {
-                    return Err(format!(
-                        "json: cannot unmarshal {} into Go value of type uint8",
-                        kind(value)
-                    ));
-                }
-                if text(value)?.parse::<u8>().is_err() {
-                    return Err(format!(
-                        "json: cannot unmarshal number {} into Go value of type uint8",
-                        text(value)?
-                    ));
-                }
-            }
-            decoded = Ack::Noncanonical;
-        } else {
-            if kind(raw) != "string" {
-                return Err(format!(
-                    "json: cannot unmarshal {} into Go value of type []uint8",
-                    kind(raw)
-                ));
-            }
-            let value = auth::go_base64(unescape(raw)?).map_err(|_| "illegal base64 data")?;
-            let encoded = crate::payment::base64(&value);
-            decoded = Ack::Result(value);
-            canonical = format!("{{\"result\":\"{}\"}}", text(&encoded)?);
-        }
-    }
-    if let Some(key) = unknown {
-        return Err(format!(
-            "unknown field {:?} in types.Acknowledgement",
-            text(&key)?
-        ));
-    }
-    Ok(if ack == canonical.as_bytes() {
-        decoded
-    } else {
-        Ack::Noncanonical
-    })
-}
+pub use crate::ack::{Ack, decode_ack};
 fn packet_field<'a>(data: &'a [u8], key: &[u8]) -> Res<&'a [u8]> {
     crate::json::text(crate::json::get(data, key)?)
 }
 pub fn trace_metadata(full: &str, d: &[u8], denom: &[u8]) -> Res<Vec<u8>> {
-    let mut raw = message(1, format!("IBC token from {full}").as_bytes());
+    let mut raw = first(1, format!("IBC token from {full}").as_bytes());
     let mut unit = vec![];
-    optional(&mut unit, 1, d);
+    scalar(&mut unit, 1, d);
     bytes(&mut raw, 2, &unit);
-    bytes(&mut raw, 3, denom);
-    bytes(&mut raw, 4, full.as_bytes());
-    bytes(&mut raw, 5, format!("{full} IBC token").as_bytes());
-    optional(&mut raw, 6, crate::letters::upper(text(d)?).as_bytes());
+    scalar(&mut raw, 3, denom);
+    scalar(&mut raw, 4, full.as_bytes());
+    scalar(&mut raw, 5, format!("{full} IBC token").as_bytes());
+    scalar(&mut raw, 6, crate::letters::upper(text(d)?).as_bytes());
     Ok(raw)
 }
 pub fn packet_amount(raw: &[u8]) -> Res<String> {
@@ -3245,12 +3106,12 @@ pub fn import_transfer(raw: &[u8], state: &mut Cache, bank: &mut Cache) -> Res<(
         let (full, denom) = if path.is_empty() {
             (base.to_vec(), base.to_vec())
         } else {
-            bytes(&mut trace, 1, path);
+            scalar(&mut trace, 1, path);
             let full = [path, b"/", base].concat();
             let denom = voucher(&full);
             (full, denom)
         };
-        optional(&mut trace, 2, base);
+        scalar(&mut trace, 2, base);
         let mut key = vec![1];
         key.extend_from_slice(&denom);
         bank.set(key, Some(trace_metadata(text(&full)?, base, &denom)?));
@@ -3270,7 +3131,7 @@ pub fn import_transfer(raw: &[u8], state: &mut Cache, bank: &mut Cache) -> Res<(
             if n == "0" {
                 None
             } else {
-                Some(message(1, n.as_bytes()))
+                Some(first(1, n.as_bytes()))
             },
         );
     }
@@ -3617,8 +3478,8 @@ impl Keeper<'_> {
         let h = Msg::parse(timeout.b(1))?;
         let now = (revision(self.chain)?, self.height);
         if elapsed(&h, timeout.n(2), now, self.timestamp()) {
-            let mut local = message(1, p.b(2));
-            bytes(&mut local, 2, p.b(3));
+            let mut local = first(1, p.b(2));
+            scalar(&mut local, 2, p.b(3));
             let reason = format!(
                 "{}: timeout elapsed",
                 timeout_detail(&h, timeout.n(2), now, self.timestamp(), true)
@@ -3678,7 +3539,7 @@ impl Keeper<'_> {
             return Err("missing channel");
         };
         let ch = Msg::parse(&raw)?;
-        if !timeout && !matches!(ch.n(1), 3 | 5) {
+        if !timeout && !delivery::takes_acknowledgements(ch.n(1)) {
             self.failure = problem(
                 5,
                 b"channel",
@@ -3798,7 +3659,7 @@ impl Keeper<'_> {
             let closed = url == TIMEOUT_CLOSE;
             let next = m.n(if closed { 5 } else { 4 });
             let ordered = ch.n(2) == 2;
-            if ordered && next > seq {
+            if delivery::arrived(ordered, seq, next) {
                 self.failure = problem(
                     if closed { 13 } else { 19 },
                     b"channel",
@@ -3814,18 +3675,14 @@ impl Keeper<'_> {
                 );
                 return Err("already received");
             }
-            let path = if ordered {
-                format!("nextSequenceRecv/{peer}")
-            } else {
-                format!("receipts/{peer}/sequences/{seq}")
-            };
+            let path = delivery::arrival_key(ordered, &peer, &seq.to_string());
             let value = next.to_be_bytes();
             self.verify_ibc_proof(
                 url,
                 &end,
                 m.b(if closed { 4 } else { 3 }),
                 m.b(2),
-                path.as_bytes(),
+                &path,
                 if ordered { &value } else { b"" },
                 true,
             )?;
@@ -3884,8 +3741,8 @@ impl Keeper<'_> {
         self.cache.set(k, None);
         if timeout && ch.n(2) == 2 {
             if ch.n(1) == 5 {
-                let mut local = message(1, p.b(2));
-                bytes(&mut local, 2, p.b(3));
+                let mut local = first(1, p.b(2));
+                scalar(&mut local, 2, p.b(3));
                 self.restore_upgrade(
                     &Msg::parse(&local)?,
                     out,
@@ -4093,11 +3950,11 @@ impl Keeper<'_> {
             let (local, parsed) = self.refund_coin(d, n, callback, None)?;
             let mut coin = message(1, &local);
             bytes(&mut coin, 2, parsed.as_bytes());
-            let mut transfer = message(1, p.b(2));
-            bytes(&mut transfer, 2, p.b(3));
+            let mut transfer = first(1, p.b(2));
+            scalar(&mut transfer, 2, p.b(3));
             bytes(&mut transfer, 3, &coin);
-            bytes(&mut transfer, 4, sender);
-            bytes(&mut transfer, 5, receiver);
+            scalar(&mut transfer, 4, sender);
+            scalar(&mut transfer, 5, receiver);
             bytes(&mut transfer, 6, &[]);
             integer(
                 &mut transfer,
@@ -4141,7 +3998,7 @@ impl Keeper<'_> {
                 match i {
                     10 => integer(&mut next, i, stored.n(i).wrapping_sub(1)),
                     6 | 9 | 11 | 12 => integer(&mut next, i, stored.n(i)),
-                    _ => optional(&mut next, i, stored.b(i)),
+                    _ => scalar(&mut next, i, stored.b(i)),
                 }
             }
             let k = format!("{}/{}/{seq}", text(p.b(3))?, text(p.b(2))?).into_bytes();
@@ -4173,21 +4030,7 @@ fn transfer_failure(
         .into_bytes()
 }
 pub fn split_trace(full: &str) -> (&str, &str) {
-    let mut parts = full.split('/');
-    let mut offset = 0usize;
-    if full.split('/').count() > 2 {
-        while let (Some(port), Some(channel)) = (parts.next(), parts.next()) {
-            if !channel.strip_prefix("channel-").is_some_and(|n| {
-                n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
-            }) {
-                break;
-            }
-            offset = offset
-                .saturating_add(port.len())
-                .saturating_add(channel.len());
-            offset = offset.saturating_add(2);
-        }
-    }
+    let offset = host::trace(full.as_bytes());
     let Some(end) = offset.checked_sub(1) else {
         return ("", full);
     };
@@ -4203,7 +4046,7 @@ impl Keeper<'_> {
             return Err("invalid acknowledgement");
         }
         // The other end can close the channel while a forwarded packet waits.
-        if !matches!(ch.n(1), 3 | 5 | 6) {
+        if !delivery::takes_packets(ch.n(1)) {
             self.failure = Some((
                 5,
                 b"channel",
@@ -4256,7 +4099,7 @@ impl Keeper<'_> {
                 HOST => matches!(ch.n(2), 1 | 2),
                 _ => false,
             };
-            if !matches!(ch.n(1), 3 | 5 | 6) {
+            if !delivery::takes_packets(ch.n(1)) {
                 self.failure = Some((
                     5,
                     b"channel",
@@ -4331,15 +4174,32 @@ impl Keeper<'_> {
             );
             checked?;
         }
-        if let Some(start) = self.read(format!("recvStartSequence/{path}").as_bytes()) {
-            if seq < usize::from_be_bytes(start.try_into().map_err(|_| "bad receive sequence")?) {
-                self.failure=Some((19,b"channel","receive packet verification failed: packet already processed in previous channel upgrade: packet already received".to_string()));
-                return Err("obsolete packet");
+        let ordered = Msg::parse(&raw)?.n(2) == 2;
+        let number = seq.to_string();
+        let Some(found) =
+            delivery::receive(self.cache, self.tree, &mut self.gas, ordered, &path, seq, &number)?
+        else {
+            self.failure = Some((
+                19,
+                b"channel",
+                "receive packet verification failed: packet already processed in previous channel upgrade: packet already received".to_string(),
+            ));
+            return Err("obsolete packet");
+        };
+        let duplicate = match found {
+            Arrival::New => false,
+            Arrival::Again => true,
+            Arrival::Early(next) => {
+                self.failure = Some((
+                    21,
+                    b"channel",
+                    format!(
+                        "receive packet verification failed: packet sequence ≠ next receive sequence ({seq} ≠ {next}): packet sequence is out of order"
+                    ),
+                ));
+                return Err("out of order packet");
             }
-        }
-        let duplicate = if Msg::parse(&raw)?.n(2) == 2 {
-            let key = format!("nextSequenceRecv/{path}");
-            let Some(raw) = self.read(key.as_bytes()) else {
+            Arrival::Missing => {
                 self.failure = Some((
                     11,
                     b"channel",
@@ -4350,31 +4210,8 @@ impl Keeper<'_> {
                     ),
                 ));
                 return Err("missing receive sequence");
-            };
-            let next =
-                usize::from_be_bytes(raw.try_into().map_err(|_| "invalid receive sequence")?);
-            if seq > next {
-                self.failure = Some((
-                    21,
-                    b"channel",
-                    format!(
-                        "receive packet verification failed: packet sequence ≠ next receive sequence ({seq} ≠ {next}): packet sequence is out of order"
-                    ),
-                ));
-                return Err("out of order packet");
             }
-            if seq == next {
-                self.set(key.as_bytes(), &next.wrapping_add(1).to_be_bytes());
-            }
-            seq < next
-        } else {
-            let key = format!("receipts/{path}/sequences/{seq}");
-            if self.read(key.as_bytes()).is_some() {
-                true
-            } else {
-                self.set(key.as_bytes(), &[1]);
-                false
-            }
+            Arrival::Broken => return Err("invalid receive sequence"),
         };
         if duplicate {
             // A valid solo-machine proof advances the client before replay
@@ -4617,7 +4454,7 @@ impl Keeper<'_> {
             self.gas.charge(gas::HAS, "Has")?;
             if self.transfer.read(self.transfer_tree, &key).is_none() {
                 let mut trace = message(1, path.as_bytes());
-                optional(&mut trace, 2, base.as_bytes());
+                scalar(&mut trace, 2, base.as_bytes());
                 self.transfer_set(key, trace);
             }
             let mut metadata = vec![1];
@@ -5072,11 +4909,11 @@ pub fn restore_packet(v: &[u8]) -> Res<Vec<u8>> {
     integer(&mut h, 2, n.parse().map_err(|_| "bad refund height")?);
     let mut p = vec![];
     integer(&mut p, 1, f.n(9));
-    bytes(&mut p, 2, f.b(5));
-    bytes(&mut p, 3, f.b(4));
-    bytes(&mut p, 4, f.b(3));
-    bytes(&mut p, 5, f.b(2));
-    bytes(&mut p, 6, f.b(8));
+    scalar(&mut p, 2, f.b(5));
+    scalar(&mut p, 3, f.b(4));
+    scalar(&mut p, 4, f.b(3));
+    scalar(&mut p, 5, f.b(2));
+    scalar(&mut p, 6, f.b(8));
     bytes(&mut p, 7, &h);
     integer(&mut p, 8, f.n(6));
     Ok(p)
@@ -5103,16 +4940,16 @@ impl Keeper<'_> {
         let retries = md.retries;
         let mut coin = message(1, d);
         bytes(&mut coin, 2, n);
-        let mut raw = message(1, port);
-        bytes(&mut raw, 2, id);
+        let mut raw = first(1, port);
+        scalar(&mut raw, 2, id);
         bytes(&mut raw, 3, &coin);
-        bytes(&mut raw, 4, from);
-        bytes(&mut raw, 5, to);
+        scalar(&mut raw, 4, from);
+        scalar(&mut raw, 5, to);
         bytes(&mut raw, 6, b"");
         integer(&mut raw, 7, self.timestamp().wrapping_add(timeout));
         if let Some(next) = &md.next {
             match next_memo(next) {
-                Ok(memo) => bytes(&mut raw, 8, memo.as_bytes()),
+                Ok(memo) => scalar(&mut raw, 8, memo.as_bytes()),
                 Err(reason) => return Ok(forward_error(&reason)),
             }
         }
@@ -5131,15 +4968,15 @@ impl Keeper<'_> {
                 return Err(error);
             }
         };
-        let mut f = message(1, sender);
-        bytes(&mut f, 2, p.b(5));
-        bytes(&mut f, 3, p.b(4));
-        bytes(&mut f, 4, p.b(3));
-        bytes(&mut f, 5, p.b(2));
+        let mut f = first(1, sender);
+        scalar(&mut f, 2, p.b(5));
+        scalar(&mut f, 3, p.b(4));
+        scalar(&mut f, 4, p.b(3));
+        scalar(&mut f, 5, p.b(2));
         integer(&mut f, 6, p.n(8));
         let h = Msg::parse(p.b(7))?;
-        bytes(&mut f, 7, format!("{}-{}", h.n(1), h.n(2)).as_bytes());
-        bytes(&mut f, 8, p.b(6));
+        scalar(&mut f, 7, format!("{}-{}", h.n(1), h.n(2)).as_bytes());
+        scalar(&mut f, 8, p.b(6));
         integer(&mut f, 9, p.n(1));
         integer(&mut f, 10, retries);
         integer(&mut f, 11, timeout);
@@ -5744,7 +5581,7 @@ fn list_query(tree: &Tree, root: usize, path: &str, q: &Msg, height: &[u8]) -> R
                 for hop in c.many(4) {
                     bytes(&mut row, 4, hop)
                 }
-                optional(&mut row, 5, c.b(5));
+                scalar(&mut row, 5, c.b(5));
                 bytes(&mut row, 6, port.as_bytes());
                 bytes(&mut row, 7, channel.as_bytes());
                 integer(&mut row, 8, c.n(6));
@@ -5829,7 +5666,7 @@ fn list_query(tree: &Tree, root: usize, path: &str, q: &Msg, height: &[u8]) -> R
                     crate::wire::number(&mut packed, seq);
                 }
             }
-            optional(&mut result, 1, &packed);
+            scalar(&mut result, 1, &packed);
             height_tag = 2;
         }
         _ => return Err("unsupported IBC query"),
@@ -6067,9 +5904,7 @@ impl Keeper<'_> {
 const HOST: &[u8] = b"icahost";
 impl Keeper<'_> {
     fn ica_read(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        let v = self.ica.read(self.ica_tree, key);
-        self.gas.read(key.len(), v.unwrap_or_default().len()).ok()?;
-        v.map(|s| s.to_vec())
+        access::read(self.ica, self.ica_tree, &mut self.gas, key).ok()?.map(|v| v.to_vec())
     }
     fn ica_lookup(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         self.gas.charge(gas::HAS, "Has").ok()?;
@@ -6077,10 +5912,7 @@ impl Keeper<'_> {
         self.ica_read(key)
     }
     fn ica_set(&mut self, key: &[u8], v: &[u8]) {
-        if self.gas.write(key.len(), v.len()).is_err() {
-            return;
-        }
-        self.ica.set(key.to_vec(), Some(v.to_vec()));
+        let _ = access::set(self.ica, &mut self.gas, key.to_vec(), v.to_vec());
     }
     // Go panics when a release never set the parameters.
     fn host_params(&mut self) -> Res<Vec<u8>> {
@@ -6470,8 +6302,8 @@ impl Keeper<'_> {
             return Err("connection is not open");
         }
         let peer = channel_path(cp.b(1), cp.b(2))?;
-        let mut target = message(1, m.b(1));
-        bytes(&mut target, 2, m.b(2));
+        let mut target = first(1, m.b(1));
+        scalar(&mut target, 2, m.b(2));
         let expected = channel_record(
             4,
             ch.n(2),
@@ -6525,7 +6357,7 @@ pub fn channel_record(
     integer(&mut v, 2, order);
     bytes(&mut v, 3, cp);
     bytes(&mut v, 4, hop);
-    bytes(&mut v, 5, version);
+    scalar(&mut v, 5, version);
     integer(&mut v, 6, seq);
     v
 }
@@ -6802,7 +6634,7 @@ impl Keeper<'_> {
             _ => return Err("unexpected upgrade state"),
         };
         let mut counter = message(1, HOST);
-        bytes(&mut counter, 2, m.b(2));
+        scalar(&mut counter, 2, m.b(2));
         let expected = if url == UOPEN && state == 3 {
             let raw = self.get(local.as_bytes())?;
             let f = Msg::parse(Msg::parse(&raw)?.b(1))?;
@@ -6891,7 +6723,7 @@ impl Keeper<'_> {
                 for hop in m.many(3) {
                     bytes(&mut own, 2, hop);
                 }
-                bytes(&mut own, 3, f.b(3));
+                scalar(&mut own, 3, f.b(3));
                 self.validate_upgrade(&ch, &own, init)?;
                 self.get(key.as_bytes())?;
                 self.gas.charge(gas::HAS, "Has")?;
@@ -7028,7 +6860,7 @@ impl Keeper<'_> {
                 let mut fields = vec![];
                 integer(&mut fields, 1, own.n(1));
                 bytes(&mut fields, 2, own.b(2));
-                bytes(&mut fields, 3, f.b(3));
+                scalar(&mut fields, 3, f.b(3));
                 self.start_flushing(&path, &connection, &channel(5, seq), &fields)?;
             }
             let t = Msg::parse(cpup.b(2))?;
@@ -7092,23 +6924,8 @@ impl Keeper<'_> {
             let own = Msg::parse(Msg::parse(&up)?.b(1))?;
             let peer = self.get(other.as_bytes())?;
             let start = Msg::parse(&peer)?.n(3);
-            if ch.n(2) != own.n(1) {
-                let (recv, ack) = match (ch.n(2), own.n(1)) {
-                    (2, 1) => (1, 1),
-                    (1, 2) => (start, Msg::parse(&up)?.n(3)),
-                    _ => return Err("invalid ordering change"),
-                };
-                for (kind, n) in [("Recv", recv), ("Ack", ack)] {
-                    self.set(
-                        format!("nextSequence{kind}/{path}").as_bytes(),
-                        &n.to_be_bytes(),
-                    );
-                }
-            }
-            self.set(
-                format!("recvStartSequence/{path}").as_bytes(),
-                &start.to_be_bytes(),
-            );
+            let next = Msg::parse(&up)?.n(3);
+            delivery::restart(self.cache, &mut self.gas, &path, ch.n(2), own.n(1), start, next)?;
             let prune = format!("pruningSequenceStart/{path}");
             self.gas.charge(gas::HAS, "Has")?;
             if self.cache.read(self.tree, prune.as_bytes()).is_none() {
@@ -7521,7 +7338,7 @@ pub fn upgrade_state(
     }
     let mut cons = message(1, req.b(6));
     bytes(&mut cons, 2, b"");
-    bytes(&mut cons, 3, req.b(7));
+    scalar(&mut cons, 3, req.b(7));
     t.write(
         format!("{path}/upgradedConsState").as_bytes(),
         Some(&wrapped(TM_CONS, &cons)),
@@ -7671,22 +7488,17 @@ pub fn client_format_error(id: &[u8]) -> Validation {
     None
 }
 pub fn bad_id(id: &str, min: usize, max: usize) -> Option<String> {
-    let len = crate::txdecode::go_bytes(id).len();
-    let why = if id.trim().is_empty() {
-        "identifier cannot be blank".to_string()
-    } else if id.contains('/') {
-        format!("identifier {id} cannot contain separator '/'")
-    } else if len < min || len > max {
-        format!("identifier {id} has invalid length: {len}, must be between {min}-{max} characters")
-    } else if !id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b".+_-#[]<>".contains(&b))
-    {
-        format!(
+    let raw = crate::txdecode::go_bytes(id);
+    let why = match host::fault(id.trim().is_empty(), &raw, min, max)? {
+        Fault::Blank => "identifier cannot be blank".to_string(),
+        Fault::Slash => format!("identifier {id} cannot contain separator '/'"),
+        Fault::Length => format!(
+            "identifier {id} has invalid length: {}, must be between {min}-{max} characters",
+            raw.len()
+        ),
+        Fault::Letter => format!(
             "identifier {id} must contain only alphanumeric or the following characters: '.', '_', '+', '-', '#', '[', ']', '<', '>'"
-        )
-    } else {
-        return None;
+        ),
     };
     Some(format!("{why}: invalid identifier"))
 }
@@ -7796,9 +7608,7 @@ pub fn channel_state(n: usize) -> String {
 pub type Validation = Option<(usize, &'static [u8], String)>;
 
 pub fn numbered_id(id: &str, prefix: &str) -> bool {
-    id.strip_prefix(prefix).is_some_and(|n| {
-        n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
-    })
+    host::numbered(id.as_bytes(), prefix.as_bytes())
 }
 
 pub fn version_error(raw: Option<&[u8]>, prefix: &str) -> Res<Validation> {
@@ -7868,8 +7678,7 @@ pub fn supports_version(versions: Vec<&[u8]>, proposal: &[u8]) -> Res<bool> {
     for raw in versions {
         let local = Msg::parse(raw)?;
         if local.b(1) == proposed.b(1) {
-            let supported = local.many(2);
-            return Ok(!features.is_empty() && features.iter().all(|f| supported.contains(f)));
+            return Ok(handshake::takes(&local.many(2), &features));
         }
     }
     Ok(false)
@@ -7883,16 +7692,11 @@ pub fn pick_version(versions: Vec<&[u8]>) -> Res<Option<Vec<u8>>> {
         if remote.b(1) != local.b(1) {
             continue;
         }
-        let features = remote.many(2);
-        let shared: Vec<_> = local
-            .many(2)
-            .into_iter()
-            .filter(|f| features.contains(f))
-            .collect();
+        let shared = handshake::shared(&local.many(2), &remote.many(2));
         if shared.is_empty() {
             return Ok(None);
         }
-        let mut selected = message(1, local.b(1));
+        let mut selected = first(1, local.b(1));
         for feature in shared {
             bytes(&mut selected, 2, feature);
         }
@@ -8366,30 +8170,8 @@ impl Keeper<'_> {
         let count = stop - start;
         // Gaskv charges both deletes even when a sequence has no record.
         self.gas.deletes(count.saturating_mul(2))?;
-        for kind in ["acks", "receipts"] {
-            let prefix = format!("{kind}/{path}/sequences/");
-            // The keys by number, or the keys of the rows in the range. Both are the
-            // same, and the shorter list is enough.
-            let rows = Cursor::below(&self.cache, self.tree, prefix.as_bytes());
-            let rows: Vec<&[u8]> = rows.take(count).map(|(key, _)| key).collect();
-            let keys: Vec<Vec<u8>> = if rows.len() == count {
-                (start..stop)
-                    .map(|n| format!("{prefix}{n}").into_bytes())
-                    .filter(|key| self.cache.read(self.tree, key).is_some())
-                    .collect()
-            } else {
-                rows.into_iter()
-                    .filter(|key| {
-                        lossy(crate::table::tail(key, prefix.len()))
-                            .parse::<usize>()
-                            .is_ok_and(|n| n >= start && n < stop)
-                    })
-                    .map(<[u8]>::to_vec)
-                    .collect()
-            };
-            for key in keys {
-                self.cache.set(key, None);
-            }
+        if count > 0 {
+            delivery::prune(self.cache, self.tree, &path, start, stop);
         }
         self.set(start_key.as_bytes(), &stop.to_be_bytes());
         let mut response = vec![];
