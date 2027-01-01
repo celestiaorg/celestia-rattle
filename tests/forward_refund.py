@@ -61,7 +61,6 @@ if __name__ == "__main__":
             ("receiver", 0),
             ("missing", 7),
             ("ibc/00", 3),
-            ("ibc/xyz", 3),
             ("ibc/zz", 3),
             ("ibc/" + "AA" * 32, 6),
             ("valid", 0),

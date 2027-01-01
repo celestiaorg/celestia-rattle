@@ -10,13 +10,19 @@ from signed_redelegation import history
 from signed_replay import ROOT
 
 
+# ante_vectors.py compares these with Go.
+DIFFERENT = {("basic.json", "fee-negative")} | {
+    ("fee-boundaries.json", f"fee-boundary-{i}-check") for i in range(1, 5)
+}
+
+
 def transactions():
     items = {}
     for path in sorted((ROOT.parent / "antevectors").glob("*.json.zst")):
         for v in json.loads(check_output(["zstd", "-dc", path]))["vectors"]:
             items.setdefault(b64decode(v["tx"]), (path.stem, v["name"]))
     assert items
-    return items
+    return {raw: name for raw, name in items.items() if name not in DIFFERENT}
 
 
 def run(net, items):

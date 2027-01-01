@@ -15,6 +15,7 @@ from signed_redelegation import history, values
 # which celestia-rs does not copy in every case.
 # Those where its codes or replies differ too use reference=False.
 RECORDED = [
+    "ante_errors",
     "bridge_basic",
     "channel_conditions",
     "client_headers",
@@ -38,6 +39,7 @@ RECORDED = [
     "localhost_packets",
     "packet_ack",
     "packet_noop",
+    "refund_hash",
     "safe_clients",
     "safe_queries",
     "safe_staking",
