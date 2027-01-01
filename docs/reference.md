@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-291 modules have contracts too. Their functions do what `specs/` says.
+304 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -172,6 +172,12 @@ for a good tree, as its row says:
 | `prop_compact.rt` | A compact block: the proposal, the places of the transactions and one hash for each part. No two transactions share a byte. The hashes of the parts must lead to the root of the proposal and to the root of the parity. |
 | `durations.rt` | Durations in nanoseconds: the text of each one is the one that Go writes. Two durations are compared by their seconds in binary64, as Go does it, so long ones that round to the same number are equal. |
 | `gov_params.rt` | The parameters of governance that a vote may set. Accepted ones have sorted deposits of good coins with an expedited deposit that is larger in some coin, periods above zero with a shorter expedited one, and shares of the votes from zero to one. The destination is empty or an account. |
+| `actions.rt` | The names of the messages, and which module runs each one. Each check is true exactly for the names in its list: the messages of governance, staking, rewards, grants, signals and the circuit breaker, and the ones that only a passed proposal can hold. An old proposal goes to the module of the first row with its name. |
+| `block_params.rt` | The parameters of the consensus. The state has each part that the genesis gives, and always the version. New limits are accepted only when they follow the rules of CometBFT: the size of a block, the age and the size of evidence, and the types of the keys. The first height with vote extensions can only move while it is in the future, to another height in the future. From version 10 a vote cannot change the gas of a block. |
+| `coin_lists.rt` | Lists of coins. A genesis file lists good denominations in rising order, with amounts above zero. A decimal number has at most 18 places, and its value is exact. A record of rewards splits into whole coins and the rest, and nothing is lost. The deposit of a proposal is enough when `govern.rt` says so, and always without a minimum. |
+| `records.rt` | The keys of votes, powers, balances, evidence, slashes and rewards, and some small records. Each one has the layout of the Cosmos SDK. The plan of an upgrade is accepted only with a name, a height above zero, no time and no state of a client. |
+| `replies.rt` | Small answers of the application. An error has its code, its code space, its text and its gas in the fields of ABCI. A reason of the SDK has the code of the SDK. A header has its height and time. Every timeout except zero is written in its own field. |
+| `precheck.rt` | Checks that need no state. A query of an account or a balance gets the bytes of a good address, and names a good denomination. An old proposal always fails, with the code of its first fault. The parameters of staking have a time, counts above zero and a rate from 0 to 1. A failed simulation has its text in the form of its caller. |
 | `gov_start.rt` | The governance records of a genesis file. An open proposal waits in the queue of its period, and one without a deadline is refused. The records have the bytes of the SDK, and fields that are absent stay absent. The sum of all deposits is exact for each coin; the account of the module must hold it. `gov_import.rt` reads the file and compares the balance. That part is tested only. |
 | `lock.rt` | The lock of a validator moves only with a majority that `ballots.rt` counted, and each change follows the rules in `specs/Agreement.antt`. No two nodes commit different blocks at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power (`no_fork` in `proofs/Lock.antt`). |
 | `voting.rt` | Our own votes and proposals. The signer gets a vote that says what the `Choice` says. We send only an answer that agrees with it in all but the time and the signatures, so a precommit for a block has two thirds of the prevotes of its round behind it. A precommit for a block has a signature for its extension when extensions are enabled, and no other vote has one. |
@@ -237,6 +243,13 @@ for a good tree, as its row says:
 | `v046_lists.rt` | The texts and the bytes of coins in app versions 1 to 3, and the coins that a message can have. |
 | `v046_ballots.rt` | The records of a proposal and of a vote in app versions 1 to 3, the keys of x/gov, and the names of its errors. |
 | `v046_checks.rt` | The checks of staking messages, the description of a validator, the errors of slashing and distribution, and the records of the bridge in app versions 1 to 3. |
+| `v046_events.rt` | The bytes of events, the times of Go as text, and a new context of app versions 1 to 3. |
+| `v046_texts.rt` | The parameters of x/params and baseapp in amino JSON, and the two writes of a new value. |
+| `v046_results.rt` | The result of a transaction in app versions 1 to 3: codes, texts, block gas, the log and response bytes. |
+| `v046_upgrades.rt` | The messages and errors of x/signal, the plan of an upgrade and the stores of version 2. |
+| `v046_messages.rt` | The messages that app versions 1 to 3 accept, their signers, and the checks of x/bank and x/vesting. |
+| `v046_rules.rt` | The rules for the values that a vote can give to parameters before app version 4, and the checks of such a proposal. |
+| `legacy_rules.rt` | The small rules of the amino JSON of old transactions: kinds of values, sizes of keys, numbers, and errors with their codes. |
 | `v046_store.rt` | A keeper of the old app versions reads the last write of a key, or the value of the last block. A write changes that key of that store only, and a refused access changes nothing but the gas. |
 | `v046_vault.rt` | Coins in the bank store of the old app versions. A payment takes from the sum of all accounts, and a receipt adds to it, exactly the coins of the list, and neither changes the supply. An issue or a burn changes the supply of each denomination by its coins and no balance (for amounts that are stored in digits). |
 | `v046_accounts.rt` | The accounts of the old app versions in their store, with the module accounts and vesting. A write is below the address and the number of the account and leaves every other store alone. |
