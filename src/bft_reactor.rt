@@ -9,15 +9,15 @@ use crate::{
     Res,
     bft_inbox::{Inbox, Input},
     bft_packet::Packet,
-    bft_state::{
-        Clock, Core, Event, NEW_HEIGHT, PRECOMMIT_WAIT, PREVOTE_WAIT, PROPOSE, SystemClock, View,
-    },
+    bft_state::{Clock, Core, Event, SystemClock, View},
     bft_types::{
         BlockId, ChainState, MAX_PARTS, Message, PRECOMMIT, PREVOTE, PartSet, Proposal, Vote,
     },
     bft_votes::{VoteSet, commit_votes},
     bits::Bits,
+    census,
     channels::{DATA, STATE, VOTE, VOTE_BITS},
+    gossip::{self, Source, Want},
     hosts::AnyRecords,
     maps::BTreeMap,
     mconn::Channel,
@@ -159,7 +159,7 @@ impl Board {
         self.set(round, kind)?.majority.as_ref()
     }
     fn extended(&self, height: i64) -> bool {
-        self.extension_height > 0 && height >= self.extension_height
+        census::extended(self.extension_height, height)
     }
     fn packet(&self) -> Arc<Vec<u8>> {
         let step = Packet::Step {
@@ -710,35 +710,18 @@ impl Consensus {
     fn send_vote(&self, link: &Link, board: &Board) -> bool {
         let at = lock(&link.position).clone();
         let send = |votes: Option<&Arc<Votes>>| votes.is_some_and(|v| self.pick_vote(link, v));
-        if board.height == at.height && self.votes_for_height(link, board, &at) {
-            return true;
+        match gossip::source(board.height, at.height) {
+            Source::Now => gossip::wants(&at, board.round).into_iter().any(|want| match want {
+                Want::LastCommit => send(board.last_commit.as_ref()),
+                Want::Set(round, kind) => send(board.set(round, kind)),
+            }),
+            Source::Last => send(board.last_commit.as_ref()),
+            Source::Stored if self.archive.has(at.height) => {
+                let extended = board.extended(at.height);
+                send(self.archive.commit(at.height, extended).as_ref())
+            }
+            Source::Stored | Source::Nothing => false,
         }
-        if at.height != 0
-            && board.height == at.height.wrapping_add(1)
-            && send(board.last_commit.as_ref())
-        {
-            return true;
-        }
-        if at.height != 0
-            && board.height >= at.height.wrapping_add(2)
-            && self.archive.has(at.height)
-        {
-            let extended = board.extended(at.height);
-            return send(self.archive.commit(at.height, extended).as_ref());
-        }
-        false
-    }
-    fn votes_for_height(&self, link: &Link, board: &Board, at: &Position) -> bool {
-        let send = |votes: Option<&Arc<Votes>>| votes.is_some_and(|v| self.pick_vote(link, v));
-        let known = at.round != -1 && at.round <= board.round;
-        let pol = || at.pol_round != -1 && send(board.set(at.pol_round, PREVOTE));
-        at.step == NEW_HEIGHT && send(board.last_commit.as_ref())
-            || at.step <= PROPOSE && known && pol()
-            || at.step <= PREVOTE_WAIT && known && send(board.set(at.round, PREVOTE))
-            || at.step <= PRECOMMIT_WAIT && known && send(board.set(at.round, PRECOMMIT))
-            // A valid block can still need the prevotes of this round.
-            || known && send(board.set(at.round, PREVOTE))
-            || pol()
     }
     fn pick_vote(&self, link: &Link, votes: &Votes) -> bool {
         let missing = lock(&link.position).missing(
@@ -764,15 +747,9 @@ impl Consensus {
     // Tell the peer about a majority. It answers with the votes that it has.
     fn query(&self, link: &Link, board: &Board, query: usize) -> bool {
         let at = lock(&link.position).clone();
-        let (round, kind) = match query {
-            0 => (at.round, PREVOTE),
-            1 => (at.round, PRECOMMIT),
-            2 => (at.pol_round, PREVOTE),
-            _ => (at.catch_round, PRECOMMIT),
-        };
-        if round < 0 || at.height <= 0 {
+        let Some((round, kind)) = gossip::question(query, &at) else {
             return false;
-        }
+        };
         let found = if query < 3 {
             if board.height != at.height {
                 return false;
@@ -901,8 +878,7 @@ impl Consensus {
                 seconds,
                 last_round,
             } => {
-                let first = self.options.initial_height;
-                if height < first || (height == first) != (last_round == -1) {
+                if !gossip::plausible(self.options.initial_height, height, last_round) {
                     return Err("invalid height or last commit round");
                 }
                 let now = (SystemClock.now() / 1_000_000_000) as i64;

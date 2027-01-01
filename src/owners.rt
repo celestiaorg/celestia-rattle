@@ -1,0 +1,279 @@
+// The rows of the capability store, and the rows that have a name. The Go
+// keeper has a memory store for these names.
+use crate::{
+    Res,
+    cache::Cache,
+    cursor::Cursor,
+    maps::BTreeMap,
+    os::{Mutex, lock},
+    proto::Msg,
+    state::{Range, Tree, prefix_end},
+};
+use std::sync::Arc;
+
+pub const ROWS: &[u8] = b"capability_index";
+const COUNTER: &[u8] = b"index";
+
+// The keys of the rows that have a name, in the order of the keys.
+type Names = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+
+// The names in a row, each one time.
+fn names(row: &[u8]) -> Res<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for owner in Msg::parse(row)?.many(1) {
+        let name = Msg::parse(owner)?.b(2).to_vec();
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+// The names of the committed rows. A committed row stays as it is, and the key
+// of a new one comes from a counter in the store, so only the rows since the
+// last count are read.
+#[derive(Default)]
+struct Saved {
+    names: Names,
+    count: Vec<u8>,
+    last: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Saved {
+    fn follow(&mut self, tree: &Tree) -> Res<()> {
+        let stays = match &self.last {
+            Some((key, row)) => tree.at(tree.root, key) == Some(row.as_slice()),
+            None => true,
+        };
+        if !stays {
+            *self = Self::default();
+        }
+        let count = tree.at(tree.root, COUNTER).unwrap_or_default();
+        let (low, end) = match self.last {
+            Some(_) if self.count == count => return Ok(()),
+            Some(_) => ([ROWS, &self.count].concat(), Some([ROWS, count].concat())),
+            None => (ROWS.to_vec(), prefix_end(ROWS)),
+        };
+        for (key, row) in Range::between(tree, tree.root, low, end, false) {
+            for name in names(row)? {
+                let keys = self.names.entry(name).or_default();
+                keys.push(key.to_vec());
+                keys.sort();
+            }
+            self.last = Some((key.to_vec(), row.to_vec()));
+        }
+        self.count = count.to_vec();
+        Ok(())
+    }
+}
+
+// The index of the committed rows. All blocks of an application share it.
+#[derive(Clone, Default)]
+pub struct Index(Arc<Mutex<Saved>>);
+
+impl Index {
+    pub fn clear(&self) {
+        *lock(&self.0) = Saved::default();
+    }
+}
+
+#[derive(Clone)]
+pub struct Owners {
+    rows: Cache,
+    // The names of the staged rows, and the number of writes after each one.
+    staged: Names,
+    writes: Vec<(usize, Vec<u8>)>,
+    saved: Index,
+}
+
+impl Owners {
+    pub fn new(saved: Index) -> Self {
+        Self { rows: Cache::new(), staged: Names::new(), writes: Vec::new(), saved }
+    }
+    // The rows of a genesis state, which has no committed rows.
+    pub fn staged(rows: Cache) -> Res<Self> {
+        let mut all = Self::new(Index::default());
+        let tree = Tree::new();
+        for (key, row) in Cursor::below(&rows, &tree, ROWS) {
+            all.name(rows.mark(), key, row)?;
+        }
+        all.rows = rows;
+        Ok(all)
+    }
+    pub fn rows(&self) -> &Cache {
+        &self.rows
+    }
+    pub fn into_rows(self) -> Cache {
+        self.rows
+    }
+    fn name(&mut self, writes: usize, key: &[u8], row: &[u8]) -> Res<()> {
+        for name in names(row)? {
+            self.staged.entry(name.clone()).or_default().push(key.to_vec());
+            self.writes.push((writes, name));
+        }
+        Ok(())
+    }
+    pub fn read<'a>(&'a self, tree: &'a Tree, key: &[u8]) -> Option<&'a [u8]> {
+        self.rows.read(tree, key)
+    }
+    pub fn set_index(&mut self, index: usize) {
+        self.rows.set(COUNTER.to_vec(), Some(index.to_be_bytes().to_vec()));
+    }
+    // Add a row. The key has no row before.
+    pub fn add(&mut self, key: Vec<u8>, row: Vec<u8>) -> Res<()> {
+        self.name(self.rows.mark().saturating_add(1), &key, &row)?;
+        self.rows.set(key, Some(row));
+        Ok(())
+    }
+    pub fn mark(&self) -> usize {
+        self.rows.mark()
+    }
+    pub fn revert(&mut self, mark: usize) {
+        self.rows.revert(mark);
+        while self.writes.last().is_some_and(|(writes, _)| *writes > mark) {
+            let Some((_, name)) = self.writes.pop() else {
+                return;
+            };
+            let empty = self.staged.get_mut(&name).is_some_and(|keys| {
+                keys.pop();
+                keys.is_empty()
+            });
+            if empty {
+                self.staged.remove(&name);
+            }
+        }
+    }
+    // The keys of the rows that have a name, in their order.
+    pub fn named(&self, tree: &Tree, name: &[u8]) -> Res<Vec<Vec<u8>>> {
+        let mut saved = lock(&self.saved.0);
+        saved.follow(tree)?;
+        let mut keys = saved.names.get(name).cloned().unwrap_or_default();
+        keys.extend(self.staged.get(name).into_iter().flatten().cloned());
+        keys.sort();
+        Ok(keys)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, message};
+
+    fn key(index: usize) -> Vec<u8> {
+        [ROWS, &index.to_be_bytes()].concat()
+    }
+    fn row(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for module in ["ibc", "transfer"] {
+            let mut owner = message(1, module.as_bytes());
+            bytes(&mut owner, 2, name.as_bytes());
+            bytes(&mut out, 1, &owner);
+        }
+        out
+    }
+    fn add(all: &mut Owners, index: usize, name: &str) {
+        all.set_index(index + 1);
+        all.add(key(index), row(name)).unwrap();
+    }
+    // The same answer from a walk of all rows.
+    fn walk(all: &Owners, tree: &Tree, name: &str) -> Vec<Vec<u8>> {
+        let rows = Cursor::below(all.rows(), tree, ROWS);
+        let has = |row: &[u8]| names(row).unwrap().contains(&name.as_bytes().to_vec());
+        rows.filter(|(_, row)| has(row)).map(|(key, _)| key.to_vec()).collect()
+    }
+    fn check(all: &Owners, tree: &Tree) {
+        for name in ["a", "b", "c", "d", "e"] {
+            assert_eq!(all.named(tree, name.as_bytes()).unwrap(), walk(all, tree, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn names_follow_each_write_revert_and_commit() {
+        let index = Index::default();
+        let mut tree = Tree::new();
+        let mut all = Owners::new(index.clone());
+        let mut next = 1;
+        let mut seed = 7usize;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut marks: Vec<(usize, usize)> = Vec::new();
+        for version in 1..2000 {
+            match random(8) {
+                0..=2 => {
+                    let name = ["a", "b", "c", "d"][random(4)];
+                    add(&mut all, next, name);
+                    next += 1;
+                }
+                3 => marks.push((all.mark(), next)),
+                4 | 5 => {
+                    if let Some((mark, old)) = marks.pop() {
+                        all.revert(mark);
+                        next = old;
+                    }
+                }
+                6 if random(4) == 0 => {
+                    all.rows().flush(&mut tree, version).unwrap();
+                    all = Owners::new(index.clone());
+                    marks.clear();
+                }
+                _ => {}
+            }
+            check(&all, &tree);
+            check(&all.clone(), &tree);
+        }
+        // A start reads the same names again.
+        let again = Owners::new(Index::default());
+        check(&again, &tree);
+    }
+
+    #[test]
+    fn a_counter_below_a_row_hides_no_name() {
+        let index = Index::default();
+        let mut tree = Tree::new();
+        for i in [1, 9] {
+            tree.write(&key(i), Some(&row("a")), 1).unwrap();
+        }
+        tree.write(COUNTER, Some(&2usize.to_be_bytes()), 1).unwrap();
+        for (i, name) in [(2, "b"), (3, "a"), (4, "b")] {
+            let mut all = Owners::new(index.clone());
+            check(&all, &tree);
+            add(&mut all, i, name);
+            check(&all, &tree);
+            all.rows().flush(&mut tree, i).unwrap();
+            check(&Owners::new(index.clone()), &tree);
+        }
+    }
+
+    #[test]
+    fn another_store_has_other_names() {
+        let index = Index::default();
+        let (mut one, mut two) = (Tree::new(), Tree::new());
+        for (tree, name) in [(&mut one, "a"), (&mut two, "b")] {
+            tree.write(&key(1), Some(&row(name)), 1).unwrap();
+        }
+        let all = Owners::new(index.clone());
+        check(&all, &one);
+        check(&all, &two);
+        index.clear();
+        check(&all, &one);
+    }
+
+    #[test]
+    fn a_genesis_state_names_its_rows() {
+        let mut rows = Cache::new();
+        for (i, name) in ["a", "b", "a"].iter().enumerate() {
+            rows.set(key(i + 1), Some(row(name)));
+        }
+        let mut all = Owners::staged(rows).unwrap();
+        let tree = Tree::new();
+        check(&all, &tree);
+        let mark = all.mark();
+        add(&mut all, 4, "b");
+        check(&all, &tree);
+        all.revert(mark);
+        check(&all, &tree);
+        assert_eq!(all.named(&tree, b"a").unwrap(), [key(1), key(3)]);
+    }
+}

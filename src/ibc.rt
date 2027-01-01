@@ -2,6 +2,7 @@
 use crate::{
     Res,
     cache::Cache,
+    cursor::Cursor,
     events::Results,
     gas,
     promise::timestamp,
@@ -555,7 +556,7 @@ pub struct Keeper<'a> {
     pub app_hash: &'a [u8],
     pub forwarding: &'a mut Cache,
     pub forwarding_tree: &'a Tree,
-    pub caps: &'a mut Cache,
+    pub caps: &'a mut crate::owners::Owners,
     pub cap_tree: &'a Tree,
     pub empty_capabilities: bool,
     pub packet_noop: bool,
@@ -1356,8 +1357,8 @@ impl Keeper<'_> {
         let label = format!("{}-{}", th.n(1), h.n(3));
         let path = format!("clients/{id}/consensusStates/{label}");
         let prefix = format!("clients/{id}/iterateConsensusStates");
-        let keys = self.cache.prefix_keys(self.tree, prefix.as_bytes());
-        let mut current = prefix.into_bytes();
+        let end = crate::state::prefix_end(prefix.as_bytes());
+        let mut current = prefix.clone().into_bytes();
         current.extend_from_slice(&th.n(1).to_be_bytes());
         current.extend_from_slice(&h.n(3).to_be_bytes());
         let conflict = if self.mode != Mode::Deliver {
@@ -1365,12 +1366,19 @@ impl Keeper<'_> {
         } else if let Some(existing) = self.read(path.as_bytes()) {
             existing != v
         } else {
-            let n = keys.partition_point(|k| k < &current);
             let time = duration(h.b(4))?;
-            let prev = self.adjacent_time(id, &keys[n.saturating_sub(1)..n], None)?;
+            let near = |lower: Vec<u8>, upper, reverse, count| -> Vec<Vec<u8>> {
+                Cursor::between(&self.cache, self.tree, lower, upper, reverse)
+                    .take(count)
+                    .map(|(k, _)| k.to_vec())
+                    .collect()
+            };
+            let before = near(prefix.clone().into_bytes(), Some(current.clone()), true, 1);
+            let later = near(current, end, false, 2);
+            let prev = self.adjacent_time(id, &before, None)?;
             let after = self.adjacent_time(
                 id,
-                &keys[n..],
+                &later,
                 Some(format!("consensusStates/{label}").as_bytes()),
             )?;
             prev.is_some_and(|t| t >= time) || after.is_some_and(|t| t <= time)
@@ -1383,7 +1391,10 @@ impl Keeper<'_> {
             );
         } else {
             if self.mode == Mode::Deliver {
-                self.prune_consensus(id, keys.first(), duration(c.b(3))?)?;
+                let oldest = Cursor::below(&self.cache, self.tree, prefix.as_bytes())
+                    .next()
+                    .map(|(k, _)| k.to_vec());
+                self.prune_consensus(id, oldest.as_ref(), duration(c.b(3))?)?;
             }
             if self.read(path.as_bytes()).is_none() {
                 let previous = Msg::parse(c.b(7))?;
@@ -2073,11 +2084,10 @@ impl Keeper<'_> {
             return Ok(None);
         }
         let module = if direct { TRANSFER } else { Self::owner(name) };
-        for key in self.caps.prefix_keys(self.cap_tree, b"capability_index") {
-            let v = self
-                .caps
-                .read(self.cap_tree, &key)
-                .ok_or("missing capability")?;
+        for key in self.caps.named(self.cap_tree, name)? {
+            let Some(v) = self.caps.read(self.cap_tree, &key) else {
+                continue;
+            };
             let mut ibc = false;
             let mut owned = false;
             for owner in Msg::parse(v)?.many(1) {
@@ -2110,7 +2120,7 @@ impl Keeper<'_> {
                 .try_into()
                 .map_err(|_| "invalid index")?,
         );
-        let mut key = b"capability_index".to_vec();
+        let mut key = crate::owners::ROWS.to_vec();
         key.extend_from_slice(&id.to_be_bytes());
         if self.caps.read(self.cap_tree, &key).is_some() {
             return Err("capability already exists");
@@ -2136,15 +2146,7 @@ impl Keeper<'_> {
         self.gas.write(key.len(), owners.len())?;
         if let Some(id) = next {
             self.gas.write(5, 8)?;
-            self.caps.set(
-                b"index".to_vec(),
-                Some(
-                    id.checked_add(1)
-                        .ok_or("index overflow")?
-                        .to_be_bytes()
-                        .to_vec(),
-                ),
-            );
+            self.caps.set_index(id.checked_add(1).ok_or("index overflow")?);
         }
         self.gas.write(module.len() + 21, name.len())?;
         self.gas
@@ -2153,8 +2155,7 @@ impl Keeper<'_> {
     }
     fn finish_cap(&mut self, name: &[u8], (key, mut owners): (Vec<u8>, Vec<u8>)) -> Res<()> {
         self.add_owner(name, &key, &mut owners, Self::owner(name), None)?;
-        self.caps.set(key, Some(owners));
-        Ok(())
+        self.caps.add(key, owners)
     }
     fn claim_transfer(&mut self, name: &[u8], transfer: TransferOpen) -> Res<()> {
         let cap = self.allocate_cap(name)?;
@@ -3594,12 +3595,7 @@ impl Keeper<'_> {
     }
     fn has_inflight(&mut self, path: &str) -> Res<bool> {
         let prefix = format!("commitments/{path}/sequences");
-        let pending = self.cache.prefix_keys(self.tree, prefix.as_bytes());
-        if let Some(k) = pending.first() {
-            let value = self
-                .cache
-                .read(self.tree, k)
-                .ok_or("missing packet commitment")?;
+        if let Some((k, value)) = Cursor::below(&self.cache, self.tree, prefix.as_bytes()).next() {
             self.gas.iterator(k.len(), value.len())?;
             Ok(true)
         } else {
@@ -8370,17 +8366,29 @@ impl Keeper<'_> {
         let count = stop - start;
         // Gaskv charges both deletes even when a sequence has no record.
         self.gas.deletes(count.saturating_mul(2))?;
-        if count > 0 {
-            for kind in ["acks", "receipts"] {
-                let prefix = format!("{kind}/{path}/sequences/");
-                for key in self.cache.prefix_keys(self.tree, prefix.as_bytes()) {
-                    if lossy(crate::table::tail(&key, prefix.len()))
-                        .parse::<usize>()
-                        .is_ok_and(|n| n >= start && n < stop)
-                    {
-                        self.cache.set(key, None);
-                    }
-                }
+        for kind in ["acks", "receipts"] {
+            let prefix = format!("{kind}/{path}/sequences/");
+            // The keys by number, or the keys of the rows in the range. Both are the
+            // same, and the shorter list is enough.
+            let rows = Cursor::below(&self.cache, self.tree, prefix.as_bytes());
+            let rows: Vec<&[u8]> = rows.take(count).map(|(key, _)| key).collect();
+            let keys: Vec<Vec<u8>> = if rows.len() == count {
+                (start..stop)
+                    .map(|n| format!("{prefix}{n}").into_bytes())
+                    .filter(|key| self.cache.read(self.tree, key).is_some())
+                    .collect()
+            } else {
+                rows.into_iter()
+                    .filter(|key| {
+                        lossy(crate::table::tail(key, prefix.len()))
+                            .parse::<usize>()
+                            .is_ok_and(|n| n >= start && n < stop)
+                    })
+                    .map(<[u8]>::to_vec)
+                    .collect()
+            };
+            for key in keys {
+                self.cache.set(key, None);
             }
         }
         self.set(start_key.as_bytes(), &stop.to_be_bytes());
