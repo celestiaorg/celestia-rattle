@@ -27,8 +27,36 @@ fn list(txs: Vec<CachedTx>) -> Vec<u8> {
     }
     b
 }
+/// Answer each framed ABCI request as it comes, for mempool_oracle.go.
+fn serve(app: &AbciApp) {
+    let mut input = std::io::stdin().lock();
+    loop {
+        let (mut size, mut shift) = (0, 0);
+        loop {
+            let mut byte = [0];
+            if input.read_exact(&mut byte).is_err() {
+                return;
+            }
+            size |= usize::from(byte[0] & 127) << shift;
+            shift += 7;
+            if byte[0] < 128 {
+                break;
+            }
+        }
+        let mut raw = vec![0; size];
+        input.read_exact(&mut raw).unwrap();
+        let value = app.handle(Request::decode(&raw[..]).unwrap().value.unwrap());
+        let reply = Response { value: Some(value) }.encode_to_vec();
+        let mut out = std::io::stdout().lock();
+        out.write_all(&encode_frame(&reply)).unwrap();
+        out.flush().unwrap();
+    }
+}
 fn main() {
     let app = AbciApp::default();
+    if std::env::args().nth(1).as_deref() == Some("--app") {
+        return serve(&app);
+    }
     let mut cfg = MempoolConfig::celestia_app();
     let mut args = std::env::args().skip(1);
     if let Some(b) = args.next() {

@@ -9,22 +9,22 @@ use crate::{
     Res,
     abci::App,
     block::tx_hash,
-    cat_state::{AHEAD, Buffer, Early, MAX_REQUESTS, PeerId, Tracker, score},
+    cat_requests::{Asked, Inbox, Requests},
+    cat_rules::{self as rules, Quota, Said, Turn},
+    cat_state::{Buffer, Early, PeerId, Tracker, score},
     channels::{MEMPOOL, MEMPOOL_DATA, MEMPOOL_WANTS},
+    prop_compact::Hash,
     hosts::AnyLink,
     maps::BTreeMap,
     mconn::{Channel, Message},
     mempool::{Pool, View},
     os::{Instant, Mutex, lock},
     prop_state::Link,
-    prop_wire::Hash,
-    proto::{Msg, bytes, integer, message},
+    proto::{Msg, message},
     queue::Sender,
     switch::{Peer, Reactor},
-    wire,
 };
 use std::{
-    collections::VecDeque,
     sync::{
         Arc, Weak,
         atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
@@ -37,11 +37,6 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 // answer, and it cannot collect more and more requests.
 const LATE: Duration = Duration::from_secs(3600);
 const TICK: Duration = Duration::from_secs(1);
-const MAX_ANNOUNCED: usize = 15;
-const MAX_ANNOUNCED_PERSISTENT: usize = 4;
-const MAX_HEIGHTS_BEHIND: i64 = 10;
-// Go has one queue of 5000 messages for all peers.
-const MAX_EVENTS: usize = 1000;
 const MAX_QUEUED_BYTES: usize = 256 << 20;
 // Messages without a transaction are small.
 const CONTROL: usize = 1024;
@@ -65,13 +60,15 @@ pub trait Admission {
     fn contains(&mut self, key: &Hash) -> bool;
     // Run CheckTx and add the transaction to the pool.
     fn admit(&mut self, raw: &Arc<Vec<u8>>) -> Verdict;
+    // Remember that the application refused this transaction, and why.
+    fn refuse(&mut self, key: &Hash, code: u32, text: &[u8]);
 }
 pub enum Verdict {
     Added { signer: Vec<u8>, sequence: u64 },
     // It was in the pool already.
     Known,
-    // The application refused it.
-    Rejected,
+    // The application refused it with this code and text.
+    Rejected { code: u32, text: Vec<u8> },
     // The pool is full or the application failed. This says nothing about the
     // transaction.
     Failed,
@@ -97,9 +94,8 @@ struct Remote {
     persistent: bool,
     // -1 while the height is unknown.
     height: AtomicI64,
-    events: Mutex<VecDeque<Event>>,
-    // What we asked this peer for, until the time of the entry.
-    asked: Mutex<BTreeMap<Hash, Instant>>,
+    events: Mutex<Inbox<Event>>,
+    asked: Mutex<Asked>,
 }
 
 pub struct Cat {
@@ -107,12 +103,6 @@ pub struct Cat {
     peers: Mutex<BTreeMap<String, Arc<Remote>>>,
     next: AtomicU64,
     queued: AtomicUsize,
-}
-
-fn txs_message(raw: &[u8]) -> Message {
-    let mut body = Vec::with_capacity(raw.len() + 16);
-    bytes(&mut body, 1, raw);
-    Arc::new(message(1, &body))
 }
 
 impl Cat {
@@ -129,7 +119,7 @@ impl Cat {
             peers: BTreeMap::new(),
             tracker: Tracker::default(),
             buffer,
-            requests: BTreeMap::new(),
+            requests: Requests::new(),
             height: 0,
             tick: crate::os::now(),
             turn: 0,
@@ -150,18 +140,18 @@ impl Cat {
             link,
             persistent,
             height: AtomicI64::new(-1),
-            events: Mutex::default(),
-            asked: Mutex::default(),
+            events: Mutex::new(Inbox::new()),
+            asked: Mutex::new(Asked::new()),
         });
         lock(&self.peers).insert(id, remote);
     }
     fn remove(&self, id: &str) {
         let peer = lock(&self.peers).remove(id);
-        for event in peer
-            .iter()
-            .flat_map(|p| std::mem::take(&mut *lock(&p.events)))
-        {
-            self.release(&event);
+        if let Some(peer) = peer {
+            let mut events = lock(&peer.events);
+            while let Some(event) = events.pop() {
+                self.release(&event);
+            }
         }
         self.wake();
     }
@@ -176,62 +166,45 @@ impl Cat {
         }
     }
     fn push(&self, peer: &Remote, event: Event) {
-        let mut events = lock(&peer.events);
-        if events.len() < MAX_EVENTS {
-            events.push_back(event);
-            drop(events);
-            self.wake();
-        } else {
-            self.release(&event);
+        let refused = lock(&peer.events).push(event);
+        match refused {
+            None => self.wake(),
+            Some(event) => self.release(&event),
         }
     }
     fn message(&self, id: &str, raw: &[u8]) -> Res<()> {
         let Some(peer) = lock(&self.peers).get(id).cloned() else {
             return Ok(());
         };
-        let m = Msg::parse(raw)?;
-        let key = |raw: &[u8]| -> Res<Hash> { raw.try_into().map_err(|_| "invalid tx key") };
-        match m.last_message(&[1, 2, 3]) {
-            Some((1, _)) => {
-                let merged = m.merged(1);
-                let body = Msg::parse(&merged)?;
-                let txs = body.many(1);
-                if txs.len() != 1 || txs[0].is_empty() {
-                    return Err("expected one transaction in a message");
-                }
-                let key = key(&tx_hash(txs[0]))?;
+        match rules::read(raw)? {
+            Said::Tx(tx) => {
+                let key: Hash = tx_hash(&tx).try_into().map_err(|_| "invalid tx key")?;
                 // Do not even queue what nobody asked for. This is the only
                 // answer, so a peer cannot repeat it.
-                if lock(&peer.asked).remove(&key).is_none() {
+                if !lock(&peer.asked).remove(&key) {
                     self.push(&peer, Event::Has(key));
                     return Ok(());
                 }
-                let size = txs[0].len();
+                let size = tx.len();
                 if self.queued.fetch_add(size, Ordering::Relaxed).wrapping_add(size) > MAX_QUEUED_BYTES {
                     self.queued.fetch_sub(size, Ordering::Relaxed);
                     self.push(&peer, Event::Lost(key));
                 } else {
-                    self.push(&peer, Event::Data(key, Arc::new(txs[0].to_vec())));
+                    self.push(&peer, Event::Data(key, Arc::new(tx)));
                 }
             }
-            Some((2, body)) => {
-                let body = Msg::parse(body)?;
-                let (key, signer) = (key(body.b(1))?, body.b(3));
-                if signer.is_empty() || signer.len() > 64 {
-                    return Err("invalid signer in an announcement");
-                }
-                self.push(&peer, Event::Seen(key, signer.to_vec(), body.n(2) as u64));
+            Said::Seen { key, signer, sequence } => {
+                self.push(&peer, Event::Seen(key, signer, sequence));
             }
-            Some((_, body)) => {
-                let key = key(Msg::parse(body)?.b(1))?;
+            Said::Want(key) => {
                 let Some(tx) = self.config.view.get(&key) else {
                     return Ok(());
                 };
-                if peer.link.try_send(MEMPOOL_DATA.id, &txs_message(&tx)) {
+                let reply = Arc::new(rules::txs_message(&tx));
+                if peer.link.try_send(MEMPOOL_DATA.id, &reply) {
                     self.push(&peer, Event::Has(key));
                 }
             }
-            None => return Err("unknown mempool message"),
         }
         Ok(())
     }
@@ -267,8 +240,7 @@ pub struct Driver {
     peers: BTreeMap<PeerId, Arc<Remote>>,
     tracker: Tracker,
     buffer: Buffer,
-    // The peer that has to send a transaction, and until when.
-    requests: BTreeMap<Hash, (PeerId, Instant)>,
+    requests: Requests,
     height: i64,
     tick: Instant,
     turn: usize,
@@ -295,7 +267,7 @@ impl Driver {
             for _ in 0..peers.len() {
                 self.turn = self.turn.wrapping_add(1);
                 let peer = &peers[self.turn % peers.len()];
-                let Some(event) = lock(&peer.events).pop_front() else {
+                let Some(event) = lock(&peer.events).pop() else {
                     continue;
                 };
                 cat.release(&event);
@@ -322,22 +294,20 @@ impl Driver {
             .collect::<Vec<_>>()
         {
             self.tracker.remove_peer(number);
-            let owned = self.requests.iter().filter(|(_, r)| r.0 == number);
-            for key in owned.map(|(k, _)| *k).collect::<Vec<_>>() {
+            for key in self.requests.of(number) {
                 self.requests.remove(&key);
                 self.find(app, &key, now);
             }
         }
     }
     fn timeouts(&mut self, app: &mut impl Admission, now: Instant) {
-        let late = self.requests.iter().filter(|(_, r)| now >= r.1);
-        for (key, peer) in late.map(|(k, r)| (*k, r.0)).collect::<Vec<_>>() {
+        for (key, peer) in self.requests.late(now) {
             self.requests.remove(&key);
             self.tracker.remove_source(&key, peer);
             self.find(app, &key, now);
         }
         for peer in self.peers.values() {
-            lock(&peer.asked).retain(|_, end| now < *end);
+            lock(&peer.asked).expire(now);
         }
     }
     fn event(&mut self, app: &mut impl Admission, peer: &Remote, event: Event) {
@@ -350,11 +320,11 @@ impl Driver {
                 self.seen(app, peer, key, &signer, sequence, now);
             }
             Event::Lost(key) => {
-                self.received(peer, &key);
+                self.requests.answered(&key, peer.number);
                 self.find(app, &key, now);
             }
             Event::Data(key, raw) => {
-                self.received(peer, &key);
+                self.requests.answered(&key, peer.number);
                 self.data(app, peer, key, raw, now);
             }
         }
@@ -377,16 +347,17 @@ impl Driver {
         let Some(expected) = app.sequence(signer) else {
             return;
         };
-        if sequence < expected {
-            return;
-        }
-        if sequence == expected {
-            if self.requests.contains_key(&key)
-                || self.request(&key, peer, now)
-                || self.find(app, &key, now)
-            {
-                return;
+        let asked = match rules::turn(sequence, expected) {
+            Turn::Old => return,
+            Turn::Now => {
+                self.requests.has(&key)
+                    || self.request(&key, peer, now)
+                    || self.find(app, &key, now)
             }
+            Turn::Early | Turn::Far => false,
+        };
+        if asked {
+            return;
         }
         if known {
             self.tracker.add(&key, peer.number, now);
@@ -400,20 +371,19 @@ impl Driver {
     // Ask this peer, unless someone is asked already or it owes us too much.
     fn request(&mut self, key: &Hash, peer: &Remote, now: Instant) -> bool {
         let mut asked = lock(&peer.asked);
-        if self.requests.contains_key(key) || asked.len() >= MAX_REQUESTS || asked.contains_key(key)
-        {
+        // The answer can come before `try_send` returns.
+        let end = crate::os::later(crate::os::later(now, TIMEOUT), LATE);
+        if self.requests.has(key) || !asked.add(key, end) {
             return false;
         }
-        // The answer can come before `try_send` returns.
-        asked.insert(*key, crate::os::later(crate::os::later(now, TIMEOUT), LATE));
-        let want = Arc::new(message(3, &message(1, key)));
+        let want = Arc::new(rules::want_message(key));
         if !peer.link.try_send(MEMPOOL_WANTS.id, &want) {
             asked.remove(key);
             drop(asked);
             self.tracker.remove_source(key, peer.number);
             return false;
         }
-        self.requests.insert(*key, (peer.number, crate::os::later(now, TIMEOUT)));
+        self.requests.start(key, peer.number, crate::os::later(now, TIMEOUT));
         true
     }
     // Ask another peer that has the transaction.
@@ -429,12 +399,6 @@ impl Driver {
         }
         false
     }
-    // Another peer can be asked already, when this one was late.
-    fn received(&mut self, peer: &Remote, key: &Hash) {
-        if self.requests.get(key).is_some_and(|r| r.0 == peer.number) {
-            self.requests.remove(key);
-        }
-    }
 
     // Transactions.
 
@@ -449,22 +413,21 @@ impl Driver {
         if let Some(claim) = self.tracker.claim_of(&key, peer.number) {
             let (signer, sequence) = (&claim.signer, claim.sequence);
             let expected = app.sequence(signer).unwrap_or(sequence);
-            if sequence < expected {
-                self.tracker.drop_claim(&key, signer, sequence);
-                self.tracker.remove_source(&key, peer.number);
-                self.find(app, &key, now);
-                return;
-            }
-            if sequence > expected {
-                let near = sequence <= expected.saturating_add(AHEAD);
-                if near
-                    && self
-                        .buffer
-                        .add(signer, sequence, key, &raw, peer.number, now)
-                {
+            match rules::turn(sequence, expected) {
+                Turn::Old => {
                     self.tracker.drop_claim(&key, signer, sequence);
+                    self.tracker.remove_source(&key, peer.number);
+                    self.find(app, &key, now);
+                    return;
                 }
-                return;
+                Turn::Now => {}
+                Turn::Early => {
+                    if self.buffer.add(signer, sequence, key, &raw, peer.number, now) {
+                        self.tracker.drop_claim(&key, signer, sequence);
+                    }
+                    return;
+                }
+                Turn::Far => return,
             }
         }
         if let Verdict::Added { signer, sequence } = self.admit(app, &key, &raw, peer.number) {
@@ -483,12 +446,16 @@ impl Driver {
         let mut tested = self.tracker.claims(key);
         tested.retain(|c| app.sequence(&c.signer).is_some_and(|s| c.sequence <= s));
         let verdict = app.admit(raw);
-        match verdict {
+        match &verdict {
             Verdict::Added { .. } | Verdict::Known => self.tracker.drop_claims(key),
-            Verdict::Rejected => {
+            Verdict::Rejected { code, text } => {
                 self.tracker.drop_claim_of(key, peer);
                 for claim in tested {
                     self.tracker.drop_claim(key, &claim.signer, claim.sequence);
+                }
+                // With another claim it can be only too early.
+                if self.tracker.claims(key).is_empty() {
+                    app.refuse(key, *code, text);
                 }
             }
             Verdict::Failed => {}
@@ -509,7 +476,7 @@ impl Driver {
             };
             match self.admit(app, &next.key, &next.raw, next.peer) {
                 Verdict::Added { .. } => self.announce(&next.key, signer, expected),
-                Verdict::Rejected => {}
+                Verdict::Rejected { .. } => {}
                 _ => break,
             }
         }
@@ -521,27 +488,15 @@ impl Driver {
         let Some(expected) = app.sequence(signer).filter(|_| !queued.is_empty()) else {
             return;
         };
-        let mut next = expected;
-        let mut covered = false;
-        for (sequence, key) in queued {
-            if sequence < expected {
-                self.tracker.drop_claim(&key, signer, sequence);
-                continue;
-            }
-            if sequence > next {
-                if !covered || sequence - next > 1 {
-                    break;
-                }
-                next = sequence;
-            }
-            if sequence - expected >= AHEAD {
-                break;
-            }
-            covered = true;
-            if app.contains(&key) {
-                self.tracker.drop_claims(&key);
-            } else if !self.requests.contains_key(&key) {
-                self.find(app, &key, now);
+        let (start, end) = rules::follow(&queued, expected);
+        for (sequence, key) in &queued[..start] {
+            self.tracker.drop_claim(key, signer, *sequence);
+        }
+        for (_, key) in &queued[start..end] {
+            if app.contains(key) {
+                self.tracker.drop_claims(key);
+            } else if !self.requests.has(key) {
+                self.find(app, key, now);
             }
         }
     }
@@ -587,28 +542,25 @@ impl Driver {
         let Some(cat) = self.cat.upgrade().filter(|_| !signer.is_empty()) else {
             return;
         };
-        let mut body = message(1, key);
-        integer(&mut body, 2, sequence as usize);
-        wire::field(&mut body, 26, signer);
-        let seen = Arc::new(message(2, &body));
+        let seen = Arc::new(rules::seen_message(key, signer, sequence));
         let salt = &cat.config.salt;
         let mut order: Vec<_> = self.peers.values().collect();
         order.sort_by_cached_key(|p| {
             let score = score(signer, p.link.id(), salt);
             (std::cmp::Reverse(score), p.link.id().to_string())
         });
-        let (mut sent, mut persistent) = (0, 0);
+        let mut quota = Quota::new();
         for peer in order {
-            let extra = peer.persistent && persistent < MAX_ANNOUNCED_PERSISTENT;
             let height = peer.height.load(Ordering::Relaxed);
-            let behind = height >= 0 && height < self.height.wrapping_sub(MAX_HEIGHTS_BEHIND);
-            if (sent >= MAX_ANNOUNCED && !extra) || behind || self.tracker.has(key, peer.number) {
+            if !quota.allows(peer.persistent)
+                || rules::is_behind(height, self.height)
+                || self.tracker.has(key, peer.number)
+            {
                 continue;
             }
             if peer.link.try_send(MEMPOOL_DATA.id, &seen) {
                 self.tracker.add(key, peer.number, crate::os::now());
-                sent = sent.wrapping_add(1);
-                persistent = persistent.wrapping_add(usize::from(peer.persistent));
+                quota.take(peer.persistent);
             }
         }
     }
@@ -638,18 +590,30 @@ impl Admission for Owner<'_> {
             return Verdict::Failed;
         };
         if checked.n(1) != 0 {
-            return Verdict::Rejected;
+            return Verdict::Rejected {
+                code: checked.n(1) as u32,
+                text: checked.b(3).to_vec(),
+            };
         }
         Verdict::Added {
             signer: checked.b(15).to_vec(),
             sequence: checked.n(17) as u64,
         }
     }
+    fn refuse(&mut self, key: &Hash, code: u32, text: &[u8]) {
+        self.pool.refuse(key, code, text);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        cat_requests::MAX_EVENTS,
+        cat_rules::{MAX_ANNOUNCED, txs_message},
+        cat_state::MAX_REQUESTS,
+        proto::{bytes, integer, message},
+    };
     use crate::switch::{
         Switch,
         tests::{Recorder, address, config, wait},
@@ -661,6 +625,7 @@ mod tests {
         next: BTreeMap<Vec<u8>, u64>,
         view: View,
         checked: usize,
+        refused: Vec<Hash>,
     }
     fn parse(raw: &[u8]) -> Option<(Vec<u8>, u64)> {
         let text = std::str::from_utf8(raw).ok()?;
@@ -681,14 +646,17 @@ mod tests {
                 return Verdict::Known;
             }
             let Some((signer, sequence)) = parse(raw) else {
-                return Verdict::Rejected;
+                return Verdict::Rejected { code: 1, text: vec![] };
             };
             if self.sequence(&signer) != Some(sequence) {
-                return Verdict::Rejected;
+                return Verdict::Rejected { code: 1, text: vec![] };
             }
             self.next.insert(signer.clone(), sequence + 1);
             self.view.insert(&key, raw.clone());
             Verdict::Added { signer, sequence }
+        }
+        fn refuse(&mut self, key: &Hash, _: u32, _: &[u8]) {
+            self.refused.push(*key);
         }
     }
     fn key(raw: &[u8]) -> Hash {
@@ -851,7 +819,8 @@ mod tests {
         assert_eq!(net.app.checked, 1);
         net.data(third, "x 0");
         assert_eq!(net.app.checked, 2);
-        assert!(net.driver.requests.is_empty());
+        let end = crate::os::later(crate::os::now(), 2 * TIMEOUT);
+        assert!(net.driver.requests.late(end).is_empty());
     }
 
     #[test]
@@ -906,6 +875,22 @@ mod tests {
         assert_eq!(net.take(&good).last(), Some(&want("y 0")));
     }
 
+    // A transaction that is only early is not remembered as a refused one, as in
+    // tryAddNewTx of mempool/cat/reactor.go in celestia-core v0.42.13.
+    #[test]
+    fn an_early_transaction_is_not_a_refused_one() {
+        let mut net = Net::new();
+        let (one, other) = (net.peer("a"), net.peer("b"));
+        net.seen_as(&one, "x 1", b"x", 0);
+        net.seen(&other, "x 1");
+        net.data(&one, "x 1");
+        assert_eq!((net.app.checked, net.app.refused.len()), (1, 0));
+        // Nobody says that this one is early.
+        net.seen_as(&one, "y 1", b"y", 0);
+        net.data(&one, "y 1");
+        assert_eq!((net.app.checked, net.app.refused.len()), (2, 1));
+    }
+
     #[test]
     fn a_peer_owes_a_bounded_number_of_transactions() {
         let mut net = Net::new();
@@ -934,7 +919,9 @@ mod tests {
         for _ in 0..2 * MAX_EVENTS {
             net.cat.message("a", &message(2, &raw)).unwrap();
         }
-        assert_eq!(lock(&lock(&net.cat.peers)["a"].events).len(), MAX_EVENTS);
+        // The queue is full.
+        let more = Event::Has([0; 32]);
+        assert!(lock(&lock(&net.cat.peers)["a"].events).push(more).is_some());
         // The other peer does not wait behind all of these.
         net.cat
             .message(

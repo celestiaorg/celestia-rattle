@@ -3,7 +3,7 @@ use crate::{
     Res, access,
     cache::Cache,
     cursor::Cursor,
-    delivery::{self, Arrival},
+    delivery::{self, Arrival, Pruning, Turn},
     events::Results,
     gas,
     handshake::{self, Step},
@@ -580,13 +580,7 @@ impl Keeper<'_> {
         let _ = access::set(self.cache, &mut self.gas, k.to_vec(), v.to_vec());
     }
     fn next(&mut self, k: &[u8]) -> Res<usize> {
-        let n = usize::from_be_bytes(
-            self.get(k)?
-                .try_into()
-                .map_err(|_| "invalid IBC sequence")?,
-        );
-        self.set(k, &n.wrapping_add(1).to_be_bytes());
-        Ok(n)
+        delivery::count(self.cache, self.tree, &mut self.gas, k, None)?.ok_or("missing IBC record")
     }
     fn allowed(&mut self, kind: &str) -> Res<()> {
         let raw = self.get(b"clientParams")?;
@@ -2960,8 +2954,7 @@ impl Keeper<'_> {
             return Err("unauthenticated transfer capability");
         }
         self.gas.read(24, name.len())?;
-        let seq_key = format!("nextSequenceSend/{path}");
-        let Some(sequence) = self.read(seq_key.as_bytes()) else {
+        let Some(sequence) = self.read(&delivery::send_key(&path)) else {
             self.failure = Some((
                 10,
                 b"channel",
@@ -3038,11 +3031,8 @@ impl Keeper<'_> {
             ));
             return Err("packet timeout elapsed");
         }
-        self.set(seq_key.as_bytes(), &seq.wrapping_add(1).to_be_bytes());
-        self.set(
-            format!("commitments/{path}/sequences/{seq}").as_bytes(),
-            &commitment(data.as_bytes(), &h, m.n(7)),
-        );
+        let promise = commitment(data.as_bytes(), &h, m.n(7));
+        delivery::send(self.cache, &mut self.gas, &path, seq, &seq.to_string(), promise)?;
         packet_event(
             ch.n(2),
             out,
@@ -3569,7 +3559,7 @@ impl Keeper<'_> {
             );
             return Err("connection closed");
         }
-        let k = format!("commitments/{path}/sequences/{seq}").into_bytes();
+        let number = seq.to_string();
         let h = Msg::parse(p.b(7))?;
         if url == TIMEOUT {
             let proof = Msg::parse(m.b(3))?;
@@ -3587,7 +3577,7 @@ impl Keeper<'_> {
                 return Err("timeout not reached");
             }
         }
-        let stored = self.read(&k).unwrap_or_default();
+        let stored = self.read(&delivery::commitment_key(&path, &number)).unwrap_or_default();
         if stored.is_empty() {
             // The cached packet branch is discarded, including its events.
             self.packet_noop = true;
@@ -3675,7 +3665,7 @@ impl Keeper<'_> {
                 );
                 return Err("already received");
             }
-            let path = delivery::arrival_key(ordered, &peer, &seq.to_string());
+            let path = delivery::arrival_key(ordered, &peer, &number);
             let value = next.to_be_bytes();
             self.verify_ibc_proof(
                 url,
@@ -3700,35 +3690,31 @@ impl Keeper<'_> {
                 true,
             )?;
             if ch.n(2) == 2 {
-                let next_key = format!("nextSequenceAck/{path}");
-                let Some(value) = self.read(next_key.as_bytes()) else {
-                    self.failure = problem(
-                        12,
-                        b"channel",
-                        format!(
-                            "source port: {}, source channel: {}: sequence acknowledgement not found",
-                            text(p.b(2))?,
-                            text(p.b(3))?
-                        ),
-                    );
-                    return Err("missing acknowledgement sequence");
-                };
-                let next = usize::from_be_bytes(
-                    value
-                        .try_into()
-                        .map_err(|_| "invalid acknowledgement sequence")?,
-                );
-                if seq != next {
-                    self.failure = problem(
-                        21,
-                        b"channel",
-                        format!(
-                            "packet sequence ≠ next ack sequence ({seq} ≠ {next}): packet sequence is out of order"
-                        ),
-                    );
-                    return Err("out of order acknowledgement");
+                match delivery::acknowledge(self.cache, self.tree, &mut self.gas, &path, seq)? {
+                    Turn::Taken => {}
+                    Turn::Missing => {
+                        self.failure = problem(
+                            12,
+                            b"channel",
+                            format!(
+                                "source port: {}, source channel: {}: sequence acknowledgement not found",
+                                text(p.b(2))?,
+                                text(p.b(3))?
+                            ),
+                        );
+                        return Err("missing acknowledgement sequence");
+                    }
+                    Turn::Other(next) => {
+                        self.failure = problem(
+                            21,
+                            b"channel",
+                            format!(
+                                "packet sequence ≠ next ack sequence ({seq} ≠ {next}): packet sequence is out of order"
+                            ),
+                        );
+                        return Err("out of order acknowledgement");
+                    }
                 }
-                self.set(next_key.as_bytes(), &next.wrapping_add(1).to_be_bytes());
             }
         }
         if timeout {
@@ -3737,8 +3723,7 @@ impl Keeper<'_> {
             self.get(key.as_bytes())?;
             self.gas.read(24, format!("capabilities/{path}").len())?;
         }
-        self.gas.deletes(1)?;
-        self.cache.set(k, None);
+        delivery::settle(self.cache, &mut self.gas, &path, &number)?;
         if timeout && ch.n(2) == 2 {
             if ch.n(1) == 5 {
                 let mut local = first(1, p.b(2));
@@ -8138,46 +8123,26 @@ fn prune_error(m: &Msg) -> Res<Validation> {
 impl Keeper<'_> {
     fn prune(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
         let path = channel_path(m.b(1), m.b(2))?;
-        let start_key = format!("pruningSequenceStart/{path}");
-        let end_key = format!("recvStartSequence/{path}");
-        let mut bounds = [0; 2];
-        for (i, k) in [&start_key, &end_key].iter().enumerate() {
-            let Some(raw) = self.read(k.as_bytes()).filter(|v| !v.is_empty()) else {
-                let label = if i == 0 {
-                    "pruning sequence start"
-                } else {
-                    "recv start sequence"
-                };
-                self.failure = Some((
-                    i.saturating_add(41),
-                    b"channel",
-                    format!(
-                        "port ID ({}) channel ID ({}): {label} not found",
-                        &lossy(m.b(1)),
-                        &lossy(m.b(2))
-                    ),
-                ));
-                return Err("missing pruning boundary");
-            };
-            let bound = raw
-                .as_slice()
-                .try_into()
-                .map_err(|_| "invalid pruning sequence")?;
-            crate::table::put(&mut bounds, i, usize::from_be_bytes(bound));
-        }
-        let [start, end] = bounds;
-        let stop = start.wrapping_add(m.n(3)).min(end).max(start);
-        let count = stop - start;
-        // Gaskv charges both deletes even when a sequence has no record.
-        self.gas.deletes(count.saturating_mul(2))?;
-        if count > 0 {
-            delivery::prune(self.cache, self.tree, &path, start, stop);
-        }
-        self.set(start_key.as_bytes(), &stop.to_be_bytes());
-        let mut response = vec![];
-        integer(&mut response, 1, count);
-        integer(&mut response, 2, end.wrapping_sub(stop));
-        out.response(PRUNE, &response);
-        Ok(())
+        let (code, label) = match delivery::prune_next(self.cache, self.tree, &mut self.gas, &path, m.n(3))? {
+            Pruning::Done { count, left } => {
+                let mut response = vec![];
+                integer(&mut response, 1, count);
+                integer(&mut response, 2, left);
+                out.response(PRUNE, &response);
+                return Ok(());
+            }
+            Pruning::NoStart => (41, "pruning sequence start"),
+            Pruning::NoEnd => (42, "recv start sequence"),
+        };
+        self.failure = Some((
+            code,
+            b"channel",
+            format!(
+                "port ID ({}) channel ID ({}): {label} not found",
+                &lossy(m.b(1)),
+                &lossy(m.b(2))
+            ),
+        ));
+        Err("missing pruning boundary")
     }
 }

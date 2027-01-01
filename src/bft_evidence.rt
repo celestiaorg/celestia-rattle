@@ -9,7 +9,8 @@ use crate::{
     canon,
     channels::EVIDENCE,
     evidence::{validate, verify},
-    exhibits::{Key, Parsed, parse, record},
+    evidence_table::{COMMIT, EXPIRE, Item, PEND, Table},
+    exhibits::{Parsed, parse, record},
     hosts::AnyRecords,
     maps::{BTreeMap, BTreeSet},
     mconn::Channel,
@@ -28,40 +29,16 @@ use std::{
     time::Duration,
 };
 
-// Go has no limit. A validator can sign any number of conflicting votes, so
-// more than this waits until blocks take the first ones.
-const PENDING: usize = 10_000;
-const PENDING_BYTES: usize = 32 << 20;
 const REPORTS: usize = 10_000;
 // Headers and validators of the heights that evidence was about.
 const CACHED: usize = 16;
-// Rewrite the file when it is this much larger than its useful part.
-const SLACK: usize = 1 << 20;
 // Go sends all evidence again after this time.
 const REPEAT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_millis(100);
 
-// Records in the file.
-const PEND: usize = 1;
-const COMMIT: usize = 2;
-const EXPIRE: usize = 3;
-
-struct Item {
-    // The encoded tendermint.types.Evidence.
-    raw: Vec<u8>,
-    time: i128,
-    // The order of arrival, from 1.
-    number: u64,
-}
-
 struct State {
     point: Point,
-    // Ordered by height and hash, as the keys of Go's database.
-    pending: BTreeMap<Key, Arc<Item>>,
-    bytes: usize,
-    last: u64,
-    // The evidence in blocks, with its time.
-    committed: BTreeMap<Key, i128>,
+    table: Table,
     // Conflicting votes whose block has no time yet.
     reports: Vec<(Vote, Vote)>,
     file: File,
@@ -99,38 +76,10 @@ impl State {
             let m = Msg::parse(body)?;
             let key = (m.n(2) as i64, m.b(3).to_vec());
             let time = timestamp(&Msg::parse(m.b(4))?)?;
-            match m.n(1) {
-                PEND => self.insert(key, time, m.b(5).to_vec()),
-                COMMIT => {
-                    self.remove(&key);
-                    self.committed.insert(key, time);
-                }
-                EXPIRE => {
-                    self.remove(&key);
-                    self.committed.remove(&key);
-                }
-                _ => return Err("unknown evidence record"),
-            }
+            self.table.replay(m.n(1), key, time, m.b(5).to_vec())?;
         }
         // A crash can cut only the last record. The rewrite drops it.
         Ok(())
-    }
-    fn insert(&mut self, key: Key, time: i128, raw: Vec<u8>) {
-        self.last = self.last.wrapping_add(1);
-        self.bytes = self.bytes.wrapping_add(raw.len());
-        let item = Item {
-            raw,
-            time,
-            number: self.last,
-        };
-        if let Some(old) = self.pending.insert(key, Arc::new(item)) {
-            self.bytes = self.bytes.wrapping_sub(old.raw.len());
-        }
-    }
-    fn remove(&mut self, key: &Key) {
-        if let Some(old) = self.pending.remove(key) {
-            self.bytes = self.bytes.wrapping_sub(old.raw.len());
-        }
     }
     fn write(&mut self, data: &[u8]) -> Res<()> {
         if data.is_empty() {
@@ -145,13 +94,7 @@ impl State {
     }
     // Write a new file without old records, and put it in place.
     fn rewrite(&mut self) -> Res<()> {
-        let mut data = vec![];
-        for (key, item) in &self.pending {
-            data.extend(record(PEND, key, item.time, &item.raw));
-        }
-        for (key, time) in &self.committed {
-            data.extend(record(COMMIT, key, *time, &[]));
-        }
+        let data = self.table.image();
         let new = self.path.with_extension("new");
         let mut file = File::create(&new).map_err(|_| "evidence file")?;
         file.write_all(&data)
@@ -170,15 +113,12 @@ impl State {
     // there is no room for it now.
     fn admit(&mut self, parsed: &Parsed, raw: &[u8]) -> Res<bool> {
         let key = &parsed.key;
-        if self.pending.contains_key(key)
-            || self.committed.contains_key(key)
-            || self.pending.len() >= PENDING
-            || self.bytes.wrapping_add(raw.len()) > PENDING_BYTES
-        {
+        if !self.table.admits(key, raw.len()) {
             return Ok(false);
         }
         self.write(&record(PEND, key, parsed.time, raw))?;
-        self.insert(key.clone(), parsed.time, raw.to_vec());
+        self.table
+            .insert(key.clone(), parsed.time, raw.to_vec());
         Ok(true)
     }
 }
@@ -196,10 +136,7 @@ impl Pool {
         file.read_to_end(&mut data).map_err(|_| "evidence read")?;
         let mut state = State {
             point,
-            pending: BTreeMap::new(),
-            bytes: 0,
-            last: 0,
-            committed: BTreeMap::new(),
+            table: Table::new(),
             reports: vec![],
             file,
             path: path.into(),
@@ -219,16 +156,7 @@ impl Pool {
     // The evidence for a proposal, encoded as EvidenceList. Its size is at most
     // the limit, and -1 stands for no limit.
     pub fn pending(&self, max_bytes: i64) -> Vec<u8> {
-        let mut out = vec![];
-        for item in lock(&self.state).pending.values() {
-            let size = out.len();
-            bytes(&mut out, 1, &item.raw);
-            if max_bytes != -1 && out.len() as i64 > max_bytes {
-                out.truncate(size);
-                break;
-            }
-        }
-        out
+        lock(&self.state).table.proposal(max_bytes)
     }
 
     // Check the evidence of a proposed block, as the encoded EvidenceList. The
@@ -240,9 +168,9 @@ impl Pool {
             let parsed = parse(raw)?;
             // Another conflicting block can have the same hash, so a light
             // client attack is always verified.
-            let known = parsed.kind == 1 && lock(&self.state).pending.contains_key(&parsed.key);
+            let known = parsed.kind == 1 && lock(&self.state).table.is_pending(&parsed.key);
             if !known {
-                if lock(&self.state).committed.contains_key(&parsed.key) {
+                if lock(&self.state).table.is_committed(&parsed.key) {
                     return Err("evidence was already committed");
                 }
                 self.verify(raw, &parsed)?;
@@ -262,8 +190,7 @@ impl Pool {
         {
             let state = lock(&self.state);
             // A peer that is behind can send what is already in a block.
-            if state.pending.contains_key(&parsed.key) || state.committed.contains_key(&parsed.key)
-            {
+            if state.table.is_pending(&parsed.key) || state.table.is_committed(&parsed.key) {
                 return Ok(());
             }
         }
@@ -313,26 +240,15 @@ impl Pool {
         for raw in Msg::parse(&list)?.many(1) {
             let parsed = parse(raw)?;
             log.extend(record(COMMIT, &parsed.key, parsed.time, &[]));
-            state.remove(&parsed.key);
-            state.committed.insert(parsed.key, parsed.time);
+            state.table.commit(parsed.key, parsed.time);
         }
         // Expired evidence is refused for its age, so we can forget it.
-        let now = &state.point;
-        let pending = state.pending.iter().map(|(key, item)| (key, item.time));
-        let committed = state.committed.iter().map(|(key, time)| (key, *time));
-        let old: Vec<_> = pending
-            .chain(committed)
-            .filter(|(key, time)| now.expired(key.0, *time))
-            .map(|(key, time)| (key.clone(), time))
-            .collect();
-        for (key, time) in old {
+        let now = &mut *state;
+        for (key, time) in now.table.expire(&now.point) {
             log.extend(record(EXPIRE, &key, time, &[]));
-            state.remove(&key);
-            state.committed.remove(&key);
         }
         state.write(&log)?;
-        let used = state.bytes.wrapping_mul(2).wrapping_add(SLACK);
-        if state.written > used.wrapping_add(state.committed.len().wrapping_mul(100)) {
+        if state.table.outgrown(state.written) {
             state.rewrite()?;
         }
         drop(state);
@@ -430,27 +346,20 @@ impl Pool {
 
     // The next evidence after this number, or None when none comes in time.
     fn next(&self, number: u64, wait: Duration) -> Option<(i64, Arc<Item>)> {
-        let find = |state: &State| {
-            let mut first: Option<(&Key, &Arc<Item>)> = None;
-            for (key, item) in &state.pending {
-                if item.number > number && first.is_none_or(|f| item.number < f.1.number) {
-                    first = Some((key, item));
-                }
-            }
-            first.map(|(key, item)| (key.0, item.clone()))
-        };
         let state = lock(&self.state);
         if state.stopped {
             return None;
         }
-        if let Some(found) = find(&state) {
+        if let Some(found) = state.table.after(number) {
             return Some(found);
         }
-        let last = state.last;
+        let last = state.table.last();
         drop(state);
-        find(&wait_at_most(&self.arrived, &self.state, wait, |s| {
-            !s.stopped && s.last == last
-        }))
+        wait_at_most(&self.arrived, &self.state, wait, |s| {
+            !s.stopped && s.table.last() == last
+        })
+        .table
+        .after(number)
     }
     // Whether a peer at this height can check evidence of another height.
     fn suits(&self, peer: i64, height: i64) -> bool {

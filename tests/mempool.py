@@ -1,10 +1,18 @@
-"""Compare the Rattle pool and the linked celestia-rs CAT pool after each operation."""
+"""Compare the Rattle pool with two CAT pools after each operation.
 
+celestia-rs answers for the default limits. Its rules for a full pool differ
+from those of celestia-core v0.42.13, so the small pools have replies that
+mempool_oracle.go recorded. To record again, set GO_POOL to that program.
+"""
+
+import hashlib
+import json
+import os
 import struct
 import subprocess
 
 from commit_vectors import exe
-from protocol import fields, frame, frames, msg, num
+from protocol import HERE, fields, frame, frames, msg, num
 from signed_check import sign
 from signed_redelegation import history
 from signed_scenario import compare
@@ -18,23 +26,41 @@ def first(n):
     return bytes([6]) + struct.pack(">q", n)
 
 
-def test(ops, cfg=()):
+def test(net, ops, cfg=()):
     raw = b"".join(map(frame, ops))
     args = list(map(str, cfg))
 
     def run(argv):
         return list(frames(subprocess.check_output(argv + args, input=raw)))
 
-    rust = run(["target/mempool_oracle"])
     actual = run([exe, "mempool"])
-    for i, (op, a, b) in enumerate(zip(ops, rust, actual, strict=True)):
+    if cfg:
+        path = HERE / "fixtures/go" / f"mempool-{net}-{'-'.join(args)}.json"
+        digest = hashlib.sha256(raw).hexdigest()
+        if program := os.getenv("GO_POOL"):
+            rows = ",\n".join(json.dumps(short(r)) for r in run([program]))
+            path.write_text(f'{{"input":"{digest}","replies":[\n{rows}\n]}}\n')
+        recorded = json.loads(path.read_text())
+        # Changed operations need a new recording.
+        assert recorded["input"] == digest, path.name
+        want, got = recorded["replies"], list(map(short, actual))
+    else:
+        want, got = run(["target/mempool_oracle"]), actual
+    for i, (op, a, b) in enumerate(zip(ops, want, got, strict=True)):
         if a != b:
             pos = next((j for j, (x, y) in enumerate(zip(a, b)) if x != y), 0)
             raise AssertionError(
                 (cfg, i, op[0], len(a), len(b), a[pos : pos + 70], b[pos : pos + 70])
             )
-    print("pool", cfg, len(ops), "exact replies", flush=True)
+    print("pool", net, cfg, len(ops), "exact replies", flush=True)
     return actual
+
+
+def short(reply):
+    """Keep a short reply as it is, and the size and digest of a long one."""
+    if len(reply) <= 32:
+        return reply.hex()
+    return f"{len(reply)}:{hashlib.sha256(reply).hexdigest()}"
 
 
 def signed(net):
@@ -70,7 +96,7 @@ def signed(net):
             )
         return [[], [txs[0]], [], [], [], [], []], [0], lambda h: []
 
-    records = compare(net, scenario)
+    records = compare(net, scenario, fixed_keys=True)
     pre = [bytes([0]) + q for q, _, _ in records]
     ops = pre[:3]
     for t in txs:
@@ -121,7 +147,7 @@ def signed(net):
         (5000, 100, 1, 100, 2),
         (5000, 1000, 1, 100, 100),
     ):
-        replies = test(ops, cfg)
+        replies = test(net, ops, cfg)
         if not cfg:
             for reply in replies[3:23:2]:
                 tag, body = next(fields(reply))

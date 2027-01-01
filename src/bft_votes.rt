@@ -2,14 +2,13 @@
 // consensus/types/height_vote_set.go of celestia-core.
 use crate::{
     Res,
-    bft_types::{BlockId, PRECOMMIT, PREVOTE, Validators, Vote, stamp},
+    bft_types::{BlockId, PRECOMMIT, Validators, Vote, stamp},
     bits::Bits,
     checked::{self, Checked},
-    maps::BTreeMap,
-    peer_limits::Rounds,
     proto::Msg,
     validator,
     vote_box::{Extension, Screen, VoteBox, extension},
+    vote_rounds::{Entry, VoteRounds},
 };
 use std::sync::Arc;
 pub use crate::vote_box::commit_votes;
@@ -73,8 +72,60 @@ fn signed(vote: &Vote, key: &[u8], doc: &[u8], signature: &[u8]) -> bool {
     }
 }
 
+fn counted((counted, earlier): (bool, Option<Arc<Vote>>)) -> Added {
+    (counted, earlier.map(VoteError::Conflict))
+}
 fn refused(why: &'static str) -> Added {
     (false, Some(VoteError::Other(why)))
+}
+
+// Everything that one vote needs before it counts. Without the signature of
+// this validator there is no `Checked`. It is inline, because most votes are
+// repeated ones, which end at the screen.
+#[inline(always)]
+fn weigh<'a>(
+    votes: &VoteBox,
+    chain: &[u8],
+    extended: bool,
+    validators: &Validators,
+    vote: &'a Vote,
+) -> Result<Checked<'a>, Added> {
+    let member = validators.members.get(vote.index as usize);
+    let address = member.map(|m| m.address.as_slice());
+    match votes.screen(vote, address) {
+        Screen::New => {}
+        Screen::Same => return Err((false, None)),
+        Screen::Step => return Err(refused("unexpected step")),
+        Screen::Index => return Err(refused("invalid validator index")),
+        Screen::Address => return Err(refused("invalid validator address")),
+        Screen::Signature => return Err(refused("non-deterministic signature")),
+    }
+    let Some(member) = member else {
+        return Err(refused("invalid validator index"));
+    };
+    let Some(checked) = checked(vote, chain, &member.key) else {
+        return Err((false, Some(VoteError::Signature)));
+    };
+    match extension(extended && vote.kind == PRECOMMIT, vote) {
+        Extension::Skip => {}
+        Extension::Check => {
+            if !verify_extension(vote, chain, &member.key) {
+                return Err((false, Some(VoteError::Extension)));
+            }
+        }
+        Extension::Refuse => return Err(refused("unexpected vote extension")),
+    }
+    Ok(checked)
+}
+
+impl VoteBox {
+    pub fn votes(&self) -> impl Iterator<Item = &Arc<Vote>> {
+        (0..self.size()).filter_map(|i| self.vote(i))
+    }
+    // The votes for each block, also the conflicting ones of a peer's claim.
+    pub fn tallies(&self) -> impl Iterator<Item = (&BlockId, Bits)> {
+        (0..self.blocks()).filter_map(|k| self.block(k))
+    }
 }
 
 impl VoteSet {
@@ -89,55 +140,16 @@ impl VoteSet {
     ) -> Self {
         Self {
             chain: chain.clone(),
-            extended: extended && kind == PRECOMMIT,
+            extended,
             validators: validators.clone(),
             votes: VoteBox::new(height, round, kind, &validators.tally),
         }
     }
-    pub fn all(&self) -> bool {
-        self.ballots().all()
-    }
-    pub fn power(&self) -> usize {
-        self.ballots().power()
-    }
-    pub fn votes(&self) -> impl Iterator<Item = &Arc<Vote>> {
-        (0..self.votes.size()).filter_map(|i| self.votes.vote(i))
-    }
-    // The votes for each block, also the conflicting ones of a peer's claim.
-    pub fn tallies(&self) -> impl Iterator<Item = (&BlockId, Bits)> {
-        (0..self.votes.blocks()).filter_map(|k| self.votes.block(k))
-    }
-    pub fn claim(&mut self, peer: &str, id: &BlockId) -> Res<()> {
-        self.votes.claim(peer, id)
-    }
     pub fn add(&mut self, vote: &Arc<Vote>) -> Added {
-        let member = self.validators.members.get(vote.index as usize);
-        let address = member.map(|m| m.address.as_slice());
-        match self.votes.screen(vote, address) {
-            Screen::New => {}
-            Screen::Same => return (false, None),
-            Screen::Step => return refused("unexpected step"),
-            Screen::Index => return refused("invalid validator index"),
-            Screen::Address => return refused("invalid validator address"),
-            Screen::Signature => return refused("non-deterministic signature"),
+        match weigh(&self.votes, &self.chain, self.extended, &self.validators, vote) {
+            Ok(checked) => counted(self.votes.count(vote, &checked)),
+            Err(why) => why,
         }
-        let Some(member) = member else {
-            return refused("invalid validator index");
-        };
-        let Some(checked) = checked(vote, &self.chain, &member.key) else {
-            return (false, Some(VoteError::Signature));
-        };
-        match extension(self.extended, vote) {
-            Extension::Skip => {}
-            Extension::Check => {
-                if !verify_extension(vote, &self.chain, &member.key) {
-                    return (false, Some(VoteError::Extension));
-                }
-            }
-            Extension::Refuse => return refused("unexpected vote extension"),
-        }
-        let (counted, earlier) = self.votes.count(vote, &checked);
-        (counted, earlier.map(VoteError::Conflict))
     }
     // Rebuild the last precommits from a stored commit. All signatures are
     // checked again, so a damaged store cannot reach a proposal.
@@ -164,17 +176,17 @@ impl VoteSet {
     }
 }
 
-// All votes of one height. A set is made when its first vote arrives, so a
-// large round number does not allocate the rounds below it.
+// All votes of one height. `vote_rounds.rt` holds the sets.
 pub struct HeightVotes {
     chain: Arc<Vec<u8>>,
-    height: i64,
     extended: bool,
-    validators: Arc<Validators>,
-    round: i32,
-    // The rounds that can have a set.
-    open: Rounds,
-    sets: BTreeMap<(i32, usize), VoteSet>,
+    rounds: VoteRounds,
+}
+impl std::ops::Deref for HeightVotes {
+    type Target = VoteRounds;
+    fn deref(&self) -> &VoteRounds {
+        &self.rounds
+    }
 }
 impl HeightVotes {
     pub fn new(
@@ -185,81 +197,64 @@ impl HeightVotes {
     ) -> Self {
         Self {
             chain: chain.clone(),
-            height,
             extended,
-            validators: validators.clone(),
-            round: 0,
-            open: Rounds::new(),
-            sets: BTreeMap::new(),
+            rounds: VoteRounds::new(height, validators),
         }
     }
     pub fn advance(&mut self, round: i32) {
-        self.round = round;
-        self.open.advance(round);
+        self.rounds.advance(round);
     }
-    pub fn round(&self) -> i32 {
-        self.round
-    }
-    pub fn tracks(&self, round: i32) -> bool {
-        self.open.tracks(round)
+    pub fn sets(&self) -> impl Iterator<Item = &VoteBox> {
+        self.rounds.sets().values()
     }
     // An empty set, which this struct does not hold.
     pub fn fresh(&self, round: i32, kind: usize) -> VoteSet {
         VoteSet::new(
             &self.chain,
-            self.height,
+            self.rounds.height(),
             round,
             kind,
             self.extended,
-            &self.validators,
+            self.rounds.validators(),
         )
     }
-    fn open(&mut self, round: i32, kind: usize) -> &mut VoteSet {
-        self.sets.entry((round, kind)).or_insert_with(|| {
-            VoteSet::new(
-                &self.chain,
-                self.height,
-                round,
-                kind,
-                self.extended,
-                &self.validators,
-            )
-        })
+    // None when there is no set for this vote.
+    #[inline(always)]
+    fn weigh<'a>(&self, vote: &'a Vote) -> Option<Result<Checked<'a>, Added>> {
+        let votes = self.rounds.set(vote.round, vote.kind)?;
+        Some(weigh(votes, &self.chain, self.extended, self.rounds.validators(), vote))
     }
     pub fn add(&mut self, vote: &Arc<Vote>, peer: &str) -> Added {
-        if !matches!(vote.kind, PREVOTE | PRECOMMIT) || vote.round < 0 {
-            return (false, None);
+        // A set that is there has an open round, so this needs no permit.
+        let weighed = match self.weigh(vote) {
+            Some(weighed) => weighed,
+            None => {
+                match self.rounds.admit(vote, peer) {
+                    Entry::Skip => return (false, None),
+                    Entry::Unwanted => return (false, Some(VoteError::Unwanted)),
+                    Entry::Open => {}
+                }
+                let Some(weighed) = self.weigh(vote) else {
+                    return (false, None);
+                };
+                weighed
+            }
+        };
+        match weighed {
+            Ok(checked) => counted(self.rounds.count(vote, &checked)),
+            Err(why) => why,
         }
-        if !self.open.admit(peer, vote.round) {
-            return (false, Some(VoteError::Unwanted));
-        }
-        self.open(vote.round, vote.kind).add(vote)
     }
     pub fn claim(&mut self, round: i32, kind: usize, peer: &str, id: &BlockId) -> Res<()> {
-        if !matches!(kind, PREVOTE | PRECOMMIT) {
-            return Err("invalid vote type");
-        }
-        if !self.tracks(round) {
-            return Ok(());
-        }
-        self.open(round, kind).claim(peer, id)
+        self.rounds.claim(round, kind, peer, id)
     }
-    // None also stands for a set without votes.
-    pub fn set(&self, round: i32, kind: usize) -> Option<&VoteSet> {
-        self.sets.get(&(round, kind))
-    }
+    // The set leaves, to grow on its own.
     pub fn take(&mut self, round: i32, kind: usize) -> Option<VoteSet> {
-        self.sets.remove(&(round, kind))
-    }
-    pub fn sets(&self) -> impl Iterator<Item = &VoteSet> {
-        self.sets.values()
-    }
-    // The latest round with a prevote majority, up to the current one.
-    pub fn majority_round(&self) -> Option<i32> {
-        self.sets
-            .range(..=(self.round, PRECOMMIT))
-            .rev()
-            .find(|((_, kind), set)| *kind == PREVOTE && set.majority().is_some())
-            .map(|((round, _), _)| *round)
+        Some(VoteSet {
+            chain: self.chain.clone(),
+            extended: self.extended,
+            validators: self.rounds.validators().clone(),
+            votes: self.rounds.take(round, kind)?,
+        })
     }
 }

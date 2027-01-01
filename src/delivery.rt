@@ -8,7 +8,8 @@ use crate::sha256::hash;
 use crate::state::Tree;
 ghost { use Rattle.app.specs.Delivery as spec };
 ghost { from Rattle.app.specs.Iavl use now };
-ghost { from Rattle.app.specs.Access use store };
+ghost { from Prim.Native.Nat use max, min, ◌%◌, ◌+◌, ◌^◌, ◌<◌, ◌≤◌ };
+ghost { from Rattle.app.specs.Access use Sets, shown, store };
 ghost { from Rattle.app.specs.Cache use CanScan };
 ghost { from Rattle.app.specs.IavlEnds use CanRead };
 ghost { from Rattle.app.specs.IavlMap use Sorted };
@@ -243,6 +244,37 @@ fn clear_rows(cache: &mut Cache, kind: &[u8], path: &str, start: usize, stop: us
     }
 }
 
+// Take the next number of a counter and store the one after it. The last number
+// goes back to zero. None is a counter that is not there and has no first number.
+#[never_panics]
+pub fn count(cache: &mut Cache, tree: &Tree, gas: &mut Meter, key: &[u8], first: Option<usize>) -> Res<Option<usize>>
+    total_if { CanRead tree.now.nodes (root cache.old tree.now) }
+    ensures { (m : _) → Map tree.now.nodes (root cache.old tree.now) m → (n : _) → result ≡ Ok (Some n) → spec.Counts first (shown cache.old m key.now) n }
+    ensures stored { (n : _) → result ≡ Ok (Some n) → Sets cache.old key.now (spec.after n) cache.new }
+    ensures absent { result ≡ Ok None → cache.new ≡ cache.old }
+{
+    let found = match access::read(cache, tree, gas, key)? {
+        Some(raw) => Some(sequence(raw).ok_or("invalid sequence")?),
+        None => first,
+    };
+    let Some(n) = found else {
+        return Ok(None);
+    };
+    access::set(cache, gas, key.to_vec(), n.wrapping_add(1).to_be_bytes().to_vec())?;
+    Ok(Some(n))
+}
+
+// The end of a range to prune: at most `limit` sequences, and none that the
+// last channel upgrade did not end.
+#[total]
+fn stop(start: usize, limit: usize, end: usize) -> usize
+    ensures { result ≡ max (min ((start + limit) % 2 ^ 64) end) start }
+    ensures order { start ≤ result }
+    ensures most { start ≤ end → result ≤ end }
+{
+    start.wrapping_add(limit).min(end).max(start)
+}
+
 // Remove the records of a range: by number, or from the list of those that are
 // there when they are few.
 #[never_panics]
@@ -265,13 +297,125 @@ fn clear(cache: &mut Cache, tree: &Tree, kind: &[u8], path: &str, start: usize, 
 
 // Remove the acknowledgements and the receipts in a range of sequences.
 #[never_panics]
-pub fn prune(cache: &mut Cache, tree: &Tree, path: &str, start: usize, stop: usize)
+fn prune(cache: &mut Cache, tree: &Tree, path: &str, start: usize, stop: usize)
     total_if { CanScan cache.old tree.now }
     ensures { spec.Drops (spec.Pruned path.now start stop) cache.old cache.new }
     ensures gone { (m : _) → Map tree.now.nodes (root cache.old tree.now) m → spec.Empties spec.acks path.now start stop (store cache.new m) × spec.Empties spec.receipts path.now start stop (store cache.new m) }
 {
     clear(cache, tree, b"acks/", path, start, stop);
     clear(cache, tree, b"receipts/", path, start, stop);
+}
+
+// The commitment of a packet that waits for an answer.
+#[total]
+pub fn commitment_key(path: &str, seq: &str) -> Vec<u8>
+    ensures { result ≡ spec.commitment_key path.now seq.now }
+{
+    packet_key(b"commitments/", path, seq)
+}
+
+#[total]
+pub fn send_key(path: &str) -> Vec<u8>
+    ensures { result ≡ spec.send_key path.now }
+{
+    channel_key(b"nextSequenceSend/", path)
+}
+
+// Store the commitment of a new packet, and the number of the next one.
+#[total]
+pub fn send(cache: &mut Cache, gas: &mut Meter, path: &str, seq: usize, text: &str, value: Vec<u8>) -> Res<()>
+    ensures { (m : _) → Sorted m → result ≡ Ok tt → spec.Sent path.now text.now seq value (store cache.old m) (store cache.new m) }
+{
+    access::set(cache, gas, send_key(path), seq.wrapping_add(1).to_be_bytes().to_vec())?;
+    access::set(cache, gas, commitment_key(path, text), value)
+}
+
+// A packet has its answer: it waits no more.
+#[total]
+pub fn settle(cache: &mut Cache, gas: &mut Meter, path: &str, text: &str) -> Res<()>
+    ensures { (m : _) → Sorted m → result ≡ Ok tt → spec.Ended path.now text.now (store cache.old m) (store cache.new m) }
+{
+    gas.deletes(1)?;
+    cache.set(commitment_key(path, text), None);
+    Ok(())
+}
+
+// Whether an acknowledgement on an ordered channel is the next one.
+#[derive(Debug, PartialEq)]
+pub enum Turn {
+    Missing,
+    Other(usize),
+    Taken,
+}
+
+// Take the next acknowledgement of an ordered channel.
+#[never_panics]
+pub fn acknowledge(cache: &mut Cache, tree: &Tree, gas: &mut Meter, path: &str, seq: usize) -> Res<Turn>
+    total_if { CanRead tree.now.nodes (root cache.old tree.now) }
+    ensures { (m : _) → Map tree.now.nodes (root cache.old tree.now) m → (t : _) → result ≡ Ok t → spec.Turns path.now seq (store cache.old m) (store cache.new m) t }
+{
+    let key = channel_key(b"nextSequenceAck/", path);
+    let Some(raw) = access::read(cache, tree, gas, &key)? else {
+        return Ok(Turn::Missing);
+    };
+    let next = sequence(raw).ok_or("invalid acknowledgement sequence")?;
+    if next != seq {
+        return Ok(Turn::Other(next));
+    }
+    access::set(cache, gas, key, next.wrapping_add(1).to_be_bytes().to_vec())?;
+    Ok(Turn::Taken)
+}
+
+// What a request to prune does.
+#[derive(Debug, PartialEq)]
+pub enum Pruning {
+    NoStart,
+    NoEnd,
+    Done { count: usize, left: usize },
+}
+
+// Where the next pruning of a channel starts.
+#[total]
+pub fn mark_key(path: &str) -> Vec<u8>
+    ensures { result ≡ spec.mark_key path.now }
+{
+    channel_key(b"pruningSequenceStart/", path)
+}
+
+// A bound of a range to prune. An empty record is no bound.
+#[never_panics]
+fn bound(cache: &Cache, tree: &Tree, gas: &mut Meter, key: &[u8]) -> Res<Option<usize>>
+    total_if { CanRead tree.now.nodes (root cache.now tree.now) }
+    ensures { (m : _) → Map tree.now.nodes (root cache.now tree.now) m → (n : _) → result ≡ Ok n → spec.Bound (shown cache.now m key.now) n }
+{
+    match access::read(cache, tree, gas, key)? {
+        Some(raw) if !raw.is_empty() => Ok(Some(sequence(raw).ok_or("invalid pruning sequence")?)),
+        _ => Ok(None),
+    }
+}
+
+// Remove at most `limit` sequences from before the last upgrade, and keep
+// where to go on.
+#[never_panics]
+pub fn prune_next(cache: &mut Cache, tree: &Tree, gas: &mut Meter, path: &str, limit: usize) -> Res<Pruning>
+    total_if { CanScan cache.old tree.now }
+    ensures { (m : _) → Map tree.now.nodes (root cache.old tree.now) m → (p : _) → result ≡ Ok p → spec.Prunes path.now limit (store cache.old m) (store cache.new m) p }
+{
+    let Some(start) = bound(cache, tree, gas, &mark_key(path))? else {
+        return Ok(Pruning::NoStart);
+    };
+    let Some(end) = bound(cache, tree, gas, &start_key(path))? else {
+        return Ok(Pruning::NoEnd);
+    };
+    let stop = stop(start, limit, end);
+    let count = stop - start;
+    // The SDK charges both deletes even when a sequence has no record.
+    gas.deletes(count.saturating_mul(2))?;
+    if count > 0 {
+        prune(cache, tree, path, start, stop);
+    }
+    access::set(cache, gas, mark_key(path), stop.to_be_bytes().to_vec())?;
+    Ok(Pruning::Done { count, left: end.wrapping_sub(stop) })
 }
 
 // The sequences of a channel after an upgrade. A new ordered channel goes on
@@ -295,6 +439,89 @@ pub fn restart(cache: &mut Cache, gas: &mut Meter, path: &str, from: usize, to: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_counter_gives_each_number_once_and_then_starts_again() {
+        let (mut cache, tree) = (Cache::new(), Tree::new());
+        let mut failure = None;
+        let mut gas = Meter { used: 0, limit: 1 << 40, failure: &mut failure };
+        assert_eq!(count(&mut cache, &tree, &mut gas, b"n", None), Ok(None));
+        assert!(cache.read(&tree, b"n").is_none());
+        assert_eq!(count(&mut cache, &tree, &mut gas, b"n", Some(0)), Ok(Some(0)));
+        assert_eq!(count(&mut cache, &tree, &mut gas, b"n", None), Ok(Some(1)));
+        cache.set(b"n".to_vec(), Some(usize::MAX.to_be_bytes().to_vec()));
+        assert_eq!(count(&mut cache, &tree, &mut gas, b"n", None), Ok(Some(usize::MAX)));
+        assert_eq!(count(&mut cache, &tree, &mut gas, b"n", None), Ok(Some(0)));
+        cache.set(b"n".to_vec(), Some(vec![1]));
+        assert_eq!(count(&mut cache, &tree, &mut gas, b"n", Some(0)), Err("invalid sequence"));
+    }
+
+    #[test]
+    fn a_range_to_prune_ends_at_the_start_of_the_upgrade() {
+        assert_eq!(stop(1, 5, 10), 6);
+        assert_eq!(stop(1, 50, 10), 10);
+        assert_eq!(stop(1, 0, 10), 1);
+        assert_eq!(stop(7, 5, 3), 7);
+        assert_eq!(stop(7, usize::MAX, 10), 7);
+        assert_eq!(stop(0, usize::MAX, 10), 10);
+    }
+
+    #[test]
+    fn a_packet_waits_until_it_has_its_answer() {
+        let (mut cache, tree) = (Cache::new(), Tree::new());
+        let mut failure = None;
+        let mut gas = Meter { used: 0, limit: 1 << 40, failure: &mut failure };
+        let key = commitment_key("p", "7");
+        assert_eq!(key, b"commitments/p/sequences/7");
+        assert_eq!(send(&mut cache, &mut gas, "p", 7, "7", vec![9]), Ok(()));
+        assert_eq!(cache.read(&tree, &key), Some(&[9][..]));
+        assert_eq!(cache.read(&tree, b"nextSequenceSend/p"), Some(&8usize.to_be_bytes()[..]));
+        assert_eq!(settle(&mut cache, &mut gas, "p", "7"), Ok(()));
+        assert!(cache.read(&tree, &key).is_none());
+        // The last number of all is followed by zero, which no packet can have.
+        assert_eq!(send(&mut cache, &mut gas, "p", usize::MAX, "m", vec![9]), Ok(()));
+        assert_eq!(cache.read(&tree, &send_key("p")), Some(&[0; 8][..]));
+    }
+
+    #[test]
+    fn an_ordered_channel_takes_acknowledgements_in_order() {
+        let (mut cache, tree) = (Cache::new(), Tree::new());
+        let mut failure = None;
+        let mut gas = Meter { used: 0, limit: 1 << 40, failure: &mut failure };
+        assert_eq!(acknowledge(&mut cache, &tree, &mut gas, "p", 1), Ok(Turn::Missing));
+        cache.set(b"nextSequenceAck/p".to_vec(), Some(1usize.to_be_bytes().to_vec()));
+        assert_eq!(acknowledge(&mut cache, &tree, &mut gas, "p", 2), Ok(Turn::Other(1)));
+        assert_eq!(acknowledge(&mut cache, &tree, &mut gas, "p", 1), Ok(Turn::Taken));
+        assert_eq!(acknowledge(&mut cache, &tree, &mut gas, "p", 1), Ok(Turn::Other(2)));
+        cache.set(b"nextSequenceAck/p".to_vec(), Some(vec![1]));
+        assert_eq!(acknowledge(&mut cache, &tree, &mut gas, "p", 1), Err("invalid acknowledgement sequence"));
+    }
+
+    #[test]
+    fn pruning_goes_on_where_it_stopped_and_ends_at_the_upgrade() {
+        let (mut cache, tree) = (Cache::new(), Tree::new());
+        let mut failure = None;
+        let mut gas = Meter { used: 0, limit: 1 << 40, failure: &mut failure };
+        let mut next = |cache: &mut Cache, limit| prune_next(cache, &tree, &mut gas, "p", limit);
+        assert_eq!(next(&mut cache, 3), Ok(Pruning::NoStart));
+        cache.set(mark_key("p"), Some(vec![]));
+        assert_eq!(next(&mut cache, 3), Ok(Pruning::NoStart));
+        cache.set(mark_key("p"), Some(1usize.to_be_bytes().to_vec()));
+        assert_eq!(next(&mut cache, 3), Ok(Pruning::NoEnd));
+        cache.set(start_key("p"), Some(6usize.to_be_bytes().to_vec()));
+        for n in ["1", "3", "4", "5", "6"] {
+            cache.set(packet_key(b"acks/", "p", n), Some(vec![1]));
+            cache.set(packet_key(b"receipts/", "p", n), Some(vec![1]));
+        }
+        let left = |cache: &Cache| cache.prefix_keys(&tree, b"acks/").len() + cache.prefix_keys(&tree, b"receipts/").len();
+        assert_eq!(next(&mut cache, 3), Ok(Pruning::Done { count: 3, left: 2 }));
+        assert_eq!(left(&cache), 6);
+        assert_eq!(next(&mut cache, 9), Ok(Pruning::Done { count: 2, left: 0 }));
+        assert_eq!(left(&cache), 2);
+        assert_eq!(next(&mut cache, 9), Ok(Pruning::Done { count: 0, left: 0 }));
+        cache.set(mark_key("p"), Some(vec![1]));
+        assert_eq!(next(&mut cache, 9), Err("invalid pruning sequence"));
+    }
 
     #[test]
     fn a_receipt_or_a_later_sequence_stops_a_packet() {

@@ -90,6 +90,7 @@ def compare(
     version=None,
     logs=True,
     reference=True,
+    fixed_keys=False,
 ):
     """Compare with celestia-rs, or with Go replies if recorded names them.
 
@@ -102,7 +103,7 @@ def compare(
     # Recorded replies need the same accounts and signatures on every run.
     keys = [
         ec.derive_private_key(i + 1, ec.SECP256K1())
-        if recorded
+        if recorded or fixed_keys
         else ec.generate_private_key(ec.SECP256K1())
         for i in range(2)
     ]

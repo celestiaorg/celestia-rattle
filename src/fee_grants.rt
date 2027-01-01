@@ -1,0 +1,205 @@
+// The fee grants in the state: a fee that one of them pays, a new one, and the
+// end of one.
+use std::borrow::Cow;
+use crate::{
+    access::read,
+    address::encode,
+    allowance::{ALLOWED, Stop, expiration, time},
+    authz_rules::queue,
+    coins::account,
+    grant_rules::FeeUse,
+    grant_use::pay,
+    meter::Meter,
+    overlay::Cache,
+    proto::{Msg, bytes, first, message, scalar},
+    queue_keys::pair_key,
+    rules::same,
+    state::Tree,
+    table::tail,
+    tx_form::unpacked,
+    tx_schema::Rules,
+};
+ghost { use Rattle.app.specs.Access as seen };
+ghost { use Rattle.app.specs.Allowance as grants };
+ghost { use Rattle.app.specs.FeeGrants as spec };
+ghost { use Rattle.app.specs.IavlEnds as ends };
+ghost { use Rattle.app.specs.Overlay as overlay };
+ghost { use Rattle.app.specs.State as state };
+
+type Res<T> = Result<T, &'static str>;
+
+const QUEUE: u8 = 1;
+
+// A stored allowance as Go decodes it, if that is another text. The other kinds
+// are clean already.
+#[total]
+pub fn opened(rules: &Rules, raw: &[u8]) -> Res<Option<Vec<u8>>>
+    ensures { (held : _) → result ≡ Ok held → spec.Opened rules.now raw.now (elim held [ None ↦ raw.now | Some it ↦ it ]) }
+{
+    if !same(Msg::parse(raw)?.b(1), ALLOWED) {
+        return Ok(None);
+    }
+    Ok(Some(unpacked(rules, raw, false)?))
+}
+
+// Takes a grant out of the state, with its row in the queue.
+#[total]
+fn remove(cache: &mut Cache, from: &[u8], to: &[u8], end: Option<&[u8]>, gas: &mut Meter) -> Res<()>
+    ensures { result ≡ Ok tt → spec.Removed cache.old cache.new from.now to.now (elim end [ None ↦ None | Some it ↦ Some it.now ]) }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    gas.charge(crate::fee::DELETE, "Delete")?;
+    cache.set(pair_key(0, to, from), None);
+    if let Some(t) = end {
+        // SDK RevokeAllowance swaps the pair for the queue deletion.
+        let reversed = pair_key(0, from, to);
+        cache.set(queue(QUEUE, t, tail(&reversed, 1))?, None);
+        gas.charge(crate::fee::DELETE, "Delete")?;
+    }
+    Ok(())
+}
+
+// Ends the grant of one account to another, or answers that there is none.
+#[never_panics]
+pub fn withdraw(rules: &Rules, cache: &mut Cache, tree: &Tree, from: &[u8], to: &[u8], gas: &mut Meter) -> Res<bool>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok true → spec.Withdraws rules.now cache.old cache.new m from.now to.now }
+    ensures absent { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → result ≡ Ok false → (seen.shown cache.old m (spec.primary from.now to.now) ≡ None) × (cache.new ≡ cache.old) }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let Some(old) = read(cache, tree, gas, &pair_key(0, to, from))? else {
+        return Ok(false);
+    };
+    let grant = Msg::parse(old)?;
+    let raw = grant.b(3);
+    let held = opened(rules, raw)?;
+    let allowance: &[u8] = match &held {
+        Some(it) => it,
+        None => raw,
+    };
+    let end = match expiration(allowance)? {
+        Some(t) => Some(t.to_vec()),
+        None => None,
+    };
+    let end: Option<&[u8]> = match &end {
+        Some(t) => Some(t),
+        None => None,
+    };
+    remove(cache, from, to, end, gas)?;
+    Ok(true)
+}
+
+// Stores a new grant, and its row in the queue when it has an end. An end before
+// the time of the block is refused.
+#[total]
+pub fn store(cache: &mut Cache, from: &[u8], to: &[u8], packed: &[u8], end: Option<&[u8]>, now: &[u8], gas: &mut Meter) -> Res<bool>
+    ensures { result ≡ Ok true → spec.Stores cache.old cache.new from.now to.now packed.now now.now (elim end [ None ↦ None | Some it ↦ Some it.now ]) }
+    ensures late { result ≡ Ok false → cache.new ≡ cache.old }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let k = pair_key(0, to, from);
+    if let Some(t) = end {
+        if time(t)? < time(now)? {
+            return Ok(false);
+        }
+        let q = queue(QUEUE, t, tail(&k, 1))?;
+        gas.write(q.len(), 0)?;
+        cache.set(q, Some(Vec::new()));
+    }
+    let mut grant = message(1, &encode(from));
+    bytes(&mut grant, 2, &encode(to));
+    bytes(&mut grant, 3, packed);
+    gas.write(k.len(), grant.len())?;
+    cache.set(k, Some(grant));
+    Ok(true)
+}
+
+// The SDK tries to revoke an expired allowance before returning the
+// error. Ante rollback discards the deletion but retains its gas cost.
+#[total]
+pub fn rejection(rules: &Rules, raw: &[u8], fee: &Msg, body: &Msg, now: i128, meter: &mut Meter) -> Res<Option<(usize, Cow<'static, str>)>>
+    ensures { result ≡ Ok None → spec.Accepts rules.now raw.now (grants.parts 1 fee.now.fields) (grants.parts 1 body.now.fields) now }
+{
+    let grant = Msg::parse(raw)?;
+    let mut checks = 0;
+    let raw_allowance = grant.b(3);
+    let held = opened(rules, raw_allowance)?;
+    let allowance: &[u8] = match &held {
+        Some(it) => it,
+        None => raw_allowance,
+    };
+    let decision = pay(allowance, fee, body, now, &mut checks)?;
+    for _ in 0..checks {
+        meter.charge(10, "check msg")?;
+    }
+    let decision = match decision {
+        Ok(decision) => decision,
+        Err(why) => return Ok(Some((111222, Cow::Owned(why)))),
+    };
+    match decision {
+        Ok(_) => Ok(None),
+        Err(Stop::Expired(e)) => {
+            let key = pair_key(0, &account(grant.b(2))?, &account(grant.b(1))?);
+            // Running out of gas here is a panic, which comes before the
+            // rejection.
+            meter.read(key.len(), raw.len())?;
+            meter.deletes(2)?;
+            Ok(Some((3, Cow::Borrowed(e))))
+        }
+        Err(Stop::Exceeded(e)) => Ok(Some((2, Cow::Borrowed(e)))),
+        Err(Stop::Message(e)) => Ok(Some((7, Cow::Borrowed(e)))),
+        Err(Stop::Bad(e)) => Err(e),
+    }
+}
+
+// Pays a fee from the grant of `from` to `to`. The flag tells whether the grant
+// has ended with it.
+#[never_panics]
+pub fn use_fee(rules: &Rules, cache: &mut Cache, tree: &Tree, from: &[u8], to: &[u8], fee: &Msg, body: &Msg, now: i128) -> Res<(Option<FeeUse>, bool)>
+    total_if { ends.CanRead tree.now.nodes (overlay.root cache.old tree.now) }
+    ensures { (m : _) → state.Map tree.now.nodes (overlay.root cache.old tree.now) m → (cost gone : _) → result ≡ Ok (cost, gone) → spec.Uses rules.now cache.old cache.new m from.now to.now (grants.parts 1 fee.now.fields) (grants.parts 1 body.now.fields) now gone }
+    ensures rest { overlay.Same cache.old cache.new }
+{
+    let k = pair_key(0, to, from);
+    let Some(raw) = cache.read(tree, &k) else {
+        return Err("fee allowance missing");
+    };
+    let grant = Msg::parse(raw)?;
+    let raw_allowance = grant.b(3);
+    let held = opened(rules, raw_allowance)?;
+    let allowance: &[u8] = match &held {
+        Some(it) => it,
+        None => raw_allowance,
+    };
+    let end = match expiration(allowance)? {
+        Some(t) => {
+            if time(t)? < now {
+                return Err("fee allowance expired");
+            }
+            Some(t.to_vec())
+        }
+        None => None,
+    };
+    let mut checks = 0;
+    let updated = match pay(allowance, fee, body, now, &mut checks)? {
+        Ok(Ok(updated)) => updated,
+        Ok(Err(stop)) => return Err(stop.reason()),
+        Err(_) => return Err("invalid fee coins"),
+    };
+    let (key, old, expires) = (k.len(), raw.len(), end.is_some());
+    let Some(a) = updated else {
+        let mut meter = Meter { used: 0, limit: usize::MAX, failure: &mut None };
+        let end: Option<&[u8]> = match &end {
+            Some(t) => Some(t),
+            None => None,
+        };
+        remove(cache, from, to, end, &mut meter)?;
+        return Ok((Some(FeeUse { key, old, checks, next: None, expires }), true));
+    };
+    let mut next = first(1, grant.b(1));
+    scalar(&mut next, 2, grant.b(2));
+    bytes(&mut next, 3, &a);
+    let size = next.len();
+    cache.set(k, Some(next));
+    Ok((Some(FeeUse { key, old, checks, next: Some(size), expires }), false))
+}
