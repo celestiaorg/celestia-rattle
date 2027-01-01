@@ -44,11 +44,11 @@ def check(net):
         key + p + h,
         key + p + h + k,
     ]
+    # membership_clients.py compares identifiers with a wrong number with Go.
     for name in (
         b"bad",
         b"09-localhost",
         b"06-solomachine-0",
-        b"07-tendermint-x",
         b"07-tendermint-999",
         b"abcdefghij",
     ):

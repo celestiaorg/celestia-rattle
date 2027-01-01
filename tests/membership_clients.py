@@ -11,6 +11,7 @@ CLIENTS = [
     "\U0010ff81".encode(),
     b"07-tendermint-",
     b"07-tendermint-abc",
+    b"07-tendermint-x",
     b"07-tendermint-+1",
     b"07-tendermint-00",
     b"07-tendermint-" + b"9" * 20,
