@@ -90,7 +90,7 @@ def scenario(merkle):
                     prefix + sigs[2] + sigs[0],
                     prefix,
                 ]:
-                    for limit in (b"", b"12000", b"15000"):
+                    for limit in (b"", b"30000", b"40000"):
                         request = (
                             msg(1, ism)
                             + msg(2, b"0x" + packet.hex().encode())

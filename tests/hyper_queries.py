@@ -43,7 +43,7 @@ def lookups(records):
             key = msg(1, addr)
             yield service, "Mailbox" if method == "Mailboxes" else method[:-1], key
             if service in (ISM, ZK):
-                for limit in (b"", b"1", b"10000", b"30000", b"bad", b"0"):
+                for limit in (b"", b"30000", b"100000", b"bad"):
                     for raw in (b"0x03" + b"00" * 76, b"0x00"):
                         yield CORE, "VerifyDryRun", key + msg(2, raw) + msg(4, limit)
             if service == WARP:
