@@ -22,7 +22,7 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 panic, and 1,366 of them (24.31%) have a contract that says what the result is.
 Add `--files` for the modules without one.
 
-The 123 proved modules cover:
+The 125 proved modules cover:
 
 - **Consensus:** the steps, the lock and the choice of each vote, the count of
   votes, the checks of a block and of a commit, the turns of the proposers, the rules of

@@ -8,6 +8,8 @@ use crate::{
     notes::{Note, Notes},
     os::{Mutex, lock},
     proto::{Msg, message},
+    recent::Recent,
+    tx_pool::{Table, Tx},
     wire::frame,
 };
 use std::{io::Write, sync::Arc};
@@ -30,134 +32,15 @@ impl View {
     }
 }
 
-struct Tx {
-    raw: Arc<Vec<u8>>,
-    key: Key,
-    gas: i64,
-    priority: i64,
-    sequence: usize,
-    height: usize,
-    arrival: usize,
-}
-#[derive(Default)]
-struct Totals {
-    gas: i64,
-    weighted: i64,
-    bytes: i64,
-}
-impl Totals {
-    fn add(&mut self, t: &Tx) {
-        self.gas = self.gas.wrapping_add(t.gas);
-        self.weighted = self.weighted.wrapping_add(t.gas.wrapping_mul(t.priority));
-        self.bytes = self.bytes.wrapping_add(t.raw.len() as i64);
-    }
-    fn priority(&self) -> i64 {
-        if self.gas > 0 {
-            self.weighted / self.gas
-        } else {
-            0
-        }
-    }
-    fn fits(&self, b: i64, g: i64) -> bool {
-        (b < 0 || self.bytes <= b) && (g < 0 || self.gas <= g)
-    }
-}
-#[derive(Default)]
-struct Bundle {
-    txs: Vec<Tx>,
-    sum: Totals,
-    first: usize,
-    height: usize,
-}
-impl Bundle {
-    fn push(&mut self, tx: Tx) {
-        if self.txs.is_empty() {
-            self.first = tx.arrival;
-            self.height = tx.height
-        }
-        self.sum.add(&tx);
-        let pos = self.txs.partition_point(|t| t.sequence <= tx.sequence);
-        self.txs.insert(pos, tx)
-    }
-    fn remove(&mut self, key: &[u8]) {
-        self.txs.retain(|t| t.key != key);
-        self.sum = Totals::default();
-        self.first = usize::MAX;
-        self.height = usize::MAX;
-        for t in &self.txs {
-            self.first = self.first.min(t.arrival);
-            self.height = self.height.min(t.height);
-            self.sum.add(t)
-        }
-        if self.sum.gas <= 0 {
-            self.first = 0;
-            self.height = 0
-        }
-    }
-    fn prefix(&self, b: i64, g: i64) -> &[Tx] {
-        if b == 0 || g == 0 {
-            return &[];
-        }
-        if self.sum.fits(b, g) {
-            return &self.txs;
-        }
-        // CAT tests each member against the original remaining budget when a
-        // bundle only partly fits. This can return more than a cumulative cap.
-        let n = self
-            .txs
-            .iter()
-            .take_while(|t| t.raw.len() as i64 <= b && (g < 0 || t.gas <= g))
-            .count();
-        crate::table::head(&self.txs, n)
-    }
-}
-
-struct Cache {
-    max: usize,
-    clock: usize,
-    order: BTreeMap<usize, Key>,
-    items: BTreeMap<Key, (usize, u32, Vec<u8>)>,
-}
-impl Cache {
-    fn new(max: usize) -> Self {
-        Self {
-            max: max.max(1),
-            clock: 0,
-            order: BTreeMap::new(),
-            items: BTreeMap::new(),
-        }
-    }
-    fn push(&mut self, k: &[u8], code: usize, log: &[u8]) {
-        self.clock = self.clock.wrapping_add(1);
-        if let Some(entry) = self.items.get_mut(k) {
-            self.order.remove(&entry.0);
-            entry.0 = self.clock
-        } else {
-            if self.items.len() >= self.max {
-                if let Some((_, old)) = self.order.pop_first() {
-                    self.items.remove(&old);
-                }
-            }
-            self.items
-                .insert(k.to_vec(), (self.clock, code as u32, log.to_vec()));
-        }
-        self.order.insert(self.clock, k.to_vec());
-    }
-}
-
 pub struct Pool {
     pub evidence: Option<crate::evidence_rpc::Pending>,
     height: usize,
     clock: usize,
-    used: usize,
-    capacity: usize,
     limit: usize,
     ttl: usize,
-    count: usize,
-    owners: BTreeMap<Key, Key>,
-    groups: BTreeMap<Key, Bundle>,
-    rejected: Cache,
-    evicted: Cache,
+    table: Table,
+    rejected: Recent,
+    evicted: Recent,
     view: View,
     added: Option<Notes>,
 }
@@ -190,42 +73,18 @@ impl Pool {
             evidence: None,
             height: 0,
             clock: 0,
-            used: 0,
-            capacity,
             limit,
             ttl,
-            count,
-            owners: BTreeMap::new(),
-            groups: BTreeMap::new(),
-            rejected: Cache::new(cache),
-            evicted: Cache::new(cache / 5),
+            table: Table::new(capacity, count),
+            rejected: Recent::new(cache),
+            evicted: Recent::new(cache / 5),
             view: View::default(),
             added: None,
         })
     }
-    fn ordered(&self) -> Vec<&Bundle> {
-        let mut sets: Vec<_> = self.groups.values().collect();
-        sets.sort_by(|a, b| {
-            b.sum
-                .priority()
-                .cmp(&a.sum.priority())
-                .then(a.first.cmp(&b.first))
-        });
-        sets
-    }
     fn remove(&mut self, key: &[u8]) {
-        if let Some(owner) = self.owners.remove(key) {
+        if self.table.remove(key).is_some() {
             self.view.remove(key);
-            if let Some(set) = self.groups.get_mut(&owner) {
-                let prev = set.sum.bytes;
-                set.remove(key);
-                self.used = self
-                    .used
-                    .wrapping_sub((prev.wrapping_sub(set.sum.bytes)) as usize);
-                if set.txs.is_empty() {
-                    self.groups.remove(&owner);
-                }
-            }
         }
     }
     fn evict(&mut self, key: &[u8]) {
@@ -245,6 +104,9 @@ impl Pool {
         let reply = self.take(app, &raw)?;
         let envelope = Msg::parse(&reply)?;
         let checked = Msg::parse(envelope.b(9))?;
+        if checked.n(1) != 0 {
+            self.refuse(&tx_hash(&raw), checked.n(1) as u32, checked.b(3));
+        }
         if let Some(added) = &self.added {
             let key = tx_hash(&raw);
             if !envelope.many(9).is_empty() && checked.n(1) == 0 && self.contains(&key) {
@@ -256,6 +118,12 @@ impl Pool {
         }
         Ok(reply)
     }
+    // Remember that the application refused this transaction, and why.
+    pub fn refuse(&mut self, key: &[u8], code: u32, text: &[u8]) {
+        self.rejected.push(key, code, text);
+    }
+    // Check a transaction and add it. The caller decides if it remembers a
+    // refused one.
     pub fn take(&mut self, app: &mut App, raw: &Arc<Vec<u8>>) -> Res<Vec<u8>> {
         let size = raw.len();
         if size > self.limit {
@@ -265,7 +133,7 @@ impl Pool {
             )));
         }
         let key = tx_hash(raw);
-        if self.owners.contains_key(&key) {
+        if self.table.has(&key) {
             return Ok(error("tx already exists in mempool"));
         }
         let step = crate::timing::step("CheckTx");
@@ -278,7 +146,6 @@ impl Pool {
         }
         let r = Msg::parse(data)?;
         if r.n(1) != 0 {
-            self.rejected.push(&key, r.n(1), r.b(3));
             return Ok(response);
         }
         self.clock = self.clock.wrapping_add(1);
@@ -296,52 +163,21 @@ impl Pool {
         } else {
             message(1, r.b(15))
         };
-        if self.used.wrapping_add(size) > self.capacity || self.owners.len() > self.count {
-            let new_priority = if let Some(group) = self.groups.get(&owner) {
-                let mut sum = Totals {
-                    gas: group.sum.gas,
-                    weighted: group.sum.weighted,
-                    bytes: group.sum.bytes,
-                };
-                sum.add(&tx);
-                sum.priority()
-            } else {
-                tx.priority
-            };
-            let mut freed = 0usize;
-            let mut victims = vec![];
-            for set in self.ordered().into_iter().rev() {
-                if set.sum.priority() >= new_priority {
-                    break;
-                }
-                for t in set.txs.iter().rev() {
-                    freed = freed.wrapping_add(t.raw.len());
-                    victims.push(t.key.clone())
-                }
-                if freed >= size {
-                    break;
-                }
-            }
-            if victims.is_empty() || freed < size {
-                self.evicted.push(&key, 0, b"");
-                let label = hex(format!("TxKey{{{}}}", hex(&key)).as_bytes());
-                return Ok(error(&format!(
-                    "rejected valid incoming transaction; mempool is full ({label}). Size: ({}:{})",
-                    self.owners.len(),
-                    self.used
-                )));
-            }
-            for victim in victims {
-                if self.used.wrapping_add(size) <= self.capacity {
-                    break;
-                }
-                self.evict(&victim)
-            }
+        let (added, gone) = self.table.add(owner, tx);
+        for old in gone {
+            self.view.remove(&old);
+            self.evicted.push(&old, 0, b"");
         }
-        self.used = self.used.wrapping_add(size);
+        if !added {
+            self.evicted.push(&key, 0, b"");
+            let label = hex(format!("TxKey{{{}}}", hex(&key)).as_bytes());
+            return Ok(error(&format!(
+                "rejected valid incoming transaction; mempool is full ({label}). Size: ({}:{})",
+                self.table.len(),
+                self.table.used()
+            )));
+        }
         self.view.insert(&key, raw.clone());
-        self.owners.insert(key, owner.clone());
-        self.groups.entry(owner).or_default().push(tx);
         Ok(response)
     }
     pub fn committed(&mut self, app: &mut App, request: &[u8]) -> Res<()> {
@@ -355,20 +191,14 @@ impl Pool {
             self.remove(k);
             self.rejected.push(k, 0, b"")
         }
-        let mut expired = vec![];
-        for bundle in self.ordered() {
-            if self.ttl != 0 && bundle.height < h.saturating_sub(self.ttl) {
-                for tx in &bundle.txs {
-                    expired.push(tx.key.clone())
-                }
+        if self.ttl != 0 {
+            for k in self.table.older(h.saturating_sub(self.ttl)) {
+                self.evict(&k)
             }
         }
-        for k in expired {
-            self.evict(&k)
-        }
         let mut invalid = vec![];
-        for bundle in self.ordered() {
-            for tx in &bundle.txs {
+        for (_, group) in self.table.ordered() {
+            for tx in group.txs() {
                 let reply = check(app, &tx.raw, true)?;
                 let msg = Msg::parse(&reply)?;
                 let data = msg.b(9);
@@ -382,74 +212,32 @@ impl Pool {
         }
         for (k, code, log) in invalid {
             self.remove(&k);
-            self.rejected.push(&k, code, &log)
+            self.rejected.push(&k, code as u32, &log)
         }
         Ok(())
     }
     pub fn reap(&self, bytes: i64, gas: i64) -> Vec<u8> {
         let mut result = vec![];
-        for tx in self.select(bytes, gas) {
+        for tx in self.table.select(bytes, gas) {
             frame(&mut result, tx);
         }
         result
     }
     // The transactions for a block.
-    pub fn select(&self, mut bytes: i64, mut gas: i64) -> Vec<&[u8]> {
-        let mut result: Vec<&[u8]> = vec![];
-        let sorted = self.ordered();
-        for (i, set) in sorted.iter().enumerate() {
-            if set.sum.fits(bytes, gas) {
-                for tx in &set.txs {
-                    result.push(&tx.raw)
-                }
-                bytes = bytes.wrapping_sub(set.sum.bytes);
-                gas = gas.wrapping_sub(set.sum.gas);
-                continue;
-            }
-            // Choose the highest weighted suffix that fits, breaking at the first
-            // partial bundle for each possible starting point.
-            let mut best = None;
-            for start in i..sorted.len() {
-                let mut totals = Totals::default();
-                let mut candidate = vec![];
-                for next in &sorted[start..] {
-                    let slice = next.prefix(
-                        bytes.wrapping_sub(totals.bytes),
-                        gas.wrapping_sub(totals.gas),
-                    );
-                    for t in slice {
-                        totals.add(t);
-                        candidate.push(t)
-                    }
-                    if slice.len() != next.txs.len() {
-                        break;
-                    }
-                }
-                let p = totals.priority();
-                if best.as_ref().is_none_or(|(v, _)| p > *v) {
-                    best = Some((p, candidate))
-                }
-            }
-            if let Some((_, txs)) = best {
-                for t in txs {
-                    result.push(&t.raw)
-                }
-            }
-            break;
-        }
-        result
+    pub fn select(&self, bytes: i64, gas: i64) -> Vec<&[u8]> {
+        self.table.select(bytes, gas)
     }
     pub fn status(&self, raw: &[u8]) -> Vec<u8> {
         let k = tx_hash(raw);
-        let rejected = self.rejected.items.get(&k);
+        let rejected = self.rejected.get(&k);
         let mut out = vec![
-            self.owners.contains_key(&k) as u8,
-            self.evicted.items.contains_key(&k) as u8,
+            self.table.has(&k) as u8,
+            self.evicted.get(&k).is_some() as u8,
             rejected.is_some() as u8,
         ];
-        out.extend_from_slice(&rejected.map_or(0, |t| t.1).to_be_bytes());
-        if let Some((_, _, log)) = rejected {
-            out.extend_from_slice(log)
+        out.extend_from_slice(&rejected.map_or(0, |mark| mark.code).to_be_bytes());
+        if let Some(mark) = rejected {
+            out.extend_from_slice(&mark.text)
         }
         out
     }
@@ -502,20 +290,15 @@ pub fn run(args: &[String]) -> Res<()> {
             6 => {
                 let n = limit(b)?;
                 let mut txs = vec![];
-                for t in pool
-                    .ordered()
-                    .into_iter()
-                    .flat_map(|s| s.txs.iter())
-                    .take(n as usize)
-                {
-                    frame(&mut txs, &t.raw)
+                for raw in pool.pending(n as usize).2 {
+                    frame(&mut txs, raw)
                 }
                 txs
             }
             7 => [
                 pool.height.to_be_bytes(),
-                pool.owners.len().to_be_bytes(),
-                pool.used.to_be_bytes(),
+                pool.table.len().to_be_bytes(),
+                pool.table.used().to_be_bytes(),
             ]
             .concat(),
             8 if b.len() >= 16 => {
@@ -542,26 +325,27 @@ pub fn run(args: &[String]) -> Res<()> {
 
 impl Pool {
     pub fn lookup(&self, hash: &[u8]) -> (&'static str, usize, &[u8]) {
-        if self.owners.contains_key(hash) {
+        if self.table.has(hash) {
             return ("PENDING", 0, &[]);
         }
-        if self.evicted.items.contains_key(hash) {
+        if self.evicted.get(hash).is_some() {
             return ("EVICTED", 0, &[]);
         }
-        if let Some((_, code, why)) = self.rejected.items.get(hash) {
-            return ("REJECTED", *code as usize, why);
+        if let Some(mark) = self.rejected.get(hash) {
+            return ("REJECTED", mark.code as usize, &mark.text);
         }
         ("UNKNOWN", 0, &[])
     }
     pub fn pending(&self, limit: usize) -> (usize, usize, Vec<&[u8]>) {
         let txs = self
+            .table
             .ordered()
             .into_iter()
-            .flat_map(|b| b.txs.iter())
+            .flat_map(|(_, group)| group.txs().iter())
             .take(limit)
             .map(|t| t.raw.as_slice())
             .collect();
-        (self.owners.len(), self.used, txs)
+        (self.table.len(), self.table.used(), txs)
     }
 }
 
@@ -570,22 +354,20 @@ impl Pool {
         self.clock
     }
     pub fn contains(&self, key: &[u8]) -> bool {
-        self.owners.contains_key(key)
+        self.table.has(key)
     }
     pub fn transaction(&self, key: &[u8]) -> Option<&[u8]> {
-        let owner = self.owners.get(key)?;
-        let tx = self.groups.get(owner)?.txs.iter().find(|t| t.key == key)?;
-        Some(&tx.raw)
+        Some(&self.table.get(key)?.raw)
     }
     pub fn announcements(&self, after: usize) -> Vec<(&[u8], &[u8], usize)> {
         let mut list = vec![];
-        for (id, bundle) in &self.groups {
+        for (id, group) in self.table.groups() {
             let Ok(owner) = Msg::parse(id) else { continue };
             let signer = owner.b(1);
             if signer.is_empty() || signer.len() > 64 {
                 continue;
             }
-            for t in &bundle.txs {
+            for t in group.txs() {
                 if t.arrival > after {
                     list.push((t.key.as_slice(), signer, t.sequence));
                 }
