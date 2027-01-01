@@ -8,6 +8,7 @@ use crate::{
     sha256::hash,
     staking,
     state::{Store, Tree},
+    txdecode::go_string,
 };
 
 fn read<'a>(c: &'a Cache, t: &'a Tree, k: &[u8], gas: &mut gas::Meter<'_>) -> Option<&'a [u8]> {
@@ -21,6 +22,13 @@ fn query_error(why: &mut Option<(usize, String)>, reason: String) -> &'static st
 }
 fn not_found(why: &mut Option<(usize, String)>, reason: String) -> &'static str {
     query_error(why, format!("rpc error: code = NotFound desc = {reason}"))
+}
+fn internal(why: &mut Option<(usize, String)>, reason: &str) -> &'static str {
+    query_error(why, format!("rpc error: code = Internal desc = {reason}"))
+}
+fn panicked(why: &mut Option<(usize, String)>, reason: &str) -> &'static str {
+    *why = Some((111222, reason.into()));
+    "safe query failed"
 }
 fn invalid(why: &mut Option<(usize, String)>, reason: String) -> &'static str {
     let msg = reason
@@ -54,17 +62,16 @@ fn page(
         prefix,
         raw,
         gas,
-        None,
         |k, _, _| Ok(k.to_vec()),
     )
 }
+// The paginator of collections.
 fn page_rows(
     cache: &Cache,
     tree: &Tree,
     prefix: &[u8],
     raw: &[u8],
     gas: &mut gas::Meter<'_>,
-    status: Option<usize>,
     mut row: impl FnMut(&[u8], &[u8], &mut gas::Meter<'_>) -> Res<Vec<u8>>,
 ) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
     let p = Msg::parse(raw)?;
@@ -108,14 +115,107 @@ fn page_rows(
         }
         // Keeper callbacks can read additional records before Next charges
         // for the current row. Preserve this order at gas boundaries.
+        count = count.saturating_add(1);
+        if count == offset.saturating_add(limit).saturating_add(1) {
+            bytes(&mut response, 1, k);
+        }
+        if count > offset && selected.len() < limit {
+            selected.push(row(&key, v, gas)?);
+        }
+        gas.iterator(key.len(), v.len())?;
+    }
+    if first {
+        gas.iterator(0, 0)?;
+    }
+    if totals && offset <= count {
+        integer(&mut response, 2, count);
+    }
+    Ok((selected, response))
+}
+// The older paginators of the SDK: query.Paginate, and with a status
+// query.GenericFilteredPaginate over validators (0 is any status).
+fn paginate(
+    cache: &Cache,
+    tree: &Tree,
+    prefix: &[u8],
+    raw: &[u8],
+    gas: &mut gas::Meter<'_>,
+    why: &mut Option<(usize, String)>,
+    status: Option<usize>,
+    mut row: impl FnMut(
+        &[u8],
+        &[u8],
+        &mut gas::Meter<'_>,
+        &mut Option<(usize, String)>,
+    ) -> Res<Vec<u8>>,
+) -> Res<(Vec<Vec<u8>>, Vec<u8>)> {
+    let p = Msg::parse(raw)?;
+    let cursor = p.b(1);
+    let offset = p.n(2);
+    if offset != 0 && !cursor.is_empty() {
+        let both = "invalid request, either offset or key is expected, got both";
+        return Err(internal(why, both));
+    }
+    let limit = if p.n(3) == 0 { 100 } else { p.n(3) };
+    let totals = p.n(3) == 0 || p.n(4) != 0;
+    let reverse = p.n(5) != 0;
+    // Go adds two unsigned numbers here, which can wrap.
+    let end = offset.wrapping_add(limit);
+    let mut keys = cache.prefix_keys(tree, prefix);
+    if !cursor.is_empty() {
+        let start = keys.partition_point(|k| crate::table::tail(k, prefix.len()) < cursor);
+        if !reverse {
+            keys.drain(..start);
+        } else if let Some(k) = keys.get(start) {
+            // A forward iterator finds the key after the first row. That key
+            // is the end of the reverse one, and Go needs it to exist.
+            let size = cache.read(tree, k).ok_or("missing query value")?.len();
+            gas.iterator(k.len(), size)?;
+            gas.iterator(k.len(), size)?;
+            let last = start.saturating_add(1);
+            if keys.len() <= last {
+                return Err(panicked(why, "prefixIterator invalid, cannot call Key()"));
+            }
+            keys.truncate(last);
+        } else {
+            gas.iterator(0, 0)?;
+        }
+    }
+    if reverse {
+        keys.reverse();
+    }
+    let mut first = true;
+    let mut count = 0usize;
+    let mut next = None;
+    let mut selected = vec![];
+    for key in keys {
+        let v = cache.read(tree, &key).ok_or("missing query value")?;
+        // Opening the iterator charges the first row, and Next the current one.
+        if first {
+            first = false;
+            gas.iterator(key.len(), v.len())?;
+        }
+        let k = crate::table::tail(&key, prefix.len());
+        if !cursor.is_empty() && count == limit {
+            next = Some(k.to_vec());
+            break;
+        }
+        let at = count;
         let filter = status.unwrap_or(0);
         if filter == 0 || Msg::parse(v)?.n(4) == filter {
             count = count.saturating_add(1);
-            if count == offset.saturating_add(limit).saturating_add(1) {
-                bytes(&mut response, 1, k);
+            if !cursor.is_empty() || at >= offset && at < end {
+                selected.push(row(&key, v, gas, why)?);
             }
-            if count > offset && selected.len() < limit {
-                selected.push(row(&key, v, gas)?);
+        }
+        // The filtered one compares the end also before the offset, and after
+        // a row that it left out.
+        if cursor.is_empty() && count == end.wrapping_add(1) && (status.is_some() || at >= offset) {
+            if next.is_none() {
+                next = Some(k.to_vec());
+            }
+            if !totals {
+                break;
             }
         }
         gas.iterator(key.len(), v.len())?;
@@ -123,10 +223,63 @@ fn page_rows(
     if first {
         gas.iterator(0, 0)?;
     }
-    if totals && (status.is_some() || offset <= count) {
+    let mut response = vec![];
+    if let Some(k) = next {
+        bytes(&mut response, 1, &k);
+    }
+    if totals && cursor.is_empty() {
         integer(&mut response, 2, count);
     }
     Ok((selected, response))
+}
+// The staking records of the transaction.
+struct Staking<'a> {
+    cache: &'a Cache,
+    tree: &'a Tree,
+}
+impl<'a> Staking<'a> {
+    fn value(&self, key: &[u8], gas: &mut gas::Meter<'_>) -> Option<&'a [u8]> {
+        read(self.cache, self.tree, key, gas)
+    }
+    // An unbonding or a redelegation can outlive a validator.
+    fn validator(
+        &self,
+        op: &[u8],
+        gas: &mut gas::Meter<'_>,
+        why: &mut Option<(usize, String)>,
+    ) -> Res<&'a [u8]> {
+        self.value(&crate::redelegate::val(op), gas)
+            .ok_or_else(|| internal(why, "validator does not exist"))
+    }
+    fn delegation(
+        &self,
+        record: &[u8],
+        gas: &mut gas::Meter<'_>,
+        why: &mut Option<(usize, String)>,
+    ) -> Res<Vec<u8>> {
+        let val = self.validator(&staking::operator(Msg::parse(record)?.b(2))?, gas, why)?;
+        self.value(&[0x51], gas).ok_or("missing params")?;
+        shareless(val, why)?;
+        staking::delegation_response(val, record)
+    }
+    fn redelegation(
+        &self,
+        record: &[u8],
+        gas: &mut gas::Meter<'_>,
+        why: &mut Option<(usize, String)>,
+    ) -> Res<Vec<u8>> {
+        let val = self.validator(&staking::operator(Msg::parse(record)?.b(3))?, gas, why)?;
+        shareless(val, why)?;
+        crate::redelegate::encode_response(record, val)
+    }
+}
+// Go divides by the shares of a validator, also when none are left.
+fn shareless(validator: &[u8], why: &mut Option<(usize, String)>) -> Res<()> {
+    let shares = crate::sdk_math::Value::stored(Msg::parse(validator)?.b(6))?;
+    if shares.zero() {
+        return Err(panicked(why, "division by zero"));
+    }
+    Ok(())
 }
 fn staking_query(
     method: &str,
@@ -137,44 +290,37 @@ fn staking_query(
     why: &mut Option<(usize, String)>,
 ) -> Res<Vec<u8>> {
     use crate::{redelegate, unbond};
-    let internal = |s: &str| format!("rpc error: code = Internal desc = {s}");
     let addr = staking::query_addresses(method, q).map_err(|(_, reason)| invalid(why, reason))?;
-    let value = |key: &[u8], cost: &mut gas::Meter<'_>| read(stake, t, key, cost);
-    let validator = |op: &[u8], cost: &mut gas::Meter<'_>| {
-        value(&redelegate::val(op), cost).ok_or("missing validator")
+    let records = Staking {
+        cache: stake,
+        tree: t,
     };
-    let delegation = |record: &[u8], cost: &mut gas::Meter<'_>| -> Res<Vec<u8>> {
-        let op = staking::operator(Msg::parse(record)?.b(2))?;
-        let val = validator(&op, cost)?;
-        if method == "DelegatorValidator" || method == "DelegatorValidators" {
-            return Ok(val.to_vec());
-        }
-        value(&[0x51], cost).ok_or("missing params")?;
-        staking::delegation_response(val, record)
-    };
-    let name = |k| crate::show::lossy(q.b(k));
+    let name = |k| go_string(q.b(k));
     match method {
         "HistoricalInfo" => {
             gas.charge(gas::HAS, "Has")?;
             let h = q.n(1);
-            let raw = value(&staking::historical_key(h), gas).ok_or_else(|| {
-                not_found(why, format!("historical info for height {h} not found"))
-            })?;
+            let raw = records
+                .value(&staking::historical_key(h), gas)
+                .ok_or_else(|| {
+                    not_found(why, format!("historical info for height {h} not found"))
+                })?;
             return Ok(message(1, raw));
         }
         "Validator" => {
-            let val = validator(&addr[0], gas)
-                .map_err(|_| not_found(why, format!("validator {} not found", name(1))))?;
+            let val = records
+                .value(&redelegate::val(&addr[0]), gas)
+                .ok_or_else(|| not_found(why, format!("validator {} not found", name(1))))?;
             return Ok(message(1, val));
         }
         "Delegation" | "DelegatorValidator" | "UnbondingDelegation" => {
             let unbond = method == "UnbondingDelegation";
             let key = unbond::pair_key(if unbond { 0x32 } else { 0x31 }, &addr[0], &addr[1]);
-            let Some(raw) = value(&key, gas) else {
+            let Some(raw) = records.value(&key, gas) else {
                 if method == "DelegatorValidator" {
-                    return Err(query_error(
+                    return Err(internal(
                         why,
-                        internal("no delegation for (address, validator) tuple"),
+                        "no delegation for (address, validator) tuple",
                     ));
                 }
                 let kind = if unbond {
@@ -191,41 +337,45 @@ fn staking_query(
                     ),
                 ));
             };
-            return if unbond {
-                Ok(message(1, raw))
-            } else {
-                Ok(message(1, &delegation(raw, gas)?))
-            };
+            return Ok(match method {
+                "UnbondingDelegation" => message(1, raw),
+                "DelegatorValidator" => message(1, records.validator(&addr[1], gas, why)?),
+                _ => message(1, &records.delegation(raw, gas, why)?),
+            });
         }
         _ => {}
     }
     let mut out = vec![];
     if method == "Redelegations" {
-        let response = |raw: &[u8], cost: &mut gas::Meter<'_>| -> Res<Vec<u8>> {
-            let op = staking::operator(Msg::parse(raw)?.b(3))?;
-            redelegate::encode_response(raw, validator(&op, cost)?)
-        };
         if !addr[2].is_empty() {
             let k = redelegate::triple(0x34, &addr[0], &addr[1], &addr[2]);
-            let raw=value(&k,gas).ok_or_else(||query_error(why,internal(&format!("rpc error: code = NotFound desc = redelegation not found for delegator address {} from validator address {}",name(1),name(2)))))?;
-            return Ok(message(1, &response(raw, gas)?));
+            let raw = records.value(&k, gas).ok_or_else(|| {
+                let reason = format!(
+                    "rpc error: code = NotFound desc = redelegation not found for delegator address {} from validator address {}",
+                    name(1),
+                    name(2)
+                );
+                internal(why, &reason)
+            })?;
+            return Ok(message(1, &records.redelegation(raw, gas, why)?));
         }
         let source = addr[0].is_empty();
         let a = &addr[source as usize];
         let mut prefix = vec![if source { 0x35 } else { 0x34 }, a.len() as u8];
         prefix.extend_from_slice(a);
-        let (records, p) = page_rows(stake, t, &prefix, q.b(4), gas, Some(0), |k, v, cost| {
+        let row = |k: &[u8], v: &[u8], cost: &mut gas::Meter<'_>, _: &mut _| -> Res<Vec<u8>> {
             if !source {
                 return Ok(v.to_vec());
             }
             let (del, dst) = redelegate::source_parts(crate::table::tail(&k, prefix.len()))?;
-            Ok(value(&redelegate::triple(0x34, del, a, dst), cost)
+            Ok(records
+                .value(&redelegate::triple(0x34, del, a, dst), cost)
                 .ok_or("missing redelegation")?
                 .to_vec())
-        })
-        .map_err(|e| query_error(why, internal(e)))?;
-        for record in records {
-            bytes(&mut out, 1, &response(&record, gas)?);
+        };
+        let (found, p) = paginate(stake, t, &prefix, q.b(4), gas, why, None, row)?;
+        for record in found {
+            bytes(&mut out, 1, &records.redelegation(&record, gas, why)?);
         }
         bytes(&mut out, 2, &p);
         return Ok(out);
@@ -239,9 +389,9 @@ fn staking_query(
         _ => return Err("unsupported staking query"),
     };
     let mut prefix = vec![kind];
-    let mut status = 0;
+    let mut status = None;
     if kind == 0x21 {
-        status = match q.b(1) {
+        status = Some(match q.b(1) {
             b"" => 0,
             b"BOND_STATUS_UNBONDED" => 1,
             b"BOND_STATUS_UNBONDING" => 2,
@@ -255,43 +405,35 @@ fn staking_query(
                     ),
                 ));
             }
-        };
+        });
     } else {
         prefix.push(addr[0].len() as u8);
         prefix.extend_from_slice(&addr[0]);
     }
-    let (records, p) = page_rows(
-        stake,
-        t,
-        &prefix,
-        q.b(2),
-        gas,
-        Some(status),
-        |k, v, cost| {
-            if kind == 0x71 {
-                // Go looks for an unfinished index migration at every row.
-                value(&[0x81], cost);
-            }
-            if matches!(kind, 0x71 | 0x33) {
-                let primary = staking::delegation_primary(
-                    kind,
-                    crate::table::tail(&k, prefix.len()),
-                    &prefix,
-                );
-                return Ok(value(&primary, cost)
-                    .ok_or("missing staking query row")?
-                    .to_vec());
-            }
-            if method == "DelegatorValidators" {
-                return delegation(v, cost);
-            }
-            Ok(v.to_vec())
-        },
-    )
-    .map_err(|e| query_error(why, internal(e)))?;
-    for raw in records {
-        if matches!(kind, 0x71 | 0x31) && method != "DelegatorValidators" {
-            bytes(&mut out, 1, &delegation(&raw, gas)?);
+    let listed = method == "DelegatorValidators";
+    let row = |k: &[u8], v: &[u8], cost: &mut gas::Meter<'_>, why: &mut _| -> Res<Vec<u8>> {
+        if kind == 0x71 {
+            // Go looks for an unfinished index migration at every row.
+            records.value(&[0x81], cost);
+        }
+        if matches!(kind, 0x71 | 0x33) {
+            let suffix = crate::table::tail(&k, prefix.len());
+            let primary = staking::delegation_primary(kind, suffix, &prefix);
+            return Ok(records
+                .value(&primary, cost)
+                .ok_or("missing staking query row")?
+                .to_vec());
+        }
+        if listed {
+            let op = staking::operator(Msg::parse(v)?.b(2))?;
+            return Ok(records.validator(&op, cost, why)?.to_vec());
+        }
+        Ok(v.to_vec())
+    };
+    let (found, p) = paginate(stake, t, &prefix, q.b(2), gas, why, status, row)?;
+    for raw in found {
+        if matches!(kind, 0x71 | 0x31) && !listed {
+            bytes(&mut out, 1, &records.delegation(&raw, gas, why)?);
         } else {
             bytes(&mut out, 1, &raw);
         }
@@ -348,7 +490,7 @@ pub fn execute(
                     read(auth, accounts, &auth::account_key(&addr), gas).ok_or_else(|| {
                         not_found(
                             why,
-                            format!("account {} not found", crate::show::lossy(q.b(1))),
+                            format!("account {} not found", go_string(q.b(1))),
                         )
                     })?;
                 if method == "AccountInfo" {
@@ -411,7 +553,7 @@ pub fn execute(
                 if reply.is_empty() {
                     return Err(not_found(
                         why,
-                        format!("account {} not found", crate::show::lossy(q.b(1))),
+                        format!("account {} not found", go_string(q.b(1))),
                     ));
                 }
             }
@@ -460,7 +602,7 @@ pub fn execute(
                             read(bank, funds, &bank::denom_key(1, d), gas).ok_or_else(|| {
                                 not_found(
                                     why,
-                                    format!("client metadata for denom {}", crate::show::lossy(d)),
+                                    format!("client metadata for denom {}", go_string(d)),
                                 )
                             })?;
                         bytes(&mut reply, 1, v);
@@ -476,11 +618,18 @@ pub fn execute(
                             }
                         }
                     }
+                    "DenomsMetadata" => {
+                        let row = |_: &[u8], v: &[u8], _: &mut gas::Meter<'_>, _: &mut _| Ok(v.to_vec());
+                        let (found, p) = paginate(bank, funds, &[1], q.b(1), gas, why, None, row)?;
+                        for v in found {
+                            bytes(&mut reply, 1, &v);
+                        }
+                        bytes(&mut reply, 2, &p);
+                    }
                     _ => {
                         let (prefix, tag) = match method {
                             "AllBalances" | "SpendableBalances" => (bank::key(&addr, b""), 2),
                             "TotalSupply" => (vec![0], 1),
-                            "DenomsMetadata" => (vec![1], 1),
                             "SendEnabled" => (vec![4], 99),
                             _ => {
                                 let mut k = bank::denom_key(3, q.b(1));
@@ -494,11 +643,9 @@ pub fn execute(
                             &prefix,
                             q.b(tag),
                             gas,
-                            None,
                             |key, value, meter| {
                                 let d = crate::table::tail(&key, prefix.len());
                                 match crate::table::at(&prefix, 0) {
-                                    1 => bytes(&mut reply, 1, value),
                                     3 => {
                                         let owner = d.get(1..).ok_or("invalid owner index")?;
                                         let mut row = message(1, &address::encode(owner));
@@ -633,8 +780,9 @@ pub fn execute(
                 let q = Msg::parse(&data)?;
                 let t = tree(b"ibc")?;
                 let timestamp = crate::promise::timestamp(&Msg::parse(block_time)?)?;
+                let id = go_string(q.b(1));
                 reply =
-                    crate::ibc::membership(&q, chain, height, timestamp, Some(&mut *gas), |k| {
+                    crate::ibc::membership(&q, &id, chain, height, timestamp, Some(&mut *gas), |k| {
                         ibc.read(t, k)
                     })?
                     .map_err(|(_, e)| invalid(why, e))?;
@@ -643,7 +791,10 @@ pub fn execute(
                 let data = query()?;
                 let q = Msg::parse(&data)?;
                 let addr =
-                    address::signer(q.b(1), "celestia").map_err(|(_, e)| query_error(why, e))?;
+                    address::signer(q.b(1), "celestia").map_err(|refused| {
+                        *why = Some(refused);
+                        "safe query failed"
+                    })?;
                 let mut k = vec![1];
                 k.extend_from_slice(&addr);
                 let perm=read(circuit,tree(b"circuit")?,&k,gas).ok_or_else(||{
