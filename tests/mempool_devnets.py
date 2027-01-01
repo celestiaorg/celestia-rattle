@@ -27,8 +27,7 @@ def replay(net):
             if tag == 11:
                 ops.extend([bytes([7]), first(-1)])
                 ops.extend(bytes([5]) + t for t in pending)
-    print(net, flush=True)
-    test(ops)
+    test(net, ops)
 
 
 if __name__ == "__main__":
