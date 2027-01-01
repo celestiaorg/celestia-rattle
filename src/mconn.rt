@@ -6,14 +6,14 @@ use crate::{
     intake::{Input, Packet, parse},
     net_info::Connection as Stats,
     os::{Instant, Mutex, MutexGuard, Signal, lock},
+    outgoing::Outgoing,
     packing,
+    peer_pace::{Budget, SAMPLE},
     proto::message,
     secret::{FrameReader, FrameWriter, delimited},
-    table::{head, tail},
     varint, wire,
 };
 use std::{
-    collections::VecDeque,
     net::{Shutdown, TcpStream},
     sync::{
         Arc,
@@ -22,8 +22,7 @@ use std::{
     time::Duration,
 };
 
-// Shared bytes let a broadcast queue one message for every peer.
-pub type Message = Arc<Vec<u8>>;
+pub use crate::outgoing::Message;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Channel {
@@ -61,63 +60,33 @@ const BATCH: usize = 32;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const STATS: Duration = Duration::from_secs(2);
-const SAMPLE: Duration = Duration::from_millis(100);
-// A Go queue is bounded only by its length. Blocks of 128 MiB also need a
-// limit in bytes. A message is admitted while the queue is below it.
-const QUEUE_BYTES: usize = 32 << 20;
 
 struct Flow {
     start: Instant,
-    bytes: u64,
-    limit: u64,
+    budget: Budget,
 }
 impl Flow {
     fn new(rate: u64) -> Self {
         Self {
             start: crate::os::now(),
-            bytes: 0,
-            limit: if rate == 0 {
-                u64::MAX
-            } else {
-                (rate / 10).max(1)
-            },
+            budget: Budget::new(rate),
         }
     }
     fn add(&mut self, n: usize) {
-        self.bytes = self.bytes.saturating_add(n as u64);
+        self.budget.add(n);
     }
     // The time left until this sample period has room for another packet.
     fn wait(&mut self, now: Instant) -> Duration {
-        let passed = now.saturating_duration_since(self.start);
+        let passed = now.saturating_duration_since(self.start).as_nanos();
         if passed >= SAMPLE {
             self.start = now;
-            self.bytes = 0;
         }
-        if self.bytes < self.limit {
-            return Duration::ZERO;
-        }
-        SAMPLE.saturating_sub(passed)
-    }
-}
-
-struct Outbound {
-    spec: Channel,
-    queue: VecDeque<Message>,
-    // Bytes of the first message that are already sent.
-    offset: usize,
-    bytes: usize,
-    recent: u64,
-}
-impl Outbound {
-    fn has_room(&self) -> bool {
-        // The message being sent has left Go's queue.
-        let sending = (self.offset > 0) as usize;
-        self.queue.len() < self.spec.queue.wrapping_add(sending) && self.bytes < QUEUE_BYTES
+        Duration::from_nanos(self.budget.wait(passed))
     }
 }
 
 struct State {
-    channels: Vec<Outbound>,
+    channels: Outgoing,
     pong_due: bool,
     pong_by: Option<Instant>,
     flush_by: Option<Instant>,
@@ -125,41 +94,10 @@ struct State {
     // The writer sleeps on its condition variable.
     idle: bool,
 }
-impl State {
-    fn pending(&self) -> bool {
-        self.channels.iter().any(|c| !c.queue.is_empty())
-    }
-    // Pick the channel with the least recent traffic for its priority.
-    fn pack(&mut self, payload: usize, out: &mut Vec<u8>) -> Option<(u8, usize)> {
-        let ratio = |c: &Outbound| c.recent as f64 / c.spec.priority.max(1) as f64;
-        let mut best: Option<(usize, f64)> = None;
-        for (i, c) in self.channels.iter().enumerate() {
-            if !c.queue.is_empty() && best.is_none_or(|b| ratio(c) < b.1) {
-                best = Some((i, ratio(c)));
-            }
-        }
-        let c = self.channels.get_mut(best?.0)?;
-        let first = c.queue.front()?;
-        let rest = tail(first, c.offset);
-        let chunk = head(rest, payload);
-        let eof = chunk.len() == rest.len();
-        let before = out.len();
-        packing::pack(out, c.spec.id, eof, chunk);
-        let size = out.len().wrapping_sub(before);
-        c.recent = c.recent.saturating_add(size as u64);
-        if eof {
-            c.bytes = c.bytes.wrapping_sub(first.len());
-            c.offset = 0;
-            c.queue.pop_front();
-        } else {
-            c.offset = c.offset.wrapping_add(payload);
-        }
-        Some((c.spec.id, size))
-    }
-}
 
 pub struct Connection {
     config: Config,
+    channels: Vec<Channel>,
     state: Mutex<State>,
     work: Signal,
     room: Signal,
@@ -180,19 +118,15 @@ impl Connection {
         socket
             .set_write_timeout(Some(config.pong))
             .map_err(|_| "peer socket setup")?;
+        let mut queues = Outgoing::new();
+        for spec in channels {
+            queues.open(spec.id, spec.priority, spec.queue);
+        }
         Ok(Self {
             config: config.clone(),
+            channels: channels.to_vec(),
             state: Mutex::new(State {
-                channels: channels
-                    .iter()
-                    .map(|spec| Outbound {
-                        spec: *spec,
-                        queue: VecDeque::new(),
-                        offset: 0,
-                        bytes: 0,
-                        recent: 0,
-                    })
-                    .collect(),
+                channels: queues,
                 pong_due: false,
                 pong_by: None,
                 flush_by: None,
@@ -234,18 +168,14 @@ impl Connection {
     fn queue(&self, id: u8, message: &Message, wait: Duration) -> bool {
         let deadline = crate::os::after(wait);
         let mut state = lock(&self.state);
-        let Some(i) = state.channels.iter().position(|c| c.spec.id == id) else {
+        let Some(i) = state.channels.find(id) else {
             return false;
         };
         loop {
             if state.closed.is_some() || state.flush_by.is_some() {
                 return false;
             }
-            if let Some(channel) = state.channels.get_mut(i)
-                && channel.has_room()
-            {
-                channel.bytes = channel.bytes.wrapping_add(message.len());
-                channel.queue.push_back(message.clone());
+            if state.channels.push(i, message) {
                 break;
             }
             let left = deadline.saturating_duration_since(crate::os::now());
@@ -292,9 +222,7 @@ impl Connection {
                     return self.close("pong timeout");
                 }
                 if now >= decay {
-                    for c in &mut state.channels {
-                        c.recent = c.recent / 5 * 4;
-                    }
+                    state.channels.decay();
                     decay = crate::os::later(now, STATS);
                 }
                 if std::mem::take(&mut state.pong_due) {
@@ -307,11 +235,11 @@ impl Connection {
                         .get_or_insert(crate::os::later(now, self.config.pong));
                     ping = crate::os::later(now, self.config.ping);
                 }
-                let pending = state.pending();
+                let pending = state.channels.pending();
                 let throttle = flow.wait(now);
                 if pending && throttle.is_zero() {
                     for _ in 0..BATCH {
-                        let Some(packet) = state.pack(self.config.payload, &mut out) else {
+                        let Some(packet) = state.channels.pack(self.config.payload, &mut out) else {
                             break;
                         };
                         sent.push(packet);
@@ -365,8 +293,8 @@ impl Connection {
         mut deliver: impl FnMut(u8, Vec<u8>) -> Res<()>,
     ) -> &'static str {
         let mut input = Input::new();
-        for c in &lock(&self.state).channels {
-            input.open(c.spec.id, c.spec.capacity);
+        for spec in &self.channels {
+            input.open(spec.id, spec.capacity);
         }
         let mut flow = Flow::new(self.config.recv_rate);
         let largest = packing::largest(self.config.payload);
@@ -409,6 +337,7 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outgoing::QUEUE_BYTES;
     use crate::secret::{self, Session};
     use std::{sync::mpsc, thread::JoinHandle};
 
@@ -518,7 +447,7 @@ mod tests {
         let mut state = lock(&conn.state);
         let mut out = vec![];
         let low = (0..220)
-            .filter(|_| state.pack(1024, &mut out).unwrap().0 == 1)
+            .filter(|_| state.channels.pack(1024, &mut out).unwrap().0 == 1)
             .count();
         assert!((18..=22).contains(&low), "{low}");
     }

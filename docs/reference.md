@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-265 modules have contracts too. Their functions do what `specs/` says.
+291 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -161,6 +161,11 @@ for a good tree, as its row says:
 | `remit.rt` | The gas of a transfer: the lengths that the bank reads and writes for each coin, in its order. An account keeps at least its locked part (`specs/Remit.antt`). |
 | `admit.rt` | The checks of a transaction that need no store: the coins of the fee, the search for utia, the size of the record of a signer, and the shares that the blobs need (`specs/Admit.antt`). That `gas.rt` refuses a transaction on their result is tested only. |
 | `intake.rt` | What a peer sends on a connection. A length has five bytes at most and is never above its limit. A packet has the fields that its bytes give. A complete message has all bytes of its packets, and a channel never keeps more bytes than the limit of its message and its own capacity (`specs/Intake.antt`). The sockets, the threads and the rates of `mconn.rt` are tested only. |
+| `outgoing.rt` | The messages that wait for a peer. A queue takes a message only while it has room, its packets have the bytes of the first message in order, and the channel with the least recent traffic for its priority sends next (`specs/Outgoing.antt`). The sockets and the threads of `mconn.rt` are tested only. |
+| `peer_pace.rt` | The limits of the peers: the bytes of a sample of a connection, the time before a lost peer is dialed again, and the places of addresses in the book. One source of addresses reaches at most 32 of the 256 new buckets, and one group at most 4 of the 64 old ones. An answer with addresses has the most records that fit. The book itself is tested only (`specs/PeerPace.antt`). |
+| `snapshot_sums.rt` | The hashes of a snapshot and the heights that have one. The metadata has the hash of each chunk and of the whole stream, and only the last chunk can be short. A good offer has one hash of 32 bytes for each of at most 1024 chunks. The compression and the files are tested only (`specs/SnapshotSums.antt`). |
+| `stored.rt` | The records that a node writes to its own disk: the versions and the checkpoints of the state, the journal, the last signature of a validator, the log of its signer and the marks of its snapshots. Each record has exact bytes. An accepted record of the journal ends with a hash that covers all records before it, and the state of a validator counts only for its own chain and key. The files are tested only (`specs/Stored.antt`). |
+| `sync_wire.rt` | The messages of block sync and of state sync. Each message has the bytes of Go. A request for a chunk is refused exactly when its height is zero or a number has more than 32 bits. An answer has either a chunk or the note that it is missing. The reactors that send them are tested only (`specs/SyncWire.antt`). |
 | `govern.rt` | The governance of the chain. The parts of a vote are together exactly one, and no option comes twice. A delegator who votes takes the shares away from the vote of the validator, and only bonded validators count. The quorum, the veto and the threshold decide as in `poll.rt`, with the own threshold of an expedited proposal. With more validators than the limit of staking, those with the most power count, in the order of the staking module. A vote moves the four counts by its power, except for two units of rounding (`whole_vote` in `proofs/Govern.antt`). At the end of a proposal, the refunds, the burned coins and the charge are together the deposits, for each coin (`settled`). The end of a period is the exact sum of two times, and each record has the bytes of the SDK. `gov.rt` reads and writes the stores, moves the coins and runs the messages. That part is tested only. |
 | `halves.rt` | The parts of a proposed block and of its parity that a node has. A part counts as held only if its bytes are here, so a node never offers or counts a part that it cannot send. A part of the block needs a proof to the root of the header. Parity that does not belong to the block is dropped and does not come back. A peer gets each part three times at most, and never more parts than it can use. The requests to the peers in `prop_state.rt` are tested only. |
 | `part_wire.rt` | One part of a proposed block, or of its parity, from a peer. A read part has no negative height, at most 65536 bytes, and the hash of its own bytes. A proof, if there is one, names that hash and has at most 100 hashes of 32 bytes. |
@@ -179,6 +184,11 @@ for a good tree, as its row says:
 | `prop_block.rt` | A block that the block propagation collects. A part of the block is kept only if its proof leads to the root of the header that was proposed, and only once. A block is complete only if each of its parts is here. |
 | `prop_rounds.rt` | The blocks that the block propagation collects, by height and round. A height has at most 16 blocks. A round has one proposed block, and a second one is refused. |
 | `cat_rules.rt` | The messages and the decisions of the CAT mempool. A key has 32 bytes and a signer 1 to 64. Announced transactions are requested only when they follow without a gap, at most 30 ahead. At most 19 peers get an announcement. |
+| `ibc_denoms.rt` | The denominations of coins from other chains: their traces, their names on this chain and what the bank module says of them. Also the checks of a transfer and of the amount in a packet. |
+| `ibc_records.rt` | The records of IBC and their keys: clients, connections, channels, packet commitments, what a solo machine signs, and the choice of a connection version. |
+| `ibc_basic.rt` | The checks of IBC messages before their fees are paid: packets, channels, upgrades of channels, connections, interchain accounts and Tendermint clients. A message that passes has all that `specs/IbcBasic.antt` says of it. |
+| `ibc_ids.rt` | The checks of the names in an IBC message: identifiers, client and chain names, versions, and the order and the connection of a channel. Each error has the code and the codespace of ibc-go. |
+| `ibc_urls.rt` | The names of the IBC messages (ICS-2, 3, 4, 20 and 27). Each name has one field with its signer. |
 | `cat_requests.rt` | The requests and the waiting messages of the CAT mempool. A peer owes at most 30 transactions, answers each request once, and has at most 1000 messages in its queue. |
 | `pool_book.rt` | The transactions of the local pool, and the last ones that were refused or let go. A transaction is in one place. A block takes its transactions and the ones that waited too long. Peers get only the new transactions whose signer has 1 to 64 bytes. |
 | `evidence_table.rt` | The evidence that waits for a block, and the evidence in blocks. At most 10,000 items with 32 MiB wait, and the number of bytes is exact. Evidence in a block never waits again. What is expired is forgotten, and nothing else. A proposal gets the first items that fit its limit. |
@@ -216,10 +226,17 @@ for a good tree, as its row says:
 | `v046_gas.rt` | The gas prices of the stores and the gas meter in app versions 1 to 3. |
 | `v046_paths.rt` | The parts of a store path of IBC, and the packet that an ordered channel takes next, in app versions 1 to 4. |
 | `v046_ends.rt` | The ends of IBC connections and channels of app versions 1 to 3 have exactly the bytes of Go. |
-| `v046_owners.rt` | A new owner of a capability goes to its place in the order of the names, and no owner is there twice. A port or channel belongs to the one owner that is not the module `ibc`. |
+| `v046_owners.rt` | A new owner of a capability goes to its place in the order of the names, and no owner is there twice. A port or channel belongs to the one owner that is not the module `ibc`. The stored owners and indexes are also proved. |
 | `v046_policy.rt` | Whether the list of an authorization lets a name pass, and how many names Go looks at, which gives the gas. |
 | `v046_escape.rt` | The parts of an IBC proof path are written and read as `url.PathEscape` and `url.PathUnescape` of Go do it. |
 | `v046_delay.rt` | When the trust of an IBC client ends, when a connection lets a packet pass, and which times of two headers are a fault, in app versions 1 to 3. |
+| `v046_reasons.rt` | The errors of app versions 1 to 3: the registered names, the text in front of them, and that a panic stays as it is. |
+| `v046_ibc_keys.rt` | The IBC store keys of app versions 1 to 3, and the two texts and the message of a height. |
+| `v046_clients.rt` | The states of the light clients in app versions 1 to 3, the document that a solo machine signs, and the codespace of each old error. |
+| `v046_channels.rt` | How a channel of app versions 1 to 3 is read, the end that the other chain must have, the names of the states, and the errors of channels and packets. |
+| `v046_lists.rt` | The texts and the bytes of coins in app versions 1 to 3, and the coins that a message can have. |
+| `v046_ballots.rt` | The records of a proposal and of a vote in app versions 1 to 3, the keys of x/gov, and the names of its errors. |
+| `v046_checks.rt` | The checks of staking messages, the description of a validator, the errors of slashing and distribution, and the records of the bridge in app versions 1 to 3. |
 | `v046_store.rt` | A keeper of the old app versions reads the last write of a key, or the value of the last block. A write changes that key of that store only, and a refused access changes nothing but the gas. |
 | `v046_vault.rt` | Coins in the bank store of the old app versions. A payment takes from the sum of all accounts, and a receipt adds to it, exactly the coins of the list, and neither changes the supply. An issue or a burn changes the supply of each denomination by its coins and no balance (for amounts that are stored in digits). |
 | `v046_accounts.rt` | The accounts of the old app versions in their store, with the module accounts and vesting. A write is below the address and the number of the account and leaves every other store alone. |
@@ -367,6 +384,11 @@ for a good tree, as its row says:
 | `eds.rt` | The trees over the extended square. The root of a row, a column or a blob is over the shares of that part in order, and only the first quarter has namespaces of its own. The fields of the header are the row roots and then the column roots. |
 | `extended.rt` | The parts of the extended square that a thread computes: a row of the upper half, a block of columns, and a row of the lower half. Their contracts hold for a parity that is the one of the Leopard code. Together they give the row and column roots of the square whose first quarter has the shares, and in which each row of the upper half and each column has its parity in the second half (`data_roots` in `proofs/ExtendedFacts.antt`). For squares of at most 128 shares the parity is the one of `coding.rt`, which is proved. For wider squares, that the foreign encoder gives this parity is a hypothesis of the theorem. That each thread puts its result at its place is a hypothesis too. |
 | `weave.rt` | The results of threads in one list. If thread p gives the results for p, p + n, p + 2n and so on, the list has each result at its place (`in_order` in `proofs/WeaveFacts.antt`). That the threads of `parallel.rt` do so is tested only. |
+| `quoted.rt` | A JSON string in the text of Go: each escape, the characters of HTML that Go also escapes, and `\ufffd` for each byte that is not in a UTF-8 character. |
+| `go_json.rt` | The pieces of a JSON reply: objects, lists, members, numbers in quotes, hex and base64. |
+| `block_json.rt` | The JSON texts of blocks, headers, commits, votes, validators and evidence in the RPC. Each has the fields of the decoded message in the order of Go. |
+| `state_json.rt` | The same for block results, transaction results, events, consensus parameters, validator updates, timeouts, `abci_info` and `abci_query`. |
+| `reply_json.rt` | The JSON texts of the event for a block and for a transaction, which leave out empty fields, and of the reply to `status`. |
 | `share_json.rt` | The JSON text of the proof that shares are in a block. It has the fields of the decoded messages in the order of Go, numbers and bytes in the form of Go, and no field that Go leaves out. |
 
 The proofs do not cover:
