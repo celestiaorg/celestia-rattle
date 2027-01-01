@@ -7,29 +7,23 @@
 // have_wants.go).
 use crate::{
     Res,
-    bft_types::{BlockId, Part, PartHeader, PartSet, Proposal},
+    bft_types::PartHeader,
     bits::Bits,
     channels::{PARTS, WANTS},
-    halves::{Halves, Ration},
     hosts::AnyLink,
     maps::BTreeMap,
     mconn::Message,
     os::Instant,
-    prop_wire::{Compact, Hash, Haves, Recovery, Wants, encode_part},
-    proto::Msg,
+    prop_rounds::Rounds,
+    prop_room::{Exchange, Exchanges, Offers, Unverified},
+    prop_compact::{Compact, Hash},
+    part_wire::{Recovery, encode_part},
+    wants::{Haves, Wants},
 };
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 // A request without an answer is given to other peers after this time.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_HEIGHTS: usize = 16;
-const MAX_ROUNDS: usize = 32;
-const MAX_QUEUE: usize = 20_000;
-const MAX_UNVERIFIED: usize = 24;
-// Go bounds only the number of unverified proposals of a peer.
-const MAX_UNVERIFIED_BYTES: usize = 8 << 20;
-// Go keeps the blocks of all rounds of a height. Each one can have 256 MiB.
-const MAX_BLOCKS: usize = 16;
 
 // A connected peer. Tests replace it.
 pub trait Link: Send + Sync {
@@ -45,225 +39,31 @@ impl Link for crate::switch::Peer {
     }
 }
 
-pub use crate::asking::{part_limit, peer_limit};
+pub use crate::{
+    asking::{part_limit, peer_limit},
+    prop_room::Key,
+};
 
-// A compact block with valid part hashes.
-pub struct Layout {
-    pub compact: Compact,
-    pub message: Message,
-    // The Merkle proofs of the block parts and then of the parity parts.
-    pub proofs: Vec<Vec<u8>>,
-}
-impl Layout {
-    pub fn new(compact: Compact) -> Res<Arc<Self>> {
-        let n = compact.proposal.id.parts.total;
-        let (block, parity) = compact.hashes.split_at_checked(n).ok_or("missing hashes")?;
-        let mut proofs = Vec::with_capacity(2 * n);
-        let roots = [&compact.proposal.id.parts.root[..], &compact.parity_root];
-        for (hashes, root) in [block, parity].into_iter().zip(roots) {
-            let leaves: Vec<_> = hashes.iter().map(|h| h.to_vec()).collect();
-            let raw = crate::propagation::proof_set(&leaves)?;
-            let set = Msg::parse(&raw)?;
-            if set.b(1) != root {
-                return Err("part hashes do not match the proposal");
-            }
-            proofs.extend(set.many(2).into_iter().map(|p| p.to_vec()));
-        }
-        Ok(Arc::new(Self {
-            message: Arc::new(compact.encode()),
-            compact,
-            proofs,
-        }))
-    }
-}
-
-pub type Key = (i64, i32);
-
-pub enum Shared {
-    Block(Arc<Part>),
-    Parity(Arc<Vec<u8>>),
-}
-impl Shared {
-    pub fn data(&self) -> &[u8] {
-        match self {
-            Self::Block(part) => &part.data,
-            Self::Parity(data) => data,
-        }
-    }
-}
-
-// One proposed block.
-pub struct Entry {
-    pub header: PartHeader,
-    // Missing when only votes told us about the block.
-    pub id: Option<BlockId>,
-    pub layout: Option<Arc<Layout>>,
-    // The parts that are here. Without `originals`, the parity counts too. It
-    // does not when it is unknown or a lie.
-    pub parts: Halves,
-    // Parts that enough peers were asked for.
-    full: Bits,
-    // This block is behind, so the consensus core must not wait for others.
-    pub catchup: bool,
-    // The proposal and its sender, until consensus gets them.
-    pub pending: Option<(String, Arc<Proposal>)>,
-    pub forwarded: bool,
-    // The parts that consensus got.
-    pub sent: Bits,
-    // Parts can still come from the mempool. Ask no peer before that.
-    pub recover: bool,
-    pub decoding: bool,
-}
-impl Entry {
-    fn new(header: &PartHeader, originals: bool) -> Self {
-        let parts = Halves::new(header, originals);
-        Self {
-            header: header.clone(),
-            id: None,
-            layout: None,
-            full: Bits::new(parts.total()),
-            parts,
-            catchup: true,
-            pending: None,
-            forwarded: false,
-            sent: Bits::new(header.total),
-            recover: false,
-            decoding: false,
-        }
-    }
-    fn proposed(layout: &Arc<Layout>) -> Self {
-        let id = &layout.compact.proposal.id;
-        Self {
-            id: Some(id.clone()),
-            layout: Some(layout.clone()),
-            catchup: false,
-            ..Self::new(&id.parts, false)
-        }
-    }
-    pub fn total(&self) -> usize {
-        self.parts.total()
-    }
-    pub fn complete(&self) -> bool {
-        self.parts.complete()
-    }
-    pub fn missing(&self) -> usize {
-        self.parts.missing()
-    }
-    pub fn decodable(&self) -> bool {
-        !self.parts.originals() && !self.decoding && self.missing() == 0 && !self.complete()
-    }
-    pub fn same_block(&self, id: &BlockId) -> bool {
-        self.header == id.parts && self.id.as_ref().is_none_or(|own| own == id)
-    }
-    // The parts without a copy, for work outside the lock.
-    pub fn shared(&self) -> Vec<Option<Shared>> {
-        let block = (0..self.header.total).map(|i| self.parts.block().part(i).cloned().map(Shared::Block));
-        let parity = (0..self.header.total).map(|i| self.parts.share(i).map(Shared::Parity));
-        block.chain(parity).collect()
-    }
-    // Take all parts of our own block.
-    pub fn fill(&mut self, set: &PartSet, parity: Vec<Arc<Vec<u8>>>) {
-        self.parts.fill(set.clone(), &parity);
-        (0..self.header.total).for_each(|i| self.sent.set(i));
-    }
-    pub fn data(&self, index: usize) -> Option<&[u8]> {
-        self.parts.data(index)
-    }
-    fn proof(&self, index: usize) -> &[u8] {
-        if let Some(layout) = &self.layout {
-            layout.proofs.get(index).map_or(&[], |p| p)
-        } else {
-            self.parts.block().part(index).map_or(&[], |p| &p.proof)
-        }
-    }
-    // Add a part whose hash is known to be right if there is a layout. False
-    // means that we have it, or do not want it.
-    pub fn add(&mut self, index: usize, data: Vec<u8>, proof: Option<Vec<u8>>) -> Res<bool> {
-        if self.parts.has(index) {
-            return Ok(false);
-        }
-        let known = self.layout.as_ref().and_then(|l| l.proofs.get(index));
-        let known = known.filter(|_| index < self.header.total).cloned();
-        self.parts.add(index, data, known.or(proof))
-    }
-    // The parity does not belong to this block. The block itself can still be
-    // valid, so ask for its own parts.
-    pub fn drop_parity(&mut self) {
-        self.parts.drop_parity();
-        self.catchup = true;
-    }
-}
-
-// What a peer and we want from each other for one proposal.
-struct Exchange {
-    // What the peer gets from us.
-    ration: Ration,
-    // What we asked for.
-    requests: Bits,
-    requested: Option<Instant>,
-}
-impl Exchange {
-    fn new(size: usize) -> Self {
-        Self {
-            ration: Ration::new(size),
-            requests: Bits::new(size),
-            requested: None,
-        }
-    }
-}
+pub type Layout = crate::prop_block::Layout<Compact>;
+pub type Entry = crate::prop_block::Entry<Compact>;
 
 struct Remote {
     link: AnyLink,
     height: Option<i64>,
-    exchanges: BTreeMap<i64, BTreeMap<i32, Exchange>>,
-    // Compact blocks that we could not check yet, by height.
-    unverified: BTreeMap<i64, (Arc<Compact>, usize)>,
-    unverified_bytes: usize,
+    exchanges: Exchanges<Instant>,
+    // Compact blocks that we could not check yet.
+    unverified: Unverified<Arc<Compact>>,
     // Parts that the peer offered and that we may ask for.
-    offers: VecDeque<(Key, usize)>,
+    offers: Offers,
     // Requests that the peer did not answer yet.
     open: usize,
 }
 impl Remote {
-    // Keep the lowest heights and the highest rounds, as Go does.
-    fn exchange(&mut self, key: Key, size: usize) -> Option<&mut Exchange> {
-        let (height, round) = key;
-        if !self.exchanges.contains_key(&height) && self.exchanges.len() >= MAX_HEIGHTS {
-            let highest = *self.exchanges.last_key_value()?.0;
-            if height > highest {
-                return None;
-            }
-            self.exchanges.remove(&highest);
+    fn exchange(&mut self, key: Key, size: usize) -> Option<&mut Exchange<Instant>> {
+        if !self.exchanges.open(key, size) {
+            return None;
         }
-        let rounds = self.exchanges.entry(height).or_default();
-        if !rounds.contains_key(&round) && rounds.len() >= MAX_ROUNDS {
-            rounds.pop_first();
-        }
-        Some(rounds.entry(round).or_insert_with(|| Exchange::new(size)))
-    }
-    fn known(&self, key: Key) -> Option<&Exchange> {
-        self.exchanges.get(&key.0)?.get(&key.1)
-    }
-    fn known_mut(&mut self, key: Key) -> Option<&mut Exchange> {
-        self.exchanges.get_mut(&key.0)?.get_mut(&key.1)
-    }
-    fn forget(&mut self, height: i64) {
-        if let Some((_, size)) = self.unverified.remove(&height) {
-            self.unverified_bytes = self.unverified_bytes.wrapping_sub(size);
-        }
-    }
-    fn keep(&mut self, compact: Arc<Compact>, size: usize) {
-        let height = compact.proposal.height;
-        self.forget(height);
-        self.unverified.insert(height, (compact, size));
-        self.unverified_bytes = self.unverified_bytes.wrapping_add(size);
-        while self.unverified.len() > MAX_UNVERIFIED || self.unverified_bytes > MAX_UNVERIFIED_BYTES
-        {
-            let Some(highest) = self.unverified.last_key_value().map(|e| *e.0) else {
-                return;
-            };
-            self.forget(highest);
-        }
+        self.exchanges.get_mut(key)
     }
 }
 
@@ -275,10 +75,7 @@ pub enum Served {
 }
 
 pub struct State {
-    pub height: i64,
-    pub round: i32,
-    pub committed: i64,
-    pub entries: BTreeMap<Key, Entry>,
+    pub rounds: Rounds<Compact>,
     peers: BTreeMap<String, Remote>,
     // The number of parts of the current proposal, with parity.
     parts: usize,
@@ -288,23 +85,17 @@ pub struct State {
 impl State {
     pub fn new(committed: i64) -> Self {
         Self {
-            height: committed,
-            round: 0,
-            committed,
-            entries: BTreeMap::new(),
+            rounds: Rounds::new(committed),
             peers: BTreeMap::new(),
             parts: 0,
             turn: 0,
         }
     }
-    pub fn relevant(&self, key: Key) -> bool {
-        key.0 >= self.height && key.1 >= self.round
-    }
 
     // Peers.
 
     pub fn add_peer(&mut self, link: AnyLink) {
-        if let Some(entry) = self.entries.get(&(self.height, self.round)) {
+        if let Some(entry) = self.rounds.entries.get(&(self.rounds.height, self.rounds.round)) {
             if let Some(layout) = &entry.layout {
                 link.try_send(PARTS.id, &layout.message);
             }
@@ -312,10 +103,9 @@ impl State {
         let remote = Remote {
             link: link.clone(),
             height: None,
-            exchanges: BTreeMap::new(),
-            unverified: BTreeMap::new(),
-            unverified_bytes: 0,
-            offers: VecDeque::new(),
+            exchanges: Exchanges::new(),
+            unverified: Unverified::new(),
+            offers: Offers::new(),
             open: 0,
         };
         self.peers.insert(link.id().to_string(), remote);
@@ -331,23 +121,24 @@ impl State {
         }
     }
     pub fn keep_unverified(&mut self, id: &str, compact: Compact, size: usize) {
-        if compact.proposal.height >= self.height {
+        if compact.proposal.height >= self.rounds.height {
             if let Some(peer) = self.peers.get_mut(id) {
-                peer.keep(Arc::new(compact), size);
+                let height = compact.proposal.height;
+                peer.unverified.keep(height, Arc::new(compact), size);
             }
         }
     }
     // The unverified proposals for the current round, with their senders.
     pub fn unverified(&self) -> Vec<(String, Arc<Compact>)> {
         let found = self.peers.iter().filter_map(|(id, peer)| {
-            let (compact, _) = peer.unverified.get(&self.height)?;
-            (compact.proposal.round == self.round).then(|| (id.clone(), compact.clone()))
+            let compact = peer.unverified.get(self.rounds.height)?;
+            (compact.proposal.round == self.rounds.round).then(|| (id.clone(), compact.clone()))
         });
         found.collect()
     }
     pub fn forget_unverified(&mut self, id: &str, height: i64) {
         if let Some(peer) = self.peers.get_mut(id) {
-            peer.forget(height);
+            peer.unverified.forget(height);
         }
     }
     fn broadcast(&self, except: &str, message: &Message) {
@@ -361,102 +152,47 @@ impl State {
     // The position of consensus.
 
     pub fn set_round(&mut self, height: i64, round: i32) {
-        if height > self.height && height == self.committed.wrapping_add(1) {
-            for (_, entry) in self.entries.range_mut((height, 0)..=(height, i32::MAX)) {
-                entry.catchup = true;
-            }
-        }
-        (self.height, self.round) = (height, round);
+        self.rounds.set_round(height, round);
         self.peers.values_mut().for_each(|p| p.open = 0);
     }
     // A majority has this block. Returns false when we collect it already.
     pub fn fetch(&mut self, key: Key, header: &PartHeader) -> bool {
-        if let Some(entry) = self.entries.get(&key) {
-            if entry.header == *header {
-                return false;
-            }
+        let known = self.rounds.entries.contains_key(&key);
+        let new = self.rounds.fetch(key, header);
+        if known && new {
             for peer in self.peers.values_mut() {
-                if let Some(rounds) = peer.exchanges.get_mut(&key.0) {
-                    rounds.remove(&key.1);
-                }
+                peer.exchanges.forget(key);
             }
         }
-        self.insert(key, Entry::new(header, true));
-        // Go goes back to round 0. This does not refuse the proposal of the
-        // current round.
-        self.round = if key.0 == self.height {
-            self.round.min(key.1)
-        } else {
-            0
-        };
-        self.height = key.0;
-        true
+        new
     }
     pub fn prune(&mut self, height: i64) {
-        self.committed = self.committed.max(height);
-        self.height = height;
-        self.entries.retain(|key, _| key.0 >= height);
+        self.rounds.prune(height);
         for peer in self.peers.values_mut() {
             peer.open = 0;
-            peer.exchanges.retain(|h, _| *h >= height);
-            while let Some(lowest) = peer.unverified.first_key_value().map(|e| *e.0) {
-                if lowest > height {
-                    break;
-                }
-                peer.forget(lowest);
-            }
+            peer.exchanges.prune(height);
+            peer.unverified.prune(height);
         }
-    }
-    // The highest round of each uncommitted height that is not complete, or
-    // that belongs to a block that the others have already.
-    fn unfinished(&self) -> Vec<Key> {
-        let mut found: Vec<Key> = vec![];
-        for (key, _) in self.entries.range((self.committed.wrapping_add(1), 0)..) {
-            found.pop_if(|last| last.0 == key.0);
-            found.push(*key);
-        }
-        found.retain(|key| {
-            let entry = self.entries.get(key);
-            entry.is_some_and(|e| e.catchup || !e.complete())
-        });
-        found
     }
     pub fn catching_up(&self) -> bool {
-        !self.unfinished().is_empty()
+        !self.rounds.unfinished().is_empty()
     }
 
     // Proposals.
 
-    fn insert(&mut self, key: Key, entry: Entry) {
-        self.entries.insert(key, entry);
-        let rounds = self.entries.range((key.0, 0)..=(key.0, i32::MAX));
-        let old: Vec<Key> = rounds.map(|e| *e.0).filter(|k| *k != key).collect();
-        if old.len() >= MAX_BLOCKS {
-            self.entries.remove(&old[0]);
-        }
-    }
     // Add a verified proposal. The result tells whether it is new.
     pub fn propose(&mut self, layout: &Arc<Layout>) -> Res<bool> {
         let proposal = &layout.compact.proposal;
         let key = (proposal.height, proposal.round);
-        if let Some(entry) = self.entries.get(&key) {
-            if !entry.same_block(&proposal.id) {
-                return Err("another block is proposed for this round");
-            }
-            return Ok(false);
+        let new = self.rounds.propose(key, &proposal.id, layout)?;
+        if let Some(entry) = self.rounds.entries.get(&key).filter(|_| new) {
+            self.parts = entry.total();
         }
-        if !self.relevant(key) {
-            return Err("old proposal");
-        }
-        let entry = Entry::proposed(layout);
-        (self.height, self.round) = key;
-        self.parts = entry.total();
-        self.insert(key, entry);
-        Ok(true)
+        Ok(new)
     }
     // The entry of a proposal, if it still has this layout.
     pub fn entry_of(&mut self, key: Key, layout: &Arc<Layout>) -> Option<&mut Entry> {
-        let entry = self.entries.get_mut(&key)?;
+        let entry = self.rounds.entries.get_mut(&key)?;
         let same = entry
             .layout
             .as_ref()
@@ -469,7 +205,7 @@ impl State {
     // Offer our own block: every peer gets another share of the parity, so
     // that they can fetch it from each other.
     pub fn offer(&mut self, key: Key) {
-        let Some(layout) = self.entries.get(&key).and_then(|e| e.layout.clone()) else {
+        let Some(layout) = self.rounds.entries.get(&key).and_then(|e| e.layout.clone()) else {
             return;
         };
         let n = layout.compact.proposal.id.parts.total;
@@ -499,28 +235,21 @@ impl State {
 
     pub fn offered(&mut self, id: &str, haves: &Haves) {
         let key = (haves.height, haves.round);
-        if !self.relevant(key) {
+        if !self.rounds.relevant(key) {
             return;
         }
-        let Some(entry) = self.entries.get(&key) else {
+        let Some(entry) = self.rounds.entries.get(&key) else {
             return;
         };
         let (Some(layout), Some(peer)) = (&entry.layout, self.peers.get_mut(id)) else {
             return;
         };
-        let right = |(index, hash): &(usize, Vec<u8>)| {
-            layout
-                .compact
-                .hashes
-                .get(*index)
-                .is_some_and(|h| h[..] == hash[..])
-        };
-        if !haves.parts.iter().all(right) || entry.parts.block().complete() {
+        if !layout.compact.lists(&haves.parts) || entry.parts.block().complete() {
             return;
         }
         for (index, _) in &haves.parts {
-            if peer.offers.len() < MAX_QUEUE && !entry.parts.has(*index) && !entry.full.get(*index) {
-                peer.offers.push_back((key, *index));
+            if !entry.parts.has(*index) && !entry.full.get(*index) {
+                peer.offers.push(key, *index);
             }
         }
         self.request(id);
@@ -532,7 +261,7 @@ impl State {
         }
     }
     fn requesters(&self, key: Key, index: usize) -> usize {
-        let asked = |p: &&Remote| p.known(key).is_some_and(|x| x.requests.get(index));
+        let asked = |p: &&Remote| p.exchanges.get(key).is_some_and(|x| x.requests.get(index));
         self.peers.values().filter(asked).count()
     }
     // Ask a peer for parts that it offered, as many as it can owe us.
@@ -543,16 +272,16 @@ impl State {
                 return;
             };
             let room = limit.saturating_sub(peer.open);
-            let Some((key, _)) = peer.offers.front().copied() else {
+            let Some((key, _)) = peer.offers.first() else {
                 return;
             };
             if room == 0 {
                 return;
             }
-            let relevant = key.0 >= self.height && key.1 >= self.round;
-            let entry = self.entries.get(&key).filter(|_| relevant);
+            let relevant = self.rounds.relevant(key);
+            let entry = self.rounds.entries.get(&key).filter(|_| relevant);
             let Some(entry) = entry.filter(|e| e.missing() > 0) else {
-                peer.offers.pop_front();
+                peer.offers.pop();
                 continue;
             };
             if entry.recover {
@@ -562,19 +291,17 @@ impl State {
             let mut wants = Bits::new(total);
             let mut full = vec![];
             let mut count = 0usize;
-            let mut offers = std::mem::take(&mut peer.offers);
-            while count < room && offers.front().is_some_and(|o| o.0 == key) {
-                let Some((_, index)) = offers.pop_front() else {
-                    break;
-                };
-                let Some(entry) = self.entries.get(&key) else {
+            let mut offers = std::mem::replace(&mut peer.offers, Offers::new());
+            while count < room && let Some((_, index)) = offers.first().filter(|o| o.0 == key) {
+                offers.pop();
+                let Some(entry) = self.rounds.entries.get(&key) else {
                     break;
                 };
                 let skip = entry.parts.has(index)
                     || entry.full.get(index)
                     || wants.get(index)
                     || (originals && index >= total / 2);
-                let own = self.peers.get(id).and_then(|p| p.known(key));
+                let own = self.peers.get(id).and_then(|p| p.exchanges.get(key));
                 if skip || own.is_some_and(|x| x.requests.get(index)) {
                     continue;
                 }
@@ -588,7 +315,7 @@ impl State {
             if let Some(peer) = self.peers.get_mut(id) {
                 peer.offers = offers;
             }
-            if let Some(entry) = self.entries.get_mut(&key) {
+            if let Some(entry) = self.rounds.entries.get_mut(&key) {
                 full.into_iter().for_each(|i| entry.full.set(i));
             }
             if count > 0 && !self.ask(id, key, wants, missing) {
@@ -623,7 +350,7 @@ impl State {
         true
     }
     pub fn offer_parts(&self, key: Key, parts: &Bits, except: &str) {
-        let layout = self.entries.get(&key).and_then(|e| e.layout.as_ref());
+        let layout = self.rounds.entries.get(&key).and_then(|e| e.layout.as_ref());
         let Some(layout) = layout.filter(|_| parts.count() > 0) else {
             return;
         };
@@ -641,8 +368,8 @@ impl State {
     }
     // Ask all peers again for the parts of unfinished blocks.
     pub fn retry(&mut self, now: Instant) {
-        for key in self.unfinished() {
-            let Some(entry) = self.entries.get(&key) else {
+        for key in self.rounds.unfinished() {
+            let Some(entry) = self.rounds.entries.get(&key) else {
                 continue;
             };
             let (total, remaining) = (entry.total(), entry.missing());
@@ -657,7 +384,7 @@ impl State {
             // peer can then hide a part from the others.
             for peer in self.peers.values_mut() {
                 let old = |t: Instant| now.saturating_duration_since(t) >= REQUEST_TIMEOUT;
-                let Some(exchange) = peer.known_mut(key) else {
+                let Some(exchange) = peer.exchanges.get_mut(key) else {
                     continue;
                 };
                 if exchange.requested.is_some_and(old) {
@@ -715,20 +442,20 @@ impl State {
     // The peer answered a request.
     pub fn answered(&mut self, id: &str, key: Key, index: usize) {
         if let Some(peer) = self.peers.get_mut(id) {
-            if peer.known(key).is_some_and(|x| x.requests.get(index)) {
+            if peer.exchanges.get(key).is_some_and(|x| x.requests.get(index)) {
                 peer.open = peer.open.saturating_sub(1);
             }
         }
     }
     // Send a part to the peers that wait for it.
     pub fn deliver(&mut self, key: Key, index: usize) {
-        let Some(entry) = self.entries.get(&key) else {
+        let Some(entry) = self.rounds.entries.get(&key) else {
             return;
         };
         let mut message = None;
         for peer in self.peers.values_mut() {
             let link = peer.link.clone();
-            let Some(exchange) = peer.known_mut(key) else {
+            let Some(exchange) = peer.exchanges.get_mut(key) else {
                 continue;
             };
             if !exchange.ration.waits(index) {
@@ -738,7 +465,7 @@ impl State {
                 let Some(data) = entry.data(index) else {
                     return;
                 };
-                message = Some(encode_part(key.0, key.1, index, data, entry.proof(index)));
+                message = Some(Arc::new(encode_part(key.0, key.1, index, data, entry.proof(index))));
             }
             if message.as_ref().is_some_and(|m| link.try_send(PARTS.id, m)) {
                 exchange.ration.deliver(index);
@@ -749,13 +476,13 @@ impl State {
     // committed block of that height.
     pub fn wanted(&mut self, id: &str, wants: &Wants, stored: Option<&PartHeader>) -> Served {
         let key = (wants.height, wants.round);
-        if !wants.prove && !self.relevant(key) {
+        if !wants.prove && !self.rounds.relevant(key) {
             return Served::Done;
         }
-        let committed = wants.prove && wants.height < self.height;
+        let committed = wants.prove && wants.height < self.rounds.height;
         let other =
             |e: &&Entry| !committed || stored.is_none_or(|s| e.complete() && e.header == *s);
-        let Some(entry) = self.entries.get(&key).filter(other) else {
+        let Some(entry) = self.rounds.entries.get(&key).filter(other) else {
             return if committed {
                 Served::Stored
             } else {
@@ -785,7 +512,7 @@ impl State {
                 continue;
             }
             let proof = if wants.prove { entry.proof(index) } else { &[] };
-            open = link.try_send(PARTS.id, &encode_part(key.0, key.1, index, data, proof));
+            open = link.try_send(PARTS.id, &Arc::new(encode_part(key.0, key.1, index, data, proof)));
             if open {
                 exchange.ration.serve(index);
             }
@@ -795,20 +522,11 @@ impl State {
     // Whether a received part is new and belongs to its block.
     pub fn expects(&self, part: &Recovery) -> bool {
         let key = (part.height, part.round);
-        let Some(entry) = self.entries.get(&key).filter(|_| self.relevant(key)) else {
+        let Some(entry) = self.rounds.wanting(key, part.index) else {
             return false;
         };
-        let right = |l: &Arc<Layout>| {
-            l.compact
-                .hashes
-                .get(part.index)
-                .is_some_and(|h| h[..] == part.hash[..])
-        };
-        let limit = entry
-            .header
-            .total
-            .wrapping_mul(if entry.parts.originals() { 1 } else { 2 });
-        part.index < limit && !entry.parts.has(part.index) && entry.layout.as_ref().is_none_or(right)
+        let right = |l: &Arc<Layout>| l.compact.names(part.index, &part.hash);
+        entry.layout.as_ref().is_none_or(right)
     }
 }
 

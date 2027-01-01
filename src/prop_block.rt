@@ -1,0 +1,245 @@
+// A block that the block propagation collects: what we know of it, its parts
+// that are here, and what was done with them. `prop_state.rt` has the blocks
+// of all rounds and the peers.
+use crate::bits::Bits;
+use crate::halves::Halves;
+use crate::lock;
+use crate::messages::{BlockId, Part, PartHeader, Proposal};
+use crate::parts::PartSet;
+use crate::rules;
+use std::sync::Arc;
+ghost { use Rattle.app.specs.PropBlock as spec };
+ghost { use Rattle.app.specs.Bits as words };
+ghost { use Rattle.app.specs.Halves as halves };
+ghost { use Rattle.app.specs.Parts as block };
+ghost { from native.Bool use eqb };
+ghost { from native.List use length };
+
+type Res<T> = Result<T, &'static str>;
+
+// A compact block `C` with valid part hashes.
+pub struct Layout<C> {
+    pub compact: C,
+    pub message: Arc<Vec<u8>>,
+    // The Merkle proofs of the block parts and then of the parity parts.
+    pub proofs: Vec<Vec<u8>>,
+}
+
+// A part that is shared with work outside of the lock.
+pub enum Shared {
+    Block(Arc<Part>),
+    Parity(Arc<Vec<u8>>),
+}
+impl Shared {
+    #[total]
+    pub fn data(&self) -> &[u8]
+        ensures { result.now ≡ spec.content self.now }
+    {
+        match self {
+            Shared::Block(part) => part.data.as_slice(),
+            Shared::Parity(data) => data.as_slice(),
+        }
+    }
+}
+
+// One proposed block.
+pub struct Entry<C> {
+    pub header: PartHeader,
+    // Missing when only votes told us about the block.
+    pub id: Option<BlockId>,
+    pub layout: Option<Arc<Layout<C>>>,
+    // The parts that are here. Without `originals`, the parity counts too. It
+    // does not when it is unknown or a lie.
+    pub parts: Halves,
+    // Parts that enough peers were asked for.
+    pub full: Bits,
+    // This block is behind, so the consensus core must not wait for others.
+    pub catchup: bool,
+    // The proposal and its sender, until consensus gets them.
+    pub pending: Option<(String, Arc<Proposal>)>,
+    pub forwarded: bool,
+    // The parts that consensus got.
+    pub sent: Bits,
+    // Parts can still come from the mempool. Ask no peer before that.
+    pub recover: bool,
+    pub decoding: bool,
+}
+
+impl<C> Entry<C> {
+    // A block that only votes told us about has no layout.
+    #[total]
+    pub fn new(header: &PartHeader, originals: bool) -> Self
+        ensures header { (result.header ≡ header.now) × (result.id ≡ None) × (result.layout ≡ None) }
+        ensures none { (i : ℕ) → halves.has result.parts i ≡ false }
+        ensures flags { (result.parts.originals ≡ originals) × (result.catchup ≡ true) × (result.forwarded ≡ false) × (result.decoding ≡ false) }
+        ensures sound { spec.Sound result }
+    {
+        let parts = Halves::new(header, originals);
+        Self {
+            header: header.clone(),
+            id: None,
+            layout: None,
+            full: Bits::new(parts.total()),
+            parts,
+            catchup: true,
+            pending: None,
+            forwarded: false,
+            sent: Bits::new(header.total),
+            recover: false,
+            decoding: false,
+        }
+    }
+    // A block that its proposer told us about.
+    #[total]
+    pub fn proposed(id: &BlockId, layout: &Arc<Layout<C>>) -> Self
+        ensures known { (result.header ≡ id.now.parts) × (result.id ≡ Some id.now) × (result.layout ≡ Some layout.now) }
+        ensures none { (i : ℕ) → halves.has result.parts i ≡ false }
+        ensures flags { (result.parts.originals ≡ false) × (result.catchup ≡ false) × (result.forwarded ≡ false) × (result.decoding ≡ false) }
+        ensures sound { spec.Sound result }
+    {
+        let mut entry = Self::new(&id.parts, false);
+        entry.id = Some(id.clone());
+        entry.layout = Some(layout.clone());
+        entry.catchup = false;
+        entry
+    }
+    #[total]
+    pub fn total(&self) -> usize
+        ensures { result ≡ spec.total self.now }
+    {
+        self.parts.total()
+    }
+    #[total]
+    pub fn complete(&self) -> bool
+        ensures value { result ≡ halves.complete self.now.parts }
+        ensures block { result ≡ true → block.whole self.now.parts.set.parts ≡ true }
+    {
+        self.parts.complete()
+    }
+    #[total]
+    pub fn missing(&self) -> usize
+        ensures { result ≡ length self.now.parts.parity - words.ones self.now.parts.held.words % 2 ^ 64 }
+    {
+        self.parts.missing()
+    }
+    // We can use this part, if it is the right one.
+    #[total]
+    pub fn wants(&self, index: usize) -> bool
+        ensures { result ≡ true → (halves.has self.now.parts index ≡ false) × (index < spec.limit self.now) }
+    {
+        let parts = if self.parts.originals() { 1usize } else { 2 };
+        index < self.header.total.wrapping_mul(parts) && !self.parts.has(index)
+    }
+    // The parts that are here are enough to compute the others.
+    #[total]
+    pub fn decodable(&self) -> bool
+        ensures { result ≡ true → (self.now.parts.originals ≡ false) × (self.now.decoding ≡ false) × (length self.now.parts.parity ≤ words.ones self.now.parts.held.words % 2 ^ 64) }
+    {
+        !self.parts.originals() && !self.decoding && self.missing() == 0 && !self.complete()
+    }
+    #[total]
+    pub fn same_block(&self, id: &BlockId) -> bool
+        ensures { result ≡ true ↔ spec.Names self.now id.now }
+    {
+        if self.header.total != id.parts.total || !rules::same(&self.header.root, &id.parts.root) {
+            return false;
+        }
+        match &self.id {
+            Some(own) => lock::same(own, id),
+            None => true,
+        }
+    }
+    // The parts without a copy, for work outside of the lock. First come those
+    // of the block and then the parity.
+    #[total]
+    pub fn shared(&self) -> Vec<Option<Shared>>
+        ensures size { length result ≡ spec.total self.now }
+        ensures here { (i : ℕ) → i < spec.total self.now → spec.given result i ≡ halves.has self.now.parts i }
+    {
+        let size = self.parts.total();
+        let n = size / 2;
+        let mut out = Vec::with_capacity(size);
+        for i in 0..size {
+            let part = if i < n {
+                match self.parts.block().part(i) {
+                    Some(part) => Some(Shared::Block(part.clone())),
+                    None => None,
+                }
+            } else {
+                match self.parts.share(i - n) {
+                    Some(data) => Some(Shared::Parity(data)),
+                    None => None,
+                }
+            };
+            out.push(part);
+        }
+        out
+    }
+    // Take all parts of our own block.
+    #[total]
+    pub fn fill(&mut self, set: &PartSet, parity: &[Arc<Vec<u8>>])
+        ensures block { self.new.parts.set ≡ set.now }
+        ensures all { block.whole set.now.parts ≡ true → length parity.now ≡ length set.now.parts → (i : ℕ) → i < length set.now.parts + length set.now.parts → halves.has self.new.parts i ≡ true }
+        ensures sent { (i : ℕ) → i < self.old.header.total → i < self.old.sent.size → words.bit self.new.sent.words i ≡ true }
+    {
+        self.parts.fill(set.clone(), parity);
+        for i in 0..self.header.total {
+            self.sent.set(i);
+        }
+    }
+    #[total]
+    pub fn data(&self, index: usize) -> Option<&[u8]>
+        ensures { halves.Shown self.now.parts index result }
+    {
+        self.parts.data(index)
+    }
+    // The proof that goes out with a part. It is empty if there is none.
+    #[total]
+    pub fn proof(&self, index: usize) -> &[u8]
+        ensures { result.now ≡ spec.proof self.now index }
+    {
+        if let Some(layout) = &self.layout {
+            if index >= layout.proofs.len() {
+                return &[];
+            }
+            return layout.proofs[index].as_slice();
+        }
+        match self.parts.block().part(index) {
+            Some(part) => part.proof.as_slice(),
+            None => &[],
+        }
+    }
+    // Add a part whose hash is known to be right if there is a layout. False
+    // means that we have it, or do not want it. A part of the block always
+    // needs a proof that leads to the root of its header.
+    #[total]
+    pub fn add(&mut self, index: usize, data: Vec<u8>, proof: Option<Vec<u8>>) -> Res<bool>
+        ensures new { result ≡ Ok true → halves.has self.old.parts index ≡ false }
+        ensures added { result ≡ Ok true → (i : ℕ) → halves.has self.new.parts i ≡ (halves.has self.old.parts i || eqb i index) }
+        ensures stays { (result ≡ Ok true → ⊥) → (i : ℕ) → halves.has self.new.parts i ≡ halves.has self.old.parts i }
+        ensures same { spec.Same self.old self.new }
+        ensures sound { spec.Sound self.old → spec.Sound self.new }
+        ensures proved { result ≡ Ok true → index < length self.old.parts.parity → halves.Proved self.old.parts index «data» self.new.parts }
+    {
+        if self.parts.has(index) {
+            return Ok(false);
+        }
+        let known = match &self.layout {
+            Some(layout) if index < self.header.total => layout.proofs.get(index).cloned(),
+            _ => None,
+        };
+        self.parts.add(index, data, known.or(proof))
+    }
+    // The parity does not belong to this block. The block itself can still be
+    // valid, so ask for its own parts.
+    #[total]
+    pub fn drop_parity(&mut self)
+        ensures same { spec.Same self.old self.new }
+        ensures sound { spec.Sound self.old → spec.Sound self.new }
+        ensures block { (self.new.parts.set ≡ self.old.parts.set) × (self.new.parts.originals ≡ true) × (self.new.catchup ≡ true) }
+        ensures none { (i : ℕ) → length self.old.parts.parity ≤ i → halves.has self.new.parts i ≡ false }
+    {
+        self.parts.drop_parity();
+        self.catchup = true;
+    }
+}

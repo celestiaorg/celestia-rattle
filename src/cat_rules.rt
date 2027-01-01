@@ -1,0 +1,237 @@
+// The messages and the decisions of the CAT mempool (mempool/cat in Go).
+// `cat_reactor.rt` has the peers and the application.
+use crate::cat_state::AHEAD;
+use crate::proto::{Msg, bytes, integer, message};
+ghost { use Rattle.app.specs.CatRules as spec };
+ghost { use Rattle.app.specs.Proto as proto };
+ghost { from native.List use length };
+
+type Res<A> = Result<A, &'static str>;
+type Hash = [u8; 32];
+
+pub const MAX_ANNOUNCED: usize = 15;
+const MAX_ANNOUNCED_PERSISTENT: usize = 4;
+const MAX_HEIGHTS_BEHIND: i64 = 10;
+const MAX_SIGNER: usize = 64;
+
+// What a peer says.
+pub enum Said {
+    Tx(Vec<u8>),
+    Seen { key: Hash, signer: Vec<u8>, sequence: u64 },
+    Want(Hash),
+}
+
+#[total]
+fn hash(raw: &[u8]) -> Res<Hash>
+    ensures { spec.Keyed raw.now result }
+{
+    match raw.try_into() {
+        Ok(key) => Ok(key),
+        Err(_) => Err("invalid tx key"),
+    }
+}
+
+#[total]
+pub fn read(raw: &[u8]) -> Res<Said>
+    ensures { spec.Reads raw.now result }
+{
+    let m = Msg::parse(raw)?;
+    let Some((kind, body)) = m.last_message(&[1, 2, 3]) else {
+        return Err("unknown mempool message");
+    };
+    if kind == 1 {
+        let merged = m.merged(1);
+        let body = Msg::parse(&merged)?;
+        let txs = body.many(1);
+        if txs.len() != 1 || txs[0].is_empty() {
+            return Err("expected one transaction in a message");
+        }
+        return Ok(Said::Tx(txs[0].to_vec()));
+    }
+    let body = Msg::parse(body)?;
+    let key = hash(body.b(1))?;
+    if kind != 2 {
+        return Ok(Said::Want(key));
+    }
+    let signer = body.b(3);
+    if signer.is_empty() || signer.len() > MAX_SIGNER {
+        return Err("invalid signer in an announcement");
+    }
+    Ok(Said::Seen { key, signer: signer.to_vec(), sequence: body.n(2) as u64 })
+}
+
+#[total]
+pub fn txs_message(raw: &[u8]) -> Vec<u8>
+    ensures { result ≡ proto.bytes 1 (proto.bytes 1 raw.now) }
+{
+    let mut body = Vec::with_capacity(raw.len().saturating_add(16));
+    bytes(&mut body, 1, raw);
+    message(1, &body)
+}
+#[total]
+pub fn want_message(key: &Hash) -> Vec<u8>
+    ensures { result ≡ proto.bytes 3 (proto.bytes 1 key.now) }
+{
+    message(3, &message(1, key))
+}
+#[total]
+pub fn seen_message(key: &Hash, signer: &[u8], sequence: u64) -> Vec<u8>
+    ensures { result ≡ proto.bytes 2 (proto.bytes 1 key.now ++ proto.integer 2 sequence ++ proto.bytes 3 signer.now) }
+{
+    let mut body = message(1, key);
+    integer(&mut body, 2, sequence as usize);
+    bytes(&mut body, 3, signer);
+    message(2, &body)
+}
+
+// The place of a sequence number, when the application expects another one.
+pub enum Turn {
+    Old,
+    Now,
+    // Near enough to keep the transaction until its turn.
+    Early,
+    Far,
+}
+
+#[total]
+pub fn turn(sequence: u64, expected: u64) -> Turn
+    ensures { spec.Turns sequence expected result }
+{
+    if sequence < expected {
+        Turn::Old
+    } else if sequence == expected {
+        Turn::Now
+    } else if sequence - expected <= AHEAD {
+        Turn::Early
+    } else {
+        Turn::Far
+    }
+}
+
+// The announced transactions of a signer, sorted by sequence number: how many
+// are too old, and where the ones end that follow without a gap.
+#[total]
+pub fn follow(queued: &[(u64, Hash)], expected: u64) -> (usize, usize)
+    ensures places { (result.0 ≤ result.1) × (result.1 ≤ length queued.now) }
+    ensures old { spec.Before queued.now result.0 (λ sequence. sequence < expected) }
+    ensures near { spec.Between queued.now result.0 result.1 (λ sequence. (expected ≤ sequence) × (sequence < expected + 30)) }
+    ensures first { result.0 < result.1 → spec.Between queued.now result.0 (result.0 + 1) (λ sequence. sequence ≡ expected) }
+    ensures no_gap { spec.NoGap queued.now result.0 result.1 }
+{
+    let mut start = 0usize;
+    while start < queued.len() && queued[start].0 < expected {
+        start += 1;
+    }
+    let mut end = start;
+    // The last sequence number that is covered.
+    let mut last = expected;
+    while end < queued.len() {
+        let sequence = queued[end].0;
+        let gap = if end == start { 0 } else { 1 };
+        if sequence < last || sequence - last > gap || sequence - expected >= AHEAD {
+            break;
+        }
+        last = sequence;
+        end += 1;
+    }
+    (start, end)
+}
+
+// How many peers got an announcement.
+pub struct Quota {
+    sent: usize,
+    persistent: usize,
+    ghost few: { spec.Few sent persistent },
+}
+
+impl Quota {
+    #[total]
+    pub fn new() -> Self
+        ensures { (result.sent ≡ 0) × (result.persistent ≡ 0) }
+    {
+        Self { sent: 0, persistent: 0 }
+    }
+    #[total]
+    pub fn allows(&self, persistent: bool) -> bool
+        ensures { result ≡ true ↔ (self.now.sent < 15) ⊎ ((persistent ≡ true) × (self.now.persistent < 4)) }
+    {
+        self.sent < MAX_ANNOUNCED || (persistent && self.persistent < MAX_ANNOUNCED_PERSISTENT)
+    }
+    // Count one more peer, when that is allowed.
+    #[total]
+    pub fn take(&mut self, persistent: bool)
+        ensures { self.new.sent ≤ 19 }
+    {
+        if self.allows(persistent) {
+            self.sent += 1;
+            if persistent {
+                self.persistent += 1;
+            }
+        }
+    }
+}
+
+// Whether a peer is too far behind for an announcement. Its height is -1 while
+// we do not know it.
+#[total]
+pub fn is_behind(height: i64, ours: i64) -> bool
+    ensures { pos 0 ≤ℤ ours → (result ≡ true ↔ (pos 0 ≤ℤ height) × (height +ℤ pos 10 <ℤ ours)) }
+{
+    height >= 0 && height < ours.wrapping_sub(MAX_HEIGHTS_BEHIND)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(raw: &[(u64, u8)]) -> Vec<(u64, Hash)> {
+        raw.iter().map(|(n, k)| (*n, [*k; 32])).collect()
+    }
+
+    #[test]
+    fn messages_are_read_back() {
+        let Ok(Said::Tx(tx)) = read(&txs_message(b"tx")) else { panic!() };
+        assert_eq!(tx, b"tx");
+        let Ok(Said::Want(want)) = read(&want_message(&[5; 32])) else { panic!() };
+        assert_eq!(want, [5; 32]);
+        let seen = |signer: &[u8]| read(&seen_message(&[6; 32], signer, 9));
+        let Ok(Said::Seen { key, signer, sequence }) = seen(&[1; 64]) else { panic!() };
+        assert_eq!((key, signer, sequence), ([6; 32], vec![1; 64], 9));
+        assert!(seen(&[1; 65]).is_err() && seen(b"").is_err());
+        for bad in [message(1, b""), message(1, &message(1, b"")), message(3, &message(1, &[1; 31])), message(4, b""), vec![]] {
+            assert!(read(&bad).is_err());
+        }
+    }
+    #[test]
+    fn a_sequence_number_has_a_turn() {
+        assert!(matches!(turn(4, 5), Turn::Old) && matches!(turn(5, 5), Turn::Now));
+        assert!(matches!(turn(35, 5), Turn::Early) && matches!(turn(36, 5), Turn::Far));
+        assert!(matches!(turn(u64::MAX, u64::MAX - 1), Turn::Early));
+    }
+    #[test]
+    fn announced_transactions_follow_without_a_gap() {
+        assert_eq!(follow(&[], 5), (0, 0));
+        let list = key(&[(3, 1), (4, 1), (5, 1), (5, 2), (6, 1), (8, 1)]);
+        assert_eq!(follow(&list, 5), (2, 5));
+        assert_eq!(follow(&list, 7), (5, 5));
+        assert_eq!(follow(&list, 8), (5, 6));
+        let long: Vec<_> = (0..40).map(|n| (n, [0; 32])).collect();
+        assert_eq!(follow(&long, 2), (2, 32));
+    }
+    #[test]
+    fn few_peers_get_an_announcement() {
+        for first in [false, true] {
+            let mut quota = Quota::new();
+            let mut sent = 0;
+            for i in 0..60 {
+                let persistent = first == (i < 30);
+                if quota.allows(persistent) {
+                    quota.take(persistent);
+                    sent += 1;
+                }
+            }
+            assert_eq!(sent, if first { 15 } else { 19 });
+        }
+        assert!(!is_behind(-1, 100) && is_behind(89, 100) && !is_behind(90, 100));
+    }
+}

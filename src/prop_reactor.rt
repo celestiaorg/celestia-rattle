@@ -13,19 +13,21 @@ use crate::{
     },
     bits::Bits,
     channels::{PARTS, WANTS},
+    prop_compact::{Compact, Hash, Packet, TxRange, layout, ranges},
     hosts::{AnyBlocks, AnyLink},
     mconn::Channel,
     mempool::View,
     os::{Instant, Mutex, MutexGuard, Signal, lock},
+    part_wire::{Recovery, encode_part},
     privval::RawSigner,
     prop_state::{Entry, Key, Layout, Link, Served, State},
-    prop_wire::{Compact, Hash, Packet, Recovery, Wants, encode_part, ranges},
     propagation,
     proto::Msg,
     queue::{Receiver, Sender, channel},
     square::digest,
     switch::{Peer, Reactor, Switch},
     table::{at, copy, head, range, tail},
+    wants::Wants,
 };
 use std::{
     sync::{Arc, Weak},
@@ -157,22 +159,8 @@ fn verify(
 ) -> Res<()> {
     let key = proposer.ok_or("unknown proposer")?;
     let p = &compact.proposal;
-    if (p.height, p.round) != current {
-        return Err("proposal for another round");
-    }
-    if compact.last == 0 || compact.last > PART_BYTES {
-        return Err("invalid size of the last part");
-    }
-    if p.pol_round < -1 || p.pol_round >= p.round {
-        return Err("invalid majority round");
-    }
-    let max = if max_bytes == -1 {
-        MAX_BLOCK
-    } else {
-        max_bytes
-    };
-    if p.id.parts.total as i64 > (max.wrapping_sub(1) / PART_BYTES as i64).wrapping_add(1) {
-        return Err("too many block parts");
+    if !compact.fits(current.0, current.1, max_bytes) {
+        return Err("proposal for another round or of a wrong size");
     }
     let doc = crate::validator::canonical(&p.encode(), chain, false)?;
     if !crate::validator_signature(key, &doc, &p.signature) {
@@ -218,13 +206,13 @@ impl Propagation {
     // The compact block of a round, as peers get it.
     pub fn compact_block(&self, height: i64, round: i32) -> Option<Arc<Vec<u8>>> {
         let inner = lock(&self.inner);
-        let entry = inner.state.entries.get(&(height, round))?;
+        let entry = inner.state.rounds.entries.get(&(height, round))?;
         Some(entry.layout.as_ref()?.message.clone())
     }
 
     // Give consensus what it did not get yet, the proposal first.
     fn flush(&self, inner: &mut Inner, key: Key) {
-        let Some(entry) = inner.state.entries.get_mut(&key) else {
+        let Some(entry) = inner.state.rounds.entries.get_mut(&key) else {
             return;
         };
         if let Some((peer, proposal)) = &entry.pending {
@@ -256,9 +244,9 @@ impl Propagation {
     fn compact(&self, id: &str, compact: Compact, size: usize) -> Res<()> {
         let (proposer, current, max_bytes) = {
             let inner = lock(&self.inner);
-            let current = (inner.state.height, inner.state.round);
+            let current = (inner.state.rounds.height, inner.state.rounds.round);
             // Every peer sends the same block, so check it only once.
-            let known = inner.state.entries.get(&current);
+            let known = inner.state.rounds.entries.get(&current);
             let known = known.and_then(|e| e.layout.as_ref());
             if known.is_some_and(|l| l.compact == compact) {
                 return Ok(());
@@ -272,7 +260,7 @@ impl Propagation {
             state.keep_unverified(id, compact, size);
             return Ok(());
         }
-        self.accept(id, &Layout::new(compact)?, false);
+        self.accept(id, &layout(compact)?, false);
         Ok(())
     }
     // Take a verified proposal. False means that it does not fit.
@@ -286,7 +274,7 @@ impl Propagation {
         if new {
             inner.state.announce(layout, id);
         }
-        if let Some(entry) = inner.state.entries.get_mut(&key) {
+        if let Some(entry) = inner.state.rounds.entries.get_mut(&key) {
             entry.catchup |= late;
             entry.recover |= new && !layout.compact.txs.is_empty();
             if !entry.forwarded {
@@ -322,13 +310,13 @@ impl Propagation {
         data: Vec<u8>,
         proof: Option<Vec<u8>>,
     ) -> bool {
-        let entry = inner.state.entries.get_mut(&key);
+        let entry = inner.state.rounds.entries.get_mut(&key);
         if !entry.is_some_and(|e| e.add(index, data, proof) == Ok(true)) {
             return false;
         }
         self.flush(inner, key);
         inner.state.deliver(key, index);
-        if inner.state.entries.get(&key).is_some_and(Entry::decodable) {
+        if inner.state.rounds.entries.get(&key).is_some_and(Entry::decodable) {
             self.work.notify_all();
         }
         true
@@ -339,7 +327,7 @@ impl Propagation {
             if !inner.started {
                 return;
             }
-            inner.state.height
+            inner.state.rounds.height
         };
         let stored = if wants.prove && wants.height < height {
             self.config.blocks.header(wants.height)
@@ -364,7 +352,7 @@ impl Propagation {
                 return;
             };
             let (h, r) = (wants.height, wants.round);
-            let message = encode_part(h, r, index, &part.data, &part.proof);
+            let message = Arc::new(encode_part(h, r, index, &part.data, &part.proof));
             if !peer.try_send(PARTS.id, &message) {
                 return;
             }
@@ -372,7 +360,7 @@ impl Propagation {
     }
     fn message(&self, channel: u8, peer: &AnyLink, raw: &[u8]) -> Res<()> {
         match (channel, Packet::decode(raw)?) {
-            (0x50, Packet::Compact(c)) => return self.compact(peer.id(), *c, raw.len()),
+            (0x50, Packet::Compact(c)) => return self.compact(peer.id(), c, raw.len()),
             (0x50, Packet::Haves(haves)) => {
                 let mut inner = lock(&self.inner);
                 if inner.started {
@@ -400,7 +388,7 @@ impl Propagation {
                 if std::mem::take(&mut inner.apply) {
                     return Work::Apply;
                 }
-                let entries = &inner.state.entries;
+                let entries = &inner.state.rounds.entries;
                 if let Some((key, _)) = entries.iter().rev().find(|e| e.1.recover) {
                     return Work::Recover(*key);
                 }
@@ -433,7 +421,7 @@ impl Propagation {
                 Work::Decode(key) => self.decode(key),
                 Work::Flush => {
                     let mut inner = lock(&self.inner);
-                    let keys: Vec<Key> = inner.state.entries.keys().copied().collect();
+                    let keys: Vec<Key> = inner.state.rounds.entries.keys().copied().collect();
                     for key in keys {
                         self.flush(&mut inner, key);
                     }
@@ -446,8 +434,8 @@ impl Propagation {
     fn apply(&self) {
         let (found, proposer, current, max_bytes) = {
             let inner = lock(&self.inner);
-            let current = (inner.state.height, inner.state.round);
-            if inner.state.entries.contains_key(&current) {
+            let current = (inner.state.rounds.height, inner.state.rounds.round);
+            if inner.state.rounds.entries.contains_key(&current) {
                 return;
             }
             let found = inner.state.unverified();
@@ -458,7 +446,7 @@ impl Propagation {
             if verify(&compact, chain, current, proposer.as_deref(), max_bytes).is_err() {
                 continue;
             }
-            let Ok(layout) = Layout::new((*compact).clone()) else {
+            let Ok(layout) = layout((*compact).clone()) else {
                 continue;
             };
             if self.accept(&id, &layout, true) {
@@ -472,7 +460,7 @@ impl Propagation {
     fn recover(&self, key: Key) {
         let layout = {
             let inner = lock(&self.inner);
-            let entry = inner.state.entries.get(&key);
+            let entry = inner.state.rounds.entries.get(&key);
             entry.and_then(|e| e.layout.clone())
         };
         let mut added = Bits::new(0);
@@ -480,7 +468,7 @@ impl Propagation {
             let compact = &layout.compact;
             let n = compact.proposal.id.parts.total;
             added = Bits::new(n.wrapping_mul(2));
-            let find = |tx: &crate::prop_wire::TxRange| {
+            let find = |tx: &TxRange| {
                 let raw = self.config.transactions.get(&tx.key)?;
                 // The block has each transaction with its field header.
                 (tx.end <= n.wrapping_mul(PART_BYTES))
@@ -513,7 +501,7 @@ impl Propagation {
             }
         }
         let mut inner = lock(&self.inner);
-        if let Some(entry) = inner.state.entries.get_mut(&key) {
+        if let Some(entry) = inner.state.rounds.entries.get_mut(&key) {
             entry.recover = false;
         }
         inner.state.offer_parts(key, &added, "");
@@ -523,7 +511,7 @@ impl Propagation {
     fn decode(&self, key: Key) {
         let (layout, held) = {
             let mut inner = lock(&self.inner);
-            let Some(entry) = inner.state.entries.get_mut(&key) else {
+            let Some(entry) = inner.state.rounds.entries.get_mut(&key) else {
                 return;
             };
             let Some(layout) = entry.layout.clone() else {
@@ -639,7 +627,7 @@ impl Propagation {
             hashes,
         };
         compact.signature = signer.sign(&compact.document(&self.config.chain))?;
-        let layout = Layout::new(compact)?;
+        let layout = layout(compact)?;
         let shares = parity.chunks(PART_BYTES).map(|p| Arc::new(p.to_vec()));
         let shares: Vec<_> = shares.collect();
         let key = (proposal.height, proposal.round);
@@ -648,12 +636,12 @@ impl Propagation {
         if new {
             inner.state.announce(&layout, "");
         }
-        let entry = inner.state.entries.get_mut(&key).ok_or("no proposal")?;
+        let entry = inner.state.rounds.entries.get_mut(&key).ok_or("no proposal")?;
         // Consensus has its own proposal already.
         entry.forwarded = true;
         entry.pending = None;
         entry.recover = false;
-        entry.fill(parts, shares);
+        entry.fill(parts, &shares);
         inner.state.offer(key);
         Ok(())
     }
@@ -723,6 +711,7 @@ impl Propagator for Consensus {
         let inner = lock(&self.0.inner);
         inner
             .state
+            .rounds
             .entries
             .get(&(height, round))
             .map(|e| e.parts.block().clone())
@@ -739,7 +728,7 @@ pub mod tests {
         mconn::Message,
         node_key,
         prop_state::REQUEST_TIMEOUT,
-        prop_wire::{Haves, TxRange},
+        wants::Haves,
         proto::{bytes, message},
         switch::tests::{Recorder, address, config, wait},
     };
@@ -862,7 +851,7 @@ pub mod tests {
             loop {
                 let idle = {
                     let inner = lock(&self.net.inner);
-                    let mut entries = inner.state.entries.values();
+                    let mut entries = inner.state.rounds.entries.values();
                     !inner.apply && !entries.any(|e| e.recover || e.decodable())
                 };
                 if idle {
@@ -904,7 +893,7 @@ pub mod tests {
         }
         fn complete(&self, key: Key) -> bool {
             let inner = lock(&self.net.inner);
-            inner.state.entries.get(&key).is_some_and(Entry::complete)
+            inner.state.rounds.entries.get(&key).is_some_and(Entry::complete)
         }
     }
 
@@ -959,7 +948,7 @@ pub mod tests {
             maker.core.round(5, round, &key(pair));
             maker.core.propose(&proposal, &set, &block).unwrap();
             let inner = lock(&maker.net.inner);
-            let entry = &inner.state.entries[&(5, round)];
+            let entry = &inner.state.rounds.entries[&(5, round)];
             let parts = (0..entry.total()).map(|i| entry.data(i).unwrap().to_vec());
             Self {
                 proposal,
@@ -1199,7 +1188,7 @@ pub mod tests {
         let set = propagation::proof_set(&leaves).unwrap();
         c.parity_root = Msg::parse(&set).unwrap().b(1).try_into().unwrap();
         c.signature = sign(&pair, &c.document(b"chain"));
-        offer.layout = Layout::new(c).unwrap();
+        offer.layout = layout(c).unwrap();
 
         let mut node = node(&pair, 1000);
         node.core.round(5, 0, &key(&pair));
@@ -1280,7 +1269,7 @@ pub mod tests {
             end: c.txs[1].end - 1,
         };
         c.signature = sign(&pair, &c.document(b"chain"));
-        offer.layout = Layout::new(c).unwrap();
+        offer.layout = layout(c).unwrap();
         let mut node = node(&pair, 1000);
         for tx in &offer.txs {
             let hash = crate::block::tx_hash(tx).try_into().unwrap();
@@ -1423,7 +1412,7 @@ pub mod tests {
         }
         let mut inner = lock(&node.net.inner);
         for height in 5..100 {
-            (inner.state.height, inner.state.round) = (height, 0);
+            (inner.state.rounds.height, inner.state.rounds.round) = (height, 0);
             assert_eq!(inner.state.unverified().len(), (height < 29) as usize);
         }
     }

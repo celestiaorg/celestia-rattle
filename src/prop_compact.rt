@@ -1,0 +1,498 @@
+// A compact block: a proposal with the hashes of all parts of its block and of
+// their parity (consensus/propagation in Go). Reading also does the checks of
+// ValidateBasic. `wants.rt` and `part_wire.rt` have the other messages.
+use crate::aunts::prove;
+use crate::census;
+use crate::messages::{PART_BYTES, Proposal};
+use crate::part_wire::Recovery;
+use crate::prop_block::Layout;
+use crate::proto::{Msg, bytes, integer, message};
+use crate::reader::Reader;
+use crate::rules::same;
+use crate::table::{head, tail};
+use crate::wants::{Haves, Wants};
+use crate::wire;
+use crate::wrapped::tx_hash;
+use std::sync::Arc;
+ghost { use Rattle.app.specs.PropCompact as spec };
+ghost { use Rattle.app.specs.Census as limits };
+ghost { use Rattle.core.specs.Sequences.Sort as sorting };
+ghost { from RattleIntegers.Integer use negsuc };
+ghost { from Rattle.std.specs.Collections.BTree use Each };
+ghost { from native.List use get_elem?, length };
+
+type Res<T> = Result<T, &'static str>;
+pub type Hash = [u8; 32];
+
+#[total]
+fn hash(raw: &[u8]) -> Res<Hash>
+    ensures { spec.Keyed raw.now result }
+{
+    match raw.try_into() {
+        Ok(hash) => Ok(hash),
+        Err(_) => Err("invalid hash length"),
+    }
+}
+
+// Where a transaction is in the block. The range includes its field header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxRange {
+    pub key: Hash,
+    pub start: usize,
+    pub end: usize,
+}
+
+// The transactions in the data of a block, which ends at `end`.
+#[total]
+fn data_ranges(data: &[u8], end: usize) -> Res<Vec<TxRange>>
+    ensures { length data.now ≤ end → spec.Inside end result }
+{
+    let mut out = Vec::new();
+    let mut data = Reader { rest: data };
+    while !data.rest.is_empty() {
+        let start = end.wrapping_sub(data.rest.len());
+        let tag = data.number()?;
+        if tag != 10 {
+            data.skip(tag)?;
+            continue;
+        }
+        let key = hash(&tx_hash(data.bytes()?))?;
+        out.push(TxRange { key, start, end: end.wrapping_sub(data.rest.len()) });
+    }
+    Ok(out)
+}
+
+// Find the transactions of an encoded block.
+#[total]
+pub fn ranges(block: &[u8]) -> Res<Vec<TxRange>>
+    ensures { spec.Inside (length block.now) result }
+{
+    let mut fields = Reader { rest: block };
+    while !fields.rest.is_empty() {
+        let tag = fields.number()?;
+        if tag == 18 {
+            let data = fields.bytes()?;
+            return data_ranges(data, block.len().wrapping_sub(fields.rest.len()));
+        }
+        fields.skip(tag)?;
+    }
+    Ok(Vec::new())
+}
+
+// The first half of the hashes is for the block and the second half for the
+// parity parts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Compact {
+    pub parity_root: Hash,
+    pub txs: Vec<TxRange>,
+    pub signature: Vec<u8>,
+    pub proposal: Proposal,
+    // The size of the last part of the block.
+    pub last: usize,
+    pub hashes: Vec<Hash>,
+}
+
+// The ranges by their first byte. Two that begin at the same byte overlap, so
+// their order does not matter.
+#[total]
+fn sort(order: &mut [(usize, usize)])
+    ensures { sorting.Moves order }
+{
+    order.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+// Whether no range begins before another one ends.
+#[total]
+fn apart(txs: &[TxRange]) -> bool
+    ensures { result ≡ true → Each spec.Some' txs.now → spec.Apart txs.now }
+{
+    let mut order = Vec::with_capacity(txs.len());
+    let mut i = 0usize;
+    while i < txs.len() {
+        order.push((txs[i].start, txs[i].end));
+        i += 1;
+    }
+    sort(&mut order);
+    let mut i = 0usize;
+    let mut end = 0usize;
+    while i < order.len() {
+        if order[i].0 < end {
+            return false;
+        }
+        end = order[i].1;
+        i += 1;
+    }
+    true
+}
+
+impl Compact {
+    // The size of the block.
+    #[total]
+    pub fn size(&self) -> usize
+        ensures { 1 ≤ self.now.proposal.id.parts.total → self.now.proposal.id.parts.total ≤ 2049 → self.now.last ≤ 65536 → result ≡ (self.now.proposal.id.parts.total - 1) * 65536 + self.now.last }
+    {
+        let whole = self.proposal.id.parts.total.wrapping_sub(1);
+        whole.wrapping_mul(PART_BYTES).wrapping_add(self.last)
+    }
+    #[total]
+    fn body(&self, signature: &[u8]) -> Vec<u8>
+        ensures { result ≡ spec.body self.now signature.now }
+    {
+        let mut out = message(1, &self.parity_root);
+        let mut i = 0usize;
+        while i < self.txs.len() {
+            let tx = &self.txs[i];
+            let mut raw = message(1, &tx.key);
+            integer(&mut raw, 2, tx.start);
+            integer(&mut raw, 3, tx.end);
+            bytes(&mut out, 2, &raw);
+            i += 1;
+        }
+        wire::field(&mut out, 26, signature);
+        bytes(&mut out, 4, &self.proposal.encode());
+        integer(&mut out, 5, self.last);
+        let mut i = 0usize;
+        while i < self.hashes.len() {
+            bytes(&mut out, 6, &self.hashes[i]);
+            i += 1;
+        }
+        out
+    }
+    #[total]
+    pub fn encode(&self) -> Vec<u8>
+        ensures { result ≡ spec.encoded self.now }
+    {
+        message(1, &self.body(&self.signature))
+    }
+    // What the proposer signs.
+    #[total]
+    pub fn document(&self, chain: &[u8]) -> Vec<u8>
+        ensures { result ≡ spec.document self.now chain.now }
+    {
+        let mut raw = Vec::new();
+        wire::frame(&mut raw, &self.body(&[]));
+        let mut request = message(1, chain);
+        bytes(&mut request, 2, &raw);
+        bytes(&mut request, 3, b"compactBlock");
+        let mut out = b"COMET::RAW_BYTES::SIGN".to_vec();
+        wire::frame(&mut out, &request);
+        out
+    }
+    #[total]
+    pub fn decode(raw: &[u8]) -> Res<Self>
+        ensures sound { spec.Decoded spec.Sound result }
+        ensures reads { spec.Decoded (spec.Reads raw.now) result }
+    {
+        let m = Msg::parse(raw)?;
+        let ranges = m.many(2);
+        let mut txs = Vec::new();
+        let mut i = 0usize;
+        while i < ranges.len() {
+            let tx = Msg::parse(ranges[i])?;
+            let (start, end) = (tx.n(2) as u32 as usize, tx.n(3) as u32 as usize);
+            if start >= end {
+                return Err("invalid transaction range");
+            }
+            let key = hash(tx.b(1))?;
+            txs.push(TxRange { key, start, end });
+            i += 1;
+        }
+        if !apart(&txs) {
+            return Err("overlapping transaction ranges");
+        }
+        let proposal = Proposal::decode(&m.merged(4))?;
+        let list = m.many(6);
+        if list.len() != proposal.id.parts.total.wrapping_mul(2) || m.b(3).len() > 64 {
+            return Err("invalid compact block");
+        }
+        let parity_root = hash(m.b(1))?;
+        let mut hashes = Vec::with_capacity(list.len());
+        let mut i = 0usize;
+        while i < list.len() {
+            hashes.push(hash(list[i])?);
+            i += 1;
+        }
+        let last = m.n(5) as u32 as usize;
+        Ok(Self { parity_root, txs, signature: m.b(3).to_vec(), proposal, last, hashes })
+    }
+    // Whether the proposal is for this round and its block can be valid. Who
+    // signed it is for `prop_reactor.rt`.
+    #[total]
+    pub fn fits(&self, height: i64, round: i32, max_bytes: i64) -> bool
+        ensures round { result ≡ true → (self.now.proposal.height ≡ height) × (self.now.proposal.round ≡ round) }
+        ensures last { result ≡ true → (1 ≤ self.now.last) × (self.now.last ≤ 65536) }
+        ensures pol { result ≡ true → (negsuc 0 ≤ℤ self.now.proposal.pol_round) × (self.now.proposal.pol_round <ℤ round) }
+        ensures bounded { result ≡ true → self.now.proposal.id.parts.total ≤ 2049 → spec.Bounded (limits.max_bytes max_bytes) self.now.proposal.id.parts.total }
+    {
+        let p = &self.proposal;
+        let max = census::max_bytes(max_bytes);
+        p.height == height
+            && p.round == round
+            && self.last != 0
+            && self.last <= PART_BYTES
+            && p.pol_round >= -1
+            && p.pol_round < p.round
+            && p.id.parts.total as i64 <= (max.wrapping_sub(1) / PART_BYTES as i64).wrapping_add(1)
+    }
+    // Whether the part with this number has this hash.
+    #[total]
+    pub fn names(&self, index: usize, hash: &[u8]) -> bool
+        ensures { result ≡ true ↔ get_elem? self.now.hashes index ≡ Some hash.now }
+    {
+        match self.hashes.get(index) {
+            Some(own) => same(own, hash),
+            None => false,
+        }
+    }
+    // Whether all of these parts are parts of the block.
+    #[total]
+    pub fn lists(&self, parts: &[(usize, Vec<u8>)]) -> bool
+        ensures { result ≡ true → Each (λ part. get_elem? self.now.hashes part.0 ≡ Some part.1) parts.now }
+    {
+        let mut i = 0usize;
+        while i < parts.len() {
+            if !self.names(parts[i].0, &parts[i].1) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+#[total]
+fn leaves(hashes: &[Hash]) -> Vec<Vec<u8>>
+    ensures { result ≡ hashes.now }
+{
+    let mut out = Vec::with_capacity(hashes.len());
+    let mut i = 0usize;
+    while i < hashes.len() {
+        out.push(hashes[i].to_vec());
+        i += 1;
+    }
+    out
+}
+
+// The proofs of all parts. The hashes of the block must lead to the root of the
+// proposal, and the other ones to the root of the parity.
+#[total]
+pub fn layout(compact: Compact) -> Res<Arc<Layout<Compact>>>
+    ensures { spec.Decoded (spec.LaidOut compact) result }
+{
+    let n = compact.proposal.id.parts.total;
+    if compact.hashes.len() < n {
+        return Err("missing hashes");
+    }
+    let (root, mut proofs) = prove(&leaves(head(&compact.hashes, n))).ok_or("invalid part hashes")?;
+    let (parity_root, mut others) = prove(&leaves(tail(&compact.hashes, n))).ok_or("invalid part hashes")?;
+    if !same(&root, &compact.proposal.id.parts.root) || !same(&parity_root, &compact.parity_root) {
+        return Err("part hashes do not match the proposal");
+    }
+    proofs.append(&mut others);
+    let message = Arc::new(compact.encode());
+    Ok(Arc::new(Layout { compact, message, proofs }))
+}
+
+pub enum Packet {
+    Compact(Compact),
+    Haves(Haves),
+    Wants(Wants),
+    Part(Recovery),
+}
+impl Packet {
+    #[total]
+    pub fn decode(raw: &[u8]) -> Res<Packet>
+        ensures { spec.Decoded spec.IsPacket result }
+    {
+        let m = Msg::parse(raw)?;
+        let Some((kind, body)) = m.last_message(&[1, 2, 3, 4]) else {
+            return Err("unknown propagation message");
+        };
+        if kind == 1 {
+            return Ok(Packet::Compact(Compact::decode(body)?));
+        }
+        if kind == 2 {
+            return Ok(Packet::Haves(Haves::decode(body)?));
+        }
+        if kind == 3 {
+            return Ok(Packet::Wants(Wants::decode(body)?));
+        }
+        Ok(Packet::Part(Recovery::decode(body)?))
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::{bft_types::PartSet, bits::Bits, messages::BlockId, part_wire::encode_part};
+
+    pub fn proposal(set: &PartSet, height: i64, round: i32) -> Proposal {
+        Proposal {
+            height,
+            round,
+            pol_round: -1,
+            id: BlockId {
+                hash: vec![7; 32],
+                parts: set.header.clone(),
+            },
+            time: 1_700_000_000_000_000_000,
+            signature: vec![1; 64],
+        }
+    }
+    fn compact() -> Compact {
+        let set = PartSet::split(&vec![5; 100_000]).unwrap();
+        Compact {
+            parity_root: [3; 32],
+            txs: vec![
+                TxRange {
+                    key: [1; 32],
+                    start: 9,
+                    end: 20,
+                },
+                TxRange {
+                    key: [2; 32],
+                    start: 0,
+                    end: 9,
+                },
+            ],
+            signature: vec![4; 64],
+            proposal: proposal(&set, 5, 0),
+            last: 100_000 - PART_BYTES,
+            hashes: vec![[1; 32], [2; 32], [3; 32], [4; 32]],
+        }
+    }
+
+    #[test]
+    fn compact_blocks_survive_a_round_trip() {
+        let sent = compact();
+        let Ok(Packet::Compact(got)) = Packet::decode(&sent.encode()) else {
+            panic!("not a compact block");
+        };
+        assert!(got == sent);
+        assert_eq!(got.document(b"a"), sent.document(b"a"));
+        assert_ne!(got.document(b"a"), sent.document(b"b"));
+    }
+
+    #[test]
+    fn malformed_compact_blocks_are_refused() {
+        let broken: [fn(&mut Compact); 7] = [
+            |c| c.txs[1] = TxRange { key: [2; 32], start: 9, end: 30 },
+            |c| c.txs[0].start = 8,
+            |c| c.txs[0].end = 9,
+            |c| c.hashes.truncate(3),
+            |c| c.signature = vec![1; 65],
+            |c| c.proposal.height = -1,
+            |c| c.proposal.id = BlockId::default(),
+        ];
+        for change in broken {
+            let mut c = compact();
+            change(&mut c);
+            assert!(Packet::decode(&c.encode()).is_err());
+        }
+    }
+
+    #[test]
+    fn haves_wants_and_parts_are_checked() {
+        let haves = |height, parts| {
+            Haves {
+                height,
+                round: 1,
+                parts,
+            }
+            .encode()
+        };
+        assert!(matches!(
+            Packet::decode(&haves(3, vec![(4, vec![9; 32])])),
+            Ok(Packet::Haves(h)) if h.height == 3 && h.round == 1 && h.parts == [(4, vec![9; 32])]
+        ));
+        assert!(Packet::decode(&haves(3, vec![])).is_err());
+        assert!(Packet::decode(&haves(-3, vec![(4, vec![9; 32])])).is_err());
+        assert!(Packet::decode(&haves(3, vec![(4, vec![9; 31])])).is_err());
+        assert!(Packet::decode(&haves(3, vec![(4, vec![]); 4099])).is_err());
+
+        let wants = |size: usize, missing| {
+            let mut parts = Bits::new(size);
+            parts.set(1);
+            let want = Wants {
+                parts,
+                height: 3,
+                round: 0,
+                prove: true,
+                missing,
+            };
+            Packet::decode(&want.encode())
+        };
+        assert!(matches!(
+            wants(10, 5),
+            Ok(Packet::Wants(w)) if w.prove && w.missing == 5 && w.parts.get(1) && w.parts.len() == 10
+        ));
+        assert!(wants(10, 0).is_err() && wants(10, 11).is_err());
+        assert!(wants(4099, 5).is_err() && wants(4098, 2050).is_err());
+
+        let set = PartSet::split(&vec![5; 100_000]).unwrap();
+        let part = set.part(1).unwrap();
+        let send = |data: &[u8], proof: &[u8]| Packet::decode(&encode_part(3, 0, 1, data, proof));
+        assert!(matches!(send(&part.data, &part.proof), Ok(Packet::Part(p)) if p.proof.is_some()));
+        assert!(matches!(send(&part.data, &[]), Ok(Packet::Part(p)) if p.proof.is_none()));
+        assert!(send(b"other", &part.proof).is_err());
+        assert!(send(&[], &[]).is_err() && send(&vec![0; PART_BYTES + 1], &[]).is_err());
+        for raw in [vec![], vec![1, 2, 3], message(5, b""), message(9, b"")] {
+            assert!(Packet::decode(&raw).is_err());
+        }
+    }
+
+    #[test]
+    fn transactions_are_found_in_a_block() {
+        let txs: [&[u8]; 3] = [b"one", b"", &[9; 300]];
+        let mut data = vec![];
+        for tx in txs {
+            bytes(&mut data, 1, tx);
+        }
+        bytes(&mut data, 6, b"hash");
+        let mut block = message(1, b"header");
+        bytes(&mut block, 2, &data);
+        bytes(&mut block, 3, b"evidence");
+        let found = ranges(&block).unwrap();
+        assert_eq!(found.len(), 3);
+        for (range, tx) in found.iter().zip(txs) {
+            assert_eq!(block[range.start..range.end], message(1, tx));
+            assert_eq!(range.key[..], crate::sha256::hash(tx.to_vec()));
+        }
+        assert!(ranges(&[18, 5, 1]).is_err());
+    }
+
+    #[test]
+    fn a_proposal_must_fit_the_round_and_the_limit() {
+        let size = PART_BYTES as i64;
+        assert!(compact().fits(5, 0, -1) && compact().fits(5, 0, size + 1));
+        assert!(!compact().fits(5, 0, size) && !compact().fits(5, 1, -1) && !compact().fits(4, 0, -1));
+        let broken: [fn(&mut Compact); 4] = [
+            |c| c.last = 0,
+            |c| c.last = PART_BYTES + 1,
+            |c| c.proposal.pol_round = -2,
+            |c| c.proposal.pol_round = 0,
+        ];
+        for change in broken {
+            let mut c = compact();
+            change(&mut c);
+            assert!(!c.fits(5, 0, -1));
+        }
+    }
+    #[test]
+    fn the_hashes_must_lead_to_both_roots() {
+        let pieces = [[5; 32], [6; 32], [7; 32], [8; 32]];
+        let mut good = compact();
+        good.hashes = pieces.to_vec();
+        good.proposal.id.parts.root = prove(&leaves(&pieces[..2])).unwrap().0;
+        good.parity_root = prove(&leaves(&pieces[2..])).unwrap().0.try_into().unwrap();
+        let Ok(found) = layout(good.clone()) else { panic!() };
+        assert_eq!(found.proofs.len(), 4);
+        assert!(good.names(1, &[6; 32]) && !good.names(1, &[5; 32]) && !good.names(4, &[8; 32]));
+        assert!(good.lists(&[(0, vec![5; 32]), (3, vec![8; 32])]) && !good.lists(&[(0, vec![5; 32]), (2, vec![])]));
+        for i in 0..4 {
+            let mut bad = good.clone();
+            bad.hashes[i] = [9; 32];
+            assert!(layout(bad).is_err());
+        }
+    }
+}

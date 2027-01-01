@@ -3,12 +3,11 @@
 use std::borrow::Cow;
 use crate::{
     Res,
-    allowance::{ALLOWED, PERIODIC, Stop, expiration, time, timestamp},
+    allowance::{ALLOWED, PERIODIC, expiration, timestamp},
     auth, bank,
     cache::Cache,
     gas,
     grant_rules::validate,
-    grant_use::pay,
     proto::{Msg, bytes, first, integer, message, scalar},
     state::Tree,
 };
@@ -22,37 +21,8 @@ pub fn supports(url: &[u8]) -> bool {
     url == GRANT || url == REVOKE || url == PRUNE || url == PRUNE_AUTH
 }
 
-fn queue(exp: &[u8], k: &[u8]) -> Res<Vec<u8>> {
-    crate::authz_rules::queue(1, exp, k)
-}
 fn repack(raw: &[u8]) -> Res<Vec<u8>> {
     crate::grant_rules::repack(&crate::txdecode::rules(), raw)
-}
-
-// A stored allowance as Go decodes it. The other kinds are clean already.
-fn decoded(raw: &[u8]) -> Res<Cow<'_, [u8]>> {
-    if Msg::parse(raw)?.b(1) != ALLOWED {
-        return Ok(raw.into());
-    }
-    Ok(crate::txdecode::unpacked(raw, false)?.into())
-}
-
-fn revoke(
-    cache: &mut Cache,
-    from: &[u8],
-    to: &[u8],
-    exp: Option<&[u8]>,
-    gas: &mut gas::Meter,
-) -> Res<()> {
-    gas.charge(gas::DELETE, "Delete")?;
-    cache.set(crate::unbond::pair_key(0, to, from), None);
-    if let Some(t) = exp {
-        // SDK RevokeAllowance swaps the pair for the queue deletion.
-        let reversed = crate::unbond::pair_key(0, from, to);
-        cache.set(queue(t, crate::table::tail(&reversed, 1))?, None);
-        gas.charge(gas::DELETE, "Delete")?;
-    }
-    Ok(())
 }
 
 fn error(code: usize, space: &'static [u8], log: &str) -> Option<crate::gov::Failure> {
@@ -102,19 +72,15 @@ pub fn change(
         }
     };
     let from = bank::account(msg.b(1))?;
-    let k = crate::unbond::pair_key(0, &to, &from);
-    let old = cache.read(tree, &k);
-    gas.read(k.len(), old.unwrap_or(&[]).len())?;
     if any.b(1) == REVOKE {
-        let Some(old) = old else {
+        let rules = crate::txdecode::rules();
+        if !crate::fee_grants::withdraw(&rules, cache, tree, &from, &to, gas)? {
             return Ok(error(38, b"sdk", "fee-grant not found: not found"));
-        };
-        let grant = Msg::parse(old)?;
-        let allowance = decoded(grant.b(3))?;
-        let exp = expiration(&allowance)?.map(|t| t.to_vec());
-        revoke(cache, &from, &to, exp.as_deref(), gas)?;
+        }
         return Ok(None);
     }
+    let k = crate::unbond::pair_key(0, &to, &from);
+    let old = crate::access::read(cache, tree, gas, &k)?;
     if old.is_some() {
         return Ok(error(
             18,
@@ -129,8 +95,8 @@ pub fn change(
         return Ok(Some(e));
     }
     let packed = repack(msg.b(3))?;
-    let allowance = decoded(&packed)?;
-    let exp = expiration(&allowance)?;
+    let held = crate::fee_grants::opened(&crate::txdecode::rules(), &packed)?;
+    let exp = expiration(held.as_deref().unwrap_or(&packed))?;
     gas.read(k.len(), 0)?;
     let grantee = auth::signer_record(auth, accounts, &to).ok();
     gas.read(1 + to.len(), grantee.unwrap_or(&[]).len())?;
@@ -147,28 +113,17 @@ pub fn change(
         }
         gas.ensure_account(auth, accounts, &to)?;
     }
-    if let Some(t) = exp {
-        if time(t)? < time(now)? {
-            return Ok(error(
-                18,
-                b"sdk",
-                "expiration is before current block time: invalid request",
-            ));
-        }
-        let q = queue(t, crate::table::tail(&k, 1))?;
-        gas.write(q.len(), 0)?;
-        cache.set(q, Some(Vec::new()));
+    if !crate::fee_grants::store(cache, &from, &to, &packed, exp, now, gas)? {
+        return Ok(error(
+            18,
+            b"sdk",
+            "expiration is before current block time: invalid request",
+        ));
     }
-    let mut grant = message(1, &crate::address::encode(&from));
-    bytes(&mut grant, 2, &crate::address::encode(&to));
-    bytes(&mut grant, 3, &packed);
-    gas.write(k.len(), grant.len())?;
-    cache.set(k, Some(grant));
     Ok(None)
 }
 
-// The SDK tries to revoke an expired allowance before returning the
-// error. Ante rollback discards the deletion but retains its gas cost.
+// What a fee does to a grant, in the order of the SDK.
 pub fn rejection(
     raw: &[u8],
     fee: &Msg,
@@ -176,34 +131,7 @@ pub fn rejection(
     now: i128,
     meter: &mut gas::Meter,
 ) -> Res<Option<(usize, Cow<'static, str>)>> {
-    let grant = Msg::parse(raw)?;
-    let mut checks = 0;
-    let decision = pay(&decoded(grant.b(3))?, fee, body, now, &mut checks)?;
-    for _ in 0..checks {
-        meter.charge(10, "check msg")?;
-    }
-    let decision = match decision {
-        Ok(decision) => decision,
-        Err(why) => return Ok(Some((111222, why.into()))),
-    };
-    match decision {
-        Ok(_) => Ok(None),
-        Err(Stop::Expired(e)) => {
-            let key = crate::unbond::pair_key(
-                0,
-                &bank::account(grant.b(2))?,
-                &bank::account(grant.b(1))?,
-            );
-            // Running out of gas here is a panic, which comes before the
-            // rejection.
-            meter.read(key.len(), raw.len())?;
-            meter.deletes(2)?;
-            Ok(Some((3, e.into())))
-        }
-        Err(Stop::Exceeded(e)) => Ok(Some((2, e.into()))),
-        Err(Stop::Message(e)) => Ok(Some((7, e.into()))),
-        Err(Stop::Bad(e)) => Err(e),
-    }
+    crate::fee_grants::rejection(&crate::txdecode::rules(), raw, fee, body, now, meter)
 }
 
 pub use crate::grant_rules::FeeUse;
@@ -217,43 +145,7 @@ pub fn use_fee(
     body: &Msg,
     now: i128,
 ) -> Res<(Option<FeeUse>, bool)> {
-    let k = crate::unbond::pair_key(0, to, from);
-    let raw = cache.read(tree, &k).ok_or("fee allowance missing")?;
-    let grant = Msg::parse(raw)?;
-    let allowance = decoded(grant.b(3))?;
-    let exp = expiration(&allowance)?.map(|v| v.to_vec());
-    if let Some(t) = &exp {
-        if time(t)? < now {
-            return Err("fee allowance expired");
-        }
-    }
-    let mut checks = 0;
-    let updated = pay(&allowance, fee, body, now, &mut checks)?
-        .map_err(|_| "invalid fee coins")?
-        .map_err(|stop| stop.reason())?;
-    let mut usage = FeeUse {
-        key: k.len(),
-        old: raw.len(),
-        checks,
-        next: None,
-        expires: exp.is_some(),
-    };
-    if let Some(a) = updated {
-        let mut next = first(1, grant.b(1));
-        scalar(&mut next, 2, grant.b(2));
-        bytes(&mut next, 3, &a);
-        usage.next = Some(next.len());
-        cache.set(k, Some(next));
-        Ok((Some(usage), false))
-    } else {
-        let mut meter = gas::Meter {
-            used: 0,
-            limit: usize::MAX,
-            failure: &mut None,
-        };
-        revoke(cache, from, to, exp.as_deref(), &mut meter)?;
-        Ok((Some(usage), true))
-    }
+    crate::fee_grants::use_fee(&crate::txdecode::rules(), cache, tree, from, to, fee, body, now)
 }
 
 pub fn query(tree: &Tree, root: usize, method: &str, data: &[u8]) -> Res<Vec<u8>> {
