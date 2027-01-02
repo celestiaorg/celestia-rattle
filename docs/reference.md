@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-358 modules have contracts too. Their functions do what `specs/` says.
+363 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -204,6 +204,11 @@ for a good tree, as its row says:
 | `prop_block.rt` | A block that the block propagation collects. A part of the block is kept only if its proof leads to the root of the header that was proposed, and only once. A block is complete only if each of its parts is here. |
 | `prop_rounds.rt` | The blocks that the block propagation collects, by height and round. A height has at most 16 blocks. A round has one proposed block, and a second one is refused. |
 | `cat_rules.rt` | The messages and the decisions of the CAT mempool. A key has 32 bytes and a signer 1 to 64. Announced transactions are requested only when they follow without a gap, at most 30 ahead. At most 19 peers get an announcement. |
+| `hyper_moves.rt` | what the messages of Hyperlane and Warp change |
+| `ibc_upgrades.rt` | the records and the rules of an IBC channel upgrade |
+| `ibc_events.rt` | the events of IBC messages, with the names and the order of ibc-go |
+| `ibc_ends.rt` | the decisions of the IBC handlers that need no store: the ends of connections and channels, and the next states of light clients |
+| `ibc_keys.rt` | the keys of the IBC store that have a name or a path in them |
 | `inclusion_rules.rt` | The checks and the answers of the queries for an inclusion proof. |
 | `ica_rules.rt` | The values in the JSON of interchain accounts that have a form of their own: hex addresses, zones, times, and values that are absent. |
 | `query_rules.rt` | The checks of the fields of a query before a module sees it: hex, addresses, domains, and the texts of their errors. |
