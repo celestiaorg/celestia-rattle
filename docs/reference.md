@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-431 modules have contracts too. Their functions do what `specs/` says.
+439 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -267,6 +267,11 @@ for a good tree, as its row says:
 | `evidence_table.rt` | The evidence that waits for a block, and the evidence in blocks. At most 10,000 items with 32 MiB wait, and the number of bytes is exact. Evidence in a block never waits again. What is expired is forgotten, and nothing else. A proposal gets the first items that fit its limit. |
 | `vote_rounds.rt` | The vote sets of one height, by round and type. Each set has the height, the round and the type of its place, and its round is open, so peers cannot make more sets than they can open rounds. A vote changes only its own set. The majority round is the latest one that has a prevote majority. |
 | `vote_sets.rt` | The steps around the check of a vote. Only a vote from the validator with its index and address, and that the set does not have, goes to the check. The claim that the signature must cover has the validator, the block, the type, the height and the round of the vote. A vote that is refused changes no set. |
+| `prop_steps.rt` | Small decisions of the block propagation: the next task, the parts to ask for, and our own proposal |
+| `escrow_texts.rt` | The texts for what an escrow account refuses, and how a payment divides the account |
+| `evidence_ledger.rt` | What the evidence pool knows: its table, the state of the chain, and the reports that wait for a block |
+| `light_texts.rt` | The texts and the codes of ibc-go for a header or a misbehaviour that a client refuses |
+| `moves.rt` | What the consensus state machine does next, from the votes, the lock, the proposal and the step |
 | `light_trust.rt` | The first header that a light client trusts, and its steps to a later height |
 | `compact_text.rt` | The pieces of the compact text of a message: quoted bytes, labels, numbers and the names of enums |
 | `form_words.rt` | The words of Go for what is wrong with a vote or a proposal, and the vote as a commit has it |
@@ -332,6 +337,9 @@ for a good tree, as its row says:
 | `v046_stake_rules.rt` | The rules for the messages of the staking module before app version 4, and its errors. |
 | `v046_values.rt` | The rules for the values of parameters before app version 4, with the errors of Go. |
 | `v046_openings.rt` | The rules for the messages of connections, channels and packets before app version 4. |
+| `v046_client_rules.rt` | The rules for the clients before app version 4: the checks of messages and proposals, the status, and the answers to a header, an upgrade or a proof. |
+| `v046_handshakes.rt` | The steps of the connection and channel handshakes before app version 4: the application of a port, the ends of both chains, the writes, the events and the texts of the errors. |
+| `v046_packet_rules.rt` | The rules for the packets before app version 4: the acknowledgements, the timeouts, the order, the writes, the events and the texts of the errors. |
 | `v046_light_rules.rt` | The checks and errors of light clients of ibc-go v6. |
 | `v046_start.rt` | The modules and fields of a genesis file, before app version 4. |
 | `frozen_rules.rt` | The messages and fees of accounts with exposed keys. |

@@ -1,0 +1,875 @@
+// What the consensus state machine does next: the decisions that need the
+// votes of a height and the place, the lock and the block in `stage.rt`.
+// `bft_state.rt` carries them out, and keeps the order of the log, the signer
+// and the messages.
+use crate::{
+    blocks::Block,
+    census::{Limits, MAX_BLOCK},
+    choice::{self, Choice},
+    electors::{Timeouts, Validators},
+    lock::{BlockId, Cast},
+    messages::{Message, PRECOMMIT, PREVOTE, Proposal, Vote},
+    pace::{COMMIT, NEW_HEIGHT, PREVOTE_WAIT, PROPOSE},
+    parts::PartSet,
+    plans,
+    rules::same,
+    stage::{self, Held, Precommitted, Prevoted, Stage},
+    ticker::{self, Ticker},
+    turns,
+    vote_sets::{HeightVotes, VoteSet},
+};
+use std::sync::Arc;
+ghost { use Rattle.app.specs.Decide as spec };
+ghost { use Rattle.app.specs.Stage as stages };
+ghost { use Rattle.app.specs.Blocks as blocks };
+ghost { from RattleIntegers.Integer use pos, ◌<ℤ◌, ◌≤ℤ◌, ◌-ℤ◌ };
+ghost { from Rattle.core.specs.Numbers.Int use wrapped };
+
+type Res<T> = Result<T, &'static str>;
+
+const MS: i64 = 1_000_000;
+
+// ---- The configuration
+
+#[derive(Clone)]
+pub struct Config {
+    // These durations apply when the application sends no timeouts.
+    pub propose: i64,
+    pub propose_delta: i64,
+    pub prevote: i64,
+    pub prevote_delta: i64,
+    pub precommit: i64,
+    pub precommit_delta: i64,
+    pub commit: i64,
+    // Start the next height as soon as all precommits are there.
+    pub skip_commit_wait: bool,
+    // Without empty blocks, wait for a transaction or for the interval.
+    pub empty_blocks: bool,
+    pub empty_blocks_interval: i64,
+    // Refuse to start when we signed one of this many last blocks.
+    pub double_sign_check: i64,
+    // Also log the messages of peers (Go: only_internal_wal = false). Without
+    // this, a node that restarts keeps its lock but can lose the block. When
+    // all nodes lose it at the same height, that height can stop. With this,
+    // each block is written once more, and synced before our next vote.
+    pub log_peers: bool,
+    // The bounds of the messages that wait during a delayed precommit.
+    pub queue: usize,
+    pub queue_bytes: usize,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            propose: 3000 * MS,
+            propose_delta: 500 * MS,
+            prevote: 1000 * MS,
+            prevote_delta: 500 * MS,
+            precommit: 1000 * MS,
+            precommit_delta: 500 * MS,
+            commit: 1000 * MS,
+            skip_commit_wait: false,
+            empty_blocks: true,
+            empty_blocks_interval: 0,
+            double_sign_check: 0,
+            log_peers: false,
+            queue: 20_000,
+            queue_bytes: 2 * MAX_BLOCK as usize,
+        }
+    }
+}
+impl Config {
+    // How long a step of a round can last. The application can set it.
+    #[total]
+    pub fn wait(&self, app: &Timeouts, step: usize, round: i32) -> i128
+        ensures { result ≡ spec.wait self.now app.now step round }
+    {
+        let (app, local) = match step {
+            PROPOSE => ((app.propose, app.propose_delta), (self.propose, self.propose_delta)),
+            PREVOTE_WAIT => ((app.prevote, app.prevote_delta), (self.prevote, self.prevote_delta)),
+            _ => ((app.precommit, app.precommit_delta), (self.precommit, self.precommit_delta)),
+        };
+        ticker::wait(app, local, round)
+    }
+    // How many blocks before this height can have our signature.
+    #[total]
+    pub fn recent(&self, height: i64) -> i64
+        ensures { spec.Least self.now.double_sign_check (wrapped 64 (height -ℤ pos 1)) result }
+    {
+        let before = height.wrapping_sub(1);
+        if self.double_sign_check < before { self.double_sign_check } else { before }
+    }
+    // What a round without a transaction does. `proof` tells that the height
+    // needs a block anyway.
+    #[total]
+    pub fn opening(&self, proof: bool) -> Opening
+        ensures { spec.Opens self.now proof result }
+    {
+        if proof {
+            Opening::Propose
+        } else if self.empty_blocks_interval > 0 {
+            Opening::After(self.empty_blocks_interval)
+        } else {
+            Opening::Wait
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Opening {
+    Propose,
+    // Propose after this time.
+    After(i64),
+    Wait,
+}
+
+// ---- The proposer
+
+#[total]
+pub fn leading(own: &[u8], validators: &Validators) -> bool
+    ensures { result ≡ true ↔ spec.Leading own.now validators.now }
+{
+    if own.is_empty() {
+        return false;
+    }
+    match validators.leader() {
+        Some(leader) => same(&leader.address, own),
+        None => false,
+    }
+}
+
+// How far the proposer moves when this round starts.
+#[total]
+pub fn turn(stage: &Stage, round: i32) -> Option<i32>
+    ensures { spec.Turns stage.now.pace.round round result }
+{
+    if stage.round() < round { Some(round.wrapping_sub(stage.round())) } else { None }
+}
+
+// Where the last commit of our proposal comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Base {
+    // The first height has none.
+    First,
+    Last,
+    Missing,
+}
+#[total]
+pub fn base(height: i64, initial: i64, last: bool) -> Base
+    ensures { spec.Based height initial last result }
+{
+    if height == initial {
+        Base::First
+    } else if last {
+        Base::Last
+    } else {
+        Base::Missing
+    }
+}
+
+// ---- The votes of a round
+
+#[total]
+pub fn majority<'a>(votes: &'a HeightVotes, round: i32, kind: usize) -> Option<&'a BlockId>
+    ensures some { (id : _) → result ≡ Some id → spec.Won votes.now round kind id.now }
+    ensures none { result ≡ None → spec.Open votes.now round kind }
+{
+    votes.rounds.set(round, kind)?.majority()
+}
+
+// We have the block, and the prevote majority that the proposal claims.
+#[total]
+pub fn proposed(stage: &Stage, votes: &HeightVotes) -> bool
+    ensures { result ≡ true ↔ spec.Proposed stage.now votes.now }
+{
+    match stage.claims() {
+        Some(round) => round < 0 || majority(votes, round, PREVOTE).is_some(),
+        None => false,
+    }
+}
+
+// Whether this validator voted already in this round.
+#[total]
+pub fn voted(votes: &HeightVotes, round: i32, kind: usize, index: usize) -> bool
+    ensures { result ≡ true ↔ spec.Voted votes.now round kind index }
+{
+    match votes.rounds.set(round, kind) {
+        Some(set) => set.vote(index).is_some(),
+        None => false,
+    }
+}
+
+// What a new prevote tells of the block of this round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Learned {
+    Nothing,
+    // A majority is for this block, and we collect its parts already.
+    Known,
+    // Its parts must come from the others.
+    Fetch,
+}
+#[total]
+pub fn learn(stage: &mut Stage, votes: &HeightVotes, round: i32) -> Learned
+    ensures pace { stage.new.pace ≡ stage.old.pace }
+    ensures lock { spec.Loosens stage.old votes.now round stage.new }
+    ensures block { spec.Learns stage.old votes.now round result stage.new }
+{
+    let Some(set) = votes.rounds.set(round, PREVOTE) else {
+        return Learned::Nothing;
+    };
+    stage.release(round, set.ballots());
+    let Some(id) = set.majority() else {
+        return Learned::Nothing;
+    };
+    if !stage.learns(round, id) {
+        return Learned::Nothing;
+    }
+    stage.confirm(round, id);
+    if stage.prefer(id) { Learned::Fetch } else { Learned::Known }
+}
+
+// What the prevotes of a round lead to.
+#[total]
+pub fn after_prevotes(stage: &Stage, votes: &HeightVotes, round: i32) -> Prevoted
+    ensures { spec.AfterPrevotes stage.now votes.now round result }
+{
+    let Some(set) = votes.rounds.set(round, PREVOTE) else {
+        return Prevoted::Stay;
+    };
+    stage.prevoted(set, proposed(stage, votes))
+}
+
+// What the precommits of a round lead to, and whether all of them are there.
+#[total]
+pub fn after_precommits(stage: &Stage, votes: &HeightVotes, round: i32) -> (Precommitted, bool)
+    ensures { spec.AfterPrecommits stage.now votes.now round result.0 }
+{
+    match votes.rounds.set(round, PRECOMMIT) {
+        Some(set) => (stage.precommitted(set), set.all()),
+        None => (Precommitted::Stay, false),
+    }
+}
+
+// The block that our precommit would lock anew. It must be valid.
+#[total]
+pub fn rival<'a>(stage: &'a Stage, votes: &HeightVotes, round: i32) -> Option<&'a Held>
+    ensures { (h : _) → result ≡ Some h → spec.Rival stage.now votes.now round h.now }
+{
+    stage.moves(votes.rounds.set(round, PREVOTE)?.ballots())
+}
+
+// Change the lock after the prevotes of this round, and say what to precommit.
+// Without a majority the lock stays and the precommit is for no block.
+#[total]
+pub fn precommit(stage: &mut Stage, votes: &HeightVotes, round: i32, extended: bool) -> (Cast, Choice)
+    ensures rule { spec.Precommits stage.old votes.now round stage.new result.1 }
+    ensures place { (stage.new.pace ≡ stage.old.pace) × stages.SameBlock stage.old stage.new }
+{
+    if let Some(set) = votes.rounds.set(round, PREVOTE) {
+        if set.majority().is_some() {
+            return stage.precommit(set.ballots(), extended);
+        }
+    }
+    (Cast::Nil, choice::pass(round as usize))
+}
+
+// ---- The proposal and its parts
+
+// Whether to check the signature of a proposal. False means that it is not for
+// this round, or that we have one.
+#[total]
+pub fn screen(stage: &Stage, p: &Proposal) -> Res<bool>
+    ensures yes { result ≡ Ok true → stages.Expects stage.now p.now × stages.Sound p.now }
+    ensures no { result ≡ Ok false → stages.Expects stage.now p.now → ⊥ }
+    ensures wrong { (why : _) → result ≡ Err why → stages.Expects stage.now p.now × (stages.Sound p.now → ⊥) }
+{
+    if !stage.expects(p) {
+        Ok(false)
+    } else if stage::sound(p) {
+        Ok(true)
+    } else {
+        Err("invalid majority round")
+    }
+}
+
+// The block in these parts, which are all there.
+#[total]
+pub fn rebuild(parts: &PartSet, most: i64, limits: Limits) -> Res<Block>
+    ensures { spec.Rebuilt parts.now.parts most limits result }
+{
+    if parts.size() as i64 > most {
+        return Err("block is too large");
+    }
+    match parts.data() {
+        Some(raw) => Block::decode(raw, limits),
+        None => Err("incomplete block"),
+    }
+}
+
+// What to do when the block is complete.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Completed {
+    Nothing,
+    Prevote,
+    // The prevotes have a majority already, so precommit after the prevote.
+    Both,
+    Commit,
+}
+#[total]
+pub fn complete(stage: &mut Stage, votes: &HeightVotes) -> Completed
+    ensures same { (stage.new.pace ≡ stage.old.pace) × stages.SameLock stage.old stage.new × stages.SameBlock stage.old stage.new }
+    ensures next { spec.Completes stage.new votes.now result }
+{
+    let round = stage.round();
+    let won = majority(votes, round, PREVOTE);
+    if let Some(id) = won {
+        if !id.nil() {
+            stage.confirm(round, id);
+        }
+    }
+    if stage.step() <= PROPOSE && proposed(stage, votes) {
+        if won.is_some() { Completed::Both } else { Completed::Prevote }
+    } else if stage.step() == COMMIT {
+        Completed::Commit
+    } else {
+        Completed::Nothing
+    }
+}
+
+// The parts that are still missing, and the round that they belong to. In the
+// commit step, the block can belong to an earlier round.
+#[total]
+pub fn missing(stage: &Stage) -> Option<(i32, &PartSet)>
+    ensures { spec.Missing stage.now (spec.seen_missing result) }
+{
+    let parts = stage.parts()?;
+    if parts.complete() {
+        return None;
+    }
+    let round = match stage.commit_round() {
+        Some(round) => round,
+        None => stage.round(),
+    };
+    Some((round, parts))
+}
+
+// ---- The messages
+
+// Our own vote in a message from the log, and the round of our own message.
+#[total]
+pub fn own(mine: bool, message: &Message) -> (Option<Arc<Vote>>, i32)
+    ensures { result ≡ spec.own mine message.now }
+{
+    match message {
+        Message::Vote(v) if mine => (Some(v.clone()), v.round),
+        Message::Proposal(p) if mine => (None, p.round),
+        _ => (None, 0),
+    }
+}
+
+// Which votes a vote belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    // The precommits of the last height. They go into the next block.
+    Last,
+    Present,
+    Nowhere,
+}
+#[total]
+pub fn place(stage: &Stage, vote: &Vote) -> Place
+    ensures { spec.Places stage.now vote.now result }
+{
+    if turns::late(vote, stage.height()) {
+        if stage.step() == NEW_HEIGHT { Place::Last } else { Place::Nowhere }
+    } else if vote.height == stage.height() {
+        Place::Present
+    } else {
+        Place::Nowhere
+    }
+}
+
+// ---- The wait before a precommit
+
+// What follows a precommit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Next {
+    Nothing,
+    NewRound,
+    // The flag tells whether all validators precommitted.
+    Commit(bool),
+    Wait,
+}
+pub struct Delay {
+    pub height: i64,
+    pub round: i32,
+    pub until: i128,
+    pub next: Next,
+    // The precommits for this round, also those that wait in the queue.
+    pub votes: VoteSet,
+}
+impl Delay {
+    #[total]
+    pub fn over(&self, now: i128) -> bool
+        ensures { result ≡ true ↔ self.now.until ≤ℤ now }
+    {
+        self.until <= now
+    }
+    // Whether the decision can need this vote.
+    #[total]
+    pub fn counts(&self, vote: &Vote) -> bool
+        ensures { result ≡ true ↔ (vote.now.kind ≡ 2) × (vote.now.height ≡ self.now.height) × (vote.now.round ≡ self.now.round) }
+    {
+        plans::precommits(vote, self.height, self.round)
+    }
+}
+
+// When there is work to do. Only the end of the wait counts while we wait.
+#[total]
+pub fn deadline(delay: &Option<Delay>, ticker: &Ticker) -> Option<i128>
+    ensures { result ≡ spec.deadline delay.now ticker.now }
+{
+    match delay {
+        Some(delay) => Some(delay.until),
+        None => ticker.deadline(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        census::Limits,
+        messages::PartHeader,
+        pace::{PRECOMMIT_WAIT, PRECOMMITTED, PREVOTED},
+        proto::{bytes, integer, message},
+        sha256::hash,
+        ticker::Timeout,
+        times::stamp,
+    };
+
+    const LIMITS: Limits = Limits { txs: 10, evidence_bytes: 10, all_oneofs: false };
+
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+        fn one(&mut self, all: &[i64]) -> i64 {
+            all[self.roll(all.len() as u64) as usize]
+        }
+    }
+
+    fn block(n: u64) -> Block {
+        Block { raw: vec![n as u8], hash: vec![n as u8; 32], height: 7, time: 100 }
+    }
+    fn parts(n: u64) -> PartSet {
+        PartSet::split(&[n as u8; 9]).expect("parts")
+    }
+    fn id(n: u64) -> BlockId {
+        if n == 0 {
+            return BlockId::default();
+        }
+        BlockId { hash: vec![n as u8; 32], parts: parts(n).header }
+    }
+    fn validators() -> Arc<Validators> {
+        let mut raw = vec![];
+        for n in 1..=4u8 {
+            let key = [n; 32];
+            let mut entry = message(1, &hash(key.to_vec())[..20]);
+            bytes(&mut entry, 2, &message(1, &key));
+            integer(&mut entry, 3, 10);
+            bytes(&mut raw, 1, &entry);
+            if n == 2 {
+                bytes(&mut raw, 2, &entry);
+            }
+        }
+        Arc::new(Validators::decode(&raw).expect("validators"))
+    }
+    fn vote(kind: usize, height: i64, round: i32, n: u64, index: usize) -> Arc<Vote> {
+        Arc::new(Vote {
+            kind,
+            height,
+            round,
+            id: id(n),
+            address: vec![index as u8; 20],
+            index: index as i32,
+            signature: vec![1; 64],
+            ..Vote::default()
+        })
+    }
+    // Most rounds have a favorite, so that many of them have a majority.
+    fn votes(dice: &mut Dice, members: &Arc<Validators>) -> HeightVotes {
+        let mut all = HeightVotes::new(&Arc::new(b"c".to_vec()), 7, false, members);
+        all.advance(dice.roll(4) as i32);
+        for round in 0..3 {
+            for kind in [PREVOTE, PRECOMMIT] {
+                let favorite = dice.roll(3);
+                for index in 0..dice.roll(5) as usize {
+                    let n = if dice.roll(5) == 0 { dice.roll(3) } else { favorite };
+                    let vote = vote(kind, 7, round, n, index);
+                    if all.open(&vote, "a").is_ok() {
+                        let claim = crate::checked::claim(b"c", index, (kind, 7, round as usize), &vote.id, stamp(0));
+                        let checked = claim.and_then(|c| c.accept(true)).expect("a vote");
+                        all.count(&vote, &checked);
+                    }
+                }
+            }
+        }
+        all
+    }
+    fn stage(dice: &mut Dice, votes: &HeightVotes) -> Stage {
+        let mut stage = Stage::new();
+        stage.begin(7);
+        for _ in 0..dice.roll(14) {
+            let (n, round) = (1 + dice.roll(2), stage.round());
+            match dice.roll(9) {
+                0 => {
+                    stage.open(round + 1);
+                }
+                1 | 2 => {
+                    let p = Proposal { height: 7, round, pol_round: dice.one(&[-1, 0, 1]) as i32, id: id(n), ..Proposal::default() };
+                    stage.propose(Arc::new(p));
+                }
+                3 => {
+                    stage.collect(&id(n));
+                }
+                4 | 5 => {
+                    let header = stage.parts().map(|p| p.header.clone());
+                    for n in 1..3 {
+                        if header == Some(parts(n).header) && stage.part(7, parts(n).part(0).expect("a part")) && dice.roll(5) > 0 {
+                            stage.fill(block(n));
+                        }
+                    }
+                }
+                6 => stage.confirm(round, &id(n)),
+                7 => {
+                    if let Some(set) = votes.rounds.set(round, PREVOTE) {
+                        stage.precommit(set.ballots(), dice.roll(2) == 0);
+                    }
+                }
+                _ => {
+                    stage.enter(round, [PROPOSE, PREVOTED, PREVOTE_WAIT, PRECOMMITTED][dice.roll(4) as usize]);
+                }
+            }
+        }
+        if dice.roll(5) == 0 {
+            if let Some(set) = votes.rounds.set(stage.round(), PRECOMMIT) {
+                stage.commit(set);
+            }
+        }
+        stage
+    }
+    fn look(stage: &Stage) -> String {
+        format!(
+            "{:?}",
+            (
+                (stage.height(), stage.round(), stage.step(), stage.commit_round(), stage.waited(), stage.claims()),
+                stage.locked(),
+                (stage.locked_block().map(Held::id), stage.block().map(Held::id)),
+                stage.parts().map(|p| (&p.header, p.complete())),
+                stage.valid().as_ref().map(|(round, held)| (*round, held.id())),
+                stage.vote_time(0),
+            )
+        )
+    }
+    // Two equal states, and the votes.
+    fn each(mut check: impl FnMut(&mut Dice, Stage, Stage, &HeightVotes)) {
+        let members = validators();
+        for seed in 0..4000 {
+            let mut dice = Dice(seed);
+            let votes = votes(&mut dice, &members);
+            let mut again = Dice(dice.0);
+            let (a, b) = (stage(&mut dice, &votes), stage(&mut again, &votes));
+            assert_eq!(look(&a), look(&b));
+            check(&mut dice, a, b, &votes);
+        }
+    }
+
+    // The code of `bft_state.rt` before this module. `done` has its effects.
+    fn old_majority(votes: &HeightVotes, round: i32, kind: usize) -> Option<BlockId> {
+        votes.rounds.set(round, kind)?.majority().cloned()
+    }
+    fn old_proposed(stage: &Stage, votes: &HeightVotes) -> bool {
+        stage.claims().is_some_and(|round| round < 0 || old_majority(votes, round, PREVOTE).is_some())
+    }
+    fn old_prevoted(stage: &mut Stage, votes: &HeightVotes, round: i32, done: &mut Vec<String>) -> Prevoted {
+        let Some(set) = votes.rounds.set(round, PREVOTE) else {
+            return Prevoted::Stay;
+        };
+        stage.release(round, set.ballots());
+        if let Some(id) = set.majority().cloned()
+            && stage.learns(round, &id)
+        {
+            stage.confirm(round, &id);
+            if stage.prefer(&id) {
+                done.push(format!("fetch {id:?}"));
+            }
+            done.push("valid".to_string());
+        }
+        let ready = old_proposed(stage, votes);
+        let Some(set) = votes.rounds.set(round, PREVOTE) else {
+            return Prevoted::Stay;
+        };
+        stage.prevoted(set, ready)
+    }
+    fn old_complete(stage: &mut Stage, votes: &HeightVotes) -> Completed {
+        let round = stage.round();
+        let majority = old_majority(votes, round, PREVOTE);
+        if let Some(id) = &majority {
+            if !id.nil() {
+                stage.confirm(round, id);
+            }
+        }
+        if stage.step() <= PROPOSE && old_proposed(stage, votes) {
+            if majority.is_some() {
+                return Completed::Both;
+            }
+            return Completed::Prevote;
+        } else if stage.step() == COMMIT {
+            return Completed::Commit;
+        }
+        Completed::Nothing
+    }
+    // The block to validate, the vote, its block and the block to fetch.
+    type Cards = (Option<BlockId>, (usize, usize, BlockId), Option<BlockId>, Option<BlockId>);
+    fn old_precommit(stage: &mut Stage, votes: &HeightVotes, round: i32, extended: bool) -> Cards {
+        let pass = (None, choice::pass(round as usize).parts(), None, None);
+        let Some(id) = old_majority(votes, round, PREVOTE) else {
+            return pass;
+        };
+        let Some(set) = votes.rounds.set(round, PREVOTE) else {
+            return pass;
+        };
+        let prevotes = set.ballots();
+        let rival = stage.moves(prevotes).map(Held::id);
+        let (cast, choice) = stage.precommit(prevotes, extended);
+        let mut fetch = None;
+        let block = match cast {
+            Cast::Block => stage.locked_block().map(Held::id),
+            Cast::Nil => None,
+            Cast::Fetch => {
+                if stage.collect(&id) {
+                    fetch = Some(id);
+                }
+                None
+            }
+        };
+        (rival, choice.parts(), block, fetch)
+    }
+
+    #[test]
+    fn the_votes_decide_as_before() {
+        let mut seen = std::collections::BTreeMap::new();
+        each(|dice, mut a, mut b, votes| {
+            let round = if dice.roll(3) == 0 { dice.roll(4) as i32 } else { a.round() };
+            for kind in [PREVOTE, PRECOMMIT] {
+                assert_eq!(majority(votes, round, kind).cloned(), old_majority(votes, round, kind));
+                for index in 0..5 {
+                    let old = votes.rounds.set(round, kind).is_some_and(|s| s.vote(index).is_some());
+                    assert_eq!(voted(votes, round, kind, index), old);
+                }
+            }
+            assert_eq!(proposed(&a, votes), old_proposed(&a, votes));
+            let old = match votes.rounds.set(round, PRECOMMIT) {
+                Some(set) => (b.precommitted(set), set.all()),
+                None => (Precommitted::Stay, false),
+            };
+            assert_eq!(after_precommits(&a, votes, round), old);
+
+            let mut done = vec![];
+            let old = old_prevoted(&mut b, votes, round, &mut done);
+            let learned = learn(&mut a, votes, round);
+            let mut new = vec![];
+            if learned == Learned::Fetch {
+                new.push(format!("fetch {:?}", majority(votes, round, PREVOTE).expect("a majority")));
+            }
+            if learned != Learned::Nothing {
+                new.push("valid".to_string());
+            }
+            let next = after_prevotes(&a, votes, round);
+            assert_eq!((next, new, look(&a)), (old, done, look(&b)));
+            *seen.entry(format!("{learned:?}")).or_insert(0) += 1;
+            *seen.entry(format!("{next:?}")).or_insert(0) += 1;
+        });
+        assert!(seen.len() == 8 && seen.values().all(|n| *n > 20), "{seen:?}");
+    }
+
+    #[test]
+    fn a_complete_block_leads_on_as_before() {
+        let mut seen = std::collections::BTreeMap::new();
+        each(|_, mut a, mut b, votes| {
+            let round = a.commit_round().unwrap_or(a.round());
+            let old = b.parts().filter(|p| !p.complete()).map(|p| (round, p.header.clone()));
+            assert_eq!(missing(&a).map(|(round, p)| (round, p.header.clone())), old);
+            let next = complete(&mut a, votes);
+            assert_eq!((next, look(&a)), (old_complete(&mut b, votes), look(&b)));
+            *seen.entry(format!("{next:?} {}", old.is_some())).or_insert(0) += 1;
+        });
+        assert!(seen.len() >= 6, "{seen:?}");
+    }
+
+    #[test]
+    fn a_precommit_is_as_before() {
+        let mut seen = [0; 4];
+        each(|dice, mut a, mut b, votes| {
+            let (round, extended) = (a.round(), dice.roll(2) == 0);
+            let new = rival(&a, votes, round).map(Held::id);
+            let (cast, choice) = precommit(&mut a, votes, round, extended);
+            let mut fetch = None;
+            let block = match cast {
+                Cast::Block => a.locked_block().map(Held::id),
+                Cast::Nil => None,
+                Cast::Fetch => {
+                    if let Some(id) = majority(votes, round, PREVOTE).cloned()
+                        && a.collect(&id)
+                    {
+                        fetch = Some(id);
+                    }
+                    None
+                }
+            };
+            let new = (new, choice.parts(), block, fetch);
+            for (count, hit) in seen.iter_mut().zip([new.0.is_some(), new.1.2.nil(), new.2.is_some(), new.3.is_some()]) {
+                *count += hit as usize;
+            }
+            assert_eq!(new, old_precommit(&mut b, votes, round, extended));
+            assert_eq!(look(&a), look(&b));
+        });
+        assert!(seen.iter().all(|n| *n > 20), "{seen:?}");
+    }
+
+    #[test]
+    fn messages_go_where_they_went() {
+        each(|dice, a, _, _| {
+            let p = Proposal {
+                height: dice.one(&[7, 7, 7, 6]),
+                round: a.round() + (dice.roll(4) == 0) as i32,
+                pol_round: dice.one(&[-2, -1, 0, 1, 5]) as i32,
+                ..Proposal::default()
+            };
+            let old = if !a.expects(&p) {
+                Ok(false)
+            } else if !stage::sound(&p) {
+                Err("invalid majority round")
+            } else {
+                Ok(true)
+            };
+            assert_eq!(screen(&a, &p), old);
+
+            let v = vote(PREVOTE + dice.roll(2) as usize, dice.one(&[5, 6, 7, 8, i64::MAX]), 3, 1, 0);
+            let old = if turns::late(&v, a.height()) {
+                if a.step() != NEW_HEIGHT { Place::Nowhere } else { Place::Last }
+            } else if v.height != a.height() {
+                Place::Nowhere
+            } else {
+                Place::Present
+            };
+            assert_eq!(place(&a, &v), old);
+
+            let message = match dice.roll(3) {
+                0 => Message::Vote(v),
+                1 => Message::Proposal(Arc::new(p)),
+                _ => Message::Part(7, 2, parts(1).part(0).expect("a part").clone()),
+            };
+            for mine in [false, true] {
+                let vote = match &message {
+                    Message::Vote(v) if mine => Some(v.clone()),
+                    _ => None,
+                };
+                let round = match &message {
+                    Message::Proposal(p) if mine => p.round,
+                    _ => vote.as_ref().map_or(0, |v| v.round),
+                };
+                let new = own(mine, &message);
+                assert!(new.0 == vote && new.1 == round);
+            }
+
+            let round = dice.roll(5) as i32;
+            let old = (a.round() < round).then(|| round - a.round());
+            assert_eq!(turn(&a, round), old);
+        });
+        assert!(place(&Stage::new(), &vote(PRECOMMIT, i64::MAX, 0, 1, 0)) == Place::Nowhere);
+    }
+
+    #[test]
+    fn the_configuration_means_what_it_meant() {
+        let mut dice = Dice(1);
+        for _ in 0..2000 {
+            let mut some = || dice.one(&[0, 1, 5, 700, -3, i64::MAX, i64::MIN]);
+            let c = Config {
+                propose: some(),
+                propose_delta: some(),
+                prevote: some(),
+                prevote_delta: some(),
+                precommit: some(),
+                precommit_delta: some(),
+                empty_blocks_interval: some(),
+                double_sign_check: some(),
+                ..Config::default()
+            };
+            let t = Timeouts {
+                propose: some(),
+                propose_delta: some(),
+                prevote: some(),
+                prevote_delta: some(),
+                precommit: some(),
+                precommit_delta: some(),
+                ..Timeouts::default()
+            };
+            let (height, round) = (some(), some() as i32);
+            let old = [
+                (PROPOSE, ticker::wait((t.propose, t.propose_delta), (c.propose, c.propose_delta), round)),
+                (PREVOTE_WAIT, ticker::wait((t.prevote, t.prevote_delta), (c.prevote, c.prevote_delta), round)),
+                (PRECOMMIT_WAIT, ticker::wait((t.precommit, t.precommit_delta), (c.precommit, c.precommit_delta), round)),
+            ];
+            for (step, wait) in old {
+                assert_eq!(c.wait(&t, step, round), wait);
+            }
+            assert_eq!(c.recent(height), c.double_sign_check.min(height.wrapping_sub(1)));
+            let interval = c.empty_blocks_interval;
+            for (wait, proof) in [(false, false), (false, true), (true, false), (true, true)] {
+                let old = if wait && !proof {
+                    if interval > 0 { Opening::After(interval) } else { Opening::Wait }
+                } else {
+                    Opening::Propose
+                };
+                assert_eq!(c.opening(!wait || proof), old);
+            }
+        }
+    }
+
+    #[test]
+    fn the_rest_is_as_before() {
+        let set = validators();
+        let leader = set.leader().expect("a leader").address.clone();
+        assert!(leading(&leader, &set) && !leading(&[], &set));
+        assert!(!leading(&set.members[0].address, &set));
+        assert!(!leading(&[], &Validators::decode(&[]).expect("no validators")));
+        for (height, initial, last) in [(1, 1, true), (1, 1, false), (2, 1, true), (2, 1, false)] {
+            let old = if height == initial { Base::First } else if last { Base::Last } else { Base::Missing };
+            assert_eq!(base(height, initial, last), old);
+        }
+
+        let whole = parts(1);
+        let empty = PartSet::empty(&whole.header);
+        for (parts, most) in [(&whole, 9), (&whole, 8), (&empty, 9), (&empty, -1)] {
+            let old = if parts.size() as i64 > most {
+                Err("block is too large")
+            } else {
+                parts.data().ok_or("incomplete block").and_then(|raw| Block::decode(raw, LIMITS))
+            };
+            assert_eq!(rebuild(parts, most, LIMITS).map(|b| b.raw), old.map(|b| b.raw));
+        }
+
+        let mut ticker = Ticker::default();
+        assert_eq!(deadline(&None, &ticker), None);
+        ticker.schedule(5, Timeout { height: 7, round: 0, step: PROPOSE, duration: 10 });
+        assert_eq!(deadline(&None, &ticker), ticker.deadline());
+        let votes = VoteSet::new(&Arc::new(b"c".to_vec()), 7, 1, PRECOMMIT, false, &set);
+        let delay = Delay { height: 7, round: 1, until: 3, next: Next::Nothing, votes };
+        assert!(!delay.over(2) && delay.over(3) && delay.over(4));
+        for (kind, height, round) in [(PRECOMMIT, 7, 1), (PREVOTE, 7, 1), (PRECOMMIT, 6, 1), (PRECOMMIT, 7, 0)] {
+            assert_eq!(delay.counts(&vote(kind, height, round, 1, 0)), (kind, height, round) == (PRECOMMIT, 7, 1));
+        }
+        assert_eq!(deadline(&Some(delay), &ticker), Some(3));
+    }
+}

@@ -3,20 +3,21 @@
 pub use crate::v046_ibc_keys::connection as key;
 use crate::{
     ibc,
-    proto::{Msg, bytes},
+    proto::{Msg},
     txdecode::go_string,
-    v046_ctx::{Ctx, Go, Stop, fail},
-    v046_ends::{connection as encode, own_party, party},
+    v046_ctx::{Ctx, Go},
     v046_ibc_client::{
         self as client, Height, Proven, STORE, consensus_key, field, read_height,
-        self_height, state_key, text, unpack_state, validate_target,
+        self_height, state_key, unpack_state, validate_target,
     },
     v046_ibc_rules::is_past,
     v046_openings as rules,
+    v046_client_rules::number_after,
+    v046_clients::not_found,
+    v046_handshakes::{self as steps, connection_event as events, next_sequence},
 };
 
 const NEXT: &[u8] = b"nextConnectionSequence";
-const SPACE: &[u8] = b"connection";
 
 pub use rules::{connection_confirm as validate_confirm, connection_init as validate_init};
 pub fn validate_try(m: &Msg) -> Go<()> {
@@ -37,37 +38,20 @@ pub fn read(ctx: &mut Ctx, id: &[u8]) -> Go<Option<Vec<u8>>> {
 fn existing(ctx: &mut Ctx, id: &[u8]) -> Go<Vec<u8>> {
     match read(ctx, id)? {
         Some(raw) => Ok(raw),
-        None => fail(3, SPACE, format!("{}: connection not found", go_string(id))),
+        None => steps::no_connection(id),
     }
 }
 fn next_id(ctx: &mut Ctx) -> Go<Vec<u8>> {
-    let raw = ctx.get(STORE, NEXT)?;
-    let raw = raw.ok_or(Stop::Panic("next connection sequence is nil".into()))?;
-    let next = client::number(&raw)?;
-    ctx.set(STORE, NEXT, &(next.wrapping_add(1) as u64).to_be_bytes())?;
-    Ok(format!("connection-{next}").into_bytes())
+    let next = next_sequence(ctx.get(STORE, NEXT)?, "next connection sequence is nil")?;
+    ctx.set(STORE, NEXT, &number_after(next))?;
+    Ok(steps::numbered("connection-", next))
 }
 fn add_to_client(ctx: &mut Ctx, id: &[u8], connection: &[u8]) -> Go<()> {
     if client::read(ctx, id)?.is_none() {
-        let log = format!("{}: light client not found", go_string(id));
-        return fail(4, b"client", log);
+        return not_found(&go_string(id));
     }
-    let key = client::key(id, b"connections");
-    let mut paths = ctx.get(STORE, &key)?.unwrap_or_default();
-    bytes(&mut paths, 1, connection);
-    ctx.set(STORE, &key, &paths)
-}
-fn events(ctx: &mut Ctx, kind: &str, id: &[u8], own: &[u8], other: &Msg) {
-    ctx.emit(
-        kind.as_bytes(),
-        &[
-            (b"connection_id", id),
-            (b"client_id", own),
-            (b"counterparty_client_id", other.b(1)),
-            (b"counterparty_connection_id", other.b(2)),
-        ],
-    );
-    ctx.emit(b"message", &[(b"module", b"ibc_connection")]);
+    let paths = ctx.get(STORE, &client::key(id, b"connections"))?;
+    steps::add_path(ctx, id, paths, connection)
 }
 
 pub fn init(ctx: &mut Ctx, m: &Msg) -> Go<()> {
@@ -77,23 +61,16 @@ fn open_init(ctx: &mut Ctx, m: &Msg) -> Go<()> {
     let compatible = ibc::compatible_version();
     let chosen = match field(m, 3) {
         Some(v) if !ibc::supports_version(vec![&compatible], v)? => {
-            let log = "version is not supported: invalid connection version";
-            return fail(9, SPACE, log);
+            return steps::no_version();
         }
         Some(v) => v,
         None => &compatible,
     };
     let id = next_id(ctx)?;
-    let end = encode(m.b(1), &[chosen], 1, m.b(2), m.n(4));
-    ctx.set(STORE, &key(&id), &end)?;
+    steps::write_connection(ctx, &id, &steps::end_of_init(m, chosen))?;
     add_to_client(ctx, m.b(1), &id)?;
-    events(
-        ctx,
-        "connection_open_init",
-        &id,
-        m.b(1),
-        &Msg::parse(m.b(2))?,
-    );
+    let other = Msg::parse(m.b(2))?;
+    events(ctx, "connection_open_init", &id, m.b(1), other.b(1), other.b(2));
     Ok(())
 }
 
@@ -101,12 +78,7 @@ fn past_consensus(ctx: &Ctx, h: Height) -> Go<()> {
     is_past(h, self_height(ctx)?)
 }
 fn own_consensus(ctx: &mut Ctx, h: Height) -> Go<Vec<u8>> {
-    client::self_consensus(ctx, h).map_err(|e| {
-        e.wrap(&format!(
-            "self consensus state not found for height {}",
-            text(h)
-        ))
-    })
+    client::self_consensus(ctx, h).map_err(|e| e.wrap(&steps::no_own_state(h)))
 }
 // What the other chain has to prove for its side of a connection.
 struct Claim<'a> {
@@ -159,17 +131,12 @@ fn try_open(ctx: &mut Ctx, m: &Msg, target: &client::Client) -> Go<()> {
     let consensus = own_consensus(ctx, consensus_height)?;
     let other = Msg::parse(m.b(4))?;
     let versions = m.many(6);
-    let expected = encode(other.b(1), &versions, 1, &own_party(m.b(1), b""), m.n(5));
+    let expected = steps::other_end(&other, &versions, 1, m.b(1), b"", m.n(5));
     let Some(version) = ibc::pick_version(versions.clone())? else {
         let list = versions.iter().map(|v| ibc::version_text(v));
-        let log = format!(
-            "failed to find a matching counterparty version ([{}]) from the supported version list ([{}]): connection version negotiation failed",
-            list.collect::<Vec<_>>().join(" "),
-            ibc::version_text(&ibc::compatible_version())
-        );
-        return fail(10, SPACE, log);
+        return steps::no_common(&list.collect::<Vec<_>>(), &ibc::version_text(&ibc::compatible_version()));
     };
-    let end = encode(m.b(1), &[&version], 2, m.b(4), m.n(5));
+    let end = steps::end_of_try(m, &version);
     Claim {
         end: &end,
         target,
@@ -182,24 +149,15 @@ fn try_open(ctx: &mut Ctx, m: &Msg, target: &client::Client) -> Go<()> {
         proofs: [m.b(8), m.b(9), m.b(10)],
     }
     .verify(ctx)?;
-    add_to_client(ctx, m.b(1), &id).map_err(|e| {
-        e.wrap(&format!(
-            "failed to add connection with ID {} to client with ID {}",
-            go_string(&id),
-            go_string(m.b(1))
-        ))
-    })?;
-    ctx.set(STORE, &key(&id), &end)?;
-    events(ctx, "connection_open_try", &id, m.b(1), &other);
+    add_to_client(ctx, m.b(1), &id).map_err(|e| e.wrap(&steps::not_added(&id, m.b(1))))?;
+    steps::write_connection(ctx, &id, &end)?;
+    events(ctx, "connection_open_try", &id, m.b(1), other.b(1), other.b(2));
     Ok(())
 }
 
 pub fn open_ack(ctx: &mut Ctx, m: &Msg) -> Go<()> {
     let target = unpack_state(field(m, 4))?;
     ack(ctx, m, &target).map_err(|e| e.wrap("connection handshake open ack failed"))
-}
-fn wrong_state<T>(why: String) -> Go<T> {
-    fail(6, SPACE, format!("{why}: invalid connection state"))
 }
 fn ack(ctx: &mut Ctx, m: &Msg, target: &client::Client) -> Go<()> {
     let consensus_height = read_height(m.b(9))?;
@@ -209,21 +167,12 @@ fn ack(ctx: &mut Ctx, m: &Msg, target: &client::Client) -> Go<()> {
     let end = Msg::parse(&raw)?;
     rules::is_at(end.n(3), 1, "INIT")?;
     if !ibc::supports_version(end.many(2), version)? {
-        return wrong_state(format!(
-            "the counterparty selected version {} is not supported by versions selected on INIT",
-            ibc::version_text(version)
-        ));
+        return steps::not_offered(&ibc::version_text(version));
     }
     client::validate_self(ctx, target)?;
     let consensus = own_consensus(ctx, consensus_height)?;
     let other = Msg::parse(end.b(4))?;
-    let expected = encode(
-        other.b(1),
-        &[version],
-        2,
-        &own_party(end.b(1), id),
-        end.n(5),
-    );
+    let expected = steps::other_end(&other, &[version], 2, end.b(1), id, end.n(5));
     Claim {
         end: &raw,
         target,
@@ -236,16 +185,8 @@ fn ack(ctx: &mut Ctx, m: &Msg, target: &client::Client) -> Go<()> {
         proofs: [m.b(6), m.b(7), m.b(8)],
     }
     .verify(ctx)?;
-    let other = party(other.b(1), m.b(2), other.b(3));
-    let next = encode(end.b(1), &[version], 3, &other, end.n(5));
-    ctx.set(STORE, &key(id), &next)?;
-    events(
-        ctx,
-        "connection_open_ack",
-        id,
-        end.b(1),
-        &Msg::parse(&other)?,
-    );
+    steps::write_connection(ctx, id, &steps::end_of_ack(&end, &other, version, m.b(2)))?;
+    events(ctx, "connection_open_ack", id, end.b(1), other.b(1), m.b(2));
     Ok(())
 }
 
@@ -259,12 +200,11 @@ fn open_confirm(ctx: &mut Ctx, m: &Msg) -> Go<()> {
     rules::is_at(end.n(3), 2, "TRYOPEN")?;
     let other = Msg::parse(end.b(4))?;
     let versions = end.many(2);
-    let expected = encode(other.b(1), &versions, 3, &own_party(end.b(1), id), end.n(5));
+    let expected = steps::other_end(&other, &versions, 3, end.b(1), id, end.n(5));
     let (h, path) = (read_height(m.b(3))?, key(other.b(2)));
     let value = Proven::Connection(&expected);
     client::verify(ctx, &raw, h, m.b(2), &path, &value)?;
-    let next = encode(end.b(1), &versions, 3, end.b(4), end.n(5));
-    ctx.set(STORE, &key(id), &next)?;
-    events(ctx, "connection_open_confirm", id, end.b(1), &other);
+    steps::write_connection(ctx, id, &steps::end_of_confirm(&end, &versions))?;
+    events(ctx, "connection_open_confirm", id, end.b(1), other.b(1), other.b(2));
     Ok(())
 }

@@ -2,14 +2,15 @@
 // or a channel to its application.
 use crate::{
     ibc,
-    proto::{Msg, integer, message},
+    proto::{Msg},
     txdecode::go_string,
     v046_cap as cap,
-    v046_ctx::{Ctx, Go, Stop, fail, panic},
-    v046_ends::optional,
+    v046_ctx::{Ctx, Go, Stop, fail},
     v046_ibc_client::{Proven, STORE, number, read_height, verify},
     v046_ibc_connection as connection,
-    v046_ibc_host as host, v046_ibc_transfer as transfer, v046_openings as rules, v046_owners,
+    v046_ibc_host as host, v046_ibc_transfer as transfer, v046_openings as rules,
+    v046_client_rules::number_after,
+    v046_handshakes::{self as steps, channel_event as event, next_sequence},
 };
 
 pub use crate::v046_channels::{bad_state, both_ids, channel_state, mirror, not_owned, order_name, other_hops};
@@ -24,6 +25,7 @@ pub const OPEN: usize = 3;
 pub const CLOSED: usize = 4;
 
 pub use crate::v046_ends::Channel;
+pub use crate::v046_handshakes::{App, message_event, set_sequence, start_sequences, write_channel as write};
 
 pub fn read(ctx: &mut Ctx, port: &[u8], id: &[u8]) -> Go<Option<Channel>> {
     match ctx.get(STORE, &key(port, id))? {
@@ -31,53 +33,23 @@ pub fn read(ctx: &mut Ctx, port: &[u8], id: &[u8]) -> Go<Option<Channel>> {
         None => Ok(None),
     }
 }
-pub fn write(ctx: &mut Ctx, port: &[u8], id: &[u8], channel: &Channel) -> Go<()> {
-    ctx.set(STORE, &key(port, id), &channel.encode())
-}
 pub fn sequence(ctx: &mut Ctx, kind: &str, port: &[u8], id: &[u8]) -> Go<Option<usize>> {
     match ctx.get(STORE, &path(kind, port, id))? {
         Some(raw) => Ok(Some(number(&raw)?)),
         None => Ok(None),
     }
 }
-pub fn set_sequence(ctx: &mut Ctx, kind: &str, port: &[u8], id: &[u8], n: usize) -> Go<()> {
-    ctx.set(STORE, &path(kind, port, id), &(n as u64).to_be_bytes())
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum App {
-    Transfer,
-    Host,
-}
 // The application that owns a capability together with the ibc module.
 pub fn route(ctx: &mut Ctx, name: &[u8]) -> Go<(App, usize)> {
     let (owners, index) = cap::lookup(ctx, "ibc", name)
         .map_err(|e| e.wrap("could not retrieve module from port-id"))?;
-    let Some(module) = v046_owners::app(&owners) else {
-        let list: Vec<_> = owners.iter().map(|o| go_string(&o.module)).collect();
-        return panic(format!(
-            "capability should only be owned by port or channel owner and ibc module, multiple owners currently not supported, owners: [{}]",
-            list.join(" ")
-        ));
-    };
-    match module {
-        b"transfer" => Ok((App::Transfer, index)),
-        b"icahost" => Ok((App::Host, index)),
-        _ => fail(
-            5,
-            b"port",
-            format!(
-                "route not found to module: {}: route not found",
-                go_string(module)
-            ),
-        ),
-    }
+    Ok((steps::application(&owners)?, index))
 }
 // Bind a port and return its capability.
 pub fn bind(ctx: &mut Ctx, port: &[u8]) -> Go<usize> {
     let name = port_name(port);
     if cap::get(ctx, "ibc", &name)?.is_some() {
-        return panic(format!("port {} is already bound", go_string(port)));
+        return steps::bound(port);
     }
     cap::new(ctx, "ibc", &name)
 }
@@ -90,26 +62,19 @@ pub use rules::{
 pub fn existing(ctx: &mut Ctx, port: &[u8], id: &[u8], log: String) -> Go<Channel> {
     match read(ctx, port, id)? {
         Some(channel) => Ok(channel),
-        None => fail(3, SPACE, format!("{log}: channel not found")),
+        None => steps::no_channel(&log),
     }
 }
 fn authenticate(ctx: &mut Ctx, index: usize, port: &[u8], id: &[u8]) -> Go<()> {
     if cap::authenticate(ctx, "ibc", index, &name(port, id))? {
         return Ok(());
     }
-    not_owned(format!(
-        "caller does not own capability for channel, {}",
-        both_ids(port, id)
-    ))
+    steps::foreign_channel(port, id)
 }
 pub fn find_connection(ctx: &mut Ctx, id: &[u8]) -> Go<Vec<u8>> {
     match connection::read(ctx, id)? {
         Some(raw) => Ok(raw),
-        None => fail(
-            3,
-            b"connection",
-            format!("{}: connection not found", go_string(id)),
-        ),
+        None => steps::no_connection(id),
     }
 }
 pub fn open_connection(ctx: &mut Ctx, id: &[u8]) -> Go<Vec<u8>> {
@@ -124,62 +89,24 @@ fn negotiated(end: &[u8], order: usize) -> Go<()> {
         return fail(9, b"connection", ibc::single_version(&versions));
     };
     let order = order_name(order);
-    if !Msg::parse(version)?.many(2).contains(&order.as_bytes()) {
-        let log = format!(
-            "connection version {} does not support channel ordering: {order}: invalid connection version",
-            ibc::version_text(version)
-        );
-        return fail(9, b"connection", log);
+    if !steps::supports(version, &order)? {
+        return steps::no_order(&ibc::version_text(version), &order);
     }
     Ok(())
 }
 fn next_id(ctx: &mut Ctx) -> Go<Vec<u8>> {
-    let raw = ctx.get(STORE, NEXT)?;
-    let raw = raw.ok_or(Stop::Panic("next channel sequence is nil".into()))?;
-    let next = number(&raw)?;
-    ctx.set(STORE, NEXT, &(next.wrapping_add(1) as u64).to_be_bytes())?;
-    Ok(format!("channel-{next}").into_bytes())
+    let next = next_sequence(ctx.get(STORE, NEXT)?, "next channel sequence is nil")?;
+    ctx.set(STORE, NEXT, &number_after(next))?;
+    Ok(steps::numbered("channel-", next))
 }
 fn authenticate_port(ctx: &mut Ctx, index: usize, port: &[u8]) -> Go<()> {
     if cap::authenticate(ctx, "ibc", index, &port_name(port))? {
         return Ok(());
     }
-    let port = go_string(port);
-    let log = format!("caller does not own port capability for port ID {port}: invalid port");
-    fail(4, b"port", log)
+    steps::foreign_port(port)
 }
 fn new_capability(ctx: &mut Ctx, port: &[u8], id: &[u8]) -> Go<usize> {
-    cap::new(ctx, "ibc", &name(port, id)).map_err(|e| {
-        e.wrap(&format!(
-            "could not create channel capability for port ID {} and channel ID {}",
-            go_string(port),
-            go_string(id)
-        ))
-    })
-}
-fn start_sequences(ctx: &mut Ctx, port: &[u8], id: &[u8]) -> Go<()> {
-    for kind in ["nextSequenceSend", "nextSequenceRecv", "nextSequenceAck"] {
-        set_sequence(ctx, kind, port, id, 1)?;
-    }
-    Ok(())
-}
-fn event(ctx: &mut Ctx, kind: &str, port: &[u8], id: &[u8], c: &Channel, version: bool) -> Go<()> {
-    let mut attrs: Vec<(&[u8], &[u8])> = vec![
-        (b"port_id", port),
-        (b"channel_id", id),
-        (b"counterparty_port_id", &c.port),
-        (b"counterparty_channel_id", &c.id),
-        (b"connection_id", c.hop()?),
-    ];
-    if version {
-        attrs.push((b"version", &c.version));
-    }
-    ctx.emit(kind.as_bytes(), &attrs);
-    message_event(ctx);
-    Ok(())
-}
-pub fn message_event(ctx: &mut Ctx) {
-    ctx.emit(b"message", &[(b"module", b"ibc_channel")]);
+    cap::new(ctx, "ibc", &name(port, id)).map_err(|e| e.wrap(&steps::no_capability(port, id)))
 }
 
 // What an application learns about a channel that opens.
@@ -193,8 +120,7 @@ pub struct Opening<'a> {
     pub version: &'a [u8],
 }
 fn callback(what: &str, port: &[u8], id: &[u8]) -> impl Fn(Stop) -> Stop {
-    let (port, id) = (go_string(port), go_string(id));
-    let log = format!("channel {what} callback failed for port ID: {port}, channel ID: {id}");
+    let log = steps::callback(what, port, id);
     move |e| e.wrap(&log)
 }
 
@@ -222,9 +148,7 @@ pub fn init(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
     write(ctx, port, &id, &c)?;
     start_sequences(ctx, port, &id)?;
     event(ctx, "channel_open_init", port, &id, &c, true)?;
-    let mut response = message(1, &id);
-    optional(&mut response, 2, &c.version);
-    Ok(response)
+    Ok(steps::init_response(&id, &c.version))
 }
 fn open_init(ctx: &mut Ctx, port: &[u8], index: usize, c: &Channel) -> Go<(Vec<u8>, usize)> {
     let end = find_connection(ctx, c.hop()?)?;
@@ -259,9 +183,7 @@ pub fn open_try(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
     c.version = version;
     write(ctx, port, &id, &c)?;
     event(ctx, "channel_open_try", port, &id, &c, true)?;
-    let mut response = vec![];
-    optional(&mut response, 1, &c.version);
-    Ok(response)
+    Ok(steps::try_response(&c.version))
 }
 fn try_open(
     ctx: &mut Ctx,
@@ -274,14 +196,7 @@ fn try_open(
     authenticate_port(ctx, index, port)?;
     let end = open_connection(ctx, c.hop()?)?;
     negotiated(&end, c.order)?;
-    let expected = Channel {
-        state: INIT,
-        order: c.order,
-        port: port.to_vec(),
-        id: vec![],
-        hops: other_hops(&end)?,
-        version: m.b(4).to_vec(),
-    };
+    let expected = steps::expected(&end, INIT, c.order, port, b"", m.b(4))?;
     prove(ctx, &end, m.b(6), m.b(5), &c.port, &c.id, &expected)?;
     let capability = new_capability(ctx, port, &id)?;
     Ok((id, capability))
@@ -329,20 +244,10 @@ pub fn ack(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
 fn open_ack(ctx: &mut Ctx, m: &Msg, index: usize) -> Go<()> {
     let (port, id) = (m.b(1), m.b(2));
     let c = existing(ctx, port, id, both_ids(port, id))?;
-    if c.state != INIT {
-        let state = channel_state(c.state);
-        return bad_state(format!("channel state should be INIT (got {state})"));
-    }
+    steps::is_init(c.state)?;
     authenticate(ctx, index, port, id)?;
     let end = open_connection(ctx, c.hop()?)?;
-    let expected = Channel {
-        state: TRYOPEN,
-        order: c.order,
-        port: port.to_vec(),
-        id: id.to_vec(),
-        hops: other_hops(&end)?,
-        version: m.b(4).to_vec(),
-    };
+    let expected = steps::expected(&end, TRYOPEN, c.order, port, id, m.b(4))?;
     prove(ctx, &end, m.b(6), m.b(5), &c.port, m.b(3), &expected)
 }
 
@@ -364,10 +269,7 @@ pub fn confirm(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
 fn open_confirm(ctx: &mut Ctx, m: &Msg, index: usize) -> Go<()> {
     let (port, id) = (m.b(1), m.b(2));
     let c = existing(ctx, port, id, both_ids(port, id))?;
-    if c.state != TRYOPEN {
-        let state = channel_state(c.state);
-        return bad_state(format!("channel state is not TRYOPEN (got {state})"));
-    }
+    steps::is_tryopen(c.state)?;
     authenticate(ctx, index, port, id)?;
     let end = open_connection(ctx, c.hop()?)?;
     let expected = mirror(&end, port, id, &c, OPEN)?;
@@ -394,9 +296,7 @@ fn close(ctx: &mut Ctx, m: &Msg, index: usize) -> Go<()> {
         );
     }
     let mut c = existing(ctx, port, id, both_ids(port, id))?;
-    if c.state == CLOSED {
-        return bad_state("channel is already CLOSED".into());
-    }
+    steps::not_closed(c.state, "channel is already CLOSED")?;
     let end = open_connection(ctx, c.hop()?)?;
     let expected = mirror(&end, port, id, &c, CLOSED)?;
     prove(ctx, &end, m.b(4), m.b(3), &c.port, &c.id, &expected)?;

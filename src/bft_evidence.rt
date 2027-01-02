@@ -9,8 +9,9 @@ use crate::{
     channels::EVIDENCE,
     evidence::{validate, verify},
     evidence_asks::{self as asks, Past},
-    evidence_table::{COMMIT, EXPIRE, Item, PEND, Table},
-    exhibits::{Parsed, parse, record},
+    evidence_ledger::{Ledger, heights, lasting, pends, timely},
+    evidence_table::Item,
+    exhibits::{Parsed, parse},
     hosts::AnyRecords,
     maps::{BTreeMap, BTreeSet},
     mconn::Channel,
@@ -27,7 +28,6 @@ use std::{
     time::Duration,
 };
 
-const REPORTS: usize = 10_000;
 // Headers and validators of the heights that evidence was about.
 const CACHED: usize = 16;
 // Go sends all evidence again after this time.
@@ -35,10 +35,7 @@ const REPEAT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_millis(100);
 
 struct State {
-    point: Point,
-    table: Table,
-    // Conflicting votes whose block has no time yet.
-    reports: Vec<(Vote, Vote)>,
+    ledger: Ledger,
     file: File,
     path: PathBuf,
     written: usize,
@@ -57,8 +54,7 @@ impl State {
         let mut rest = data;
         while let Some((body, next)) = asks::first(rest) {
             rest = next;
-            let (kind, key, time, raw) = asks::read(body)?;
-            self.table.replay(kind, key, time, raw.to_vec())?;
+            self.ledger.replay(body)?;
         }
         // A crash can cut only the last record. The rewrite drops it.
         Ok(())
@@ -76,7 +72,7 @@ impl State {
     }
     // Write a new file without old records, and put it in place.
     fn rewrite(&mut self) -> Res<()> {
-        let data = self.table.image();
+        let data = self.ledger.table.image();
         let new = self.path.with_extension("new");
         let mut file = File::create(&new).map_err(|_| "evidence file")?;
         file.write_all(&data)
@@ -94,13 +90,11 @@ impl State {
     // Keep evidence that was verified. False means that it is not new, or that
     // there is no room for it now.
     fn admit(&mut self, parsed: &Parsed, raw: &[u8]) -> Res<bool> {
-        let key = &parsed.key;
-        if !self.table.admits(key, raw.len()) {
+        if !self.ledger.table.admits(&parsed.key, raw.len()) {
             return Ok(false);
         }
-        self.write(&record(PEND, key, parsed.time, raw))?;
-        self.table
-            .insert(key.clone(), parsed.time, raw.to_vec());
+        self.write(&pends(parsed, raw))?;
+        self.ledger.enter(parsed, raw);
         Ok(true)
     }
 }
@@ -117,9 +111,7 @@ impl Pool {
         let mut data = vec![];
         file.read_to_end(&mut data).map_err(|_| "evidence read")?;
         let mut state = State {
-            point,
-            table: Table::new(),
-            reports: vec![],
+            ledger: Ledger::new(point),
             file,
             path: path.into(),
             written: 0,
@@ -138,7 +130,7 @@ impl Pool {
     // The evidence for a proposal, encoded as EvidenceList. Its size is at most
     // the limit, and -1 stands for no limit.
     pub fn pending(&self, max_bytes: i64) -> Vec<u8> {
-        lock(&self.state).table.proposal(max_bytes)
+        lock(&self.state).ledger.table.proposal(max_bytes)
     }
 
     // Check the evidence of a proposed block, as the encoded EvidenceList. The
@@ -148,11 +140,9 @@ impl Pool {
         let mut seen = BTreeSet::new();
         for raw in Msg::parse(&list)?.many(1) {
             let parsed = parse(raw)?;
-            // Another conflicting block can have the same hash, so a light
-            // client attack is always verified.
-            let known = parsed.kind == 1 && lock(&self.state).table.is_pending(&parsed.key);
+            let known = lock(&self.state).ledger.verified(&parsed);
             if !known {
-                if lock(&self.state).table.is_committed(&parsed.key) {
+                if lock(&self.state).ledger.table.is_committed(&parsed.key) {
                     return Err("evidence was already committed");
                 }
                 self.verify(raw, &parsed)?;
@@ -169,12 +159,8 @@ impl Pool {
     pub fn add(&self, raw: &[u8]) -> Res<()> {
         let raw = canon::evidence(raw)?;
         let parsed = parse(&raw)?;
-        {
-            let state = lock(&self.state);
-            // A peer that is behind can send what is already in a block.
-            if state.table.is_pending(&parsed.key) || state.table.is_committed(&parsed.key) {
-                return Ok(());
-            }
+        if lock(&self.state).ledger.known(&parsed.key) {
+            return Ok(());
         }
         self.verify(&raw, &parsed)?;
         self.admit(&raw, &parsed);
@@ -192,24 +178,14 @@ impl Pool {
     // A validator signed two votes for one step (Executor::conflict). The
     // evidence is made in `update`, because it needs the time of that block.
     pub fn report(&self, first: &Vote, second: &Vote) {
-        let mut state = lock(&self.state);
-        if state.reports.len() < REPORTS {
-            state.reports.push((first.clone(), second.clone()));
-        }
+        lock(&self.state).ledger.report(first, second);
     }
 
     // A block was applied. `records` must have it. `list` is its EvidenceList.
     // The same block can come again after a crash.
     pub fn update(&self, point: Point, list: &[u8]) -> Res<()> {
-        let reports = {
-            let mut state = lock(&self.state);
-            if point.height < state.point.height {
-                return Err("evidence pool is ahead of the state");
-            }
-            std::mem::take(&mut state.reports)
-        };
-        // Votes of a later height cannot come from the core.
-        let reports = reports.iter().filter(|(a, _)| a.height <= point.height);
+        let reports = lock(&self.state).ledger.reports(point.height)?;
+        let reports = reports.iter().filter(|(a, _)| timely(a, point.height));
         let made: Vec<_> = reports.filter_map(|(a, b)| self.accuse(a, b)).collect();
         let list = canon::evidence_list(list)?;
         let mut state = lock(&self.state);
@@ -217,20 +193,14 @@ impl Pool {
             let parsed = parse(&raw)?;
             state.admit(&parsed, &raw)?;
         }
-        state.point = point;
+        state.ledger.point = point;
         let mut log = vec![];
         for raw in Msg::parse(&list)?.many(1) {
-            let parsed = parse(raw)?;
-            log.extend(record(COMMIT, &parsed.key, parsed.time, &[]));
-            state.table.commit(parsed.key, parsed.time);
+            log.extend(state.ledger.commit(parse(raw)?));
         }
-        // Expired evidence is refused for its age, so we can forget it.
-        let now = &mut *state;
-        for (key, time) in now.table.expire(&now.point) {
-            log.extend(record(EXPIRE, &key, time, &[]));
-        }
+        log.extend(state.ledger.expire());
         state.write(&log)?;
-        if state.table.outgrown(state.written) {
+        if state.ledger.table.outgrown(state.written) {
             state.rewrite()?;
         }
         drop(state);
@@ -249,7 +219,7 @@ impl Pool {
             .record(height.wrapping_add(1))?
             .unwrap_or_default();
         let past = Arc::new(asks::past(&raw, &next)?);
-        if !past.commit.is_empty() {
+        if lasting(&past) {
             let mut cache = lock(&self.past);
             if cache.len() >= CACHED {
                 cache.pop_first();
@@ -260,18 +230,15 @@ impl Pool {
     }
     // Verify evidence against the chain.
     fn verify(&self, raw: &[u8], parsed: &Parsed) -> Res<()> {
-        let point = lock(&self.state).point.clone();
+        let point = lock(&self.state).ledger.point.clone();
         let tip = self.records.range().1;
         let item = Msg::parse(raw)?;
         let e = Msg::parse(item.b(parsed.kind))?;
         let height = parsed.key.0;
         let mut q = asks::question(&point, tip);
-        let mut heights = vec![height];
-        if parsed.kind == 2 {
-            heights.push(asks::rival(&e, tip)?);
-        }
-        heights.dedup();
-        for h in heights {
+        let rival = if parsed.kind == 2 { Some(asks::rival(&e, tip)?) } else { None };
+        let (first, other) = heights(height, rival);
+        for h in std::iter::once(first).chain(other) {
             asks::recall(&mut q, h, &*self.past(h)?);
         }
         verify(&Msg::parse(&q)?, &e, parsed.kind, height as usize)
@@ -291,20 +258,21 @@ impl Pool {
         if state.stopped {
             return None;
         }
-        if let Some(found) = state.table.after(number) {
+        if let Some(found) = state.ledger.table.after(number) {
             return Some(found);
         }
-        let last = state.table.last();
+        let last = state.ledger.table.last();
         drop(state);
         wait_at_most(&self.arrived, &self.state, wait, |s| {
-            !s.stopped && s.table.last() == last
+            !s.stopped && s.ledger.table.last() == last
         })
+        .ledger
         .table
         .after(number)
     }
     // Whether a peer at this height can check evidence of another height.
     fn suits(&self, peer: i64, height: i64) -> bool {
-        asks::suits(peer, height, lock(&self.state).point.max_age_blocks)
+        asks::suits(peer, height, lock(&self.state).ledger.point.max_age_blocks)
     }
 }
 

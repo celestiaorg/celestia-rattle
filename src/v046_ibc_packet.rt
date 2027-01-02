@@ -1,125 +1,48 @@
 // Packets of ibc-go v6: send, receive, acknowledge and time out.
 use crate::{
-    deadline::{Moment, passed},
     ibc,
     proto::Msg,
     txdecode::go_string,
     v046_cap as cap,
-    v046_ctx::{Ctx, Go, fail, panic},
+    v046_ctx::{Ctx, Go, fail},
     v046_ibc_channel::{
-        App, CLOSED, Channel, ORDERED, SPACE, UNORDERED, bad_state, both_ids,
-        existing, find_connection, message_event, mirror, name, not_owned, open_connection,
-        order_name, path, prove, route, sequence, set_sequence, write,
+        App, CLOSED, ORDERED, UNORDERED, both_ids,
+        existing, find_connection, mirror, name, open_connection,
+        path, prove, route, sequence, set_sequence, write,
     },
     v046_ibc_client::{
-        self as client, Height, Proven, STORE, checked, inactive, read_height, self_height,
-        text, verify,
+        self as client, Height, Proven, STORE, checked, read_height, self_height,
+        verify,
     },
     v046_ibc_forward as forward, v046_ibc_host as host,
-    v046_channels::{done, invalid, matches as same, out_of_order},
+    v046_channels::{done, matches as same},
     v046_openings as rules,
     v046_ibc_keys::{commitment as commitment_key, packet as packet_key},
-    v046_paths::{Turn, turn},
+    v046_client_rules::active,
+    v046_handshakes as steps,
+    v046_packet_rules::{self as checks, Shows, commitment, packet_event as event},
 };
 
-// An acknowledgement and if it reports success.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Ack {
-    pub ok: bool,
-    pub raw: Vec<u8>,
-}
-impl Ack {
-    pub fn result(value: &[u8]) -> Self {
-        let value = crate::show::lossy(&crate::payment::base64(value));
-        Self {
-            ok: true,
-            raw: format!("{{\"result\":\"{value}\"}}").into_bytes(),
-        }
-    }
-    pub fn error(text: &str) -> Self {
-        let text = crate::amino::quote(text.as_bytes());
-        Self {
-            ok: false,
-            raw: format!("{{\"error\":{text}}}").into_bytes(),
-        }
-    }
-    // The acknowledgement of an error has only its code, because the text of
-    // an error is not the same on all nodes.
-    pub fn refusal(code: usize) -> Self {
-        Self::error(&format!(
-            "ABCI code: {code}: error handling packet: see events for details"
-        ))
-    }
-}
+pub use crate::v046_packet_rules::Ack;
 
 pub use rules::{
     packet_acknowledge as validate_acknowledge, packet_receive as validate_receive, packet_timeout as validate_timeout,
     packet_timeout_on_close as validate_timeout_on_close,
 };
 
-fn commitment(p: &Msg) -> Go<Vec<u8>> {
-    Ok(ibc::commitment(p.b(6), &Msg::parse(p.b(7))?, p.n(8)))
-}
 fn time(nanos: usize) -> Go<String> {
     Ok(ibc::utc(nanos as i64 as i128)?)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Part {
-    Data,
-    Ordering,
-    Connection,
-}
-fn event(ctx: &mut Ctx, kind: &str, p: &Msg, c: &Channel, parts: &[Part], ack: &[u8]) -> Go<()> {
-    let hex = |raw: &[u8]| crate::table::tail(&crate::hyperlane::hex(raw), 2).to_vec();
-    let (data, ack_hex) = (hex(p.b(6)), hex(ack));
-    let height = text(read_height(p.b(7))?);
-    let (timeout, n) = (p.n(8).to_string(), p.n(1).to_string());
-    let order = order_name(c.order);
-    let mut attrs: Vec<(&[u8], &[u8])> = vec![];
-    if parts.contains(&Part::Data) {
-        attrs.push((b"packet_data", p.b(6)));
-        attrs.push((b"packet_data_hex", &data));
-    }
-    attrs.extend([
-        (b"packet_timeout_height".as_slice(), height.as_bytes()),
-        (b"packet_timeout_timestamp", timeout.as_bytes()),
-        (b"packet_sequence", n.as_bytes()),
-        (b"packet_src_port", p.b(2)),
-        (b"packet_src_channel", p.b(3)),
-        (b"packet_dst_port", p.b(4)),
-        (b"packet_dst_channel", p.b(5)),
-    ]);
-    if !ack.is_empty() {
-        attrs.push((b"packet_ack", ack));
-        attrs.push((b"packet_ack_hex", &ack_hex));
-    }
-    if parts.contains(&Part::Ordering) {
-        attrs.push((b"packet_channel_ordering", order.as_bytes()));
-    }
-    if parts.contains(&Part::Connection) {
-        attrs.push((b"packet_connection", c.hop()?));
-    }
-    ctx.emit(kind.as_bytes(), &attrs);
-    message_event(ctx);
-    Ok(())
-}
-const ALL: &[Part] = &[Part::Data, Part::Ordering, Part::Connection];
+const ALL: Shows = Shows { data: true, order: true, connection: true };
 
-fn moment(h: Height, time: usize) -> Moment {
-    Moment { revision: h.0, height: h.1, time }
-}
 // The time of the other chain at a height.
 fn timestamp(ctx: &mut Ctx, end: &[u8], h: Height) -> Go<usize> {
     let end = Msg::parse(end)?;
     let id = end.b(1);
     match client::timestamp(ctx, id, h)? {
         Some(at) => Ok(at),
-        None => {
-            let (id, h) = (go_string(id), text(h));
-            let log = format!("clientID ({id}), height ({h}): consensus state not found");
-            fail(7, b"client", log)
-        }
+        None => checks::no_state(id, h),
     }
 }
 
@@ -133,20 +56,12 @@ pub fn send(
     data: &[u8],
 ) -> Go<usize> {
     let c = existing(ctx, port, id, go_string(id))?;
-    if c.state == CLOSED {
-        return bad_state("channel is CLOSED (got STATE_CLOSED)".into());
-    }
+    steps::not_closed(c.state, "channel is CLOSED (got STATE_CLOSED)")?;
     if !cap::authenticate(ctx, "ibc", index, &name(port, id))? {
-        let ids = both_ids(port, id);
-        return not_owned(format!("caller does not own capability for channel, {ids}"));
+        return steps::foreign_channel(port, id);
     }
     let Some(n) = sequence(ctx, "nextSequenceSend", port, id)? else {
-        let log = format!(
-            "source port: {}, source channel: {}: sequence send not found",
-            go_string(port),
-            go_string(id)
-        );
-        return fail(10, SPACE, log);
+        return checks::no_sequence(10, "source", "send", port, id);
     };
     let raw = rules::sent(n, port, id, &c, data, timeout.0, timeout.1);
     let p = Msg::parse(&raw)?;
@@ -158,35 +73,18 @@ pub fn send(
         return fail(7, b"client", "consensus state not found");
     };
     let status = client::status(ctx, &other, &state)?;
-    if status != "Active" {
-        let other = go_string(&other);
-        return inactive(format!(
-            "cannot send packet using client ({other}) with status {status}"
-        ));
-    }
+    active(status, "cannot send packet using client", &other, "with status")?;
     let (latest, target) = (state.latest()?, read_height(timeout.0)?);
-    if passed(moment(target, 0), moment(latest, 0)) {
-        let log = format!(
-            "receiving chain block height >= packet timeout height ({} >= {}): packet timeout",
-            text(latest),
-            text(target)
-        );
-        return fail(14, SPACE, log);
-    }
+    checks::height_left("receiving chain ", latest, target)?;
     if state.kind != client::Kind::Solo {
         let now = timestamp(ctx, &end, latest)?;
-        if passed(moment((0, 0), timeout.1), moment(latest, now)) {
-            let log = format!(
-                "receiving chain block timestamp >= packet timeout timestamp ({} >= {}): packet timeout",
-                time(now)?,
-                time(timeout.1)?
-            );
-            return fail(14, SPACE, log);
+        if checks::time_is_over(timeout.1, now) {
+            return checks::too_late("receiving chain ", &time(now)?, &time(timeout.1)?);
         }
     }
     let hash = commitment(&p)?;
     set_sequence(ctx, "nextSequenceSend", port, id, n.wrapping_add(1))?;
-    ctx.set(STORE, &commitment_key(port, id, n), &hash)?;
+    checks::write_commitment(ctx, port, id, n, &hash)?;
     event(ctx, "send_packet", &p, &c, ALL, b"")?;
     Ok(n)
 }
@@ -196,11 +94,7 @@ fn authenticate(ctx: &mut Ctx, index: usize, port: &[u8], id: &[u8], with: &str)
     if cap::authenticate(ctx, "ibc", index, &name)? {
         return Ok(());
     }
-    let log = format!(
-        "channel capability failed authentication {with} capability name {}: invalid channel capability",
-        go_string(&name)
-    );
-    fail(8, SPACE, log)
+    checks::not_authentic(with, &name)
 }
 fn relayer(raw: &[u8]) -> Go<()> {
     match crate::v046_auth::account(raw) {
@@ -250,20 +144,10 @@ fn accept(ctx: &mut Ctx, m: &Msg, p: &Msg, index: usize) -> Go<bool> {
     same("source", "channel", p.b(3), &c.id)?;
     let end = open_connection(ctx, c.hop()?)?;
     let (own, target) = (self_height(ctx)?, read_height(p.b(7))?);
-    if passed(moment(target, 0), moment(own, 0)) {
-        let (own, target) = (text(own), text(target));
-        let log =
-            format!("block height >= packet timeout height ({own} >= {target}): packet timeout");
-        return fail(14, SPACE, log);
-    }
+    checks::height_left("", own, target)?;
     let now = ctx.header.unix_nanos();
-    if passed(moment((0, 0), p.n(8)), moment(own, now as u64 as usize)) {
-        let log = format!(
-            "block timestamp >= packet timeout timestamp ({} >= {}): packet timeout",
-            ibc::utc(now)?,
-            time(p.n(8))?
-        );
-        return fail(14, SPACE, log);
+    if checks::time_is_over(p.n(8), now as u64 as usize) {
+        return checks::too_late("", &ibc::utc(now)?, &time(p.n(8))?);
     }
     let hash = commitment(p)?;
     let (h, key) = (read_height(m.b(3))?, commitment_key(p.b(2), p.b(3), n));
@@ -274,23 +158,13 @@ fn accept(ctx: &mut Ctx, m: &Msg, p: &Msg, index: usize) -> Go<bool> {
         if ctx.get(STORE, &key)?.is_some_and(|v| !v.is_empty()) {
             return Ok(false);
         }
-        ctx.set(STORE, &key, &[1])?;
+        checks::write_receipt(ctx, port, id, n)?;
     } else if c.order == ORDERED {
         let Some(next) = sequence(ctx, "nextSequenceRecv", port, id)? else {
-            let (port, id) = (go_string(port), go_string(id));
-            let log = format!(
-                "destination port: {port}, destination channel: {id}: sequence receive not found"
-            );
-            return fail(11, SPACE, log);
+            return checks::no_sequence(11, "destination", "receive", port, id);
         };
-        match turn(n, next) {
-            Turn::Past => return Ok(false),
-            Turn::Next => {}
-            Turn::Early => {
-                return out_of_order(format!(
-                    "packet sequence ≠ next receive sequence ({n} ≠ {next})"
-                ));
-            }
+        if !checks::in_turn(n, next)? {
+            return Ok(false);
         }
         set_sequence(ctx, "nextSequenceRecv", port, id, next.wrapping_add(1))?;
     }
@@ -305,11 +179,11 @@ pub fn write_ack(ctx: &mut Ctx, index: usize, p: &Msg, ack: &Ack) -> Go<()> {
     authenticate(ctx, index, port, id, "for")?;
     let key = packet_key("acks", port, id, p.n(1));
     if ctx.has(STORE, &key)? {
-        return fail(17, SPACE, "acknowledgement for packet already exists");
+        return checks::answered();
     }
-    ctx.set(STORE, &key, &crate::sha256::hash(ack.raw.clone()))?;
-    let parts = [Part::Data, Part::Connection];
-    event(ctx, "write_acknowledgement", p, &c, &parts, &ack.raw)
+    checks::write_ack(ctx, port, id, p.n(1), ack)?;
+    let shows = Shows { order: false, ..ALL };
+    event(ctx, "write_acknowledgement", p, &c, shows, &ack.raw)
 }
 
 pub fn acknowledge(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
@@ -340,48 +214,19 @@ fn delivered(ctx: &mut Ctx, m: &Msg, p: &Msg, index: usize) -> Go<bool> {
     if stored.is_empty() {
         return Ok(false);
     }
-    // An acknowledgement that is JSON must be the JSON that Go writes.
-    if matches!(
-        ibc::decode_ack(ack),
-        Ok(ibc::Ack::Empty | ibc::Ack::Noncanonical)
-    ) {
-        let log = "acknowledgement marshalling error: invalid acknowledgement";
-        return fail(16, SPACE, log);
-    }
-    let hash = commitment(p)?;
-    if hash != stored {
-        return invalid(format!(
-            "commitment bytes are not equal: got ({}), expected ({})",
-            ibc::byte_list(&hash),
-            ibc::byte_list(&stored)
-        ));
-    }
+    checks::readable(ack)?;
+    checks::equal("commitment", &commitment(p)?, &stored)?;
     let (h, path) = (read_height(m.b(4))?, packet_key("acks", p.b(4), p.b(5), n));
     verify(ctx, &end, h, m.b(3), &path, &Proven::Acknowledgement(ack))?;
     if c.order == ORDERED {
         let Some(next) = sequence(ctx, "nextSequenceAck", port, id)? else {
-            let (port, id) = (go_string(port), go_string(id));
-            let log = format!(
-                "source port: {port}, source channel: {id}: sequence acknowledgement not found"
-            );
-            return fail(12, SPACE, log);
+            return checks::no_sequence(12, "source", "acknowledgement", port, id);
         };
-        if n != next {
-            return out_of_order(format!(
-                "packet sequence ≠ next ack sequence ({n} ≠ {next})"
-            ));
-        }
+        checks::next_ack(n, next)?;
         set_sequence(ctx, "nextSequenceAck", port, id, next.wrapping_add(1))?;
     }
-    ctx.delete(STORE, &key)?;
-    event(
-        ctx,
-        "acknowledge_packet",
-        p,
-        &c,
-        &[Part::Ordering, Part::Connection],
-        b"",
-    )?;
+    checks::clear_commitment(ctx, port, id, n)?;
+    event(ctx, "acknowledge_packet", p, &c, Shows { data: false, ..ALL }, b"")?;
     Ok(true)
 }
 
@@ -407,15 +252,7 @@ pub fn timeout_on_close(ctx: &mut Ctx, m: &Msg) -> Go<Vec<u8>> {
 }
 // The stored commitment is the one of this packet. No commitment is no work.
 fn committed(p: &Msg, stored: &[u8]) -> Go<()> {
-    let hash = commitment(p)?;
-    if hash == stored {
-        return Ok(());
-    }
-    invalid(format!(
-        "packet commitment bytes are not equal: got ({}), expected ({})",
-        ibc::byte_list(stored),
-        ibc::byte_list(&hash)
-    ))
+    checks::equal("packet commitment", stored, &commitment(p)?)
 }
 fn stored(ctx: &mut Ctx, p: &Msg) -> Go<Vec<u8>> {
     let raw = ctx.get(STORE, &commitment_key(p.b(2), p.b(3), p.n(1)))?;
@@ -441,7 +278,7 @@ fn unreceived(
             let key = packet_key("receipts", port, id, p.n(1));
             verify(ctx, end, h, proof, &key, &Proven::Absence)
         }
-        _ => panic(format!("{}: invalid channel ordering", order_name(order))),
+        _ => checks::no_order(order),
     }
 }
 fn timed_out(ctx: &mut Ctx, m: &Msg, p: &Msg) -> Go<bool> {
@@ -453,10 +290,7 @@ fn timed_out(ctx: &mut Ctx, m: &Msg, p: &Msg) -> Go<bool> {
     let h = read_height(m.b(3))?;
     let at = timestamp(ctx, &end, h)?;
     let target = read_height(p.b(7))?;
-    if !passed(moment(target, p.n(8)), moment(h, at)) {
-        let log = "packet timeout has not been reached for height or timestamp: packet timeout";
-        return fail(14, SPACE, log);
-    }
+    checks::over(target, p.n(8), h, at)?;
     let raw = stored(ctx, p)?;
     if raw.is_empty() {
         return Ok(false);
@@ -464,11 +298,8 @@ fn timed_out(ctx: &mut Ctx, m: &Msg, p: &Msg) -> Go<bool> {
     rules::channel_is_open(c.state)?;
     committed(p, &raw)?;
     let next = m.n(4);
-    if c.order == ORDERED && next > n {
-        let log = format!(
-            "packet already received, next sequence receive > packet sequence ({next} > {n}): packet already received"
-        );
-        return fail(19, SPACE, log);
+    if checks::came(c.order, next, n) {
+        return checks::received(next, n);
     }
     unreceived(ctx, p, &end, c.order, h, m.b(2), next)?;
     Ok(true)
@@ -488,10 +319,8 @@ fn closed(ctx: &mut Ctx, m: &Msg, p: &Msg, index: usize) -> Go<bool> {
     let expected = mirror(&end, port, id, &c, CLOSED)?;
     prove(ctx, &end, m.b(4), m.b(3), &c.port, &c.id, &expected)?;
     let next = m.n(5);
-    if c.order == ORDERED && next > n {
-        return invalid(format!(
-            "packet already received, next sequence receive > packet sequence ({next} > {n}"
-        ));
+    if checks::came(c.order, next, n) {
+        return checks::received_closed(next, n);
     }
     unreceived(ctx, p, &end, c.order, read_height(m.b(4))?, m.b(2), next)?;
     Ok(true)
@@ -506,30 +335,17 @@ fn expire(ctx: &mut Ctx, p: &Msg, app: App, index: usize) -> Go<Vec<u8>> {
     let mut c = existing(ctx, port, id, both_ids(port, id))?;
     let name = name(port, id);
     if !cap::authenticate(ctx, "ibc", index, &name)? {
-        return not_owned(format!(
-            "caller does not own capability for channel with capability name {}",
-            go_string(&name)
-        ));
+        return checks::foreign_name(&name);
     }
-    ctx.delete(STORE, &commitment_key(port, id, p.n(1)))?;
+    checks::clear_commitment(ctx, port, id, p.n(1))?;
     let ordered = c.order == ORDERED;
     if ordered {
         c.state = CLOSED;
         write(ctx, port, id, &c)?;
     }
-    event(ctx, "timeout_packet", p, &c, &[Part::Ordering], b"")?;
+    event(ctx, "timeout_packet", p, &c, Shows { order: true, data: false, connection: false }, b"")?;
     if ordered {
-        ctx.emit(
-            b"channel_close",
-            &[
-                (b"port_id", port),
-                (b"channel_id", id),
-                (b"counterparty_port_id", &c.port),
-                (b"counterparty_channel_id", &c.id),
-                (b"connection_id", c.hop()?),
-                (b"packet_channel_ordering", order_name(c.order).as_bytes()),
-            ],
-        );
+        checks::close_event(ctx, port, id, &c)?;
     }
     Ok(done(true))
 }
