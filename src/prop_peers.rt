@@ -1,0 +1,556 @@
+// What the block propagation knows of its peers, and what it asks each of them
+// for. The limits of Go hold for each peer, so a peer cannot use more memory
+// than that. `prop_state.rt` sends the messages.
+use crate::asking::{part_limit, peer_limit};
+use crate::bits::Bits;
+use crate::maps::BTreeMap;
+use crate::messages::PartHeader;
+use crate::prop_block::Entry;
+use crate::prop_compact::Compact;
+use crate::prop_room::{Exchange, Exchanges, Key, Offers, Unverified};
+use crate::prop_rounds::Rounds;
+use crate::rules;
+use crate::wants::{Haves, Wants};
+use std::sync::Arc;
+use std::time::Instant;
+ghost { use Rattle.app.specs.PropPeers as spec };
+ghost { use Rattle.app.specs.Bits as words };
+ghost { use Rattle.app.specs.PropRoom as room };
+ghost { use Rattle.app.specs.PropBlock as block };
+ghost { use Rattle.app.specs.Asking as asking };
+ghost { from native.List use length };
+ghost { from Rattle.std.specs.Collections.BTree use Each };
+
+// A request without an answer is given to other peers after this time.
+pub const REQUEST_TIMEOUT_NANOS: u128 = 5_000_000_000;
+
+// One peer.
+pub struct Partner {
+    height: Option<i64>,
+    exchanges: Exchanges<Instant>,
+    // Compact blocks that we could not check yet.
+    unverified: Unverified<Arc<Compact>>,
+    // Parts that the peer offered and that we may ask for.
+    offers: Offers,
+    // Requests that the peer did not answer yet.
+    open: usize,
+    ghost few: { room.Few exchanges.heights },
+    ghost fits: { room.Fits unverified },
+    ghost short: { length offers.queue ≤ 20000 },
+}
+
+impl Partner {
+    #[total]
+    fn new() -> Self
+        ensures { result.open ≡ 0 }
+    {
+        Self { height: None, exchanges: Exchanges::new(), unverified: Unverified::new(), offers: Offers::new(), open: 0 }
+    }
+    #[total]
+    fn asks(&self, key: Key, index: usize) -> bool
+        ensures { result ≡ spec.asks key index self.now }
+    {
+        match self.exchanges.get(key) {
+            Some(exchange) => exchange.requests.get(index),
+            None => false,
+        }
+    }
+    // Forget what we asked for too long ago.
+    #[total]
+    fn give_up(&mut self, key: Key, total: usize, now: Instant)
+        ensures { self.new.open ≤ self.old.open }
+    {
+        let Some(exchange) = self.exchanges.get_mut(key) else {
+            return;
+        };
+        let late = match exchange.requested {
+            Some(at) => now.saturating_duration_since(at).as_nanos() >= REQUEST_TIMEOUT_NANOS,
+            None => false,
+        };
+        if late {
+            exchange.requests = Bits::new(total);
+            exchange.requested = None;
+            self.open = 0;
+        }
+    }
+}
+
+// The parts of one block to ask a peer for. `count` is their number, and
+// `missing` is how many parts we can use.
+pub struct Ask {
+    pub key: Key,
+    pub parts: Bits,
+    pub count: usize,
+    pub missing: usize,
+}
+
+// What to do with an offer.
+enum Use {
+    // Nobody needs it any more.
+    Drop,
+    // The parts can still come from the mempool.
+    Wait,
+    Ask,
+}
+
+#[total]
+fn use_of(rounds: &Rounds<Compact>, key: Key) -> Use
+    ensures { spec.Useful rounds.now key result }
+{
+    if !rounds.relevant(key) {
+        return Use::Drop;
+    }
+    let Some(entry) = rounds.entries.get(&key) else {
+        return Use::Drop;
+    };
+    if entry.missing() == 0 {
+        Use::Drop
+    } else if entry.recover {
+        Use::Wait
+    } else {
+        Use::Ask
+    }
+}
+
+pub struct Partners {
+    by: BTreeMap<String, Partner>,
+    // The number of parts of the current proposal, with parity.
+    parts: usize,
+    // Changes with each retry, so that another peer is asked first.
+    turn: usize,
+}
+
+impl Partners {
+    #[total]
+    pub fn new() -> Self
+        ensures { result.by ≡ [] }
+    {
+        Self { by: BTreeMap::new(), parts: 0, turn: 0 }
+    }
+    #[total]
+    pub fn join(&mut self, id: &str)
+        ensures { spec.has id.now self.new.by ≡ true }
+    {
+        self.by.insert(id.to_string(), Partner::new());
+    }
+    #[total]
+    pub fn leave(&mut self, id: &str)
+        ensures { spec.has id.now self.new.by ≡ false }
+    {
+        self.by.remove(id);
+    }
+    #[total]
+    pub fn set_parts(&mut self, parts: usize)
+        ensures { (self.new.parts ≡ parts) × (self.new.by ≡ self.old.by) × (self.new.turn ≡ self.old.turn) }
+    {
+        self.parts = parts;
+    }
+    #[total]
+    pub fn at_height(&mut self, id: &str, height: i64)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        if let Some(peer) = self.by.get_mut(id) {
+            peer.height = Some(height);
+        }
+    }
+    #[total]
+    pub fn keep_unverified(&mut self, id: &str, compact: Compact, size: usize)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        if let Some(peer) = self.by.get_mut(id) {
+            let height = compact.proposal.height;
+            peer.unverified.keep(height, Arc::new(compact), size);
+        }
+    }
+    // The unverified proposals for a round, with their senders.
+    #[total]
+    pub fn unverified(&self, key: Key) -> Vec<(String, Arc<Compact>)>
+        ensures { spec.AllFor key.1 result }
+    {
+        let mut out = Vec::new();
+        for entry in self.by.iter() {
+            if let Some(compact) = entry.1.unverified.get(key.0) {
+                if compact.proposal.round == key.1 {
+                    out.push((entry.0.clone(), compact.clone()));
+                }
+            }
+        }
+        out
+    }
+    #[total]
+    pub fn forget_unverified(&mut self, id: &str, height: i64)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        if let Some(peer) = self.by.get_mut(id) {
+            peer.unverified.forget(height);
+        }
+    }
+    // A new round starts, so the peers owe us nothing.
+    #[total]
+    pub fn restart(&mut self)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        for entry in self.by.iter_mut() {
+            entry.1.open = 0;
+        }
+    }
+    // The block of this round is another one now.
+    #[total]
+    pub fn forget(&mut self, key: Key)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        for entry in self.by.iter_mut() {
+            entry.1.exchanges.forget(key);
+        }
+    }
+    #[total]
+    pub fn prune(&mut self, height: i64)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        for entry in self.by.iter_mut() {
+            entry.1.open = 0;
+            entry.1.exchanges.prune(height);
+            entry.1.unverified.prune(height);
+        }
+    }
+
+    // A peer has these parts. Keep those that we can still use.
+    #[total]
+    pub fn offered(&mut self, id: &str, haves: &Haves, entry: &Entry<Compact>)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        let Some(peer) = self.by.get_mut(id) else {
+            return;
+        };
+        let mut i = 0usize;
+        while i < haves.parts.len() {
+            let index = haves.parts[i].0;
+            if !entry.parts.has(index) && !entry.full.get(index) {
+                peer.offers.push((haves.height, haves.round), index);
+            }
+            i += 1;
+        }
+    }
+    // How many peers were asked for this part.
+    #[total]
+    pub fn requesters(&self, key: Key, index: usize) -> usize
+        ensures { result ≡ spec.requesters key index self.now.by }
+    {
+        let mut count = 0usize;
+        for entry in self.by.iter() {
+            if entry.1.asks(key, index) {
+                count = count.wrapping_add(1);
+            }
+        }
+        count
+    }
+    #[total]
+    fn asks(&self, id: &str, key: Key, index: usize) -> bool
+        ensures { result ≡ spec.asked_by key index (spec.find id.now self.now.by) }
+    {
+        match self.by.get(id) {
+            Some(peer) => peer.asks(key, index),
+            None => false,
+        }
+    }
+    // Take parts of this block from the front of the offers, as many as there
+    // is room for.
+    #[total]
+    fn collect(&self, id: &str, key: Key, entry: &mut Entry<Compact>, room: usize, offers: &mut Offers) -> (Bits, usize)
+        ensures count { result.1 ≤ room }
+        ensures size { result.0.size ≡ block.total entry.old }
+        ensures free { (i : ℕ) → words.bit result.0.words i ≡ true → spec.Free self.now id.now key entry.old i }
+        ensures fewer { length offers.new.queue ≤ length offers.old.queue }
+    {
+        let total = entry.total();
+        let limit = part_limit(total);
+        let originals = entry.parts.originals();
+        let mut parts = Bits::new(total);
+        let mut count = 0usize;
+        while count < room {
+            let index = match offers.first() {
+                Some((at, index)) if at == key => index,
+                _ => break,
+            };
+            offers.pop();
+            if index >= total || (originals && index >= total / 2) {
+                continue;
+            }
+            if entry.parts.has(index) || entry.full.get(index) || parts.get(index) || self.asks(id, key, index) {
+                continue;
+            }
+            if self.requesters(key, index) >= limit {
+                entry.full.set(index);
+                continue;
+            }
+            parts.set(index);
+            count += 1;
+        }
+        (parts, count)
+    }
+    #[total]
+    fn choose(&self, id: &str, rounds: &mut Rounds<Compact>, room: usize, offers: &mut Offers) -> Option<Ask>
+        ensures chosen { spec.Chosen self.now id.now rounds.old room result }
+        ensures fewer { length offers.new.queue ≤ length offers.old.queue }
+    {
+        for _ in 0..offers.len() {
+            let key = match offers.first() {
+                Some(offer) => offer.0,
+                None => return None,
+            };
+            match use_of(rounds, key) {
+                Use::Drop => {
+                    offers.pop();
+                    continue;
+                }
+                Use::Wait => return None,
+                Use::Ask => {}
+            }
+            let Some(entry) = rounds.entries.get_mut(&key) else {
+                return None;
+            };
+            let missing = entry.missing();
+            let (parts, count) = self.collect(id, key, entry, room, offers);
+            if count > 0 {
+                return Some(Ask { key, parts, count, missing });
+            }
+        }
+        None
+    }
+    // What to ask a peer for now, from the parts that it offered. It never
+    // owes us more than its share.
+    #[total]
+    pub fn next(&mut self, id: &str, rounds: &mut Rounds<Compact>) -> Option<Ask>
+        ensures { (ask : _) → result ≡ Some ask → 1 ≤ ask.count × ((limit : ℕ) → asking.Least (asking.Room (length self.old.by) self.old.parts) limit → length self.old.by * 33 < 2 ^ 64 → 0 < length self.old.by → 0 < self.old.parts → ask.count ≤ spec.room_left limit (spec.find id.now self.old.by)) }
+    {
+        let limit = peer_limit(self.by.len(), self.parts);
+        let (room, mut offers) = match self.by.get_mut(id) {
+            Some(peer) => (limit.saturating_sub(peer.open), std::mem::replace(&mut peer.offers, Offers::new())),
+            None => return None,
+        };
+        let ask = if room == 0 { None } else { self.choose(id, rounds, room, &mut offers) };
+        if let Some(peer) = self.by.get_mut(id) {
+            peer.offers = offers;
+        }
+        ask
+    }
+    // The peer got this request.
+    #[total]
+    pub fn asked(&mut self, id: &str, ask: &Ask, now: Instant)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        let Some(peer) = self.by.get_mut(id) else {
+            return;
+        };
+        peer.open = peer.open.wrapping_add(ask.count);
+        if peer.exchanges.open(ask.key, ask.parts.len()) {
+            if let Some(exchange) = peer.exchanges.get_mut(ask.key) {
+                exchange.requests.add(&ask.parts);
+                exchange.requested = Some(now);
+            }
+        }
+    }
+    // The peer answered a request.
+    #[total]
+    pub fn answered(&mut self, id: &str, key: Key, index: usize)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        if let Some(peer) = self.by.get_mut(id) {
+            if peer.asks(key, index) {
+                peer.open = peer.open.saturating_sub(1);
+            }
+        }
+    }
+
+    // Go does this one by one while it asks again. The old request of a silent
+    // peer can then hide a part from the others.
+    #[total]
+    pub fn give_up(&mut self, key: Key, total: usize, now: Instant)
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        for entry in self.by.iter_mut() {
+            entry.1.give_up(key, total, now);
+        }
+    }
+    // All peers, each time another one first.
+    #[total]
+    pub fn in_turn(&mut self) -> Vec<String>
+        ensures { spec.Turned (spec.ids self.old.by) result }
+    {
+        self.turn = self.turn.wrapping_add(1);
+        let mut ids = self.ids();
+        if !ids.is_empty() {
+            let first = self.turn % ids.len();
+            ids.rotate_left(first);
+        }
+        ids
+    }
+    #[total]
+    pub fn ids(&self) -> Vec<String>
+        ensures { result ≡ spec.ids self.now.by }
+    {
+        let mut out = Vec::with_capacity(self.by.len());
+        for entry in self.by.iter() {
+            out.push(entry.0.clone());
+        }
+        out
+    }
+    // Which of the missing parts to ask this peer for again.
+    #[total]
+    pub fn again(&mut self, id: &str, key: Key, total: usize, missing: &Bits) -> Option<Bits>
+        ensures { (parts : _) → result ≡ Some parts → (parts.size ≡ missing.now.size) × ((i : ℕ) → words.bit parts.words i ≡ true → words.bit missing.now.words i ≡ true) }
+    {
+        let peer = self.by.get_mut(id)?;
+        if let Some(height) = peer.height {
+            if height < key.0.wrapping_sub(1) {
+                return None;
+            }
+        }
+        if !peer.exchanges.open(key, total) {
+            return None;
+        }
+        let parts = peer.exchanges.get(key)?.requests.missing(missing);
+        if parts.count() == 0 {
+            return None;
+        }
+        Some(parts)
+    }
+    // The peer got this second request. What enough peers were asked for is
+    // not missing any more.
+    #[total]
+    pub fn asked_again(&mut self, id: &str, key: Key, parts: &Bits, missing: &mut Bits, now: Instant)
+        ensures peers { spec.ids self.new.by ≡ spec.ids self.old.by }
+        ensures size { missing.new.size ≡ missing.old.size }
+        ensures fewer { (i : ℕ) → words.bit missing.new.words i ≡ true → words.bit missing.old.words i ≡ true }
+    {
+        let total = parts.len();
+        let limit = part_limit(total);
+        let places = parts.places();
+        let mut i = 0usize;
+        while i < places.len() {
+            if self.requesters(key, places[i]) >= limit {
+                missing.clear(places[i]);
+            }
+            i += 1;
+        }
+        let Some(peer) = self.by.get_mut(id) else {
+            return;
+        };
+        if peer.exchanges.open(key, total) {
+            if let Some(exchange) = peer.exchanges.get_mut(key) {
+                exchange.requests.add(parts);
+                exchange.requested = Some(now);
+            }
+        }
+    }
+    // What this peer gets from us for a block, if there is room for it.
+    #[total]
+    pub fn exchange(&mut self, id: &str, key: Key, total: usize) -> Option<&mut Exchange<Instant>>
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        let peer = self.by.get_mut(id)?;
+        if !peer.exchanges.open(key, total) {
+            return None;
+        }
+        peer.exchanges.get_mut(key)
+    }
+    // The same for a block that we talked about already.
+    #[total]
+    pub fn known(&mut self, id: &str, key: Key) -> Option<&mut Exchange<Instant>>
+        ensures { spec.ids self.new.by ≡ spec.ids self.old.by }
+    {
+        self.by.get_mut(id)?.exchanges.get_mut(key)
+    }
+}
+
+// The parts of the block itself that are not here.
+#[total]
+pub fn missing(entry: &Entry<Compact>) -> Bits
+    ensures size { result.size ≡ block.total entry.now }
+    ensures bits { (i : ℕ) → words.bit result.words i ≡ true → spec.Misses entry.now i }
+{
+    let total = entry.total();
+    let mut out = Bits::new(total);
+    for i in 0..total / 2 {
+        if !entry.parts.has(i) {
+            out.set(i);
+        }
+    }
+    out
+}
+
+// The parts of our own block for one peer: the first and the last one of the
+// block and a share of the parity. Also the start of the next share.
+#[total]
+pub fn share(n: usize, start: usize, size: usize) -> (Vec<usize>, usize)
+    ensures { 0 < n → n < 2 ^ 32 → size ≤ n → start < n → spec.Shares n start size result }
+{
+    let mut out = vec![0];
+    if n > 1 {
+        out.push(n.wrapping_sub(1));
+    }
+    let end = start.wrapping_add(size);
+    let stop = if end < n { end } else { n };
+    for i in start..stop {
+        out.push(n.wrapping_add(i));
+    }
+    (out, if end >= n { 0 } else { end })
+}
+
+// The parts of a committed block to answer a want with. The peer says how many
+// it can use. The parity is not stored.
+#[total]
+pub fn stored_parts(wants: &Wants, total: usize) -> Vec<usize>
+    ensures few { length result ≤ wants.now.missing }
+    ensures right { Each (spec.Asked wants.now total) result }
+{
+    let mut out = Vec::new();
+    if wants.parts.len() != total.wrapping_mul(2) {
+        return out;
+    }
+    let places = wants.parts.places();
+    let mut i = 0usize;
+    while i < places.len() && out.len() < wants.missing {
+        if places[i] < total {
+            out.push(places[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+// Where the answer to a want comes from.
+pub enum Source {
+    None,
+    // The block is committed. Its parts are in the block store.
+    Stored,
+    // We collect this block.
+    Ours,
+}
+
+// `stored` is the header of the committed block of that height.
+#[total]
+pub fn source(rounds: &Rounds<Compact>, wants: &Wants, stored: Option<&PartHeader>) -> Source
+    ensures { spec.Comes rounds.now wants.now stored result }
+{
+    let key = (wants.height, wants.round);
+    if !wants.prove && !rounds.relevant(key) {
+        return Source::None;
+    }
+    let committed = wants.prove && wants.height < rounds.height;
+    let other = if committed { Source::Stored } else { Source::None };
+    let Some(entry) = rounds.entries.get(&key) else {
+        return other;
+    };
+    if committed {
+        if let Some(header) = stored {
+            if !entry.complete() || entry.header.total != header.total || !rules::same(&entry.header.root, &header.root) {
+                return other;
+            }
+        }
+    }
+    if wants.parts.len() != entry.total() {
+        return Source::None;
+    }
+    Source::Ours
+}

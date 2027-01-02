@@ -5,19 +5,17 @@ use crate::{
     Res,
     bft_reactor::{Consensus, Records},
     bft_types::Vote,
-    block::vote_key,
     canon,
     channels::EVIDENCE,
     evidence::{validate, verify},
+    evidence_asks::{self as asks, Past},
     evidence_table::{COMMIT, EXPIRE, Item, PEND, Table},
     exhibits::{Parsed, parse, record},
     hosts::AnyRecords,
     maps::{BTreeMap, BTreeSet},
     mconn::Channel,
     os::{Mutex, Signal, lock, wait_at_most},
-    promise::timestamp,
-    proto::{Msg, bytes, integer, message},
-    sha256::hash,
+    proto::{Msg, message},
     switch::{Peer, Reactor},
 };
 pub use crate::exhibits::Point;
@@ -47,13 +45,6 @@ struct State {
     stopped: bool,
 }
 
-// One height of the chain: a header, its commit and its validators.
-struct Past {
-    header: Vec<u8>,
-    commit: Vec<u8>,
-    validators: Vec<u8>,
-}
-
 pub struct Pool {
     state: Mutex<State>,
     arrived: Signal,
@@ -64,19 +55,10 @@ pub struct Pool {
 impl State {
     fn read(&mut self, data: &[u8]) -> Res<()> {
         let mut rest = data;
-        while let Some((head, tail)) = rest.split_at_checked(12) {
-            let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-            let Some((body, next)) = tail.split_at_checked(size) else {
-                break;
-            };
-            if crate::table::head(&hash(body.to_vec()), 8) != crate::table::tail(head, 4) {
-                break;
-            }
+        while let Some((body, next)) = asks::first(rest) {
             rest = next;
-            let m = Msg::parse(body)?;
-            let key = (m.n(2) as i64, m.b(3).to_vec());
-            let time = timestamp(&Msg::parse(m.b(4))?)?;
-            self.table.replay(m.n(1), key, time, m.b(5).to_vec())?;
+            let (kind, key, time, raw) = asks::read(body)?;
+            self.table.replay(kind, key, time, raw.to_vec())?;
         }
         // A crash can cut only the last record. The rewrite drops it.
         Ok(())
@@ -261,19 +243,12 @@ impl Pool {
             return Ok(found.clone());
         }
         let raw = self.records.record(height)?.ok_or("missing history")?;
-        let record = Msg::parse(&raw)?;
-        // Only the commit in the next block is the same on all nodes. Go does
-        // not have one for its last height.
+        // Go does not have the commit of its last height.
         let next = self
             .records
             .record(height.wrapping_add(1))?
             .unwrap_or_default();
-        let next = Msg::parse(&next)?;
-        let past = Arc::new(Past {
-            header: Msg::parse(record.b(1))?.b(1).to_vec(),
-            commit: Msg::parse(next.b(1))?.b(4).to_vec(),
-            validators: record.b(2).to_vec(),
-        });
+        let past = Arc::new(asks::past(&raw, &next)?);
         if !past.commit.is_empty() {
             let mut cache = lock(&self.past);
             if cache.len() >= CACHED {
@@ -290,58 +265,24 @@ impl Pool {
         let item = Msg::parse(raw)?;
         let e = Msg::parse(item.b(parsed.kind))?;
         let height = parsed.key.0;
-        let mut q = vec![];
-        bytes(&mut q, 2, &point.chain);
-        integer(&mut q, 3, point.height as usize);
-        integer(&mut q, 4, point.time as i64 as usize);
-        integer(&mut q, 5, point.max_age_blocks as usize);
-        integer(&mut q, 6, point.max_age as usize);
-        integer(&mut q, 7, tip as usize);
+        let mut q = asks::question(&point, tip);
         let mut heights = vec![height];
         if parsed.kind == 2 {
-            let block = Msg::parse(Msg::parse(e.b(1))?.b(1))?;
-            let conflict = Msg::parse(block.b(1))?.n(3) as i64;
-            // A block that we do not have is compared with our last one.
-            heights.push(conflict.min(tip));
+            heights.push(asks::rival(&e, tip)?);
         }
         heights.dedup();
         for h in heights {
-            let past = self.past(h)?;
-            let mut header = vec![];
-            integer(&mut header, 1, h as usize);
-            bytes(&mut header, 2, &past.header);
-            bytes(&mut header, 3, &past.commit);
-            bytes(&mut q, 8, &header);
-            let mut set = vec![];
-            integer(&mut set, 1, h as usize);
-            bytes(&mut set, 2, &past.validators);
-            bytes(&mut q, 9, &set);
+            asks::recall(&mut q, h, &*self.past(h)?);
         }
         verify(&Msg::parse(&q)?, &e, parsed.kind, height as usize)
     }
     // Make evidence from two votes (NewDuplicateVoteEvidence).
     fn accuse(&self, a: &Vote, b: &Vote) -> Option<Vec<u8>> {
         let past = self.past(a.height).ok()?;
-        let set = Msg::parse(&past.validators).ok()?;
-        let mut total = 0usize;
-        let mut power = None;
-        for raw in set.many(1) {
-            let member = Msg::parse(raw).ok()?;
-            total = total.wrapping_add(member.n(3));
-            if member.b(1) == a.address {
-                power = Some(member.n(3));
-            }
-        }
-        let mut votes = [a.encode(), b.encode()];
-        if vote_key(&votes[0]).ok()? > vote_key(&votes[1]).ok()? {
-            votes.swap(0, 1);
-        }
-        let mut e = message(1, &votes[0]);
-        bytes(&mut e, 2, &votes[1]);
-        integer(&mut e, 3, total);
-        integer(&mut e, 4, power?);
-        bytes(&mut e, 5, Msg::parse(&past.header).ok()?.b(4));
-        canon::evidence(&message(1, &e)).ok()
+        let (total, power) = asks::powers(&past.validators, &a.address).ok()?;
+        let header = Msg::parse(&past.header).ok()?;
+        let raw = asks::accusation(&a.encode(), &b.encode(), total, power?, header.b(4)).ok()?;
+        canon::evidence(&raw).ok()
     }
 
     // The next evidence after this number, or None when none comes in time.
@@ -363,7 +304,7 @@ impl Pool {
     }
     // Whether a peer at this height can check evidence of another height.
     fn suits(&self, peer: i64, height: i64) -> bool {
-        peer > height && peer.wrapping_sub(height) <= lock(&self.state).point.max_age_blocks
+        asks::suits(peer, height, lock(&self.state).point.max_age_blocks)
     }
 }
 
@@ -443,7 +384,9 @@ impl Reactor for Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::times::stamp;
+    use crate::proto::{bytes, integer};
+    use crate::sha256::hash;
+    use crate::times::{stamp, timestamp};
     use crate::{
         bft_memory::{self as memory, Shared},
         bft_reactor::tests::{Net, mesh, point, reach},

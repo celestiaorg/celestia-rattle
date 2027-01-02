@@ -11,9 +11,8 @@ use crate::{
     bft_packet::Packet,
     bft_state::{Clock, Core, Event, SystemClock, View},
     bft_types::{
-        BlockId, ChainState, MAX_PARTS, Message, PRECOMMIT, PREVOTE, PartSet, Proposal, Vote,
+        BlockId, ChainState, MAX_PARTS, Message, PREVOTE, PartSet, Proposal, Vote,
     },
-    vote_box::{VoteBox, commit_votes},
     bits::Bits,
     census,
     channels::{DATA, STATE, VOTE, VOTE_BITS},
@@ -22,13 +21,14 @@ use crate::{
     maps::BTreeMap,
     mconn::Channel,
     os::{Instant, Mutex, Signal, lock, wait_at_most},
-    peer_state::Peer as Position,
+    peer_news::Spot,
+    peer_round::Peer as Position,
     pex::Pex,
     prop_reactor::Delivery,
     proto::Msg,
     queue::Receiver,
     switch::{Peer, Reactor, Switch, jitter},
-    table::put,
+    vote_view::{Heights, chosen, mix},
 };
 use std::{
     sync::{
@@ -37,6 +37,8 @@ use std::{
     },
     time::Duration,
 };
+
+pub use crate::vote_view::Votes;
 
 // How long a peer that fills its queue waits before it is disconnected. Its
 // messages are then sent again, because the connection starts from nothing.
@@ -79,57 +81,6 @@ impl Default for Options {
             gossip_sleep: Duration::from_millis(100),
             query_sleep: Duration::from_secs(2),
         }
-    }
-}
-
-// The votes of one round and type, or of a stored commit.
-pub struct Votes {
-    pub height: i64,
-    pub round: i32,
-    pub kind: usize,
-    pub votes: Vec<Option<Arc<Vote>>>,
-    pub have: Bits,
-    pub majority: Option<BlockId>,
-    blocks: Vec<(BlockId, Bits)>,
-    // The majorities that peers told us about.
-    pub claims: Arc<BTreeMap<String, BlockId>>,
-}
-impl Votes {
-    fn new(set: &VoteBox) -> Self {
-        let have = set.bits();
-        Self {
-            height: set.height(),
-            round: set.round(),
-            kind: set.kind(),
-            votes: (0..have.size()).map(|i| set.vote(i).cloned()).collect(),
-            have,
-            majority: set.majority().cloned(),
-            blocks: set.tallies().map(|(id, bits)| (id.clone(), bits)).collect(),
-            claims: set.claims().clone(),
-        }
-    }
-    fn stored(raw: &[u8], extended: bool) -> Res<Self> {
-        let m = Msg::parse(raw)?;
-        let mut votes = vec![None; m.many(4).len()];
-        let mut have = Bits::new(votes.len());
-        for vote in commit_votes(raw, extended)? {
-            let index = vote.index as usize;
-            have.set(index);
-            put(&mut votes, index, Some(Arc::new(vote)));
-        }
-        Ok(Self {
-            height: m.n(1) as i64,
-            round: m.n(2) as i32,
-            kind: PRECOMMIT,
-            votes,
-            have,
-            majority: Some(BlockId::decode(m.b(3))?),
-            blocks: vec![],
-            claims: Arc::default(),
-        })
-    }
-    fn is_commit(&self) -> bool {
-        self.kind == PRECOMMIT && self.majority.is_some()
     }
 }
 
@@ -248,8 +199,8 @@ pub fn stored_parts(record: &[u8]) -> Option<PartSet> {
 // Stored blocks for peers that are behind.
 struct Archive {
     records: AnyRecords,
-    commits: Mutex<BTreeMap<i64, Option<Arc<Votes>>>>,
-    blocks: Mutex<BTreeMap<i64, Arc<PartSet>>>,
+    commits: Mutex<Heights<Option<Arc<Votes>>>>,
+    blocks: Mutex<Heights<Arc<PartSet>>>,
 }
 impl Archive {
     fn has(&self, height: i64) -> bool {
@@ -258,7 +209,7 @@ impl Archive {
     }
     fn commit(&self, height: i64, extended: bool) -> Option<Arc<Votes>> {
         let mut commits = lock(&self.commits);
-        if let Some(found) = commits.get(&height) {
+        if let Some(found) = commits.get(height) {
             return found.clone();
         }
         let raw = self.records.record(height).ok()??;
@@ -268,30 +219,17 @@ impl Archive {
             .then(|| Votes::stored(commit, extended).ok())
             .flatten()
             .map(Arc::new);
-        // Drop the height that is farthest from the ones that peers need now.
-        if commits.len() >= COMMITS {
-            let (low, high) = (commits.keys().next(), commits.keys().next_back());
-            let far = |h: Option<&i64>| h.map_or(0, |h| h.abs_diff(height));
-            if far(low) > far(high) {
-                commits.pop_first();
-            } else {
-                commits.pop_last();
-            }
-        }
-        commits.insert(height, commit.clone());
+        commits.keep_near(height, commit.clone());
         commit
     }
     fn block(&self, height: i64) -> Option<Arc<PartSet>> {
         let mut blocks = lock(&self.blocks);
-        if let Some(found) = blocks.get(&height) {
+        if let Some(found) = blocks.get(height) {
             return Some(found.clone());
         }
         let raw = self.records.record(height).ok()??;
         let parts = Arc::new(stored_parts(&raw)?);
-        if blocks.len() >= BLOCKS {
-            blocks.pop_first();
-        }
-        blocks.insert(height, parts.clone());
+        blocks.keep_late(height, parts.clone());
         Some(parts)
     }
 }
@@ -322,11 +260,7 @@ pub struct Consensus {
 
 // A random choice of the bits that are set.
 fn pick(bits: &Bits) -> Option<usize> {
-    let ones: Vec<usize> = bits.ones().collect();
-    if ones.is_empty() {
-        return None;
-    }
-    ones.get(random() % ones.len()).copied()
+    chosen(bits, random())
 }
 // SplitMix64. It only spreads the load, so it needs no secret.
 fn random() -> usize {
@@ -336,10 +270,7 @@ fn random() -> usize {
         let seed = SystemClock.now() as u64 ^ jitter(1 << 40).as_millis() as u64;
         STATE.store(seed, Ordering::Relaxed);
     }
-    let mut z = STATE.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-    (z ^ (z >> 31)) as usize
+    mix(STATE.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed))
 }
 
 impl Consensus {
@@ -352,8 +283,8 @@ impl Consensus {
             links: Mutex::new(BTreeMap::new()),
             archive: Archive {
                 records,
-                commits: Mutex::new(BTreeMap::new()),
-                blocks: Mutex::new(BTreeMap::new()),
+                commits: Mutex::new(Heights::new(COMMITS)),
+                blocks: Mutex::new(Heights::new(BLOCKS)),
             },
             waiting: AtomicBool::new(true),
             switch: Mutex::new(Weak::new()),
@@ -626,13 +557,7 @@ impl Consensus {
             return;
         };
         let mut position = lock(&link.position);
-        let count = if part {
-            &mut position.parts_seen
-        } else {
-            &mut position.votes_seen
-        };
-        *count = count.wrapping_add(1);
-        if *count % GOOD == 0
+        if position.useful(part, GOOD)
             && let Some(book) = &*lock(&self.good)
         {
             book.mark_good(id);
@@ -732,7 +657,7 @@ impl Consensus {
             votes.is_commit(),
             &votes.have,
         );
-        let Some(vote) = pick(&missing).and_then(|i| votes.votes.get(i)?.as_ref()) else {
+        let Some(vote) = pick(&missing).and_then(|i| votes.vote(i)) else {
             return false;
         };
         let message = Arc::new(Message::Vote(vote.clone()).encode());
@@ -740,9 +665,8 @@ impl Consensus {
             return false;
         }
         let mut position = lock(&link.position);
-        if let Some(bits) = position.votes(vote.height, vote.round, vote.kind) {
-            bits.set(vote.index as usize);
-        }
+        let spot = Spot { height: vote.height, round: vote.round, kind: vote.kind };
+        position.note(&spot, vote.index as usize);
         true
     }
     // Tell the peer about a majority. It answers with the votes that it has.
@@ -894,11 +818,7 @@ impl Consensus {
                 have,
                 commit,
             } => {
-                if height == at.height && (round == at.round || commit) {
-                    at.total = parts.total;
-                    at.hash = parts.root;
-                    at.parts = have;
-                }
+                at.has_parts(height, round, parts, have, commit);
             }
             Packet::HasVote {
                 height,
@@ -908,9 +828,7 @@ impl Consensus {
             } => {
                 if height == at.height {
                     self.ensure(&mut at);
-                    if let Some(bits) = at.votes(height, round, kind) {
-                        bits.set(index);
-                    }
+                    at.note(&Spot { height, round, kind }, index);
                 }
                 return Ok(());
             }
@@ -1025,9 +943,7 @@ impl Reactor for Consensus {
                     votes,
                 },
             ) => {
-                if height == at.height && round == at.pol_round {
-                    at.pol = votes;
-                }
+                at.has_pol(height, round, votes);
                 drop(at);
                 self.wake(&link);
                 return Ok(());
@@ -1040,9 +956,8 @@ impl Reactor for Consensus {
             }
             (0x22, Packet::Core(Message::Vote(vote))) => {
                 self.ensure(&mut at);
-                if let Some(bits) = at.votes(vote.height, vote.round, vote.kind) {
-                    bits.set(vote.index as usize);
-                }
+                let spot = Spot { height: vote.height, round: vote.round, kind: vote.kind };
+                at.note(&spot, vote.index as usize);
                 Message::Vote(vote)
             }
             (
@@ -1059,10 +974,8 @@ impl Reactor for Consensus {
                 let ours = board
                     .set(round, kind)
                     .filter(|_| board.height == height)
-                    .and_then(|set| set.blocks.iter().find(|(block, _)| *block == id));
-                if let Some(bits) = at.votes(height, round, kind) {
-                    bits.update(&votes, ours.map(|(_, bits)| bits));
-                }
+                    .and_then(|set| set.of_block(&id));
+                at.learn(&Spot { height, round, kind }, &votes, ours);
                 drop(at);
                 self.wake(&link);
                 return Ok(());

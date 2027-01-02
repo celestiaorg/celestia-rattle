@@ -1,6 +1,7 @@
 // RFC 6455 transport for the loopback archive. Keep the HTTP reader so
 // that a first frame arriving with the upgrade headers is not discarded.
 use crate::{
+    frames,
     os::Mutex,
     queue::{Sender, channel},
     rpc::Server,
@@ -11,9 +12,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-
-// Of one message. Transactions of this size and more need HTTP.
-const MESSAGE_LIMIT: usize = 1_000_000;
 
 pub fn accept(head: &str) -> Option<String> {
     let mut key = None;
@@ -53,19 +51,7 @@ pub fn accept(head: &str) -> Option<String> {
 }
 
 fn write_frame(s: &mut TcpStream, op: u8, data: &[u8]) -> io::Result<()> {
-    let mut head = vec![128 | op];
-    match data.len() {
-        n @ 0..=125 => head.push(n as u8),
-        n @ 126..=65535 => {
-            head.push(126);
-            head.extend_from_slice(&(n as u16).to_be_bytes());
-        }
-        n => {
-            head.push(127);
-            head.extend_from_slice(&(n as u64).to_be_bytes());
-        }
-    }
-    s.write_all(&head)?;
+    s.write_all(&frames::head(op, data.len()))?;
     s.write_all(data)
 }
 fn send(out: &crate::rpc_events::Output, op: u8, data: &[u8]) -> io::Result<()> {
@@ -121,62 +107,41 @@ pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) ->
             return Err(e);
         }
         input.read_exact(&mut h[1..])?;
-        let fin = h[0] & 128 != 0;
-        let op = h[0] & 15;
-        let short = h[1] & 127;
-        if h[0] & 112 != 0 || h[1] & 128 == 0 || (op >= 8 && (!fin || short > 125)) {
+        let Some(frames::Start { last, op, short }) = frames::start(h[0], h[1]) else {
             return close(&out, 1002);
-        }
-        match op {
-            0 if mode != 0 => {}
-            1 | 2 if mode == 0 => mode = op,
-            8..=10 => {}
-            _ => return close(&out, 1002),
-        }
+        };
+        let Some(next) = frames::open(mode, op) else {
+            return close(&out, 1002);
+        };
+        mode = next;
         let length = match short {
             126 => {
                 let mut buf = [0; 2];
                 input.read_exact(&mut buf)?;
-                let n = u16::from_be_bytes(buf);
-                if n < 126 {
-                    return close(&out, 1002);
-                }
-                n as usize
+                frames::medium(buf[0], buf[1])
             }
             127 => {
                 let mut buf = [0; 8];
                 input.read_exact(&mut buf)?;
-                let n = u64::from_be_bytes(buf);
-                if n < 65536 || n > i64::MAX as u64 {
-                    return close(&out, 1002);
-                }
-                n as usize
+                frames::large(&buf)
             }
-            n => n as usize,
+            n => Some(n as usize),
         };
-        if op < 8 && length > MESSAGE_LIMIT.wrapping_sub(body.len()) {
+        let Some(length) = length else {
+            return close(&out, 1002);
+        };
+        if frames::over(op, length, body.len()) {
             return close(&out, 1009);
         }
         let mut mask = [0; 4];
         input.read_exact(&mut mask)?;
         let mut data = vec![0; length];
         input.read_exact(&mut data)?;
-        for (i, b) in data.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
-        }
+        let data = frames::unmask(&data, &mask);
         match op {
             8 => {
-                if data.len() == 1 {
-                    return close(&out, 1002);
-                }
-                if data.len() >= 2 {
-                    let code = u16::from_be_bytes([data[0], data[1]]);
-                    if !matches!(code,1000..=1003|1007..=1014|3000..=4999) {
-                        return close(&out, 1002);
-                    }
-                    if std::str::from_utf8(&data[2..]).is_err() {
-                        return close(&out, 1007);
-                    }
+                if let Some(code) = frames::close(&data) {
+                    return close(&out, code);
                 }
                 return send(&out, 8, &data);
             }
@@ -190,7 +155,7 @@ pub fn run(mut input: BufReader<TcpStream>, app: &Mutex<Server>, key: String) ->
             }
             _ => body.extend_from_slice(&data),
         }
-        if !fin {
+        if !last {
             continue;
         }
         if mode == 1 && std::str::from_utf8(&body).is_err() {

@@ -4,19 +4,10 @@
 use crate::{
     Res,
     bft_types::*,
-    maps::BTreeMap,
-    os::{Mutex, MutexGuard, Signal, lock, wait_at_most},
-    outbox::Line,
+    os::{Mutex, Signal, lock, wait_at_most},
+    peer_lines::Lines,
 };
-use std::{collections::VecDeque, time::Duration};
-
-// An honest peer sends only what we lack at one height, so it stays below
-// these. One message is always admitted.
-const COUNT: usize = 1000;
-const BYTES: usize = 4 << 20;
-// The propagation reactor delivers whole blocks. It shares their memory.
-const OWN_COUNT: usize = 3 * MAX_PARTS;
-const OWN_BYTES: usize = 3 * MAX_BLOCK as usize;
+use std::time::Duration;
 
 pub enum Input {
     Message(String, Message),
@@ -36,17 +27,13 @@ impl Input {
     }
 }
 
-#[derive(Default)]
 struct State {
-    peers: BTreeMap<String, Line<Input>>,
-    // The peers with messages, the next one first.
-    turn: VecDeque<String>,
+    lines: Lines<Input>,
     transactions: bool,
     switch: Option<Box<ChainState>>,
     closed: bool,
 }
 
-#[derive(Default)]
 pub struct Inbox {
     state: Mutex<State>,
     arrived: Signal,
@@ -55,18 +42,16 @@ pub struct Inbox {
 
 impl Inbox {
     pub fn new() -> Self {
-        Self::default()
+        let state = State { lines: Lines::new(), transactions: false, switch: None, closed: false };
+        Self { state: Mutex::new(state), arrived: Signal::new(), room: Signal::new() }
     }
     pub fn add(&self, peer: &str) {
-        lock(&self.state).peers.entry(peer.into()).or_insert_with(Line::new);
+        lock(&self.state).lines.add(peer);
     }
     // The messages of a peer that is gone are not worth their memory. The
     // other peers have the same votes.
     pub fn remove(&self, peer: &str) {
-        let mut state = lock(&self.state);
-        state.peers.remove(peer);
-        state.turn.retain(|p| p != peer);
-        drop(state);
+        lock(&self.state).lines.remove(peer);
         self.room.notify_all();
     }
     // Queue the message of a peer that was added, or of this node with an
@@ -74,35 +59,18 @@ impl Inbox {
     // that there was no room in time, and that the message is lost.
     pub fn push(&self, peer: &str, input: Input, patience: Duration) -> Res<()> {
         let size = input.size();
-        let (count, bytes) = if peer.is_empty() {
-            (OWN_COUNT, OWN_BYTES)
-        } else {
-            (COUNT, BYTES)
-        };
-        // One message always fits.
-        let limit = |q: &Line<Input>| if q.is_empty() { usize::MAX } else { bytes };
-        let full = |q: &Line<Input>| !q.fits(size, count, limit(q));
         let mut state = lock(&self.state);
         if peer.is_empty() && !state.closed {
-            state.peers.entry(String::new()).or_insert_with(Line::new);
+            state.lines.add(peer);
         }
         drop(state);
         state = wait_at_most(&self.room, &self.state, patience, |s| {
-            !s.closed && s.peers.get(peer).is_some_and(full)
+            !s.closed && s.lines.full(peer, size)
         });
         if state.closed {
             return Ok(());
         }
-        let Some(queue) = state.peers.get_mut(peer) else {
-            return Err("unknown consensus peer");
-        };
-        let first = queue.is_empty();
-        if !queue.push(input, size, count, limit(queue)) {
-            return Err("too many consensus messages");
-        }
-        if first {
-            state.turn.push_back(peer.into());
-        }
+        state.lines.push(peer, input, size)?;
         drop(state);
         self.arrived.notify_all();
         Ok(())
@@ -119,8 +87,7 @@ impl Inbox {
     pub fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
-        state.peers.clear();
-        state.turn.clear();
+        state.lines.clear();
         drop(state);
         self.arrived.notify_all();
         self.room.notify_all();
@@ -132,7 +99,7 @@ impl Inbox {
     // The next input, or None when none comes in time.
     pub fn take(&self, limit: Duration) -> Option<Input> {
         let mut state = wait_at_most(&self.arrived, &self.state, limit, |s| {
-            !s.closed && s.switch.is_none() && !s.transactions && s.turn.is_empty()
+            !s.closed && s.switch.is_none() && !s.transactions && s.lines.is_empty()
         });
         if state.closed {
             return None;
@@ -143,12 +110,7 @@ impl Inbox {
         if std::mem::take(&mut state.transactions) {
             return Some(Input::Transactions);
         }
-        let peer = state.turn.pop_front()?;
-        let queue = state.peers.get_mut(&peer)?;
-        let input = queue.pop()?;
-        if !queue.is_empty() {
-            state.turn.push_back(peer);
-        }
+        let input = state.lines.pop()?;
         drop(state);
         self.room.notify_all();
         Some(input)
@@ -158,6 +120,7 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer_lines::{BYTES, COUNT};
     use std::{sync::Arc, thread, time::Instant};
 
     fn vote(round: i32, extension: usize) -> Input {
