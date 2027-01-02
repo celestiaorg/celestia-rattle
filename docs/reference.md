@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-335 modules have contracts too. Their functions do what `specs/` says.
+358 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -184,6 +184,13 @@ for a good tree, as its row says:
 | `coin_lists.rt` | Lists of coins. A genesis file lists good denominations in rising order, with amounts above zero. A decimal number has at most 18 places, and its value is exact. A record of rewards splits into whole coins and the rest, and nothing is lost. The deposit of a proposal is enough when `govern.rt` says so, and always without a minimum. |
 | `records.rt` | The keys of votes, powers, balances, evidence, slashes and rewards, and some small records. Each one has the layout of the Cosmos SDK. The plan of an upgrade is accepted only with a name, a height above zero, no time and no state of a client. |
 | `replies.rt` | Small answers of the application. An error has its code, its code space, its text and its gas in the fields of ABCI. A reason of the SDK has the code of the SDK. A header has its height and time. Every timeout except zero is written in its own field. |
+| `gov_legacy.rt` | The replies of governance in the form of v1beta1. Parameters and weights are whole numbers of 10^-18, a proposal has its old content, and a time that is not there is the first one of Go. |
+| `app_rules.rt` | Small rules of the application. A bad page has the error of its keeper, each decided block has the votes of all its parts, and the node keeps blocks from a height that the snapshots can need. |
+| `remarks.rt` | The texts of some events and errors: the permissions of the circuit breaker, a wrong option of a vote, an error in an inner message, the plan of an upgrade, and a sign mode. Each contract has the exact text. |
+| `requests.rt` | Checks of requests. A transaction has gas for each message, a message has one query, and a query of staking has the addresses that its method needs. |
+| `provider_host.rt` | The hosts of providers. A good host has a name without brackets and a port from 1 to 65535. The record of a jailed validator goes away a week after the time of its unbonding. |
+| `chain_record.rt` | What the executor reads in the stored chain state: the sets, the limits and the timeouts, and the point that the pool of the evidence needs. A commit with extensions gives the plain commit and the list of the extensions. |
+| `gov_coins.rt` | The coins of deposits. The record of a deposit has the sum of each denomination. A share is the product toward zero. The text has each amount with its name, and commas between them. Governance takes a deposit only if the minimum names each of its coins. |
 | `precheck.rt` | Checks that need no state. A query of an account or a balance gets the bytes of a good address, and names a good denomination. An old proposal always fails, with the code of its first fault. The parameters of staking have a time, counts above zero and a rate from 0 to 1. A failed simulation has its text in the form of its caller. |
 | `gov_start.rt` | The governance records of a genesis file. An open proposal waits in the queue of its period, and one without a deadline is refused. The records have the bytes of the SDK, and fields that are absent stay absent. The sum of all deposits is exact for each coin; the account of the module must hold it. `gov_import.rt` reads the file and compares the balance. That part is tested only. |
 | `lock.rt` | The lock of a validator moves only with a majority that `ballots.rt` counted, and each change follows the rules in `specs/Agreement.antt`. No two nodes commit different blocks at one height, in any two rounds and after restarts, when the validators that break the rules have at most one third of the power (`no_fork` in `proofs/Lock.antt`). |
@@ -266,6 +273,13 @@ for a good tree, as its row says:
 | `v046_lists.rt` | The texts and the bytes of coins in app versions 1 to 3, and the coins that a message can have. |
 | `v046_ballots.rt` | The records of a proposal and of a vote in app versions 1 to 3, the keys of x/gov, and the names of its errors. |
 | `v046_checks.rt` | The checks of staking messages, the description of a validator, the errors of slashing and distribution, and the records of the bridge in app versions 1 to 3. |
+| `v046_words.rt` | Texts that Go makes from parts, and lists of addresses without doubles. |
+| `v046_entry.rt` | The checks of a transaction that need no store, before app version 4. |
+| `v046_bridge.rt` | Records and checks of the bridge of app version 1. |
+| `v046_ibc_rules.rt` | The errors and records of transfers, connections and interchain accounts, before app version 4. |
+| `v046_light_rules.rt` | The checks and errors of light clients of ibc-go v6. |
+| `v046_start.rt` | The modules and fields of a genesis file, before app version 4. |
+| `frozen_rules.rt` | The messages and fees of accounts with exposed keys. |
 | `v046_events.rt` | The bytes of events, the times of Go as text, and a new context of app versions 1 to 3. |
 | `v046_texts.rt` | The parameters of x/params and baseapp in amino JSON, and the two writes of a new value. |
 | `v046_results.rt` | The result of a transaction in app versions 1 to 3: codes, texts, block gas, the log and response bytes. |
@@ -432,6 +446,15 @@ for a good tree, as its row says:
 | `rpc_args.rt` | The arguments of an RPC call as Go reads them: the escapes of a URI, numbers, flags, bytes and hashes, the request of `abci_query`, and the text of a reply that is an error. |
 | `request_json.rt` | The checks of the escapes in a JSON-RPC request, and the names that Go gives to the types of its values. |
 | `paging.rt` | The rows of a page, and the heights that a call can ask for. |
+| `json_scalar.rt` | The integers, booleans, signing modes and durations in the JSON of a protobuf message. A number has the value of its digits, or there is an error. A duration keeps its seconds and nanoseconds exactly. |
+| `json_texts.rt` | The errors of the JSON readers for a value or a field that they refuse, in the words of serde, pbjson and Go. |
+| `header_text.rt` | The errors of CometBFT for a block header. |
+| `tx_json.rt` | The JSON texts of `tx`, `tx_status`, `unconfirmed_txs` and `broadcast_tx`, and the limit on the transactions in a reply. |
+| `round_json.rt` | The JSON texts of votes, proposals and block parts in the state of consensus, and the sum of the voting power without an overflow. |
+| `net_json.rt` | The JSON texts of the peers and listeners in `net_info`. |
+| `solo_text.rt` | The errors of the solo machine light client, and the check that a signature is not older than the last one. |
+| `call_rules.rt` | The RPC methods for which Go counts the arguments or reads one block, and the texts around a reply. |
+| `rest_text.rt` | The status of HTTP for a code of gRPC, and the errors of the REST gateway. |
 | `share_json.rt` | The JSON text of the proof that shares are in a block. It has the fields of the decoded messages in the order of Go, numbers and bytes in the form of Go, and no field that Go leaves out. |
 
 The proofs do not cover:
