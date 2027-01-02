@@ -18,6 +18,8 @@ pub use crate::{
 use crate::{
     Res, access,
     cache::Cache,
+    channel_moves::{self, Hop, VERSION},
+    client_moves::{self, Standing, Update},
     cursor::Cursor,
     delivery::{self, Arrival, Pruning, Turn},
     events::Results,
@@ -33,7 +35,7 @@ use crate::{
     ibc_ends::{self, Seen, TRANSFER, feature, has_module, has_order},
     ibc_events::{self, Shows},
     ibc_faults, ibc_packets,
-    ibc_keys,
+    ibc_keys, ibc_reports,
     ibc_ids::{client_id_error, port_channel, upgrade_fields},
     ibc_upgrades,
     ibc_records::{
@@ -43,6 +45,7 @@ use crate::{
     promise::timestamp,
     proto::{Msg, bytes, first, integer, message, scalar},
     state::Tree,
+    upgrade_moves::{self, Terms},
 };
 const TM: &str = "07-tendermint";
 const SOLO: &str = "06-solomachine";
@@ -306,6 +309,14 @@ impl Keeper<'_> {
     fn timestamp(&self) -> usize {
         self.now as usize
     }
+    // Keep the reason of a refusal, and say if there is one.
+    fn refused(&mut self, why: Validation) -> bool {
+        if why.is_none() {
+            return false;
+        }
+        self.failure = why;
+        true
+    }
     fn read(&mut self, k: &[u8]) -> Option<Vec<u8>> {
         access::read(self.cache, self.tree, &mut self.gas, k).ok()?.map(|v| v.to_vec())
     }
@@ -329,7 +340,7 @@ impl Keeper<'_> {
         }
     }
     fn consensus(&mut self, id: &str, h: &Msg, value: &[u8]) -> Res<()> {
-        let path = format!("consensusStates/{}-{}", h.n(1), h.n(2));
+        let path = client_moves::state_name(h.n(1), h.n(2));
         let base = ibc_keys::of_client(&id, &path);
         self.set(base.as_bytes(), value);
         self.set(
@@ -338,7 +349,7 @@ impl Keeper<'_> {
         );
         self.set(
             ibc_keys::processed_height(&base).as_bytes(),
-            format!("{}-{}", revision(self.chain)?, self.height).as_bytes(),
+            height_text(revision(self.chain)?, self.height).as_bytes(),
         );
         let index = ibc_keys::at_height(id, h.n(1), h.n(2));
         self.set(&index, path.as_bytes());
@@ -347,8 +358,7 @@ impl Keeper<'_> {
     fn active(&mut self, id: &str, c: &Msg) -> Res<()> {
         self.allowed(TM)?;
         let v = self.get(ibc_keys::consensus(&id, &latest(c)?).as_bytes())?;
-        let state = Msg::parse(Msg::parse(&v)?.b(2))?;
-        if duration(state.b(1))?.saturating_add(duration(c.b(3))?) <= self.now {
+        if client_moves::expired(&v, c.b(3), self.now)? {
             return Err("expired IBC client");
         }
         Ok(())
@@ -359,15 +369,9 @@ impl Keeper<'_> {
             return Err("invalid IBC client");
         }
         let state = Msg::parse(m.b(1))?;
-        let kind = if state.b(1) == SOLO_STATE { SOLO } else { TM };
+        let kind = client_moves::first_kind(state.b(1));
         if self.allowed(kind).is_err() {
-            self.failure = Some((
-                10,
-                b"client",
-                format!(
-                    "client state type {kind} is not registered in the allowlist: invalid client type"
-                ),
-            ));
+            self.failure = Some(client_moves::unlisted(kind));
             return Err("unauthorized IBC client");
         }
         let id = ibc_ends::numbered(kind, self.next(b"nextClientSequence")?);
@@ -376,11 +380,7 @@ impl Keeper<'_> {
             let cons = Msg::parse(m.b(2))?;
             if client.b(3) != cons.b(2) {
                 let shown = |raw| render(b"/ibc.lightclients.solomachine.v3.ConsensusState", raw);
-                self.failure = consensus_error(&format!(
-                    "consensus state in initial client does not equal initial consensus state. expected: {}, got: {}",
-                    shown(client.b(3)),
-                    shown(cons.b(2))
-                ));
+                self.failure = consensus_error(&client_moves::other_state(&shown(client.b(3)), &shown(cons.b(2))));
                 return Err("mismatched initial state");
             }
         }
@@ -390,15 +390,7 @@ impl Keeper<'_> {
             raw = wrapped(SOLO_STATE, &value);
         }
         self.set(&client_path(&id), &raw);
-        let inactive = |status: &str| {
-            Some((
-                29usize,
-                b"client".as_slice(),
-                format!(
-                    "cannot create client ({id}) with status {status}: client state is not active"
-                ),
-            ))
-        };
+        let inactive = |status: &str| Some(client_moves::inactive("create", &id, status));
         let h = if kind == TM {
             self.consensus(&id, &Msg::parse(client.b(7))?, m.b(2))?;
             if ibc_ends::frozen(&Msg::parse(client.b(6))?) {
@@ -417,7 +409,7 @@ impl Keeper<'_> {
                 self.failure = inactive("Frozen");
                 return Err("frozen client");
             }
-            format!("0-{}", client.n(1))
+            height_text(0, client.n(1))
         };
         ibc_events::client_created(out, &id, kind, &h);
         Ok(())
@@ -658,7 +650,7 @@ impl Keeper<'_> {
             ));
             return Err("missing consensus state");
         };
-        if duration(Msg::parse(Msg::parse(&v)?.b(2))?.b(1))?.saturating_add(period) <= self.now {
+        if client_moves::state_time(&v)?.saturating_add(period) <= self.now {
             for suffix in ["", "/processedHeight", "/processedTime"] {
                 self.cache.set(format!("{base}{suffix}").into_bytes(), None);
             }
@@ -668,7 +660,7 @@ impl Keeper<'_> {
         Ok(())
     }
     fn trusted_state(&mut self, id: &str, th: &Msg, index: Option<usize>) -> Res<Vec<u8>> {
-        let height = format!("{}-{}", th.n(1), th.n(2));
+        let height = of_height(th);
         let path = ibc_keys::consensus(&id, &height);
         let prior = if self.mode == Mode::Recheck {
             self.cache
@@ -678,8 +670,7 @@ impl Keeper<'_> {
             self.read(path.as_bytes())
         };
         prior.ok_or_else(||{
-            let label=match index{Some(i)=>format!("Header{i}"),None=>"Header".to_string()};
-            self.failure=Some((7,b"client",format!("could not get trusted consensus state from clientStore for {label} at TrustedHeight: {height}: consensus state not found")));
+            self.failure = Some(client_moves::no_trusted_state(index, &height));
             "missing trusted state"
         })
     }
@@ -739,13 +730,7 @@ impl Keeper<'_> {
         if status == "Active" {
             return Ok(());
         }
-        self.failure = Some((
-            29,
-            b"client",
-            format!(
-                "cannot {action} client ({id}) with status {status}: client state is not active"
-            ),
-        ));
+        self.failure = Some(client_moves::inactive(action, id, status));
         Err("inactive client")
     }
     fn upgrade_client(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
@@ -753,85 +738,29 @@ impl Keeper<'_> {
         let id = text(m.b(1))?;
         let key = client_path(id);
         let Some(raw) = self.read(&key) else {
-            self.failure = Some((
-                4,
-                b"client",
-                format!("cannot update client with ID {id}: light client not found"),
-            ));
+            self.failure = Some(client_moves::no_update(id));
             return Err("missing client");
         };
         let state = Msg::parse(&raw)?;
         let old = Msg::parse(state.b(2))?;
-        let prefix = format!("cannot upgrade client with ID {id}");
         self.require_active_client(id, &raw, "upgrade")?;
-        if state.b(1) != TM_STATE {
-            let kind = if state.b(1) == SOLO_STATE {
-                "solomachine"
-            } else {
-                "localhost"
-            };
-            self.failure = Some((
-                25,
-                b"client",
-                format!("{prefix}: cannot upgrade {kind} client: invalid client upgrade"),
-            ));
+        if self.refused(client_moves::fixed(id, state.b(1), &old)) {
             return Err("unsupported client upgrade");
-        }
-        if old.many(9).is_empty() {
-            self.failure = Some((
-                25,
-                b"client",
-                format!(
-                    "{prefix}: cannot upgrade client, no upgrade path set: invalid client upgrade"
-                ),
-            ));
-            return Err("no upgrade path");
         }
         let next = Msg::parse(m.b(2))?;
         let up = Msg::parse(next.b(2))?;
         let cons = Msg::parse(Msg::parse(m.b(3))?.b(2))?;
         let last = Msg::parse(old.b(7))?;
-        // The height of a solo machine is its sequence.
-        let solo = next.b(1) == SOLO_STATE;
-        let mut raw = up.b(7).to_vec();
-        if solo {
-            raw.clear();
-            integer(&mut raw, 2, up.n(1));
-        }
+        let raw = client_moves::upgrade_height(next.b(1), &up);
         let h = Msg::parse(&raw)?;
-        if !ibc_ends::above((h.n(1), h.n(2)), (last.n(1), last.n(2))) {
-            self.failure = Some((
-                9,
-                b"ibc",
-                format!(
-                    "{prefix}: upgraded client height {}-{} must be at greater than current client height {}: invalid height",
-                    h.n(1),
-                    h.n(2),
-                    latest(&old)?
-                ),
-            ));
-            return Err("stale upgrade");
-        }
-        if solo {
-            self.failure = Some((
-                10,
-                b"client",
-                format!(
-                    "{prefix}: upgraded client must be Tendermint client. expected: *tendermint.ClientState got: *solomachine.ClientState: invalid client type"
-                ),
-            ));
-            return Err("not a tendermint upgrade");
+        if self.refused(client_moves::unfit(id, next.b(1), (h.n(1), h.n(2)), (last.n(1), last.n(2)))) {
+            return Err("unfit client upgrade");
         }
         let mut proofs = Vec::new();
         for (tag, kind) in [(4, "client"), (5, "consensus state")] {
             let proof = client_upgrade::decode(m.b(tag)).map_err(|reason| {
-                self.failure = Some((
-                    2,
-                    b"commitment",
-                    format!(
-                        "{prefix}: could not unmarshal {kind} merkle proof: {reason}: invalid proof"
-                    ),
-                ));
+                let why = client_moves::unread_proof(kind, &reason);
+                self.failure = Some((2, b"commitment", client_moves::of_upgrade(id, &why)));
                 "invalid upgrade proof encoding"
             })?;
             proofs.push(proof);
@@ -865,14 +794,8 @@ impl Keeper<'_> {
                 name,
                 last.n(2),
             ) {
-                self.failure = Some((
-                    code,
-                    b"commitment",
-                    format!(
-                        "{prefix}: {label} state proof failed. Path: [{}]: {reason}",
-                        client_upgrade::path(&old, name, last.n(2))
-                    ),
-                ));
+                let why = client_moves::wrong_proof(label, &client_upgrade::path(&old, name, last.n(2)), &reason);
+                self.failure = Some((code, b"commitment", client_moves::of_upgrade(id, &why)));
                 return Err("invalid client upgrade proof");
             }
         }
@@ -881,91 +804,40 @@ impl Keeper<'_> {
         // Only the upgraded client is validated here. The consensus
         // record is a sentinel, not a new initial consensus state.
         if let Some((code, space, reason)) = client_upgrade::validate(&old, &up)? {
-            self.failure = Some((
-                code,
-                space,
-                format!("{prefix}: updated client state failed basic validation: {reason}"),
-            ));
+            let why = client_moves::of_upgrade(id, &client_moves::wrong_state(&reason));
+            self.failure = Some((code, space, why));
             return Err("invalid upgraded client state");
         }
         self.set(&key, &client);
         self.consensus(id, &h, &consensus)?;
-        out.emit(
-            b"upgrade_client",
-            &[
-                (b"client_id", m.b(1)),
-                (b"client_type", TM.as_bytes()),
-                (b"consensus_height", latest(&up)?.as_bytes()),
-            ],
-        );
-        out.emit(b"message", &[(b"module", b"ibc_client")]);
+        ibc_reports::client_upgraded(out, m.b(1), &latest(&up)?);
         Ok(())
     }
     fn update(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
         let id = text(m.b(1))?;
         let Some(raw) = self.read(&client_path(id)) else {
-            self.failure = Some((
-                4,
-                b"client",
-                if self.mode == Mode::Deliver {
-                    format!("cannot update client with ID {id}: light client not found")
-                } else {
-                    format!("{id}: light client not found")
-                },
-            ));
+            self.failure = Some(if self.mode == Mode::Deliver { client_moves::no_update(id) } else { client_moves::not_found(id) });
             return Err("missing client");
         };
         let any = Msg::parse(&raw)?;
         let c = Msg::parse(any.b(2))?;
         let msg = Msg::parse(m.b(2))?;
         self.require_active_client(id, &raw, "update")?;
-        if any.b(1) == LOCAL_STATE {
-            self.failure = Some((23, b"client",
-                "client message verification is unsupported by the localhost client: unable to update light client".into()
-            ));
-            return Err("localhost client update");
-        }
-        let solo = matches!(msg.b(1), SOLO_HEADER | SOLO_EVIDENCE);
-        if self.mode == Mode::Recheck {
-            // The SDK skips evidence on recheck, and a Tendermint client ignores
-            // a foreign header. Only the type assertion of a solo machine panics.
-            let machine = any.b(1) == SOLO_STATE;
-            if matches!(msg.b(1), SOLO_EVIDENCE | crate::light::EVIDENCE) || (solo && !machine) {
-                return Ok(());
+        let turn = client_moves::turn(any.b(1), msg.b(1), self.mode == Mode::Recheck);
+        match turn {
+            Update::Skip => return Ok(()),
+            Update::Solo => return self.solo_update(id, &c, &msg, m.b(2), out),
+            Update::Refuse(why, refusal) => {
+                self.failure = Some(refusal);
+                return Err(why);
             }
-            if machine && !solo {
-                let reason = "unsupported ClientMessage: *tendermint.Header";
-                self.failure = Some((111222, b"undefined", reason.into()));
-                return Err("foreign client header");
-            }
-        }
-        if any.b(1) == SOLO_STATE {
-            if solo {
-                return self.solo_update(id, &c, &msg, m.b(2), out);
-            }
-            let kind = if msg.b(1) == crate::light::HEADER {
-                "Header"
-            } else {
-                "Misbehaviour"
-            };
-            self.failure = Some((
-                10,
-                b"client",
-                format!(
-                    "expected type of solomachine.Header or solomachine.Misbehaviour, got type *tendermint.{kind}: invalid client type"
-                ),
-            ));
-            return Err("foreign solo client message");
-        }
-        if solo {
-            self.failure = Some((10, b"client", "invalid client type".into()));
-            return Err("foreign tendermint client message");
+            Update::Header | Update::Evidence | Update::Unknown => {}
         }
         let update = Msg::parse(msg.b(2))?;
-        let evidence = msg.b(1) == crate::light::EVIDENCE;
-        if !evidence && msg.b(1) != crate::light::HEADER {
+        if matches!(turn, Update::Unknown) {
             return Err("invalid client update");
         }
+        let evidence = matches!(turn, Update::Evidence);
         // Nested keeper dispatch and standalone Recheck may not have
         // passed through the top-level ante handler.
         if let Err(failure) = crate::light_basic::validate(&update, evidence) {
@@ -1049,28 +921,16 @@ impl Keeper<'_> {
         }
         let id = text(m.b(1))?;
         let Some(raw) = self.read(&client_path(id)) else {
-            self.failure = Some((
-                4,
-                b"client",
-                format!(
-                    "connection handshake open init failed: clientID ({id}): light client not found"
-                ),
-            ));
+            self.failure = Some(client_moves::no_handshake("connection", id));
             return Err("missing connection client");
         };
         let status = text(client_status(id, &raw, self.now, |k| self.read(k))?)?;
         if status != "Active" {
-            self.failure = Some((
-                29,
-                b"client",
-                format!(
-                    "connection handshake open init failed: client ({id}) status is {status}: client state is not active"
-                ),
-            ));
+            self.failure = Some(client_moves::idle_handshake("connection", id, status));
             return Err("inactive client");
         }
         let peer = Msg::parse(m.b(2))?;
-        if !ibc_ends::unopened(&peer) || Msg::parse(peer.b(3))?.b(1).is_empty() {
+        if !channel_moves::starts(&peer)? {
             return Err("invalid counterparty");
         }
         let connection = ibc_ends::numbered("connection", self.next(b"nextConnectionSequence")?);
@@ -1098,16 +958,12 @@ impl Keeper<'_> {
     ) -> Res<()> {
         let id = text(conn.b(1))?;
         let Some(client) = self.read(&client_path(id)) else {
-            self.failure = Some((4, b"client", format!("{id}: light client not found")));
+            self.failure = Some(client_moves::not_found(id));
             return Err("missing verification client");
         };
         let status = text(client_status(id, &client, self.now, |k| self.read(k))?)?;
         if status != "Active" {
-            self.failure = Some((
-                29,
-                b"client",
-                format!("client ({id}) status is {status}: client state is not active"),
-            ));
+            self.failure = Some(client_moves::idle(id, status));
             return Err("inactive verification client");
         }
         let any = Msg::parse(&client)?;
@@ -1291,29 +1147,14 @@ impl Keeper<'_> {
         Err("invalid tendermint proof")
     }
     fn handshake_connection(&mut self, id: &str, confirm: bool) -> Res<Vec<u8>> {
-        let (action, step, label) = if confirm {
-            ("confirm", Step::Confirm, "TRYOPEN")
-        } else {
-            ("ack", Step::Ack, "INIT")
-        };
+        let (action, step) = if confirm { ("confirm", Step::Confirm) } else { ("ack", Step::Ack) };
         let Some(raw) = self.read(&connection_key(id.as_bytes())) else {
-            self.failure = Some((
-                3,
-                b"connection",
-                format!("connection handshake open {action} failed: {id}: connection not found"),
-            ));
+            self.failure = Some(channel_moves::no_connection(action, id));
             return Err("connection not found");
         };
         let state = Msg::parse(&raw)?.n(3);
         if state != handshake::own(step) {
-            let got = ibc_ends::state_text(state);
-            self.failure = Some((
-                6,
-                b"connection",
-                format!(
-                    "connection handshake open {action} failed: connection state is not {label} (got {got}): invalid connection state"
-                ),
-            ));
+            self.failure = Some(channel_moves::wrong_connection(step, &ibc_ends::state_text(state)));
             return Err("invalid connection state");
         }
         Ok(raw)
@@ -1338,13 +1179,7 @@ impl Keeper<'_> {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let local = version_text(&compatible_version());
-                self.failure = Some((
-                    10,
-                    b"connection",
-                    format!(
-                        "connection handshake open try failed: failed to find a matching counterparty version ([{proposed}]) from the supported version list ([{local}]): connection version negotiation failed"
-                    ),
-                ));
+                self.failure = Some(channel_moves::no_common_version(&proposed, &local));
                 return Err("unsupported connection negotiation");
             };
             let end = ibc_ends::connection(m.b(1), &[&version], 2, m.b(4), m.n(5));
@@ -1352,7 +1187,7 @@ impl Keeper<'_> {
         };
         let conn = Msg::parse(&raw)?;
         let cp = Msg::parse(conn.b(4))?;
-        if conn.n(3) != 2 || !ibc_ends::named(&cp) || Msg::parse(cp.b(3))?.b(1).is_empty() {
+        if !channel_moves::waits(&conn, &cp)? {
             return Err("invalid TRYOPEN connection");
         }
         // The proof authenticates the complete offer, before negotiation.
@@ -1388,13 +1223,7 @@ impl Keeper<'_> {
         let conn = Msg::parse(&raw)?;
         if !supports_version(conn.many(2), m.b(3))? {
             let version = version_text(m.b(3));
-            self.failure = Some((
-                6,
-                b"connection",
-                format!(
-                    "connection handshake open ack failed: the counterparty selected version {version} is not supported by versions selected on INIT: invalid connection state"
-                ),
-            ));
+            self.failure = Some(channel_moves::other_version(&version));
             return Err("unexpected connection ack");
         }
         let cp = Msg::parse(conn.b(4))?;
@@ -1417,8 +1246,7 @@ impl Keeper<'_> {
     }
 }
 
-pub const SOLO_HEADER: &[u8] = b"/ibc.lightclients.solomachine.v3.Header";
-pub const SOLO_EVIDENCE: &[u8] = b"/ibc.lightclients.solomachine.v3.Misbehaviour";
+pub use crate::client_moves::{SOLO_EVIDENCE, SOLO_HEADER};
 impl Keeper<'_> {
     // Store the next consensus state of a solo machine.
     fn solo_store(&mut self, id: &str, c: &Msg, key: &[u8], diversifier: &[u8], time: usize) {
@@ -1463,17 +1291,10 @@ impl Keeper<'_> {
             SOLO_HEADER => {
                 // The SDK applies a header again on recheck, but does not verify it.
                 let recheck = self.mode == Mode::Recheck;
-                if !recheck && h.n(1) < cons.n(3) {
-                    self.failure = Some((
-                        12,
-                        b"client",
-                        format!(
-                            "header timestamp is less than to the consensus state timestamp ({} < {}): invalid client header",
-                            h.n(1),
-                            cons.n(3)
-                        ),
-                    ));
-                    return Err("stale client header");
+                if !recheck {
+                    if self.refused(client_moves::stale_header(h.n(1), cons.n(3))) {
+                        return Err("stale client header");
+                    }
                 }
                 let key = crate::txdecode::original(h.b(3))?;
                 let data = ibc_ends::solo_header(&key, h.b(4));
@@ -1491,7 +1312,7 @@ impl Keeper<'_> {
                 self.solo_store(id, c, &key, h.b(4), h.n(1));
                 let value = crate::txdecode::repack(SOLO_HEADER, msg.b(2))?;
                 let raw = wrapped(SOLO_HEADER, &value);
-                let label = format!("0-{}", c.n(1).wrapping_add(1));
+                let label = height_text(0, c.n(1).wrapping_add(1));
                 ibc_events::client_updated(out, id, SOLO, &label, &raw);
             }
             SOLO_EVIDENCE => {
@@ -1526,7 +1347,6 @@ struct TransferOpen<'a> {
     order: usize,
     version: &'a [u8],
 }
-const VERSION: &[u8] = b"ics20-1";
 impl Keeper<'_> {
     // The transfer keeper looks up its own scoped capability even when
     // a forward names a port normally routed to a different module.
@@ -1616,119 +1436,49 @@ impl Keeper<'_> {
             version,
         } = transfer;
         let id = ibc_ends::numbered("channel", seq);
-        let action = if trying { "try" } else { "init" };
-        if seq > u32::MAX as usize {
-            self.failure = Some((
-                9,
-                b"transfer",
-                format!(
-                    "channel open {action} callback failed for port ID: transfer, channel ID: {id}: channel sequence {seq} is greater than max allowed transfer channels {}: max transfer channels",
-                    u32::MAX
-                ),
-            ));
-            return Err("invalid channel sequence");
-        }
-        if order == 2 {
-            self.failure = Some((
-                6,
-                b"channel",
-                format!(
-                    "channel open {action} callback failed for port ID: transfer, channel ID: {id}: expected ORDER_UNORDERED channel, got ORDER_ORDERED : invalid channel ordering"
-                ),
-            ));
-            return Err("ordered transfer channel");
+        if self.refused(channel_moves::transfer_limits(&id, seq, order, trying)) {
+            return Err("unsupported transfer channel");
         }
         let bound = self
             .transfer
             .read(self.transfer_tree, &[1])
             .unwrap_or_default();
         self.gas.read(1, bound.len())?;
-        if bound != TRANSFER {
-            self.failure = Some((
-                4,
-                b"port",
-                format!(
-                    "channel open {action} callback failed for port ID: transfer, channel ID: {id}: invalid port: transfer, expected {}: invalid port",
-                    text(bound)?
-                ),
-            ));
+        if bound != TRANSFER && self.refused(channel_moves::other_port(&id, text(bound)?, trying)) {
             return Err("unbound port");
         }
-        if !trying && version != VERSION && !text(version)?.trim().is_empty() {
-            self.failure = Some((
-                4,
-                b"transfer",
-                format!(
-                    "channel open init callback failed for port ID: transfer, channel ID: {id}: expected ics20-1, got {}: invalid ICS20 version",
-                    text(version)?
-                ),
-            ));
+        if !trying && version != VERSION && self.refused(channel_moves::start_version(&id, text(version)?)) {
             return Err("invalid transfer version");
         }
         self.finish_cap(name, cap)
     }
     fn channel_connection(&mut self, hop: &[u8], action: &str, order: usize) -> Res<Vec<u8>> {
         let id = text(hop)?;
-        let reason = |code, why: String| {
-            (
-                code,
-                b"connection".as_slice(),
-                format!("channel handshake open {action} failed: {why}"),
-            )
-        };
+        let reason = |code, why: &str| (code, b"connection".as_slice(), channel_moves::hop_failed(action, why));
         let Some(raw) = self.read(&connection_key(id.as_bytes())) else {
-            self.failure = Some(reason(3, format!("{id}: connection not found")));
+            self.failure = Some(reason(3, &ibc_faults::unknown_connection(id)));
             return Err("missing connection");
         };
         let end = Msg::parse(&raw)?;
-        if action != "init" && end.n(3) != 3 {
-            self.failure = Some(reason(
-                6,
-                ibc_faults::connection_not_open(&channel_state(end.n(3))),
-            ));
-            return Err("connection is not open");
-        }
-        if order != 0 {
-            if end.many(2).len() != 1 {
-                self.failure = Some(reason(9, single_version(&end.many(2))));
-                return Err("invalid connection versions");
-            }
-            let feature = feature(order);
-            if !ibc_ends::has_feature(&Msg::parse(end.b(2))?, order) {
-                self.failure = Some(reason(
-                    9,
-                    format!(
-                        "connection version {} does not support channel ordering: {feature}: invalid connection version",
-                        version_text(end.b(2))
-                    ),
-                ));
-                return Err("unsupported channel ordering");
-            }
-        }
-        Ok(raw)
+        let (code, why) = match channel_moves::hop(&end, action == "init", order)? {
+            Hop::Fits => return Ok(raw),
+            Hop::Closed => (6, ibc_faults::connection_not_open(&channel_state(end.n(3)))),
+            Hop::Versions => (9, single_version(&end.many(2))),
+            Hop::Feature => (9, channel_moves::no_ordering(&version_text(end.b(2)), order)),
+        };
+        self.failure = Some(reason(code, &why));
+        Err("unfit connection")
     }
     fn channel_client(&mut self, id: &str) -> Res<()> {
         let Some(raw) = self.read(&client_path(id)) else {
-            self.failure = Some((
-                4,
-                b"client",
-                format!(
-                    "channel handshake open init failed: clientID ({id}): light client not found"
-                ),
-            ));
+            self.failure = Some(client_moves::no_handshake("channel", id));
             return Err("missing client");
         };
         let status = text(client_status(id, &raw, self.now, |key| self.read(key))?)?;
         if status == "Active" {
             return Ok(());
         }
-        self.failure = Some((
-            29,
-            b"client",
-            format!(
-                "channel handshake open init failed: client ({id}) status is {status}: client state is not active"
-            ),
-        ));
+        self.failure = Some(client_moves::idle_handshake("channel", id, status));
         Err("inactive client")
     }
     fn chan_init(&mut self, m: &Msg, out: &mut Results, trying: bool) -> Res<()> {
@@ -1737,13 +1487,7 @@ impl Keeper<'_> {
         self.module_capability(&capability)?;
         let ch = Msg::parse(m.b(if trying { 3 } else { 2 }))?;
         let cp = Msg::parse(ch.b(3))?;
-        if !has_module(port)
-            || ch.n(1) != (if trying { handshake::after(Step::Try) } else { 1 })
-            || !has_order(ch.n(2))
-            || ch.many(4).len() != 1
-            || cp.b(2).is_empty() == trying
-            || (trying && !m.b(2).is_empty())
-        {
+        if !channel_moves::opens(port, &ch, &cp, trying, !m.b(2).is_empty()) {
             return Err("unsupported transfer channel");
         }
         let pending = if trying {
@@ -1754,7 +1498,7 @@ impl Keeper<'_> {
             None
         };
         let conn =
-            self.channel_connection(ch.b(4), if trying { "try" } else { "init" }, ch.n(2))?;
+            self.channel_connection(ch.b(4), channel_moves::opening(trying), ch.n(2))?;
         let end = Msg::parse(&conn)?;
         if trying {
             let peer = channel_path(cp.b(1), cp.b(2))?;
@@ -1810,25 +1554,11 @@ impl Keeper<'_> {
         if trying {
             self.set(key.as_bytes(), &value);
         }
-        let mut attrs = vec![
-            (b"port_id".as_slice(), port),
-            (b"channel_id", id.as_bytes()),
-            (b"counterparty_port_id", cp.b(1)),
-        ];
         if trying {
-            attrs.push((b"counterparty_channel_id", cp.b(2)));
+            ibc_reports::channel_tried(out, port, id.as_bytes(), &cp, ch.b(4), &version);
+        } else {
+            ibc_reports::channel_started(out, port, id.as_bytes(), &cp, ch.b(4), &version);
         }
-        attrs.push((b"connection_id", ch.b(4)));
-        attrs.push((b"version", &version));
-        out.emit(
-            if trying {
-                b"channel_open_try"
-            } else {
-                b"channel_open_init"
-            },
-            &attrs,
-        );
-        out.emit(b"message", &[(b"module", b"ibc_channel")]);
         if trying {
             out.response(CHAN_TRY, &ibc_ends::channel_response(&id, &version, true));
         } else {
@@ -1840,15 +1570,7 @@ impl Keeper<'_> {
         if let Some(raw) = self.read(key.as_bytes()) {
             return Ok(raw);
         }
-        self.failure = Some((
-            3,
-            b"channel",
-            format!(
-                "channel {phase} failed: port ID ({}) channel ID ({}): channel not found",
-                text(m.b(1))?,
-                text(m.b(2))?
-            ),
-        ));
+        self.failure = Some(channel_moves::no_channel(phase, text(m.b(1))?, text(m.b(2))?));
         Err("missing channel")
     }
     fn chan_ack(&mut self, m: &Msg, out: &mut Results, confirm: bool) -> Res<()> {
@@ -1870,19 +1592,7 @@ impl Keeper<'_> {
         )?;
         let ch = Msg::parse(&raw)?;
         if ch.n(1) != handshake::own(step) {
-            let reason = if confirm {
-                "confirm failed: channel state is not TRYOPEN"
-            } else {
-                "ack failed: channel state should be INIT"
-            };
-            self.failure = Some((
-                5,
-                b"channel",
-                format!(
-                    "channel handshake open {reason} (got {}): invalid channel state",
-                    channel_state(ch.n(1))
-                ),
-            ));
+            self.failure = Some(channel_moves::unexpected(step, &channel_state(ch.n(1))));
             return Err("invalid channel state");
         }
         self.gas.read(24, "capabilities/".len() + path.len())?;
@@ -1928,33 +1638,13 @@ impl Keeper<'_> {
             self.get(key.as_bytes())?;
             let active = ibc_keys::active_channel(text(cp.b(1))?, text(ch.b(4))?);
             self.ica_set(active.as_bytes(), m.b(2));
-        } else if !confirm && version != VERSION {
-            self.failure = Some((
-                4,
-                b"transfer",
-                format!(
-                    "channel open ack callback failed for port ID: transfer, channel ID: {}: invalid counterparty version: expected ics20-1, got {}: invalid ICS20 version",
-                    text(m.b(2))?,
-                    text(version)?
-                ),
-            ));
+        } else if !confirm
+            && version != VERSION
+            && self.refused(channel_moves::answer_version(text(m.b(2))?, text(version)?))
+        {
             return Err("invalid counterparty version");
         }
-        out.emit(
-            if confirm {
-                b"channel_open_confirm"
-            } else {
-                b"channel_open_ack"
-            },
-            &[
-                (b"port_id", m.b(1)),
-                (b"channel_id", m.b(2)),
-                (b"counterparty_port_id", cp.b(1)),
-                (b"counterparty_channel_id", remote),
-                (b"connection_id", ch.b(4)),
-            ],
-        );
-        out.emit(b"message", &[(b"module", b"ibc_channel")]);
+        ibc_reports::channel_opened(out, m.b(1), m.b(2), cp.b(1), remote, ch.b(4), confirm);
         Ok(())
     }
 }
@@ -2069,14 +1759,13 @@ impl Keeper<'_> {
         if any.b(1) == SOLO_STATE {
             return Ok(Msg::parse(Msg::parse(any.b(2))?.b(3))?.n(3));
         }
-        let height = format!("{}-{}", h.0, h.1);
+        let height = height_text(h.0, h.1);
         let Some(v) = self.read(ibc_keys::consensus(&id, &height).as_bytes()) else {
-            let why = format!("{action}height ({height}): consensus state not found");
-            self.failure = Some((7, b"client", why));
+            self.failure = Some(client_moves::no_state(action, &height));
             return Err("missing consensus state");
         };
         // Go keeps 64 bits of the nanoseconds.
-        Ok(duration(Msg::parse(Msg::parse(&v)?.b(2))?.b(1))? as u64 as usize)
+        Ok(client_moves::state_time(&v)? as u64 as usize)
     }
     fn send(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
         self.send_packet(m, out)?;
@@ -2283,17 +1972,7 @@ impl Keeper<'_> {
         delivery::send(self.cache, &mut self.gas, &path, seq, &seq.to_string(), promise)?;
         let sent = Msg::parse(&packet)?;
         ibc_events::packet(out, b"send_packet", Shows::Data, &sent, &h, ch.n(2), ch.b(4), b"");
-        out.emit(
-            b"ibc_transfer",
-            &[
-                (b"sender", m.b(4)),
-                (b"receiver", m.b(5)),
-                (b"amount", &value),
-                (b"denom", d),
-                (b"memo", m.b(8)),
-            ],
-        );
-        out.emit(b"message", &[(b"module", TRANSFER)]);
+        ibc_reports::transfer_sent(out, m, &value, d);
         out.response(SEND, &ibc_packets::sent(seq));
         Ok(seq)
     }
@@ -2900,16 +2579,7 @@ impl Keeper<'_> {
             }
         }
         if timeout {
-            out.emit(
-                b"timeout",
-                &[
-                    (b"module", TRANSFER),
-                    (b"refund_receiver", sender),
-                    (b"refund_denom", d),
-                    (b"refund_amount", n),
-                    (b"memo", memo),
-                ],
-            );
+            ibc_reports::refunded(out, sender, d, n, memo);
         } else {
             let mut label = Vec::new();
             let attribute = match &acknowledgement {
@@ -2926,18 +2596,7 @@ impl Keeper<'_> {
             if let Some((_, value)) = attribute {
                 crate::compact::quoted(&mut label, value);
             }
-            out.emit(
-                b"fungible_token_packet",
-                &[
-                    (b"module", TRANSFER),
-                    (b"sender", sender),
-                    (b"receiver", receiver),
-                    (b"denom", d),
-                    (b"amount", n),
-                    (b"memo", memo),
-                    (b"acknowledgement", &label),
-                ],
-            );
+            ibc_reports::answered(out, sender, receiver, d, n, memo, &label);
             if let Some(pair) = attribute {
                 out.emit(b"fungible_token_packet", &[pair]);
             }
@@ -3409,13 +3068,7 @@ impl Keeper<'_> {
                 self.gas.write(metadata.len(), raw.len())?;
                 self.bank.set(metadata, Some(raw));
             }
-            out.emit(
-                b"denomination_trace",
-                &[
-                    (b"trace_hash", crate::table::tail(&denom, 4)),
-                    (b"denom", &denom),
-                ],
-            );
+            ibc_reports::denom_seen(out, &denom);
             self.supply(&denom, n, true, out)?;
             if self.bank.refuses(&to) {
                 let recipient = address::encode(&to);
@@ -3861,29 +3514,15 @@ fn client_status(
     mut read: impl FnMut(&[u8]) -> Option<Vec<u8>>,
 ) -> Res<&'static [u8]> {
     let any = Msg::parse(raw)?;
-    let kind = ibc_ends::kind(any.b(1));
     let params = read(b"clientParams").unwrap_or_default();
-    let allowed = Msg::parse(&params)?.many(1);
-    if !ibc_ends::allowed(&allowed, kind) {
-        return Ok(b"Unauthorized");
-    }
-    let c = Msg::parse(any.b(2))?;
-    if kind == TM {
-        if ibc_ends::frozen(&Msg::parse(c.b(6))?) {
-            return Ok(b"Frozen");
-        }
-        let key = ibc_keys::consensus(&id, &latest(&c)?);
-        let Some(v) = read(key.as_bytes()) else {
-            return Ok(b"Expired");
-        };
-        let state = Msg::parse(Msg::parse(&v)?.b(2))?;
-        if duration(state.b(1))?.saturating_add(duration(c.b(3))?) <= now {
-            return Ok(b"Expired");
-        }
-    } else if kind == SOLO && c.n(2) != 0 {
-        return Ok(b"Frozen");
-    }
-    Ok(b"Active")
+    let (height, period) = match client_moves::standing(&any, &params)? {
+        Standing::Known(status) => return Ok(status),
+        Standing::Until(height, period) => (height, period),
+    };
+    let Some(v) = read(ibc_keys::consensus(&id, &height).as_bytes()) else {
+        return Ok(b"Expired");
+    };
+    Ok(if client_moves::expired(&v, period, now)? { b"Expired" } else { b"Active" })
 }
 
 // The Rust SDK's filtered callbacks append each hit they visit, including
@@ -5036,36 +4675,20 @@ impl Keeper<'_> {
             self.gas.read(24, "capabilities/".len() + path.len())?;
         }
         if !confirm {
-            self.failure = Some((
-                8,
-                b"ibc",
-                format!(
-                    "channel close init callback failed for port ID: {}, channel ID: {}: user cannot close channel: invalid request",
-                    text(m.b(1))?,
-                    text(m.b(2))?
-                ),
-            ));
+            self.failure = Some(channel_moves::user_close(text(m.b(1))?, text(m.b(2))?));
             return Err("user cannot close channel");
         }
         let key = ibc_keys::channel(&path);
         let raw = self.require_channel(&key, m, "handshake close confirm")?;
         let ch = Msg::parse(&raw)?;
-        if ch.n(1) == 4 {
-            self.failure=Some((5,b"channel","channel handshake close confirm failed: channel is already CLOSED: invalid channel state".into()));
+        if self.refused(channel_moves::already_closed(ch.n(1))) {
             return Err("channel already closed");
         }
         let cp = Msg::parse(ch.b(3))?;
         let conn = self.get(&connection_key(text(ch.b(4))?.as_bytes()))?;
         let end = Msg::parse(&conn)?;
         if end.n(3) != 3 {
-            self.failure = Some((
-                6,
-                b"connection",
-                format!(
-                    "channel handshake close confirm failed: connection state is not OPEN (got {}): invalid connection state",
-                    channel_state(end.n(3))
-                ),
-            ));
+            self.failure = Some(channel_moves::close_without_connection(&channel_state(end.n(3))));
             return Err("connection is not open");
         }
         let peer = channel_path(cp.b(1), cp.b(2))?;
@@ -5144,75 +4767,32 @@ impl Keeper<'_> {
     fn validate_upgrade(&mut self, ch: &Msg, own: &[u8], init: &str) -> Res<()> {
         let f = Msg::parse(own)?;
         if ibc_upgrades::unchanged(ch, &f) {
-            let order = feature(f.n(1));
-            let fields = format!("{{{order} {} {}}}", ibc_upgrades::hop_list(&f.many(2)), lossy(f.b(3)));
-            self.failure = Some((
-                28,
-                b"channel",
-                format!(
-                    "{init}: existing channel end is identical to proposed upgrade channel end: got {fields}: invalid upgrade"
-                ),
-            ));
+            let fields = upgrade_moves::fields_text(f.n(1), &ibc_upgrades::hop_list(&f.many(2)), &lossy(f.b(3)));
+            self.failure = Some(upgrade_moves::unchanged(init, &fields));
             return Err("unchanged upgrade");
         }
         let hop = first_hop(&f);
         let Some(raw) = self.read(&connection_key(hop)) else {
-            let id = lossy(hop);
-            self.failure = Some((
-                3,
-                b"connection",
-                format!("{init}: failed to retrieve connection: {id}: connection not found"),
-            ));
+            self.failure = Some(upgrade_moves::no_connection(init, &lossy(hop)));
             return Err("missing connection");
         };
         let proposed = Msg::parse(&raw)?;
-        if proposed.n(3) != 3 {
-            let state = channel_state(proposed.n(3));
-            self.failure = Some((
-                6,
-                b"connection",
-                format!(
-                    "{init}: connection state is not OPEN (got {state}): invalid connection state"
-                ),
-            ));
-            return Err("closed connection");
-        }
-        let versions = proposed.many(2);
-        if versions.len() != 1 {
-            self.failure = Some((
-                9,
-                b"connection",
-                format!("{init}: {}", single_version(&versions)),
-            ));
-            return Err("invalid connection versions");
-        }
-        let order = feature(f.n(1));
-        if !ibc_ends::has_feature(&Msg::parse(proposed.b(2))?, f.n(1)) {
-            let version = version_text(proposed.b(2));
-            self.failure = Some((
-                9,
-                b"connection",
-                format!(
-                    "{init}: connection version {} does not support channel ordering: {order}: invalid connection version",
-                    version
-                ),
-            ));
-            return Err("unsupported upgrade ordering");
-        }
-        Ok(())
+        // Each order but 1 has the name of 2.
+        let order = if f.n(1) == 1 { 1 } else { 2 };
+        let (code, why) = match channel_moves::hop(&proposed, false, order)? {
+            Hop::Fits => return Ok(()),
+            Hop::Closed => (6, ibc_faults::connection_not_open(&channel_state(proposed.n(3)))),
+            Hop::Versions => (9, single_version(&proposed.many(2))),
+            Hop::Feature => (9, channel_moves::no_ordering(&version_text(proposed.b(2)), order)),
+        };
+        self.failure = Some((code, b"connection", upgrade_moves::failed(init, &why)));
+        Err("unfit connection")
     }
     fn upgrade(&mut self, url: &[u8], m: &Msg, out: &mut Results) -> Res<()> {
         let path = channel_path(m.b(1), m.b(2))?;
         self.packet_capability(&path)?;
         if m.b(1) != HOST {
-            self.failure = Some((
-                5,
-                b"port",
-                format!(
-                    "upgrade route not found to module: {}: route not found",
-                    text(m.b(1))?
-                ),
-            ));
+            self.failure = Some(upgrade_moves::no_route(text(m.b(1))?));
             return Err("no upgrade route");
         }
         let key = ibc_keys::channel(&path);
@@ -5231,14 +4811,7 @@ impl Keeper<'_> {
         if url == UINIT {
             self.validate_upgrade(&ch, m.b(3), "channel upgrade init failed")?;
             // The only upgradable route is the ICA host.
-            let id = text(m.b(2))?;
-            self.failure = Some((
-                1,
-                b"channel",
-                format!(
-                    "channel upgrade init callback failed for port ID: icahost, channel ID: {id}: channel upgrade handshake must be initiated by controller chain: invalid message sent to channel end"
-                ),
-            ));
+            self.failure = Some(upgrade_moves::host_start(text(m.b(2))?));
             return Err("host cannot initiate upgrade");
         }
         let conn = self.get(&connection)?;
@@ -5250,12 +4823,7 @@ impl Keeper<'_> {
         let Some(state) = ibc_upgrades::other_state(url, m.n(3)) else {
             return Err("unexpected upgrade state");
         };
-        let (seq, proof, height) = match url {
-            UTRY => (m.n(5), m.b(6), m.b(8)),
-            UACK => (ch.n(6), m.b(4), m.b(6)),
-            UCONFIRM => (ch.n(6), m.b(5), m.b(7)),
-            _ => (ch.n(6), m.b(5), m.b(6)),
-        };
+        let (seq, proof, height) = upgrade_moves::proven(url, m, ch.n(6));
         let mut counter = message(1, HOST);
         scalar(&mut counter, 2, m.b(2));
         let expected = if url == UOPEN && state == 3 {
@@ -5266,15 +4834,7 @@ impl Keeper<'_> {
             if next.n(3) != 3 {
                 return Err("proposed connection closed");
             }
-            if m.n(4) < seq {
-                self.failure = Some((
-                    29,
-                    b"channel",
-                    format!(
-                        "channel upgrade open failed: counterparty channel upgrade sequence ({}) must be greater than or equal to current upgrade sequence ({seq}): invalid upgrade sequence",
-                        m.n(4)
-                    ),
-                ));
+            if self.refused(upgrade_moves::old_number(m.n(4), seq)) {
                 return Err("stale upgrade");
             }
             channel_record(
@@ -5306,10 +4866,7 @@ impl Keeper<'_> {
             // A verified stale Try consumes the channel proof only. It writes
             // a receipt without clearing the local upgrade or closing the channel.
             if seq < next {
-                let why = format!(
-                    "counterparty upgrade sequence < current upgrade sequence ({seq} < {}): invalid upgrade sequence",
-                    ch.n(6)
-                );
+                let why = upgrade_moves::lower_number(seq, ch.n(6));
                 self.upgrade_receipt(m, out, next.wrapping_sub(1), 29, &why)?;
                 out.response(url, &ibc_upgrades::refused());
                 return Ok(());
@@ -5342,33 +4899,20 @@ impl Keeper<'_> {
                 own
             };
             if let Some(reason) = self.upgrade_conflict(&Msg::parse(&own)?, &f, false)? {
-                self.failure = Some((
-                    31,
-                    b"channel",
-                    format!(
-                        "channel upgrade try failed: failed upgrade compatibility check: {reason}: incompatible counterparty upgrade"
-                    ),
-                ));
+                self.failure = Some(upgrade_moves::unfit(&reason));
                 return Err("incompatible upgrade");
             }
             if seq > next {
                 self.set(key.as_bytes(), &channel(3, seq));
             }
             let up = self.start_flushing(&path, &connection, &channel(5, seq), &own)?;
-            let prefix = format!(
-                "channel upgrade try callback failed for port ID: icahost, channel ID: {}: ",
-                text(m.b(2))?
-            );
+            let prefix = upgrade_moves::of_try(text(m.b(2))?);
             self.check_ica_host(&prefix)?;
             self.get(key.as_bytes())?;
             let hops = Msg::parse(&own)?.many(2);
             if hops != [ch.b(4)] {
                 let (want, got) = (ibc_upgrades::hop_list(&[ch.b(4)]), ibc_upgrades::hop_list(&hops));
-                self.failure = Some((
-                    28,
-                    b"channel",
-                    format!("{prefix}expected connection hops {want}, got {got}: invalid upgrade"),
-                ));
+                self.failure = Some(upgrade_moves::other_hops(&prefix, &want, &got));
                 return Err("changed connection hops");
             }
             let md = self.upgrade_metadata(f.b(3), &prefix)?;
@@ -5380,35 +4924,10 @@ impl Keeper<'_> {
                 remote,
                 &format!("{prefix}invalid metadata: "),
             )?;
-            if current.address != md.address {
-                self.failure = Some((
-                    13,
-                    ICA_SPACE,
-                    format!(
-                        "{prefix}interchain account address cannot be changed: invalid account address"
-                    ),
-                ));
-                return Err("ICA address change");
-            }
-            if current.controller != md.controller {
-                self.failure = Some((
-                    8,
-                    b"connection",
-                    format!(
-                        "{prefix}proposed controller connection ID must not change: invalid connection"
-                    ),
-                ));
-                return Err("ICA controller change");
-            }
-            if current.host != ch.b(4) {
-                self.failure = Some((
-                    11,
-                    b"connection",
-                    format!(
-                        "{prefix}proposed connection hop must not change: invalid connection identifier"
-                    ),
-                ));
-                return Err("ICA host change");
+            let old = Terms { address: &current.address, controller: &current.controller, host: &current.host };
+            let new = Terms { address: &md.address, controller: &md.controller, host: ch.b(4) };
+            if self.refused(upgrade_moves::other_terms(&prefix, &old, &new)) {
+                return Err("changed ICA metadata");
             }
             self.get(key.as_bytes())?;
             self.set(local.as_bytes(), &up);
@@ -5428,14 +4947,7 @@ impl Keeper<'_> {
             )?;
             let Some(up) = self.read(local.as_bytes()) else {
                 let phase = if ack { "ack" } else { "confirm" };
-                self.failure = Some((
-                    30,
-                    b"channel",
-                    format!(
-                        "channel upgrade {phase} failed: failed to retrieve channel upgrade: port ID (icahost) channel ID ({}): upgrade not found",
-                        text(m.b(2))?
-                    ),
-                ));
+                self.failure = Some(upgrade_moves::no_upgrade(phase, text(m.b(2))?));
                 return Err("missing channel upgrade");
             };
             let own = Msg::parse(Msg::parse(&up)?.b(1))?;
@@ -5449,7 +4961,7 @@ impl Keeper<'_> {
                     out,
                     seq,
                     31,
-                    &format!("{reason}: incompatible counterparty upgrade"),
+                    &upgrade_moves::other_upgrade(&reason),
                 )?;
                 out.response(url, &[8, 3]);
                 return Ok(());
@@ -5469,7 +4981,7 @@ impl Keeper<'_> {
                     out,
                     seq,
                     40,
-                    &format!("counterparty upgrade timeout elapsed: {reason}: timeout elapsed"),
+                    &upgrade_moves::late(&reason),
                 )?;
                 out.response(url, &[8, 3]);
                 return Ok(());
@@ -5526,8 +5038,6 @@ impl Keeper<'_> {
         Ok(())
     }
 }
-// Go adds the source line to the text of a panic.
-const UPGRADES: &str = "modules/core/04-channel/keeper/upgrade.go";
 impl Keeper<'_> {
     fn upgrade_receipt(
         &mut self,
@@ -5545,14 +5055,7 @@ impl Keeper<'_> {
         let err = ibc_keys::upgrade_error(&path);
         if let Some(previous) = self.read(err.as_bytes()) {
             let old = Msg::parse(&previous)?.n(1);
-            if old >= seq {
-                self.failure = Some((
-                    111222,
-                    b"undefined",
-                    format!(
-                        "error receipt sequence ({seq}) must be greater than existing error receipt sequence ({old}): invalid upgrade sequence [{library}/{UPGRADES}:1048]"
-                    ),
-                ));
+            if self.refused(upgrade_moves::old_receipt(seq, old, library)) {
                 return Err("stale error receipt");
             }
         }
@@ -5567,31 +5070,14 @@ impl Keeper<'_> {
                     )
                     .is_some()
                 {
-                    self.failure = Some((
-                        111222,
-                        b"undefined",
-                        format!(
-                            "attempting to write error receipt at sequence ({seq}) while upgrade information exists at the same sequence: invalid upgrade sequence [{library}/{UPGRADES}:1058]"
-                        ),
-                    ));
+                    self.failure = Some(upgrade_moves::still_open(seq, library));
                     return Err("active upgrade");
                 }
             }
         }
         let receipt = ibc_upgrades::receipt(seq, code);
         self.set(err.as_bytes(), &receipt);
-        out.emit(
-            b"channel_upgrade_error",
-            &[
-                (b"port_id", m.b(1)),
-                (b"channel_id", m.b(2)),
-                (b"counterparty_port_id", cp.b(1)),
-                (b"counterparty_channel_id", cp.b(2)),
-                (b"upgrade_sequence", channel.n(6).to_string().as_bytes()),
-                (b"error_receipt", &crate::txdecode::go_bytes(reason)),
-            ],
-        );
-        out.emit(b"message", &[(b"module", b"ibc_channel")]);
+        ibc_reports::upgrade_failed(out, m, &cp, channel.n(6), &crate::txdecode::go_bytes(reason));
         Ok(())
     }
     fn restore_upgrade(
@@ -5636,54 +5122,23 @@ impl Keeper<'_> {
         let key = ibc_keys::channel(&path);
         let local = ibc_keys::upgrade(&path);
         let id = text(m.b(2))?;
-        let prefix = if timeout {
-            format!("could not timeout upgrade for channel: {id}")
-        } else {
-            "channel upgrade cancel failed".to_string()
-        };
         let Some(raw) = self.read(key.as_bytes()) else {
-            let context = if timeout {
-                format!("{prefix}: ")
-            } else {
-                String::new()
-            };
-            self.failure = Some((
-                3,
-                b"channel",
-                format!("{context}port ID ({port}) channel ID ({id}): channel not found"),
-            ));
+            self.failure = Some(upgrade_moves::no_channel(timeout, port, id));
             return Err("missing channel");
         };
         let ch = Msg::parse(&raw)?;
         // After flush completion the authority also needs a verified receipt.
-        let authorized = !timeout && ch.n(1) != 6 && m.b(6) == crate::events::pool(b"gov");
+        let authorized = upgrade_moves::by_chain(timeout, ch.n(1), !timeout && m.b(6) == crate::events::pool(b"gov"));
         if !timeout && !authorized {
             self.get(key.as_bytes())?;
         }
-        if timeout && !matches!(ch.n(1), 5 | 6) {
-            self.failure = Some((
-                5,
-                b"channel",
-                format!(
-                    "{prefix}: expected one of [STATE_FLUSHING, STATE_FLUSHCOMPLETE], got {}: invalid channel state",
-                    channel_state(ch.n(1))
-                ),
-            ));
+        if timeout && self.refused(upgrade_moves::not_moving(id, ch.n(1), &channel_state(ch.n(1)))) {
             return Err("not upgrading");
         }
         let cp = Msg::parse(ch.b(3))?;
         let peer = channel_path(cp.b(1), cp.b(2))?;
         let Some(up) = self.read(local.as_bytes()) else {
-            let prefix = if authorized {
-                "failed to retrieve channel upgrade"
-            } else {
-                &prefix
-            };
-            self.failure = Some((
-                30,
-                b"channel",
-                format!("{prefix}: port ID ({port}) channel ID ({id}): upgrade not found"),
-            ));
+            self.failure = Some(upgrade_moves::gone(authorized, timeout, port, id));
             return Err("upgrade not found");
         };
         let f = Msg::parse(Msg::parse(&up)?.b(1))?;
@@ -5694,35 +5149,9 @@ impl Keeper<'_> {
         }
         let proven = Msg::parse(m.b(3))?;
         if !timeout {
-            if m.b(4).is_empty() {
-                self.failure = Some((
-                    2,
-                    b"commitment",
-                    format!(
-                        "{prefix}: cannot submit an empty error receipt proof unless the sender is authorized to cancel upgrades AND channel is not in FLUSHCOMPLETE: invalid proof"
-                    ),
-                ));
-                return Err("empty proof");
-            }
-            let n = proven.n(1);
-            let seq = ch.n(6);
-            let complete = ch.n(1) == 6;
-            if ibc_upgrades::wrong_receipt(n, seq, complete) {
-                let why = if complete {
-                    format!(
-                        "equal to current upgrade sequence ({seq}) when the channel is in FLUSHCOMPLETE"
-                    )
-                } else {
-                    format!("greater than or equal to current upgrade sequence ({seq})")
-                };
-                self.failure = Some((
-                    29,
-                    b"channel",
-                    format!(
-                        "{prefix}: error receipt sequence ({n}) must be {why}: invalid upgrade sequence"
-                    ),
-                ));
-                return Err("wrong receipt sequence");
+            let refusal = upgrade_moves::wrong_cancel(m.b(4), proven.n(1), ch.n(6), ch.n(1) == 6);
+            if self.refused(refusal) {
+                return Err("wrong error receipt");
             }
         }
         let conn = self.get(&connection_key(text(ch.b(4))?.as_bytes()))?;
@@ -5733,31 +5162,15 @@ impl Keeper<'_> {
 
         if timeout {
             let h = Msg::parse(m.b(5))?;
-            let action = format!("could not timeout upgrade for channel: {}: ", text(m.b(2))?);
+            let action = upgrade_moves::failed(&upgrade_moves::ending(true, id), "");
             let proof_time = self.client_time(text(end.b(1))?, (h.n(1), h.n(2)), &action)?;
             let t = Msg::parse(Msg::parse(&up)?.b(2))?;
             if !elapsed(&Msg::parse(t.b(1))?, t.n(2), (h.n(1), h.n(2)), proof_time) {
-                self.failure = Some((
-                    39,
-                    b"channel",
-                    format!(
-                        "could not timeout upgrade for channel: {}: upgrade timeout not reached: current timestamp: {proof_time}, timeout timestamp {}: timeout not reached",
-                        text(m.b(2))?,
-                        t.n(2)
-                    ),
-                ));
+                self.failure = Some(upgrade_moves::too_early(id, proof_time, t.n(2)));
                 return Err("timeout not reached");
             }
-            if !matches!(proven.n(1), 3 | 5) {
-                self.failure = Some((
-                    7,
-                    b"channel",
-                    format!(
-                        "{prefix}: expected one of [STATE_OPEN, STATE_FLUSHING], got {}: invalid counterparty channel",
-                        channel_state(proven.n(1))
-                    ),
-                ));
-                return Err("invalid counterparty upgrade sequence");
+            if self.refused(upgrade_moves::other_end(id, proven.n(1), &channel_state(proven.n(1)))) {
+                return Err("invalid counterparty channel");
             }
             if proven.n(1) == 3 {
                 let target = self.get(&connection_key(text(f.b(2))?.as_bytes()))?;
@@ -5765,26 +5178,11 @@ impl Keeper<'_> {
                 // Go compares the proposed connection of this side with the name
                 // that the other side gives it, not with the proven channel.
                 if ibc_upgrades::complete(&proven, &f, remote.b(2)) {
-                    self.failure = Some((
-                        37,
-                        b"channel",
-                        format!(
-                            "{prefix}: counterparty channel is already upgraded: upgrade timeout failed"
-                        ),
-                    ));
+                    self.failure = Some(upgrade_moves::finished(id));
                     return Err("counterparty already upgraded");
                 }
             }
-            if proven.n(6) < ch.n(6) {
-                self.failure = Some((
-                    29,
-                    b"channel",
-                    format!(
-                        "{prefix}: counterparty channel upgrade sequence ({}) must be greater than or equal to current upgrade sequence ({}): invalid upgrade sequence",
-                        proven.n(6),
-                        ch.n(6)
-                    ),
-                ));
+            if self.refused(upgrade_moves::behind(id, proven.n(6), ch.n(6))) {
                 return Err("invalid counterparty upgrade sequence");
             }
             if let Err(e) = self.verify_ibc_proof(
@@ -5797,7 +5195,7 @@ impl Keeper<'_> {
                 false,
             ) {
                 if let Some((_, _, reason)) = self.failure.as_mut() {
-                    *reason = format!("{prefix}: {reason}");
+                    *reason = upgrade_moves::failed(&upgrade_moves::ending(true, id), reason);
                 }
                 return Err(e);
             }
@@ -6052,23 +5450,103 @@ pub fn single_version(versions: &[&[u8]]) -> String {
 impl Keeper<'_> {
     fn prune(&mut self, m: &Msg, out: &mut Results) -> Res<()> {
         let path = channel_path(m.b(1), m.b(2))?;
-        let (code, label) = match delivery::prune_next(self.cache, self.tree, &mut self.gas, &path, m.n(3))? {
+        let start = match delivery::prune_next(self.cache, self.tree, &mut self.gas, &path, m.n(3))? {
             Pruning::Done { count, left } => {
                 out.response(PRUNE, &ibc_packets::pruned(count, left));
                 return Ok(());
             }
-            Pruning::NoStart => (41, "pruning sequence start"),
-            Pruning::NoEnd => (42, "recv start sequence"),
+            Pruning::NoStart => true,
+            Pruning::NoEnd => false,
         };
-        self.failure = Some((
-            code,
-            b"channel",
-            format!(
-                "port ID ({}) channel ID ({}): {label} not found",
-                &lossy(m.b(1)),
-                &lossy(m.b(2))
-            ),
-        ));
+        self.failure = Some(channel_moves::no_mark(start, &lossy(m.b(1)), &lossy(m.b(2))));
         Err("missing pruning boundary")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{bytes, integer, message};
+
+    // The checks as they were written in one function with the reads.
+    fn old_status(
+        id: &str,
+        raw: &[u8],
+        now: i128,
+        mut read: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Res<&'static [u8]> {
+        let any = Msg::parse(raw)?;
+        let kind = ibc_ends::kind(any.b(1));
+        let params = read(b"clientParams").unwrap_or_default();
+        let allowed = Msg::parse(&params)?.many(1);
+        if !ibc_ends::allowed(&allowed, kind) {
+            return Ok(b"Unauthorized");
+        }
+        let c = Msg::parse(any.b(2))?;
+        if kind == TM {
+            if ibc_ends::frozen(&Msg::parse(c.b(6))?) {
+                return Ok(b"Frozen");
+            }
+            let key = ibc_keys::consensus(&id, &latest(&c)?);
+            let Some(v) = read(key.as_bytes()) else {
+                return Ok(b"Expired");
+            };
+            let state = Msg::parse(Msg::parse(&v)?.b(2))?;
+            if duration(state.b(1))?.saturating_add(duration(c.b(3))?) <= now {
+                return Ok(b"Expired");
+            }
+        } else if kind == SOLO && c.n(2) != 0 {
+            return Ok(b"Frozen");
+        }
+        Ok(b"Active")
+    }
+
+    fn time(seconds: i64) -> Vec<u8> {
+        let mut out = vec![];
+        integer(&mut out, 1, seconds as usize);
+        integer(&mut out, 2, 5);
+        out
+    }
+
+    #[test]
+    fn the_status_of_a_client_is_the_one_from_before() {
+        let kinds = ["/ibc.lightclients.tendermint.v1.ClientState", "/ibc.lightclients.solomachine.v3.ClientState", "/x.Other"];
+        let params: [Option<Vec<u8>>; 4] = [None, Some(message(1, b"*")), Some(message(1, TM.as_bytes())), Some(vec![0xff])];
+        let heights = [vec![], { let mut h = vec![]; integer(&mut h, 2, 7); h }, vec![0xff]];
+        let periods = [time(10), time(-10), time(i64::MAX), vec![0xff]];
+        let states = [None, Some(time(5)), Some(time(i64::MIN)), Some(vec![0xff])];
+        let mut seen = std::collections::BTreeSet::new();
+        for kind in kinds {
+            for params in &params {
+                for frozen in &heights {
+                    for period in &periods {
+                        for state in &states {
+                            for now in [0, 15_000_000_009, 15_000_000_010, 15_000_000_011, i128::MAX] {
+                                let mut client = vec![];
+                                integer(&mut client, 2, frozen.len());
+                                bytes(&mut client, 3, period);
+                                bytes(&mut client, 6, frozen);
+                                bytes(&mut client, 7, &heights[1]);
+                                let mut any = message(1, kind.as_bytes());
+                                bytes(&mut any, 2, &client);
+                                let consensus = state.as_ref().map(|time| message(2, &message(1, time)));
+                                // The reads must have the same order too.
+                                let (mut new, mut old) = (vec![], vec![]);
+                                let read = |log: &mut Vec<Vec<u8>>, key: &[u8]| {
+                                    log.push(key.to_vec());
+                                    if key == b"clientParams" { params.clone() } else { consensus.clone() }
+                                };
+                                let got = client_status("c-1", &any, now, |key| read(&mut new, key));
+                                let want = old_status("c-1", &any, now, |key| read(&mut old, key));
+                                assert_eq!(got, want);
+                                assert_eq!(new, old);
+                                seen.insert(got.unwrap_or(b"error"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 5);
     }
 }

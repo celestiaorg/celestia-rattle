@@ -6,12 +6,12 @@ use crate::{
     Res,
     block_files::BlockFiles,
     blocksync, channels, dialing,
-    maps::BTreeMap,
     mconn::Channel,
     os::{Mutex, Signal, lock, wait_at_most},
-    proto::{Msg, message},
+    proto::message,
     switch::{Peer, Reactor, Switch},
     sync_pool::{Pair, Pool},
+    sync_rows::{self, News},
     sync_wire,
 };
 use std::{
@@ -20,35 +20,9 @@ use std::{
 };
 
 const TICK: Duration = Duration::from_millis(20);
-const STATUS: Duration = Duration::from_secs(10);
-// At the tip each new block has to be noticed first.
-const STATUS_AT_TIP: Duration = Duration::from_secs(1);
-const RECENT_BYTES: usize = 256 << 20;
 
 // The complete BlockResponse messages of applied blocks.
-#[derive(Default)]
-struct Recent {
-    blocks: BTreeMap<usize, Arc<Vec<u8>>>,
-    bytes: usize,
-}
-impl Recent {
-    fn push(&mut self, height: usize, message: Arc<Vec<u8>>) {
-        self.bytes = self.bytes.wrapping_add(message.len());
-        self.blocks.insert(height, message);
-        while self.bytes > RECENT_BYTES && self.blocks.len() > 1 {
-            if let Some((_, old)) = self.blocks.pop_first() {
-                self.bytes = self.bytes.wrapping_sub(old.len());
-            }
-        }
-    }
-    fn range(&self) -> (usize, usize) {
-        let end = |entry: Option<(&usize, _)>| entry.map_or(0, |(h, _)| *h);
-        (
-            end(self.blocks.first_key_value()),
-            end(self.blocks.last_key_value()),
-        )
-    }
-}
+type Recent = sync_rows::Recent<Arc<Vec<u8>>>;
 
 pub struct Sync {
     pool: Mutex<Pool>,
@@ -67,7 +41,7 @@ impl Sync {
     pub fn new() -> Arc<Self> {
         let sync = Arc::new(Self {
             pool: Mutex::new(Pool::idle()),
-            recent: Mutex::new(Recent::default()),
+            recent: Mutex::new(Recent::new()),
             archive: Mutex::new(None),
             arrived: Signal::new(),
             switch: Mutex::new(Weak::new()),
@@ -88,7 +62,8 @@ impl Sync {
     // Serve a block that this node had before it started to sync. Blocks
     // must come in the order of their heights.
     pub fn serve(&self, height: usize, block: &[u8], extended: &[u8]) {
-        lock(&self.recent).push(height, Arc::new(sync_wire::block(block, extended)));
+        let message = Arc::new(sync_wire::block(block, extended));
+        lock(&self.recent).push(height, message.len(), message);
     }
     // Serve older blocks from files.
     pub fn archive(&self, files: Arc<crate::os::Mutex<BlockFiles>>) {
@@ -112,7 +87,7 @@ impl Sync {
     }
     // The first block of the pair is committed. Serve it to others.
     pub fn applied(&self, pair: &Pair) {
-        lock(&self.recent).push(pair.height, pair.first.clone());
+        lock(&self.recent).push(pair.height, pair.first.len(), pair.first.clone());
         lock(&self.pool).applied();
     }
     // The pair is invalid. Disconnect its senders and ask other peers.
@@ -154,7 +129,7 @@ impl Sync {
             if now >= status {
                 switch.broadcast(channels::BLOCKSYNC.id, message(4, &[]));
                 let tip = self.is_caught_up();
-                status = crate::os::later(now, if tip { STATUS_AT_TIP } else { STATUS });
+                status = crate::os::later(now, sync_rows::pause(tip));
             }
             let (silent, requests) = {
                 let mut pool = lock(&self.pool);
@@ -179,15 +154,10 @@ impl Sync {
         // Read the file without the lock.
         let place = crate::os::lock(&files).place(height)?;
         let raw = place.read().ok()?;
-        let record = Msg::parse(&raw).ok()?;
-        // The bytes of the proposer, if they differ. A Go peer reads the same
-        // block from both, and only these have the parts of the block ID.
-        let original = !record.many(7).is_empty();
-        let block = record.b(if original { 7 } else { 1 });
-        Some(Arc::new(sync_wire::block(block, record.b(6))))
+        sync_rows::stored(&raw).ok().map(Arc::new)
     }
     fn reply(&self, peer: &Peer, height: usize) {
-        let block = lock(&self.recent).blocks.get(&height).cloned();
+        let block = lock(&self.recent).get(height).cloned();
         let block = block.or_else(|| self.stored(height));
         let reply = block.unwrap_or_else(|| Arc::new(sync_wire::height(2, height)));
         // A peer that does not read its answers gets no more of them.
@@ -221,26 +191,19 @@ impl Reactor for Sync {
     fn receive(&self, _: u8, peer: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
         blocksync::validate(&raw)?;
         let now = crate::os::now();
-        let m = Msg::parse(&raw)?;
-        let (tag, body) = m
-            .last_message(&[1, 2, 3, 4, 5])
-            .ok_or("missing or invalid sync message")?;
-        let height = || Msg::parse(body).map(|b| b.n(1));
-        match tag {
-            1 => self.reply(peer, height()?),
-            2 => lock(&self.pool).missing(&peer.id, height()?, now),
-            3 => {
-                let height = sync_wire::block_height(&m)?;
+        match sync_rows::news(&raw)? {
+            News::Asks(height) => self.reply(peer, height),
+            News::Missing(height) => lock(&self.pool).missing(&peer.id, height, now),
+            News::Block(height) => {
                 lock(&self.pool).add(&peer.id, height, raw, now)?;
                 self.arrived.notify_all();
             }
-            4 => {
+            News::Status => {
                 peer.try_send(channels::BLOCKSYNC.id, &self.status());
             }
-            _ => {
-                let range = Msg::parse(body)?;
+            News::Range(low, high) => {
                 // Go bans such a peer from the pool but stays connected.
-                let _ = lock(&self.pool).set_range(&peer.id, range.n(2), range.n(1), now);
+                let _ = lock(&self.pool).set_range(&peer.id, low, high, now);
             }
         }
         Ok(())
@@ -250,6 +213,7 @@ impl Reactor for Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Msg;
     use crate::{
         proto::{bytes, integer},
         switch::tests::{Recorder, address, config, wait},

@@ -8,13 +8,13 @@ use crate::{
         Block, BlockId, ChainState, Held, PartSet, Timeouts, Validators, Vote, read_stamp, stamp,
     },
     bft_votes, consensus,
+    memory_rows::{self, Burn, Head, plain, update},
     maps::{BTreeMap, BTreeSet},
     median::Stamp,
     os::{Mutex, MutexGuard},
     proposer::Committee,
     proto::{Msg, bytes, integer, message},
     sha256::hash,
-    wire,
 };
 use std::sync::Arc;
 
@@ -22,20 +22,19 @@ pub const GENESIS: i128 = 1_700_000_000_000_000_000;
 
 // A crash at a chosen operation. Each operation can fail before or after it
 // has its effect, and everything after that fails too.
-#[derive(Clone, Default)]
-pub struct Fuse(Arc<Mutex<(usize, Option<usize>, bool)>>);
+#[derive(Clone)]
+pub struct Fuse(Arc<Mutex<Burn>>);
+impl Default for Fuse {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
 impl Fuse {
     pub fn new(at: Option<usize>) -> Self {
-        Self(Arc::new(Mutex::new((0, at, false))))
-    }
-    fn get(&self) -> MutexGuard<'_, (usize, Option<usize>, bool)> {
-        crate::os::lock(&self.0)
+        Self(Arc::new(Mutex::new(Burn::new(at))))
     }
     pub fn hit(&self) -> Res<()> {
-        let mut state = self.get();
-        state.2 |= state.1 == Some(state.0);
-        state.0 = state.0.wrapping_add(1);
-        if state.2 { Err("crashed") } else { Ok(()) }
+        crate::os::lock(&self.0).hit()
     }
     pub fn run<T>(&self, action: impl FnOnce() -> Res<T>) -> Res<T> {
         self.hit()?;
@@ -44,10 +43,10 @@ impl Fuse {
         Ok(result)
     }
     pub fn blown(&self) -> bool {
-        self.get().2
+        crate::os::lock(&self.0).blown()
     }
     pub fn count(&self) -> usize {
-        self.get().0
+        crate::os::lock(&self.0).count()
     }
 }
 
@@ -71,35 +70,6 @@ pub struct Disk {
     history: BTreeMap<i64, (i128, Arc<Validators>)>,
     pool: BTreeMap<Vec<u8>, i64>,
     pub punished: BTreeSet<Vec<u8>>,
-}
-
-fn encoded_key(public: &[u8]) -> Vec<u8> {
-    message(1, public)
-}
-fn update(public: &[u8], power: i64) -> Vec<u8> {
-    let mut out = message(1, &encoded_key(public));
-    integer(&mut out, 2, power as usize);
-    out
-}
-// Remove the extensions from an ExtendedCommit.
-fn plain(commit: &[u8]) -> Res<Vec<u8>> {
-    let m = Msg::parse(commit)?;
-    let mut out = vec![];
-    integer(&mut out, 1, m.n(1));
-    integer(&mut out, 2, m.n(2));
-    if !commit.is_empty() {
-        bytes(&mut out, 3, m.b(3));
-    }
-    for raw in m.many(4) {
-        let s = Msg::parse(raw)?;
-        let mut sig = vec![];
-        integer(&mut sig, 1, s.n(1));
-        wire::field(&mut sig, 18, s.b(2));
-        bytes(&mut sig, 3, s.b(3));
-        wire::field(&mut sig, 34, s.b(4));
-        bytes(&mut out, 4, &sig);
-    }
-    Ok(out)
 }
 
 impl Disk {
@@ -138,26 +108,26 @@ impl Disk {
     }
     fn header(&self, data: &[u8], evidence: &[u8], commit: &[u8], proposer: &[u8]) -> Res<Vec<u8>> {
         let s = &self.state;
-        let mut version = message(1, &[]);
-        version.clear();
-        integer(&mut version, 1, 11);
-        integer(&mut version, 2, s.app_version);
-        let mut h = message(1, &version);
-        bytes(&mut h, 2, &s.chain);
-        integer(&mut h, 3, (s.last_height as usize).wrapping_add(1));
-        bytes(&mut h, 4, &stamp(self.time(commit)?));
-        bytes(&mut h, 5, &self.last_id.encode());
-        bytes(&mut h, 6, &consensus::commit(&Msg::parse(commit)?)?);
-        bytes(&mut h, 7, data);
-        for (tag, set) in [(8, s.validators.encode()), (9, &self.next[..])] {
-            bytes(&mut h, tag, &consensus::set_root(&Msg::parse(set)?)?);
-        }
-        bytes(&mut h, 10, &hash(b"params".to_vec()));
-        bytes(&mut h, 11, &s.app_hash);
-        bytes(&mut h, 12, &hash(vec![]));
-        bytes(&mut h, 13, evidence);
-        bytes(&mut h, 14, proposer);
-        Ok(h)
+        let time = stamp(self.time(commit)?);
+        let root = consensus::commit(&Msg::parse(commit)?)?;
+        let validators = consensus::set_root(&Msg::parse(s.validators.encode())?)?;
+        let next = consensus::set_root(&Msg::parse(&self.next)?)?;
+        Ok(memory_rows::header(&Head {
+            app_version: s.app_version,
+            chain: &s.chain,
+            height: (s.last_height as usize).wrapping_add(1),
+            time: &time,
+            last_id: &self.last_id.encode(),
+            commit: &root,
+            data,
+            validators: &validators,
+            next: &next,
+            params: &hash(b"params".to_vec()),
+            app_hash: &s.app_hash,
+            results: &hash(vec![]),
+            evidence,
+            proposer,
+        }))
     }
     fn time(&self, commit: &[u8]) -> Res<i128> {
         if self.state.last_height == 0 {
@@ -186,11 +156,8 @@ impl Disk {
                 bytes(&mut evidence, 1, item);
             }
         }
-        let mut data = vec![];
-        for tx in txs {
-            bytes(&mut data, 1, tx);
-        }
-        integer(&mut data, 5, 1);
+        let txs: Vec<&[u8]> = txs.iter().map(|tx| &tx[..]).collect();
+        let mut data = memory_rows::data(&txs);
         let digest = hash(data.clone());
         bytes(&mut data, 6, &digest);
         let header = self.header(
@@ -199,21 +166,13 @@ impl Disk {
             &commit,
             proposer,
         )?;
-        let mut out = message(1, &header);
-        bytes(&mut out, 2, &data);
-        bytes(&mut out, 3, &evidence);
-        bytes(&mut out, 4, &commit);
-        crate::canon::block(out)
+        crate::canon::block(memory_rows::block(&header, &data, &evidence, &commit))
     }
     fn validate(&self, block: &Block) -> Res<()> {
         let m = Msg::parse(&block.raw)?;
         let header = Msg::parse(m.b(1))?;
         let data = Msg::parse(m.b(2))?;
-        let mut unsigned = vec![];
-        for tx in data.many(1) {
-            bytes(&mut unsigned, 1, tx);
-        }
-        integer(&mut unsigned, 5, 1);
+        let unsigned = memory_rows::data(&data.many(1));
         if self.state.validators.position(header.b(14)).is_none() {
             return Err("unknown proposer");
         }
@@ -284,10 +243,7 @@ impl Disk {
         };
         let mut votes = [a.encode(), b.encode()];
         votes.sort_by_key(|v| crate::block::vote_key(v).unwrap_or_default());
-        let mut e = message(1, &votes[0]);
-        bytes(&mut e, 2, &votes[1]);
-        integer(&mut e, 3, set.tally.total());
-        integer(&mut e, 4, member.power as usize);
+        let e = memory_rows::accusation(&votes[0], &votes[1], set.tally.total(), member.power as usize);
         self.pool.insert(e, a.height);
         self.date_evidence();
     }
@@ -295,13 +251,10 @@ impl Disk {
     // complete only after that block.
     fn date_evidence(&mut self) {
         for (raw, height) in std::mem::take(&mut self.pool) {
-            let complete =
-                Msg::parse(&raw).is_ok_and(|m| m.many(1).len() == 1 && m.many(2).is_empty());
+            let complete = memory_rows::complete(&raw);
             match self.history.get(&height) {
                 Some((time, _)) if !complete => {
-                    let mut e = raw;
-                    bytes(&mut e, 5, &stamp(*time));
-                    self.pool.insert(message(1, &e), height);
+                    self.pool.insert(memory_rows::dated(raw, &stamp(*time)), height);
                 }
                 _ => {
                     self.pool.insert(raw, height);
@@ -384,15 +337,9 @@ impl crate::bft_reactor::Records for Shared {
         let Some(saved) = disk.blocks.get(&height) else {
             return Ok(None);
         };
-        let mut out = message(1, &saved.held.block.raw);
-        if let Some((_, set)) = disk.history.get(&height) {
-            bytes(&mut out, 2, set.encode());
-        }
-        bytes(&mut out, 3, &plain(&saved.commit)?);
-        if saved.extended {
-            bytes(&mut out, 6, &saved.commit);
-        }
-        Ok(Some(out))
+        let set = disk.history.get(&height).map(|(_, set)| set.encode());
+        let extended = saved.extended.then_some(&saved.commit[..]);
+        Ok(Some(memory_rows::record(&saved.held.block.raw, set, &plain(&saved.commit)?, extended)))
     }
 }
 

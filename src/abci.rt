@@ -2,11 +2,14 @@
 // frame for SDK module writes. Never interpret peer requests as writes.
 use crate::replies::{checked as check_error, executed as execution_result, node_header, query_error, reset_header, sdk_code, timeouts};
 use crate::{
-    Res, builder,
+    Res, authority_rules, builder,
     maps::search,
+    flow_rules, option_rules,
+    query_checks, query_routes, query_rows, query_texts,
     proto::{Msg, bytes, integer, message, scalar},
     sha256::hash,
     state::{Store, Tree, app_hash},
+    tx_rules,
     wire::{self, Reader},
 };
 use crate::app_rules::{DUPLICATE_INDEX, UNMOUNT_COMMITTED, app_version, decided_commit, page_error, query_failure, repeated_init_error};
@@ -190,17 +193,13 @@ fn request_validators(reply: Vec<u8>, req: &Msg, detail: &mut String) -> Res<Vec
         have.push((read(raw)?, raw));
     }
     if want.len() != have.len() {
-        *detail = format!(
-            "len(RequestInitChain.Validators) != len(GenesisValidators) ({} != {})",
-            want.len(),
-            have.len()
-        );
+        *detail = query_texts::wrong_count(want.len(), have.len());
         return Err("genesis error");
     }
     want.sort();
     have.sort();
     if let Some(i) = want.iter().zip(&have).position(|(a, b)| *a != b.0) {
-        *detail = format!("genesisValidators[{i}] != req.Validators[{i}] ");
+        *detail = query_texts::wrong_validator(i);
         return Err("genesis error");
     }
     let mut out = vec![];
@@ -328,63 +327,19 @@ impl App {
     }
 
     fn info(&self) -> Res<Vec<u8>> {
-        let mut out = message(1, b"celestia-app");
+        let mut version = 0;
         if self.height > 0 {
             let cp = Msg::parse(self.consensus(true))?;
-            integer(&mut out, 3, Msg::parse(cp.b(4))?.n(1));
+            version = Msg::parse(cp.b(4))?.n(1);
         }
-        integer(&mut out, 4, self.height);
-        bytes(&mut out, 5, &self.committed);
-        bytes(&mut out, 6, &timeouts(&crate::release::timeouts()));
-        Ok(out)
+        let timeouts = timeouts(&crate::release::timeouts());
+        Ok(query_rows::about(version, self.height, &self.committed, &timeouts))
     }
 
-
-
     pub(crate) fn service_height(&self, h: usize, prove: bool) -> Option<Vec<u8>> {
-        let invalid = |code, why: &str| {
-            let mut out = Vec::new();
-            integer(&mut out, 1, code);
-            bytes(&mut out, 3, why.as_bytes());
-            bytes(&mut out, 10, b"sdk");
-            Some(out)
-        };
-        if h > i64::MAX as usize {
-            return invalid(
-                18,
-                "cannot query with height < 0; please provide a valid height: invalid request",
-            );
-        }
-        if self.height == 0 {
-            return invalid(
-                26,
-                "celestia-app is not ready; please wait for first block: invalid height",
-            );
-        }
-        if h > self.height {
-            return invalid(
-                26,
-                "cannot query with height in the future; please provide a valid height: invalid height",
-            );
-        }
-        if prove && h <= 1 {
-            return invalid(
-                18,
-                "cannot query with proof when height <= 1; please provide a valid height: invalid request",
-            );
-        }
-        if h <= self.history_base
-            || (self.latest_proofs && self.height - h >= self.keep_recent.max(1))
-        {
-            return invalid(
-                18,
-                &format!(
-                    "failed to load state at height {h}; version mismatch on immutable IAVL tree; version does not exist. Version has either been pruned, or is for a future block height (latest height: {}): invalid request",
-                    self.height
-                ),
-            );
-        }
-        None
+        let (drops, keep) = (self.latest_proofs, self.keep_recent);
+        let (code, why) = query_rows::unserved(h, self.history_base, self.height, drops, keep, prove)?;
+        Some(query_error(code, b"sdk", &why))
     }
 
     fn store_query(&self, path: &str, q: &Msg, h: usize) -> Res<Vec<u8>> {
@@ -401,21 +356,11 @@ impl App {
             .map_or((rest, String::new()), |(name, sub)| {
                 (name, format!("/{sub}"))
             });
-        let kind = match name {
-            "transient_params" => "transient",
-            "memory:capability" => "mem",
-            _ => "",
-        };
-        if !kind.is_empty() {
-            return Ok(bad(
-                4,
-                &format!(
-                    "store {name} (type *{kind}.Store) doesn't support queries: unknown request"
-                ),
-            ));
+        if let Some(kind) = query_rows::unstored(name.as_bytes()) {
+            return Ok(bad(4, &query_texts::no_queries(name, kind)));
         }
         let Some(i) = self.stores.iter().position(|s| s.name == name.as_bytes()) else {
-            return Ok(bad(4, &format!("no such store: {name}: unknown request")));
+            return Ok(bad(4, &query_texts::no_store(name)));
         };
         let key = q.b(1);
         let prove = q.n(4) != 0 && sub == "/key";
@@ -430,10 +375,8 @@ impl App {
         let mut out = message(6, key);
         match sub.as_str() {
             "/key" => {
-                let roots = if h > self.history_base
-                    && h <= self.height
-                    && !(self.latest_proofs && self.height - h >= self.keep_recent.max(1))
-                {
+                let (drops, keep) = (self.latest_proofs, self.keep_recent);
+                let roots = if query_rows::readable(h, self.history_base, self.height, drops, keep) {
                     self.history.get(h - 1 - self.history_base)
                 } else {
                     None
@@ -451,8 +394,7 @@ impl App {
                 } else if prove {
                     return Ok(no_proof());
                 } else {
-                    out = message(3, b"version does not exist");
-                    bytes(&mut out, 6, key);
+                    out = query_rows::no_version(key);
                 }
             }
             "/subspace" => {
@@ -463,16 +405,14 @@ impl App {
                 };
                 let mut pairs = Vec::new();
                 for (k, v) in tree.prefix(*root, key) {
-                    let mut pair = message(1, k);
-                    bytes(&mut pair, 2, v);
-                    bytes(&mut pairs, 1, &pair);
+                    bytes(&mut pairs, 1, &query_rows::pair(k, v));
                 }
                 wire::field(&mut out, 58, &pairs);
             }
             _ => {
                 return Ok(bad(
                     4,
-                    &format!("unexpected query path: {sub}: unknown request"),
+                    &query_texts::wrong_path(&sub),
                 ));
             }
         }
@@ -481,11 +421,11 @@ impl App {
     }
 
     fn query(&mut self, q: &Msg) -> Res<Vec<u8>> {
-        let h = if q.n(3) == 0 { self.height } else { q.n(3) };
+        let h = query_rows::asked(q.n(3), self.height);
         let mut out = Vec::new();
         let path = std::str::from_utf8(q.b(2)).map_err(|_| "invalid path")?;
         let route = path.strip_prefix('/').unwrap_or(path);
-        let unknown = |why: &str| query_error(6, b"sdk", &format!("{why}: unknown request"));
+        let unknown = |why: &str| query_error(6, b"sdk", &query_texts::unknown(why));
         if path == "/cosmos.tx.v1beta1.Service/BroadcastTx" {
             return Ok(query_error(
                 18,
@@ -499,12 +439,7 @@ impl App {
         let (group, rest) = route.split_once('/').unwrap_or((route, ""));
         let method = rest.split('/').next().unwrap_or_default();
         let error = |code: usize, reason: String| {
-            let mut v = vec![];
-            integer(&mut v, 1, code);
-            bytes(&mut v, 3, &crate::txdecode::go_bytes(&reason));
-            integer(&mut v, 9, h);
-            bytes(&mut v, 10, b"sdk");
-            v
+            query_rows::failed(code, &crate::txdecode::go_bytes(&reason), h)
         };
         let checked;
         if let Some(index) = search(crate::query_schema::NODE_PATHS, &path) {
@@ -517,37 +452,17 @@ impl App {
             if let Some(context) = reason.strip_prefix("codespace sdk code 26: invalid height: ") {
                 return Ok(error(
                     6,
-                    format!("{context}: invalid height: unknown request"),
+                    query_texts::wrong_height(context),
                 ));
             }
-            match reply.n(2) {
-                0 => {
-                    scalar(&mut out, 7, reply.b(1));
-                    integer(&mut out, 9, h);
-                    return Ok(out);
-                }
-                3 => {
-                    return Ok(error(
-                        18,
-                        format!(
-                            "rpc error: code = InvalidArgument desc = {reason}: invalid request"
-                        ),
-                    ));
-                }
-                13 => {
-                    return Ok(error(
-                        6,
-                        format!("rpc error: code = Internal desc = {reason}: unknown request"),
-                    ));
-                }
-                _ => return Ok(error(18, format!("{reason}: invalid request"))),
+            if reply.n(2) == 0 {
+                return Ok(query_rows::found(reply.b(1), h));
             }
+            let (code, why) = query_checks::service_refusal(reply.n(2), &reason);
+            return Ok(error(code, why));
         }
         let app_route = search(crate::query_schema::APP_PATHS, &path);
-        let request = if app_route.is_some()
-            || group.ends_with(".Query")
-            || group.ends_with(".ReflectionService")
-        {
+        let request = if app_route.is_some() || query_routes::listed(group.as_bytes()) {
             // Reject unknown methods before parsing arguments or opening a store.
             let index = if let Some(i) = app_route {
                 crate::routes::PATHS.len().saturating_add(i)
@@ -556,12 +471,9 @@ impl App {
             } else {
                 return Ok(unknown("unknown query path"));
             };
-            if path.starts_with("/celestia.fibre.v1.")
-                || path.starts_with("/celestia.valaddr.v1.")
-                || path.starts_with("/cosmos.reflection.v1.")
-            {
+            if query_routes::came_with_fibre(q.b(2)) {
                 let version = Msg::parse(Msg::parse(self.consensus(true))?.b(4))?.n(1);
-                if self.height > 0 && version > 0 && version <= 9 {
+                if self.height > 0 && query_rows::before_fibre(version) {
                     return Ok(unknown("unknown query path"));
                 }
             }
@@ -579,16 +491,11 @@ impl App {
         if app_route.is_some() {
             if q.b(2).starts_with(b"/cosmos.base.node.") {
                 if q.b(2).ends_with(b"/Config") {
-                    let mut config = Vec::new();
-                    if let Some(price) = self.node_price {
-                        bytes(
-                            &mut config,
-                            1,
-                            format!("{}utia", crate::events::decimal(price)).as_bytes(),
-                        );
-                    }
-                    bytes(&mut config, 2, self.keep_recent.to_string().as_bytes());
-                    bytes(&mut config, 3, b"1");
+                    let price = match self.node_price {
+                        Some(price) => format!("{}utia", crate::events::decimal(price)),
+                        None => String::new(),
+                    };
+                    let config = query_rows::settings(price.as_bytes(), self.keep_recent);
                     bytes(&mut out, 7, &config);
                 } else if self.restarted_check && h == self.height {
                     bytes(&mut out, 7, &reset_header(h));
@@ -601,13 +508,10 @@ impl App {
             }
         }
         if group == "p2p" {
-            if rest.split('/').count() < 3 {
-                return Ok(unknown("path should be p2p filter <addr|id> <parameter>"));
-            }
-            if method != "filter" {
-                return Ok(unknown("expected second parameter to be 'filter'"));
-            }
-            return Ok(out);
+            return Ok(match query_routes::peer_error(rest.as_bytes()) {
+                Some(why) => unknown(why),
+                None => out,
+            });
         }
         if group == "app" {
             if route == "app" {
@@ -616,9 +520,7 @@ impl App {
                 ));
             }
             if method == "version" {
-                integer(&mut out, 9, h);
-                bytes(&mut out, 10, b"sdk");
-                return Ok(out);
+                return Ok(query_rows::version(h));
             }
             if method != "simulate" {
                 return Ok(unknown(&format!(
@@ -630,7 +532,7 @@ impl App {
         if group == "custom" && method.is_empty() {
             return Ok(unknown("no route for custom query specified"));
         }
-        if q.n(4) != 0 && (h as i64) <= 1 && group != "app" {
+        if query_routes::unproved_height(q.n(4) != 0, h, group.as_bytes()) {
             return Ok(query_error(
                 18,
                 b"sdk",
@@ -643,7 +545,7 @@ impl App {
             }
             return self.store_query(route, q, h);
         }
-        if group != "app" && h > 0 && h <= self.history_base {
+        if query_routes::before_snapshot(h, self.history_base, group.as_bytes()) {
             return Err("height predates restored snapshot");
         }
         if group == "custom" {
@@ -677,19 +579,13 @@ impl App {
                     embedded = crate::txdecode::legacy_simulation(&req.many(1).concat())?;
                     embedded.as_slice()
                 } else {
-                    integer(&mut out, 1, 18);
-                    bytes(&mut out,3,b"rpc error: code = InvalidArgument desc = empty txBytes is not allowed: invalid request");
-                    integer(&mut out, 9, h);
-                    bytes(&mut out, 10, b"sdk");
-                    return Ok(out);
+                    let why = b"rpc error: code = InvalidArgument desc = empty txBytes is not allowed: invalid request";
+                    return Ok(query_rows::failed(18, why, h));
                 }
             };
             let mut failure = None;
             let simulated = if tx.len() > 8388608 && app_version(app.consensus(false))? >= 11 {
-                let log = format!(
-                    "tx size {} bytes is larger than the application's configured MaxTxSize of 8388608 bytes: transaction size exceeds maximum allowed limit",
-                    tx.len()
-                );
+                let log = query_texts::oversized(tx.len());
                 if json {
                     return Ok(query_error(11142, b"app", &log));
                 }
@@ -724,43 +620,30 @@ impl App {
             if method == "ListImplementations" && name.is_empty() {
                 return Ok(error(18,"rpc error: code = InvalidArgument desc = invalid interface name: invalid request".into()));
             }
-            let value = crate::reflection::response(method, name, v > 0 && v <= 9);
+            let value = crate::reflection::response(method, name, query_rows::before_fibre(v));
             wire::field(&mut out, 58, &value);
             integer(&mut out, 9, h);
             return Ok(out);
         }
-        if matches!(
-            path,
-            "/cosmos.tx.v1beta1.Service/TxEncodeAmino"
-                | "/cosmos.tx.v1beta1.Service/TxDecodeAmino"
-                | "/cosmos.tx.v1beta1.Service/TxEncode"
-                | "/cosmos.tx.v1beta1.Service/TxDecode"
-        ) {
+        if let Some((decode, amino)) = query_routes::transcoder(q.b(2)) {
             let v = Msg::parse(Msg::parse(self.consensus(true))?.b(4))?.n(1);
-            let (decode, legacy) = (path.contains("TxDecode"), v != 0 && v <= 9);
-            let result = if path.ends_with("Amino") {
+            let legacy = query_rows::before_fibre(v);
+            let result = if amino {
                 crate::legacy::query(request, decode, legacy)
             } else {
                 crate::txdecode::query(request, decode, legacy)
             };
             match result {
                 Err((code, reason)) => {
-                    integer(&mut out, 1, code);
-                    bytes(&mut out, 3, &crate::txdecode::go_bytes(&reason));
-                    if code == 111222 {
-                        bytes(&mut out, 10, b"undefined");
+                    let why = crate::txdecode::go_bytes(&reason);
+                    return Ok(if code == 111222 {
+                        query_rows::panicked(&why)
                     } else {
-                        integer(&mut out, 9, h);
-                        bytes(&mut out, 10, b"sdk");
-                    }
-                    return Ok(out);
+                        query_rows::failed(code, &why, h)
+                    });
                 }
-                Ok(value) => {
-                    scalar(&mut out, 7, &value);
-                }
+                Ok(value) => return Ok(query_rows::found(&value, h)),
             }
-            integer(&mut out, 9, h);
-            return Ok(out);
         }
         if path == "/cosmos.params.v1beta1.Query/Params" {
             let space = &crate::txdecode::go_string(Msg::parse(request)?.b(1));
@@ -778,8 +661,7 @@ impl App {
                 if h > 0 && h <= self.height {
                     if let Some(i) = self.stores.iter().position(|s| s.name == b"params") {
                         if let Some(root) = self.roots(h).get(i) {
-                            let mut k = format!("{space}/").into_bytes();
-                            k.extend_from_slice(key);
+                            let k = query_rows::parameter_key(space.as_bytes(), key);
                             if let Some(v) = self.stores[i].tree.at(*root, &k) {
                                 scalar(&mut param, 3, v);
                             }
@@ -792,7 +674,7 @@ impl App {
             }
             return Ok(error(
                 6,
-                format!("{space}: unknown subspace: unknown request"),
+                query_texts::no_subspace(space),
             ));
         }
         if h > 0 && h <= self.height {
@@ -826,25 +708,14 @@ impl App {
                 );
                 match crate::fibre::validate_query(f, r, h, now, &self.chain, frozen, p)? {
                     Ok(value) => {
-                        bytes(&mut out, 7, &value);
-                        integer(&mut out, 9, h);
-                        return Ok(out);
+                        return Ok(query_rows::kept(&value, h));
                     }
-                    Err((status @ (3 | 9), why)) => {
-                        let name = if status == 3 {
-                            "InvalidArgument"
-                        } else {
-                            "FailedPrecondition"
-                        };
-                        return Ok(error(
-                            18,
-                            format!("rpc error: code = {name} desc = {why}: invalid request"),
-                        ));
-                    }
+                    Err((3, why)) => return Ok(error(18, query_texts::invalid(&why))),
+                    Err((9, why)) => return Ok(error(18, query_texts::unready(&why))),
                     Err((_, why)) => {
                         return Ok(error(
                             6,
-                            format!("rpc error: code = Internal desc = {why}: unknown request"),
+                            query_texts::internal(&why),
                         ));
                     }
                 }
@@ -859,14 +730,7 @@ impl App {
                     Ok(v) => Some(v),
                     Err((code, reason)) => return Ok(error(code, reason)),
                 }
-            } else if matches!(
-                path,
-                "/celestia.forwarding.v1.Query/DeriveForwardingAddress"
-                    | "/celestia.forwarding.v1.Query/QuoteForwardingFee"
-                    | "/hyperlane.warp.v1.Query/QuoteRemoteTransfer"
-                    | "/hyperlane.core.v1.Query/RecipientIsm"
-                    | "/hyperlane.core.post_dispatch.v1.Query/QuoteGasPayment"
-            ) {
+            } else if query_routes::quotes(q.b(2)) {
                 let mut problem = None;
                 Some(
                     match crate::hyper_query::quote(
@@ -886,10 +750,7 @@ impl App {
                         Err("invalid gas quote") => {
                             return Ok(error(
                                 18,
-                                format!(
-                                    "{}: invalid request",
-                                    problem.ok_or("missing quote error")?
-                                ),
+                                query_texts::refused(&problem.ok_or("missing quote error")?),
                             ));
                         }
                         Err(reason @ ("missing warp token" | "missing igp")) => {
@@ -904,26 +765,15 @@ impl App {
                             if path.ends_with("/QuoteForwardingFee") {
                                 return Ok(error(
                                     18,
-                                    format!(
-                                        "rpc error: code = FailedPrecondition desc = failed to quote IGP fee: failed to quote dispatch: {reason}: invalid request"
-                                    ),
+                                    query_texts::no_quote(reason),
                                 ));
                             }
-                            return Ok(error(6, format!("{reason}: unknown request")));
+                            return Ok(error(6, query_texts::unknown(reason)));
                         }
                         other => other?,
                     },
                 )
-            } else if path.starts_with("/hyperlane.")
-                || path.starts_with("/celestia.zkism.v1.Query/")
-            {
-                let name: &[u8] = if path.starts_with("/hyperlane.warp.") {
-                    b"warp"
-                } else if path.starts_with("/celestia.zkism.") {
-                    b"zkism"
-                } else {
-                    b"hyperlane"
-                };
+            } else if let Some(name) = query_routes::hyper_store(q.b(2)) {
                 let (tree, root) = store(name)?;
                 match crate::hyper_query::query(store(b"bank")?, tree, root, path, request) {
                     Ok(value) => Some(value),
@@ -937,10 +787,7 @@ impl App {
                         return Ok(error(code, why));
                     }
                     Err("invalid cacheMergeIterator") => {
-                        integer(&mut out, 1, 111222);
-                        bytes(&mut out, 3, b"invalid cacheMergeIterator: panic");
-                        bytes(&mut out, 10, b"undefined");
-                        return Ok(out);
+                        return Ok(query_rows::panicked(b"invalid cacheMergeIterator: panic"));
                     }
                     Err(reason @ ("offset is not supported" | "max limit of 1000 exceeded")) => {
                         let reason = if path == "/hyperlane.core.interchain_security.v1.Query/Isms"
@@ -951,9 +798,7 @@ impl App {
                         };
                         return Ok(error(
                             18,
-                            format!(
-                                "rpc error: code = InvalidArgument desc = {reason}: invalid request"
-                            ),
+                            query_texts::invalid(&reason),
                         ));
                     }
                     Err(reason) => return Err(reason),
@@ -1062,12 +907,10 @@ impl App {
                         let mut k = vec![1];
                         k.extend_from_slice(&address);
                         let Some(p) = t.at(r, &k) else {
-                            let hex: String = address.iter().map(|x| format!("{x:02x}")).collect();
+                            let hex = crate::block_rows::lower_hex(&address);
                             return Ok(error(
                                 18,
-                                format!(
-                                    "collections: not found: key 'hexBytes:{hex}' of type github.com/cosmos/gogoproto/cosmos.circuit.v1.Permissions: invalid request"
-                                ),
+                                query_texts::no_permissions(&hex),
                             ));
                         };
                         bytes(&mut result, 1, p)
@@ -1075,9 +918,7 @@ impl App {
                     "Accounts" => {
                         let (rows, page) = crate::state::page(t, r, &[1], req.b(1), true)?;
                         for (addr, p) in rows {
-                            let mut a = message(1, &crate::address::encode(addr));
-                            bytes(&mut a, 2, p);
-                            bytes(&mut result, 1, &a)
+                            bytes(&mut result, 1, &query_rows::pair(&crate::address::encode(addr), p))
                         }
                         bytes(&mut result, 2, &page)
                     }
@@ -1096,8 +937,7 @@ impl App {
                 ))
             } else if path == "/cosmos.upgrade.v1beta1.Query/UpgradedConsensusState" {
                 let (t, r) = store(b"upgrade")?;
-                let height = Msg::parse(request)?.n(1) as i64;
-                let key = format!("upgradedIBCState/{height}/upgradedConsState");
+                let key = query_rows::upgrade_key(Msg::parse(request)?.n(1));
                 let mut result = vec![];
                 wire::field(&mut result, 10, t.at(r, key.as_bytes()).unwrap_or(&[]));
                 Some(result)
@@ -1109,21 +949,14 @@ impl App {
                     if !name.is_empty() && name != crate::table::tail(&k, 1) {
                         continue;
                     }
-                    let mut module = message(1, crate::table::tail(&k, 1));
-                    integer(
-                        &mut module,
-                        2,
-                        usize::from_be_bytes(v.try_into().unwrap_or_default()),
-                    );
+                    let version = usize::from_be_bytes(v.try_into().unwrap_or_default());
+                    let module = query_rows::module_version(crate::table::tail(&k, 1), version);
                     bytes(&mut result, 1, &module)
                 }
                 if result.is_empty() && !name.is_empty() {
                     return Ok(error(
                         6,
-                        format!(
-                            "x/upgrade: QueryModuleVersions module {} not found: module version not found: unknown request",
-                            crate::txdecode::go_string(name)
-                        ),
+                        query_texts::no_module(&crate::txdecode::go_string(name)),
                     ));
                 }
                 Some(result)
@@ -1149,21 +982,18 @@ impl App {
                 None
             };
             if let Some(raw) = value {
-                scalar(&mut out, 7, &raw);
-                integer(&mut out, 9, h);
-                return Ok(out);
+                return Ok(query_rows::found(&raw, h));
             }
         }
+        let owner = query_routes::owner(q.b(2));
         for (i, s) in self.stores.iter().enumerate() {
             let name = std::str::from_utf8(&s.name).map_err(|_| "bad store name")?;
+            let Some((_, settings)) = owner.filter(|(store, _)| *store == s.name) else { continue };
+            if query_routes::rootless(h, self.height, self.roots(h).len(), i) {
+                return Err("unknown height");
+            }
             if name == "authz" {
                 if let Some(method) = path.strip_prefix("/cosmos.authz.v1beta1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let result = match crate::authz::query(
                         &s.tree,
                         crate::table::at(self.roots(h), i),
@@ -1174,27 +1004,16 @@ impl App {
                             let request = Msg::parse(request)?;
                             return Ok(error(
                                 6,
-                                format!(
-                                    "authorization not found for {} type: authorization not found: unknown request",
-                                    crate::txdecode::go_string(request.b(3))
-                                ),
+                                query_texts::no_grant(&crate::txdecode::go_string(request.b(3))),
                             ));
                         }
                         other => other?,
                     };
-                    scalar(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::found(&result, h));
                 }
             }
             if name == "feegrant" {
                 if let Some(method) = path.strip_prefix("/cosmos.feegrant.v1beta1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let result = match crate::feegrant::query(
                         &s.tree,
                         crate::table::at(self.roots(h), i),
@@ -1207,9 +1026,7 @@ impl App {
                         }
                         other => other?,
                     };
-                    scalar(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::found(&result, h));
                 }
             }
             if name == "gov" {
@@ -1217,34 +1034,19 @@ impl App {
                     .strip_prefix("/cosmos.gov.v1.Query/")
                     .or_else(|| path.strip_prefix("/cosmos.gov.v1beta1.Query/"))
                 {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let input = Msg::parse(request)?;
                     let invalid = |reason: String| {
                         error(
                             18,
-                            format!(
-                                "rpc error: code = InvalidArgument desc = {reason}: invalid request"
-                            ),
+                            query_texts::invalid(&reason),
                         )
                     };
-                    if matches!(method, "Vote" | "Deposit")
-                        && input.n(1) != 0
-                        && input.b(2).is_empty()
-                    {
-                        return Ok(invalid(if method == "Vote" {
-                            "empty voter address".into()
-                        } else {
-                            "empty depositor address".into()
-                        }));
+                    if let Some(why) = query_routes::no_account(method.as_bytes(), input.n(1), input.b(2)) {
+                        return Ok(invalid(why.into()));
                     }
                     if matches!(method, "Vote" | "Deposit") && input.n(1) != 0 {
                         if let Err((_, why)) = crate::address::signer(input.b(2), "celestia") {
-                            return Ok(error(18, format!("{why}: invalid request")));
+                            return Ok(error(18, query_texts::refused(&why)));
                         }
                     }
                     let result = match crate::gov::query(
@@ -1264,9 +1066,7 @@ impl App {
                             };
                             return Ok(error(
                                 18,
-                                format!(
-                                    "collections: not found: key 'no_key' of type {name}: invalid request"
-                                ),
+                                query_texts::no_item(name),
                             ));
                         }
                         Err("missing governance record")
@@ -1274,10 +1074,7 @@ impl App {
                         {
                             return Ok(error(
                                 22,
-                                format!(
-                                    "rpc error: code = NotFound desc = proposal {} doesn't exist: key not found",
-                                    Msg::parse(request)?.n(1)
-                                ),
+                                query_texts::no_proposal(Msg::parse(request)?.n(1)),
                             ));
                         }
                         Err("undecodable proposal") => {
@@ -1288,7 +1085,7 @@ impl App {
                                 .unwrap_or_default();
                             return Ok(error(
                                 6,
-                                format!("rpc error: code = Internal desc = {why}: unknown request"),
+                                query_texts::internal(&why),
                             ));
                         }
                         Err("proposal id cannot be zero") => {
@@ -1298,41 +1095,26 @@ impl App {
                             return Ok(invalid(" is not a valid parameter type".into()));
                         }
                         Err("unknown governance parameter type") => {
-                            return Ok(invalid(format!(
-                                "unknown params type: {}",
-                                crate::txdecode::go_string(input.b(1))
-                            )));
+                            return Ok(error(18, query_texts::no_parameters(&crate::txdecode::go_string(input.b(1)))));
                         }
                         Err("missing governance record") => {
                             let who = crate::txdecode::go_string(input.b(2));
                             let id = input.n(1);
                             if method == "Vote" {
-                                return Ok(invalid(format!(
-                                    "voter: {who} not found for proposal: {id}"
-                                )));
+                                return Ok(error(18, query_texts::no_vote(&who, id)));
                             }
                             return Ok(error(
                                 22,
-                                format!(
-                                    r#"rpc error: code = NotFound desc = collections: not found: key '("{id}", "{who}")' of type github.com/cosmos/gogoproto/cosmos.gov.v1.Deposit: key not found"#
-                                ),
+                                query_texts::no_deposit(id, &who),
                             ));
                         }
                         other => other?,
                     };
-                    scalar(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::found(&result, h));
                 }
             }
             if name == "valaddr" {
                 if let Some(method) = path.strip_prefix("/celestia.valaddr.v1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let result = crate::valaddr::query(
                         &self.stores,
                         self.roots(h),
@@ -1340,19 +1122,11 @@ impl App {
                         method,
                         request,
                     )?;
-                    scalar(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::found(&result, h));
                 }
             }
             if name == "staking" {
                 if let Some(method) = path.strip_prefix("/cosmos.staking.v1beta1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let query = Msg::parse(request)?;
                     let addresses = match crate::staking::query_addresses(method, &query) {
                         Ok(values) => values,
@@ -1371,18 +1145,13 @@ impl App {
                                 std::str::from_utf8(query.b(1)).map_err(|_| "invalid validator")?;
                             return Ok(error(
                                 22,
-                                format!(
-                                    "rpc error: code = NotFound desc = validator {addr} not found: key not found"
-                                ),
+                                query_texts::no_validator(addr),
                             ));
                         }
                         Err("unknown historical block") => {
-                            let height = query.n(1) as i64;
                             return Ok(error(
                                 22,
-                                format!(
-                                    "rpc error: code = NotFound desc = historical info for height {height} not found: key not found"
-                                ),
+                                query_texts::no_history(query.n(1)),
                             ));
                         }
                         Err("unknown delegation") => {
@@ -1401,18 +1170,14 @@ impl App {
                             };
                             return Ok(error(
                                 22,
-                                format!(
-                                    "rpc error: code = NotFound desc = {prefix}delegation with delegator {del} not found for validator {val}: key not found"
-                                ),
+                                query_texts::no_delegation(prefix, del, val),
                             ));
                         }
                         Err("invalid validator status") => {
                             let status = &crate::txdecode::go_string(query.b(1));
                             return Ok(error(
                                 18,
-                                format!(
-                                    "rpc error: code = InvalidArgument desc = invalid validator status {status}: invalid request"
-                                ),
+                                query_texts::wrong_status(status),
                             ));
                         }
                         Err("redelegation not found") => {
@@ -1421,27 +1186,17 @@ impl App {
                             let src = std::str::from_utf8(query.b(2)).map_err(|_| "bad source")?;
                             return Ok(error(
                                 6,
-                                format!(
-                                    "rpc error: code = Internal desc = rpc error: code = NotFound desc = redelegation not found for delegator address {del} from validator address {src}: unknown request"
-                                ),
+                                query_texts::no_redelegation(del, src),
                             ));
                         }
                         Err("cannot use both offset and key") => return Ok(page_error(path, h)),
                         other => other?,
                     };
-                    bytes(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::kept(&result, h));
                 }
             }
             if name == "distribution" {
                 if let Some(method) = path.strip_prefix("/cosmos.distribution.v1beta1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let query = Msg::parse(request)?;
                     let (addr, operator) = match crate::distribution::query_addresses(
                         &self.stores,
@@ -1479,38 +1234,22 @@ impl App {
                         Err("cannot use both offset and key") => return Ok(page_error(path, h)),
                         other => other?,
                     };
-                    scalar(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::found(&result, h));
                 }
             }
-            if name == "fibre" && path != "/celestia.fibre.v1.Query/Params" {
+            if name == "fibre" && !settings {
                 if let Some(method) = path.strip_prefix("/celestia.fibre.v1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let result = crate::fibre::query(
                         &s.tree,
                         crate::table::at(self.roots(h), i),
                         method,
                         request,
                     )?;
-                    scalar(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::found(&result, h));
                 }
             }
             if name == "evidence" {
                 if let Some(method) = path.strip_prefix("/cosmos.evidence.v1beta1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let result = crate::slashing::query_evidence(
                         &s.tree,
                         crate::table::at(self.roots(h), i),
@@ -1521,19 +1260,11 @@ impl App {
                         Ok(v) => v,
                         Err((code, reason)) => return Ok(error(code, reason)),
                     };
-                    bytes(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::kept(&result, h));
                 }
             }
             if name == "slashing" {
                 if let Some(method) = path.strip_prefix("/cosmos.slashing.v1beta1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let query = Msg::parse(request)?;
                     let cons = if method == "SigningInfo" {
                         if query.b(1).is_empty() {
@@ -1556,28 +1287,17 @@ impl App {
                         Err("unknown signing record") => {
                             return Ok(error(
                                 22,
-                                format!(
-                                    "rpc error: code = NotFound desc = SigningInfo not found for validator {}: key not found",
-                                    crate::txdecode::go_string(query.b(1))
-                                ),
+                                query_texts::no_signing_info(&crate::txdecode::go_string(query.b(1))),
                             ));
                         }
                         Err("cannot use both offset and key") => return Ok(page_error(path, h)),
                         other => other?,
                     };
-                    bytes(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::kept(&result, h));
                 }
             }
             if name == "acc" {
                 if let Some(method) = path.strip_prefix("/cosmos.auth.v1beta1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let query = Msg::parse(request)?;
                     let addr = match crate::auth::query_address(method, &query) {
                         Ok(addr) => addr,
@@ -1594,10 +1314,7 @@ impl App {
                         Err("unknown account number") => {
                             return Ok(error(
                                 22,
-                                format!(
-                                    "rpc error: code = NotFound desc = account address not found with account number {}: key not found",
-                                    query.n(2)
-                                ),
+                                query_texts::no_account_number(query.n(2)),
                             ));
                         }
                         Err("unknown account")
@@ -1609,43 +1326,24 @@ impl App {
                             let addr = &crate::txdecode::go_string(query.b(1));
                             return Ok(error(
                                 22,
-                                format!(
-                                    "rpc error: code = NotFound desc = account {addr} not found: key not found"
-                                ),
+                                query_texts::no_account(addr),
                             ));
                         }
                         Err("cannot use both offset and key") => return Ok(page_error(path, h)),
                         other => other?,
                     };
-                    bytes(&mut out, 7, &result);
-                    integer(&mut out, 9, h);
-                    return Ok(out);
+                    return Ok(query_rows::kept(&result, h));
                 }
             }
             let gas_price = path == "/celestia.minfee.v1.Query/NetworkMinGasPrice";
-            if (name == "fibre" && path == "/celestia.fibre.v1.Query/Params")
-                || (name == "blob" && path == "/celestia.blob.v1.Query/Params")
-                || (name == "consensus" && path == "/cosmos.consensus.v1.Query/Params")
-                || (name == "minfee" && (gas_price || path == "/celestia.minfee.v1.Query/Params"))
-            {
-                if h == 0 || h > self.height || i >= self.roots(h).len() {
-                    return Err("unknown height");
-                }
+            if settings {
                 Msg::parse(request)?;
-                let key: &[u8] = if name == "consensus" {
-                    b"Consensus"
-                } else {
-                    b"params"
-                };
+                let key = query_routes::settings_key(&s.name);
                 let params = s.tree.at(crate::table::at(self.roots(h), i), key);
-                if name == "blob" && params.is_none() {
-                    return Ok(error(
-                        6,
-                        "UnmarshalJSON cannot decode empty bytes: unknown request".into(),
-                    ));
-                }
-                if name == "consensus" && params.is_none() {
-                    return Ok(error(6,"rpc error: code = Internal desc = collections: not found: key 'no_key' of type tendermint.types.ConsensusParams: unknown request".into()));
+                if params.is_none()
+                    && let Some(why) = query_routes::no_settings(&s.name)
+                {
+                    return Ok(error(6, why.into()));
                 }
                 let fallback;
                 let params = if name == "fibre" && params.unwrap_or_default().is_empty() {
@@ -1664,12 +1362,6 @@ impl App {
             }
             if name == "bank" {
                 if let Some(method) = path.strip_prefix("/cosmos.bank.v1beta1.Query/") {
-                    if h == 0
-                        || h > self.height
-                        || i >= self.roots(h).len()
-                    {
-                        return Err("unknown height");
-                    }
                     let query = Msg::parse(request)?;
                     let addr = match crate::bank::query_address(method, &query) {
                         Ok(addr) => addr,
@@ -1692,10 +1384,7 @@ impl App {
                         Err("unknown denomination") => {
                             return Ok(error(
                                 22,
-                                format!(
-                                    "rpc error: code = NotFound desc = client metadata for denom {}: key not found",
-                                    crate::txdecode::go_string(query.b(1))
-                                ),
+                                query_texts::no_metadata(&crate::txdecode::go_string(query.b(1))),
                             ));
                         }
                         Err("cannot use both offset and key") => return Ok(page_error(path, h)),
@@ -2053,7 +1742,7 @@ impl App {
         let version = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
         let legacy = version != 0 && version <= 9;
         // From v11 the proposer drops a transaction that panics.
-        let policy = prepare && crate::verifier().is_some() && version >= 11;
+        let policy = tx_rules::drops_panics(prepare, crate::verifier().is_some(), version);
         let candidates = crate::proposal::candidates(req, prepare, legacy, policy, &self.stores)?;
         let limit = crate::params::square_limit(&self.stores)?;
         let mut budget = crate::proposal::Budget::default();
@@ -2173,7 +1862,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|r| Msg::parse(r).is_ok_and(|v| v.n(1) == 111222))
                     || failure.is_some_and(|f| f.code == 111222);
-                if !prepare || panicked && !policy {
+                if tx_rules::ends_proposal(prepare, panicked, policy) {
                     rejected = true;
                     break;
                 }
@@ -2185,7 +1874,8 @@ impl App {
         self.allowances.revert(fees);
         self.validators = validators;
         // v9 resolves the square limit after ante on the last tx's meter.
-        if rejected || last_remaining < crate::params::blob_read(&self.stores) {
+        let read = if rejected { 0 } else { crate::params::blob_read(&self.stores) };
+        if tx_rules::bad_proposal(rejected, last_remaining, read) {
             Err("invalid proposal")
         } else {
             Ok(accepted)
@@ -2283,7 +1973,7 @@ impl App {
             && sdk_code(err).is_none()
         {
             if err != UNMAPPED {
-                self.exception_detail = format!("{UNMAPPED}: {err}");
+                self.exception_detail = query_texts::unmapped(err);
             }
             return Err(UNMAPPED);
         }
@@ -2319,12 +2009,7 @@ impl App {
             }
             let limit = ante.as_ref().map(|a| a.gas).unwrap_or(usize::MAX);
             let total = used.saturating_add(p.gas);
-            let body = if total > limit {
-                let (location, spent) = if used > limit {
-                    ("Has", used)
-                } else {
-                    ("pay for blob", total)
-                };
+            let body = if let Some((location, spent)) = tx_rules::overrun(used, total, limit) {
                 check_error(
                     11,
                     b"sdk",
@@ -2371,7 +2056,7 @@ impl App {
         // In v9 the block meter gates the message cache write. A completed
         // ante handler still charges its fee and increments the sequence.
         let wanted = ante.as_ref().map(|a| a.gas).unwrap_or(usize::MAX);
-        let result = if used.min(wanted) > remaining {
+        let result = if tx_rules::fills_block(used, wanted, remaining) {
             detail = Some((
                 11,
                 b"sdk",
@@ -2401,11 +2086,7 @@ impl App {
             Some(a) => {
                 let failed = result.is_err();
                 let mut response = if let Some((code, space, log)) = detail {
-                    let mut error = Vec::new();
-                    integer(&mut error, 1, code);
-                    bytes(&mut error, 3, &crate::txdecode::restore(log));
-                    bytes(&mut error, 8, space);
-                    error
+                    tx_rules::failure(code, &crate::txdecode::restore(log), space)
                 } else {
                     self.receipt(result)?
                 };
@@ -2468,57 +2149,13 @@ pub struct Execution<'a> {
     pub allowances: &'a mut crate::cache::Cache,
     pub circuit: &'a mut crate::cache::Cache,
 }
-pub(crate) fn requires_governance(url: &[u8]) -> bool {
-    url == crate::bank::UPDATE
-        || crate::ibc::authority_field(url).is_some()
-        || crate::params::governance_only(url)
-        || url == crate::distribution::SPEND
-}
+pub(crate) use crate::authority_rules::governed as requires_governance;
 pub(crate) fn authority_error(url: &[u8], m: &Msg) -> (usize, &'static [u8], String) {
     let expected = crate::address::encode(&hash(b"gov".to_vec())[..20]);
     let expected = crate::txdecode::go_string(&expected);
     let field = crate::ibc::authority_field(url);
     let actual = crate::txdecode::go_string(m.b(field.unwrap_or(1)));
-    if field.is_some() {
-        return (
-            2,
-            b"ibc",
-            format!("expected {expected}, got {actual}: unauthorized"),
-        );
-    }
-    match url {
-        crate::params::SCHEDULE | crate::params::CANCEL => (
-            6,
-            b"upgrade",
-            format!(
-                "expected {expected} got {actual}: expected authority account as only signer for proposal message"
-            ),
-        ),
-        crate::fibre::UPDATE => (
-            4,
-            b"sdk",
-            format!("invalid authority; expected {expected}, got {actual}: unauthorized"),
-        ),
-        crate::params::MINFEE | crate::params::BLOB => (
-            4,
-            b"sdk",
-            format!("invalid authority: expected: {expected}, got: {actual}: unauthorized"),
-        ),
-        crate::params::AUTH => (
-            1,
-            b"undefined",
-            format!(
-                "expected gov account as only signer for proposal message; invalid authority; expected {expected}, got {actual}"
-            ),
-        ),
-        _ => (
-            13,
-            b"gov",
-            format!(
-                "invalid authority; expected {expected}, got {actual}: expected gov account as only signer for proposal message"
-            ),
-        ),
-    }
+    authority_rules::refusal(url, &expected, &actual)
 }
 
 // The tree of the store with a name.
@@ -2700,22 +2337,12 @@ impl Execution<'_> {
                 };
                 // A recovered SDK panic, also for gas, aborts the entire receive. Preserve its
                 // log across nested packet boundaries without writing an ACK.
-                if code == 111222 || *used > limit {
+                if tx_rules::ends_packet(code, *used, limit) {
                     return Ok(Err((code, reason)));
                 }
                 // Go strings in SDK errors can contain raw grant keys.
                 // Strip only the transaction dispatcher prefix.
-                let cause = reason
-                    .strip_prefix(b"failed to execute message; message index: ")
-                    .and_then(|tail| {
-                        tail.windows(2)
-                            .position(|v| v == b": ")
-                            .map(|i| crate::table::tail(&tail, i + 2))
-                    })
-                    .unwrap_or(&reason);
-                let mut log = b"failed to execute interchain account transaction: ".to_vec();
-                log.extend_from_slice(cause);
-                Err((code, log))
+                Err((code, tx_rules::host_log(tx_rules::cause(&reason))))
             }
         })
     }
@@ -2750,11 +2377,7 @@ impl Execution<'_> {
                 *binary_error = log;
                 return Err("binary genesis error");
             }
-            return Ok(Some(
-                log.strip_prefix(b"failed to execute message; message index: 0: ")
-                    .unwrap_or(&log)
-                    .to_vec(),
-            ));
+            return Ok(Some(tx_rules::only_log(&log)));
         }
         result?;
         Ok(None)
@@ -2789,7 +2412,7 @@ impl Execution<'_> {
                     crate::ante::message_error(&any, self.consensus)?
                 {
                     let why =
-                        format!("failed to execute message; message index: {index}: {reason}");
+                        query_texts::in_message(index, &reason);
                     *detail = Some((code, space, why.into_bytes()));
                     return Err("invalid ICA action");
                 }
@@ -2814,7 +2437,7 @@ impl Execution<'_> {
             if matches!(ica, Some(crate::ibc::IcaEncoding::Json)) {
                 if let Some((code, reason)) = crate::ica_json::invalid(&any)? {
                     let log =
-                        format!("failed to execute message; message index: {index}: {reason}");
+                        query_texts::in_message(index, &reason);
                     *detail = Some((code, b"sdk", log.into_bytes()));
                     return Err("invalid ICA JSON message");
                 }
@@ -2830,7 +2453,8 @@ impl Execution<'_> {
                 if circuit
                     .is_some_and(|tree| crate::circuit::disabled(self.circuit, tree, any.b(1)))
                 {
-                    *detail=Some((1,b"undefined",format!("failed to execute message; message index: {index}: circuit breaker disables execution of this message: {}",crate::txdecode::go_string(any.b(1))).into_bytes()));
+                    let why = tx_rules::disabled(&crate::txdecode::go_string(any.b(1)));
+                    *detail = Some((1, b"undefined", query_texts::in_message(index, &why).into_bytes()));
                     return Err("disabled message");
                 }
                 if crate::circuit::supports(any.b(1)) {
@@ -2847,7 +2471,7 @@ impl Execution<'_> {
                         *detail = Some((
                             code,
                             space,
-                            format!("failed to execute message; message index: {index}: {reason}")
+                            query_texts::in_message(index, &reason)
                                 .into_bytes(),
                         ));
                         return Err("circuit breaker rejected request");
@@ -2884,7 +2508,7 @@ impl Execution<'_> {
                 let log = if code == 111222 {
                     why
                 } else {
-                    format!("failed to execute message; message index: {index}: {why}")
+                    query_texts::in_message(index, &why)
                 };
                 *detail = Some((code, space, log.into_bytes()));
                 return Err("evidence submission rejected");
@@ -2894,7 +2518,7 @@ impl Execution<'_> {
                 *detail = Some((
                     code,
                     space,
-                    format!("failed to execute message; message index: {index}: {reason}")
+                    query_texts::in_message(index, &reason)
                         .into_bytes(),
                 ));
                 return Err("message requires governance");
@@ -2933,19 +2557,10 @@ impl Execution<'_> {
                         *detail = Some((code, b"undefined", reason.into_bytes()));
                         return Err("validator key panic");
                     }
-                    let (space, suffix) = if code == 18 {
-                        (b"sdk".as_slice(), ": invalid request")
-                    } else {
-                        (b"staking".as_slice(), "")
-                    };
-                    *detail = Some((
-                        code,
-                        space,
-                        format!(
-                            "failed to execute message; message index: {index}: {reason}{suffix}"
-                        )
-                        .into_bytes(),
-                    ));
+                    let (space, suffix) = tx_rules::registration(code);
+                    let mut log = query_texts::in_message(index, &reason);
+                    log.push_str(suffix);
+                    *detail = Some((code, space, log.into_bytes()));
                     return Err("validator registration rejected");
                 }
                 let set = self.validators.as_mut().ok_or("staking unavailable")?;
@@ -3013,7 +2628,7 @@ impl Execution<'_> {
                         *detail = Some((
                             code,
                             b"staking",
-                            format!("failed to execute message; message index: {index}: {reason}")
+                            query_texts::in_message(index, &reason)
                                 .into_bytes(),
                         ));
                     }
@@ -3042,7 +2657,7 @@ impl Execution<'_> {
                     let mut log = if code == 111222 {
                         vec![]
                     } else {
-                        format!("failed to execute message; message index: {index}: ").into_bytes()
+                        query_texts::in_message(index, "").into_bytes()
                     };
                     log.extend_from_slice(&reason);
                     *detail = Some((code, space, log));
@@ -3057,13 +2672,13 @@ impl Execution<'_> {
                     .tree;
                 let m = Msg::parse(any.b(2))?;
                 if m.many(2).is_empty() {
-                    *detail=Some((18,b"sdk",format!("failed to execute message; message index: {index}: messages cannot be empty: invalid request").into_bytes()));
+                    *detail=Some((18,b"sdk",query_texts::in_message(index, "messages cannot be empty: invalid request").into_bytes()));
                     return Err("missing delegated action");
                 }
                 // Only the packet of an interchain account can hold an empty Any.
                 for raw in m.many(2) {
                     if Msg::read(raw, true)?.b(1).is_empty() {
-                        *detail=Some((18,b"sdk",format!("failed to execute message; message index: {index}: messages contains *types.Any which is not a sdk.MsgRequest: invalid request").into_bytes()));
+                        *detail=Some((18,b"sdk",query_texts::in_message(index, "messages contains *types.Any which is not a sdk.MsgRequest: invalid request").into_bytes()));
                         return Err("empty delegated action");
                     }
                 }
@@ -3115,7 +2730,7 @@ impl Execution<'_> {
                         let mut log = if code == 111222 {
                             vec![]
                         } else {
-                            format!("failed to execute message; message index: {index}: ")
+                            query_texts::in_message(index, "")
                                 .into_bytes()
                         };
                         log.extend_from_slice(&reason);
@@ -3186,7 +2801,7 @@ impl Execution<'_> {
                         let mut log = Vec::new();
                         if code != 111222 {
                             log.extend_from_slice(
-                                format!("failed to execute message; message index: {index}: ")
+                                query_texts::in_message(index, "")
                                     .as_bytes(),
                             );
                         }
@@ -3279,7 +2894,7 @@ impl Execution<'_> {
                             let mut log = if code == 111222 {
                                 vec![]
                             } else {
-                                format!("failed to execute message; message index: {index}: ")
+                                query_texts::in_message(index, "")
                                     .into_bytes()
                             };
                             log.extend_from_slice(&reason);
@@ -3306,7 +2921,7 @@ impl Execution<'_> {
                     meter.finish(used, index, detail);
                     if let Some((code, space, reason)) = error {
                         let mut log =
-                            format!("failed to execute message; message index: {index}: ")
+                            query_texts::in_message(index, "")
                                 .into_bytes();
                         log.extend_from_slice(&reason);
                         *detail = Some((code, space, log));
@@ -3340,7 +2955,7 @@ impl Execution<'_> {
                 let vote = crate::gov::cast(&mut modules.gov, tree, &any, &mut meter, &mut reason);
                 meter.finish(used, index, detail);
                 if let Some((code, why)) = reason {
-                    let log = format!("failed to execute message; message index: {index}: {why}");
+                    let log = query_texts::in_message(index, &why);
                     *detail = Some((code, b"gov", log.into_bytes()));
                 }
                 result.vote(any.b(1), vote?);
@@ -3383,7 +2998,7 @@ impl Execution<'_> {
                         if code == 111222 {
                             reason.into_bytes()
                         } else {
-                            format!("failed to execute message; message index: {index}: {reason}")
+                            query_texts::in_message(index, &reason)
                                 .into_bytes()
                         },
                     ));
@@ -3417,7 +3032,7 @@ impl Execution<'_> {
                     let why = if code == 111222 {
                         why
                     } else {
-                        format!("failed to execute message; message index: {index}: {why}")
+                        query_texts::in_message(index, &why)
                     };
                     *detail = Some((code, space, why.into_bytes()));
                 }
@@ -3537,7 +3152,7 @@ impl Execution<'_> {
                     *detail = Some((
                         code,
                         space,
-                        format!("failed to execute message; message index: {index}: {reason}")
+                        query_texts::in_message(index, &reason)
                             .into_bytes(),
                     ));
                 }
@@ -3650,7 +3265,7 @@ impl Execution<'_> {
                     *detail = Some((
                         18,
                         b"sdk",
-                        format!("failed to execute message; message index: {index}: {why}")
+                        query_texts::in_message(index, &why)
                             .into_bytes(),
                     ));
                     "invalid Fibre promise"
@@ -3728,7 +3343,7 @@ impl Execution<'_> {
                 let outcome = set.roll.unjail(stake, tree, &set.signing, slash, &op, &mut meter);
                 meter.finish(used, index, detail);
                 if let Some((code, why)) = outcome? {
-                    let log = format!("failed to execute message; message index: {index}: {why}");
+                    let log = query_texts::in_message(index, &why);
                     let space: &[u8] = if matches!(code, 3 | 19) {
                         b"staking"
                     } else {
@@ -3834,7 +3449,7 @@ impl Execution<'_> {
                 meter.finish(used, index, detail);
                 if let Some((code, space, why)) = changed? {
                     let mut log =
-                        format!("failed to execute message; message index: {index}: ").into_bytes();
+                        query_texts::in_message(index, "").into_bytes();
                     log.extend_from_slice(&why);
                     *detail = Some((code, space, log));
                     return Err("withdrawal address rejected");
@@ -3941,7 +3556,7 @@ impl App {
                 let mut error = Vec::new();
                 integer(&mut error, 1, f.code);
                 let reason = if f.code == 5 {
-                    format!("{}: insufficient funds", f.reason)
+                    query_texts::no_funds(&f.reason)
                 } else {
                     f.reason
                 };
@@ -4515,17 +4130,11 @@ impl App {
     }
 
     fn finalize(&mut self, req: &Msg, delta: Option<&[u8]>) -> Res<Vec<u8>> {
-        if (!self.initialized || self.missing_minter)
-            && self.simulation
-            && crate::verifier().is_some()
-        {
+        if flow_rules::minterless(self.initialized, self.missing_minter, self.simulation, crate::verifier().is_some()) {
             return Err("stored minter should not have been nil: internal logic error");
         }
         let signed = self.simulation && crate::verifier().is_some();
-        if !self.initialized
-            || (!signed && req.n(5) > i64::MAX as usize)
-            || (!signed && (!self.pending.is_empty() || req.n(5) != self.height.saturating_add(1)))
-        {
+        if !query_rows::expected(self.initialized, signed, !self.pending.is_empty(), req.n(5), self.height) {
             return Err("unexpected FinalizeBlock");
         }
         if !self.pending.is_empty() {
@@ -4629,7 +4238,7 @@ impl App {
     fn repeat_init(&mut self, req: &Msg) -> Res<Vec<u8>> {
         let version = Msg::parse(Msg::parse(req.b(3))?.b(4))?.n(1);
         self.chain = req.b(2).to_vec();
-        let legacy = (1..10).contains(&version);
+        let legacy = flow_rules::old_genesis(version);
         if legacy && self.stores.iter().any(|s| s.name == b"fibre") {
             if self.height > 0 {
                 return Err(UNMOUNT_COMMITTED);
@@ -4651,7 +4260,7 @@ impl App {
                 .write(b"Consensus", Some(req.b(3)), self.height.saturating_add(1))?;
         }
         crate::genesis_json::parse(req.b(5)).map_err(|why| {
-            self.exception_detail = format!("{why}: failed to unmarshal JSON bytes");
+            self.exception_detail = query_texts::wrong_json(&why);
             "genesis error"
         })?;
         let store = self
@@ -4693,8 +4302,7 @@ impl App {
             consensus = crate::params::consensus(&req.merged(3))?;
             req.replace_message(3, &consensus);
         }
-        if matches!(id, 5 | 16 | 17 | 20) {
-            let field = if id == 5 { 1 } else { 6 };
+        if let Some(field) = flow_rules::time_field(id) {
             if !req.many(field).is_empty() {
                 timestamp = crate::params::time(req.b(field))?;
                 req.replace_message(field, &timestamp);
@@ -4707,7 +4315,7 @@ impl App {
             3 => out = self.info()?,
             5 => {
                 self.owners.clear();
-                if (req.n(6) as i64) > 1 {
+                if flow_rules::starts_late(req.n(6)) {
                     return Err("initial_height > 1: feature not supported");
                 }
                 if self.initialized {
@@ -4740,7 +4348,7 @@ impl App {
                     let version = Msg::parse(consensus.b(4))?.n(1);
                     decoded = crate::genesis_json::decode(
                         req.b(5),
-                        (1..10).contains(&version),
+                        flow_rules::old_genesis(version),
                         &mut self.exception_detail,
                     )?;
                     decoded.as_slice()
@@ -4827,16 +4435,19 @@ impl App {
                         crate::bank::genesis(state, &mut self.exception_detail)?
                     };
                     let app = crate::json::parse(state)?;
-                    if crate::verifier().is_some()
-                        && (req.b(2).is_empty() || crate::json::get(app, b"auth").is_err())
-                    {
-                        return Err("signed mode requires chain ID and auth genesis");
-                    }
+
                     let missing_minter =
                         standalone && crate::json::get(app, b"mint").unwrap_or(b"null") == b"null";
                     let governance = crate::json::get(app, b"gov").is_ok_and(|v| v != b"null");
-                    if governance && crate::json::get(app, b"distribution").is_err() {
-                        return Err("governance requires distribution genesis");
+                    let native = crate::verifier().is_some();
+                    if let Some(why) = flow_rules::incomplete(
+                        native,
+                        req.b(2),
+                        native && crate::json::get(app, b"auth").is_ok(),
+                        governance,
+                        governance && crate::json::get(app, b"distribution").is_ok(),
+                    ) {
+                        return Err(why);
                     }
                     if let Some(set) = &validators {
                         if !standalone {
@@ -4966,36 +4577,36 @@ impl App {
                 }
                 // CheckTx reads the root store. InitChain writes stay on the
                 // finalize branch until the first successful FinalizeBlock.
-                let cold = self.simulation
-                    && crate::verifier().is_some()
-                    && (!self.initialized || (self.sdk_genesis() && self.pending.is_empty()));
+                let cold = tx_rules::cold(
+                    self.simulation,
+                    crate::verifier().is_some(),
+                    self.initialized,
+                    self.sdk_genesis(),
+                    !self.pending.is_empty(),
+                );
                 if !cold && (!self.simulation || !self.has_auth()) {
                     return Err("SDK ante handler unavailable");
                 }
                 let tx = req.b(1);
                 let version = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
                 // App::app_version defaults to v10 until the first Commit.
-                let legacy = version != 0 && version <= 9 && !self.sdk_genesis();
+                let legacy = tx_rules::old_check(version, self.sdk_genesis());
                 if tx.len() > 8388608 {
                     return Ok(message(
                         9,
                         &check_error(
                             11142,
                             b"app",
-                            &format!(
-                                "tx size {} bytes is larger than the application's configured MaxTxSize of 8388608 bytes for version {}: transaction size exceeds maximum allowed limit",
-                                tx.len(),
-                                if legacy { 9 } else { 10 }
-                            ),
+                            &query_texts::oversized_for(tx.len(), if legacy { 9 } else { 10 }),
                             0,
                             0,
                         ),
                     ));
                 }
                 let signed = crate::verifier().is_some();
-                let mode = req.n(2) as i32;
-                let unknown = !matches!(mode, 0 | 1);
-                let type_error = || format!("unknown RequestCheckTx type: {mode}");
+                let mode = tx_rules::check_kind(req.n(2));
+                let unknown = mode > 1;
+                let type_error = || query_texts::wrong_check(req.n(2) as i32 as usize);
                 let (payload, decoded) = if signed {
                     match crate::txdecode::check_payload(tx, legacy).and_then(|payload| {
                         // Blob CheckTx switches on the enum before decoding
@@ -5007,9 +4618,7 @@ impl App {
                     }) {
                         Ok(parts) => parts,
                         Err(log) => {
-                            if log.starts_with("non-canonical BlobTx encoding")
-                                || log == "nested BlobTx wrapper"
-                            {
+                            if tx_rules::wrong_form(log.as_bytes()) {
                                 return Ok(message(
                                     9,
                                     &check_error(
@@ -5112,12 +4721,8 @@ impl App {
             }
             13 | 15 => integer(&mut out, 1, 2),
             16 | 17 => {
-                if req.n(5) == 0 || req.n(5) > 0x7fffffffffffffff {
-                    return Err(if id == 16 {
-                        "PrepareProposal called with invalid height: invalid request"
-                    } else {
-                        "ProcessProposal called with invalid height: invalid request"
-                    });
+                if let Some(why) = query_rows::wrong_height(id == 16, req.n(5)) {
+                    return Err(why);
                 }
                 // Without blob parameters the SDK proposal handler aborts.
                 // BaseApp echoes every candidate on prepare and rejects on process.
@@ -5178,7 +4783,7 @@ impl App {
                     // Transactions without a valid square are the proposer's fault.
                     let ok = builder::root(&stream, limit)
                         .is_ok_and(|root| root.matches(req.n(9), req.b(10)));
-                    integer(&mut out, 1, if ok { 1 } else { 2 });
+                    integer(&mut out, 1, flow_rules::verdict(ok));
                 }
             }
             18 | 19 => return crate::vote_requests::unsupported(id, &req),
@@ -5606,75 +5211,37 @@ impl NodeOptions {
                 _ => return Err("unknown ABCI node option"),
             }
         }
-        if node.checkpoint.is_none()
-            && (node.checkpoint_rpc.is_some() || node.snapshot_from.is_some())
-        {
-            return Err("snapshot source options require --checkpoint");
-        }
-        if node.consensus_wal && node.solo.is_none() {
-            return Err("consensus WAL requires local validator");
-        }
-        if node.round_mesh.is_some() {
-            if node.home.is_none() || node.round_port.is_none() || node.round_port == Some(0) {
-                return Err("mesh needs --home and a fixed --round-port");
-            }
-            if node.round_size.is_some() {
-                return Err("mesh uses its roster for group size");
-            }
-        }
-        if node.round_reconnect.is_some() && node.round_peer.is_none() && node.round_port.is_none()
-        {
-            return Err("round reconnect requires round networking");
-        }
-        if node.round_start.is_some() && node.round_port.is_none() {
-            return Err("round discovery requires --round-port");
-        }
-        if node.round_timeout.is_some() && node.round_port.is_none() && node.round_peer.is_none() {
-            return Err("round timeout requires round networking");
-        }
-        if node.round_size.is_some() && node.round_peer.is_none() && node.round_port.is_none() {
-            return Err("round size requires round networking");
-        }
-        if (node.round_peer.is_some() || node.round_port.is_some())
-            && (!node.participant || node.round_peer.is_some() && node.round_port.is_some())
-        {
-            return Err("choose one round endpoint with --validator");
-        }
-        if !node.state_sync.is_empty() && (node.genesis_path.is_some() || node.checkpoint.is_some())
-        {
-            return Err("state sync replaces --genesis and --checkpoint");
-        }
-        if node.p2p_home.is_none() && !(node.p2p.is_empty() && node.state_sync.is_empty()) {
-            return Err("peer network options require --p2p-home");
-        }
-        if node.p2p_home.is_some()
-            && (node.solo.is_some() || node.follow.is_some() || node.sync_from.is_some())
-        {
-            return Err("--p2p-home replaces --follow and --sync-from and cannot sign yet");
-        }
-        if node.follow.is_some() && (node.solo.is_some() || node.sync_from.is_some()) {
-            return Err("follow cannot be combined with local signing or --sync-from");
-        }
-        if mode == "observe-http"
-            && node.snapshot_port.is_none()
-            && node.p2p_home.is_none()
-            && ((node.home.is_some()
-                && node.sync_port.is_none()
-                && node.cat_port.is_none()
-                && node.round_port.is_none())
-                || node.snapshot_keep.is_some()
-                || node.snapshot_interval.is_some())
-        {
-            return Err("observer snapshots require --snapshot-port");
-        }
-        if (node.snapshot_interval.is_some() || node.snapshot_keep.is_some())
-            && mode != "observe-http"
-            && !mode.starts_with("abci-signed-snapshots")
-        {
-            return Err("use snapshot options with a snapshot server");
-        }
-        if node.snapshot_keep.is_some() && node.snapshot_interval.is_none() {
-            return Err("snapshot retention requires --snapshot-interval");
+        let given = option_rules::Given {
+            checkpoint: node.checkpoint.is_some(),
+            checkpoint_rpc: node.checkpoint_rpc.is_some(),
+            snapshot_from: node.snapshot_from.is_some(),
+            wal: node.consensus_wal,
+            solo: node.solo.is_some(),
+            mesh: node.round_mesh.is_some(),
+            home: node.home.is_some(),
+            round_port: node.round_port.is_some(),
+            zero_port: node.round_port == Some(0),
+            round_size: node.round_size.is_some(),
+            round_peer: node.round_peer.is_some(),
+            reconnect: node.round_reconnect.is_some(),
+            start: node.round_start.is_some(),
+            timeout: node.round_timeout.is_some(),
+            participant: node.participant,
+            state_sync: !node.state_sync.is_empty(),
+            genesis: node.genesis_path.is_some(),
+            p2p_home: node.p2p_home.is_some(),
+            p2p: !node.p2p.is_empty(),
+            follow: node.follow.is_some(),
+            sync_from: node.sync_from.is_some(),
+            snapshot_port: node.snapshot_port.is_some(),
+            sync_port: node.sync_port.is_some(),
+            cat_port: node.cat_port.is_some(),
+            keep: node.snapshot_keep.is_some(),
+            interval: node.snapshot_interval.is_some(),
+        };
+        let serves = mode.starts_with("abci-signed-snapshots");
+        if let Some(why) = option_rules::conflict(&given, mode == "observe-http", serves) {
+            return Err(why);
         }
         Ok(node)
     }
@@ -5685,14 +5252,9 @@ impl NodeOptions {
     }
     fn halt(&self, req: &Msg) -> Res<Option<String>> {
         let h = req.n(5);
-        let time = Msg::parse(req.b(6))?.n(1) as i64;
-        if (self.halt_height > 0 && h <= i64::MAX as usize && h >= self.halt_height)
-            || (self.halt_time > 0 && time >= self.halt_time.min(i64::MAX as usize) as i64)
-        {
-            return Ok(Some(format!(
-                "halt per configuration height {} time {}: internal logic error",
-                self.halt_height, self.halt_time
-            )));
+        let time = Msg::parse(req.b(6))?.n(1);
+        if query_rows::halts(h, time, self.halt_height, self.halt_time) {
+            return Ok(Some(query_texts::halted(self.halt_height, self.halt_time)));
         }
         Ok(None)
     }
@@ -5820,11 +5382,7 @@ impl Session {
                 if (12..=15).contains(&tag) {
                     let result =
                         Msg::parse(body).and_then(|m| sync.request(&mut self.app, tag, &m));
-                    let data = result.unwrap_or_else(|_| match tag {
-                        13 => vec![8, 3],
-                        15 => vec![8, 2],
-                        _ => vec![],
-                    });
+                    let data = result.unwrap_or_else(|_| flow_rules::no_sync(tag));
                     if let Some((height, data)) = sync.completed.take() {
                         if let Some(db) = &mut self.database {
                             db.save(&self.app)?;
@@ -5885,9 +5443,7 @@ impl Session {
                 let info = crate::signal::upgrade_info(&self.app.stores, Msg::parse(body)?.n(5))?;
                 match write_upgrade_info(self.node.home.as_ref().unwrap(), &info) {
                     Ok(()) => self.app.exception("missing upgrade handler")?,
-                    Err(e) => self.app.exception(&format!(
-                        "unable to write upgrade info to filesystem: {e}: internal logic error"
-                    ))?,
+                    Err(e) => self.app.exception(&query_texts::unwritten(&e.to_string()))?,
                 }
             }
             Err(err) => {
@@ -6382,8 +5938,8 @@ impl App {
             let any = Msg::read(item, true)?;
             // Even a payment after the executable-message limit takes
             // precedence over the count error on both versions.
-            if any.b(1) == crate::payment::URL {
-                return Ok(Some(check_error(11131, b"blob", "no blobs provided", 0, 0)));
+            if let Some((code, space)) = tx_rules::misshapen(any.b(1) == crate::payment::URL, 0) {
+                return Ok(Some(check_error(code, space, "no blobs provided", 0, 0)));
             }
             if legacy {
                 count = count.saturating_add(1);
@@ -6391,17 +5947,8 @@ impl App {
                 count = count.saturating_add(crate::ibc::weight(&any, &self.stores)?);
             }
         }
-        if count > 600 {
-            return Ok(Some(check_error(
-                11143,
-                b"app",
-                &format!(
-                    "tx contains {} messages, limit is 600: transaction exceeds maximum allowed SDK message count",
-                    count
-                ),
-                0,
-                0,
-            )));
+        if let Some((code, space)) = tx_rules::misshapen(false, count) {
+            return Ok(Some(check_error(code, space, &query_texts::many_messages(count), 0, 0)));
         }
         if policy {
             if let Some(why) = crate::requests::gas_limit(&raw, count)? {
@@ -6549,7 +6096,7 @@ impl App {
                 return Ok(check_error(f.code, f.space, &f.reason, 0, initial));
             }
             let reason = if f.code == 5 {
-                format!("{}: insufficient funds", f.reason)
+                query_texts::no_funds(&f.reason)
             } else {
                 f.reason
             };
@@ -6589,9 +6136,7 @@ impl App {
                     return Ok(check_error(
                         13,
                         b"sdk",
-                        &format!(
-                            "insufficient minimum gas price for this node; got: {paid}utia, required: {required}utia (min gas price: {price} utia/gas): insufficient fee"
-                        ),
+                        &query_texts::low_price(&paid.to_string(), &required.to_string(), price),
                         limit,
                         gas,
                     ));
@@ -6643,7 +6188,7 @@ impl App {
                     return Ok(check_error(
                         code,
                         space,
-                        &format!("recovered: {reason}: panic"),
+                        &query_texts::recovered(&reason),
                         0,
                         initial,
                     ));
@@ -6670,43 +6215,32 @@ impl App {
         }
         let mut priority = result.n(16);
         let version = Msg::parse(Msg::parse(self.consensus(false))?.b(4))?.n(1);
-        if version > 0 && version <= 9 {
+        if query_rows::before_fibre(version) {
             priority = 0;
             for coin in fee.many(1) {
                 let n = crate::sdk_math::Value::digits(Msg::parse(coin)?.b(2), false)?;
                 if let Some(v) = n.priority(fee.n(2))? {
-                    if priority == 0 || v < priority {
-                        priority = v;
-                    }
+                    priority = query_rows::lowest(priority, v);
                 }
             }
         }
-        let mut out = vec![];
-        integer(&mut out, 5, limit);
-        integer(&mut out, 6, gas);
-        bytes(&mut out, 15, result.b(15));
-        integer(&mut out, 16, priority);
-        integer(&mut out, 17, result.n(17));
-        Ok(out)
+        Ok(query_rows::checked(limit, gas, result.b(15), priority, result.n(17)))
     }
 }
 
 impl App {
     pub fn exception(&self, err: &str) -> Res<Vec<u8>> {
-        if err == "binary genesis error" {
-            return Ok(message(1, &message(1, &self.exception_bytes)));
-        }
-        if matches!(
-            err,
-            "genesis error" | "settlement error" | "mint error" | UNMAPPED
-        ) && !self.exception_detail.is_empty()
-        {
-            return Ok(message(1, &message(1, self.exception_detail.as_bytes())));
-        }
-        if err == "missing upgrade handler" {
-            return Ok(message(1, &message(1, &crate::signal::halt(&self.stores)?)));
-        }
-        Ok(message(1, &message(1, err.as_bytes())))
+        let halt;
+        let why = match flow_rules::told(err.as_bytes(), !self.exception_detail.is_empty()) {
+            0 => err.as_bytes(),
+            1 => &self.exception_bytes,
+            2 => self.exception_detail.as_bytes(),
+            _ => {
+                halt = crate::signal::halt(&self.stores)?;
+                &halt
+            }
+        };
+        Ok(message(1, &message(1, why)))
     }
 
     // A read-only archive serves every retained journal root.
@@ -6744,11 +6278,10 @@ impl App {
     // Queries refuse older heights, so their nodes can be reused.
     // Zero keeps all of them: replays and observers serve older snapshots.
     fn prune(&mut self) {
-        let keep = self.keep_recent;
-        if !self.latest_proofs || keep == 0 || self.history.len() <= keep {
+        let old = flow_rules::surplus(self.latest_proofs, self.history.len(), self.keep_recent);
+        if old == 0 {
             return;
         }
-        let old = self.history.len().saturating_sub(keep);
         let kept = self.history.split_off(old.min(self.history.len()));
         for roots in std::mem::replace(&mut self.history, kept) {
             for (store, root) in self.stores.iter_mut().zip(roots) {
@@ -6773,7 +6306,7 @@ impl App {
         (self.history_base.saturating_add(1), self.height)
     }
     pub fn snapshot_at(&self, version: usize) -> Res<(&[Store], &[usize])> {
-        if version <= self.history_base || version > self.height {
+        if flow_rules::no_snapshot(version, self.history_base, self.height) {
             return Err("snapshot version unavailable");
         }
         let roots = self.roots(version);
