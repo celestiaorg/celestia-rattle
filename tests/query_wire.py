@@ -1,5 +1,7 @@
 """Check SDK query wire errors across the full module router."""
 
+from string import hexdigits
+
 from protocol import fields, frame, msg, num, oracle
 from query_routes import paths, query
 from signed_check import execute
@@ -41,6 +43,56 @@ def probes():
             yield p, raw
 
 
+def shown(code):
+    """A character as `%#U` of Go shows it: only when it can be printed."""
+    return f"U+{code:04X}" + (f" '{chr(code)}'" if chr(code).isprintable() else "")
+
+
+# These texts as `strconv.Quote` of Go writes them.
+QUOTED = {
+    b"\x08": rb'"\b"',
+    b"\x80": rb'"\x80"',
+    b"\xff": rb'"\xff"',
+    b"a\x80": rb'"a\x80"',
+    b"0123456789\xff": rb'"0123456789\xff"',
+    chr(0x10FF81).encode(): rb'"\U0010ff81"',
+}
+
+
+def log_as_go(log, raw):
+    """celestia-rs always shows the character in an error for hex, names a wrong
+    byte of a text that is not UTF-8, and does not escape the bytes of such a
+    text in quotes. Go is right. `raw` is the request."""
+    if not any(part in log for part in (b'parsing "', b' hex "', b"invalid byte: U+")):
+        return log
+    try:
+        values = [v for _, v in fields(raw) if isinstance(v, bytes)]
+    except ValueError:
+        # Groups, which no text comes from.
+        return log
+    for value in values:
+        for form in (value, value.replace(b"\x08", rb"\x08")):
+            if value in QUOTED:
+                log = log.replace(b'"' + form + b'"', QUOTED[value])
+        bad = next((b for b in value if chr(b) not in hexdigits), None)
+        for old in {bad, 0xF4 if bad is not None and bad >= 128 else bad}:
+            if old is not None:
+                text = f"invalid byte: U+{old:04X} '{chr(old)}'"
+                log = log.replace(text.encode(), b"invalid byte: " + shown(bad).encode())
+    return log
+
+
+def as_go(answer, raw):
+    """The answer with the log that Go has."""
+    tag, data = answer
+    out = b""
+    for i, v in fields(data):
+        if i == 3 and isinstance(v, bytes):
+            v = log_as_go(v, raw)
+        out += msg(i, v) if isinstance(v, bytes) else num(i, v)
+    return tag, out
+
+
 def run(net):
     start = history(net)[:3]
     rows = list(probes())
@@ -58,7 +110,7 @@ def run(net):
     got = execute(qs)[3:]
     wrong = []
     for (path, raw), (_, r, _), result in zip(rows, expected, got, strict=True):
-        want = next(fields(r))
+        want = as_go(next(fields(r)), raw)
         if want != result:
             wrong.append((path, raw[:13], want[1][:160], result[1][:160]))
     print(net, len(rows), len(wrong))
