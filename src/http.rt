@@ -1,6 +1,6 @@
 // Loopback HTTP adapter. A single request per connection avoids
 // sharing an input buffer across HTTP messages or accepting pipelining.
-use crate::{Res, http_rows::{self, Kind, Outcome}, json, os::Mutex, rpc::Server};
+use crate::{Res, head_rows::{self, Body, Name}, http_rows::{self, Kind, Outcome}, json, os::Mutex, rpc::Server};
 use std::{
     io::{BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -56,11 +56,7 @@ fn chunked_body(input: &mut impl Read, limit: usize) -> Res<Vec<u8>> {
                 }
                 let line = std::str::from_utf8(&trailer).map_err(|_| BAD)?;
                 let (name, _) = line.split_once(':').ok_or(BAD)?;
-                if name.is_empty()
-                    || name.trim() != name
-                    || name.eq_ignore_ascii_case("content-length")
-                    || name.eq_ignore_ascii_case("transfer-encoding")
-                {
+                if name.trim() != name || !head_rows::trails(name) {
                     return Err(BAD);
                 }
             }
@@ -96,42 +92,28 @@ fn request(head: &str, input: &mut impl Read, rest: bool) -> Res<Vec<u8>> {
     let mut req = lines.next().ok_or(BAD)?.split(' ');
     let method = req.next().ok_or(BAD)?;
     let url = req.next().ok_or(BAD)?;
-    let version = req.next();
-    if !matches!(version, Some("HTTP/1.1" | "HTTP/1.0"))
-        || req.next().is_some()
-        || !url.starts_with('/')
-    {
+    let version = req.next().ok_or(BAD)?;
+    if !head_rows::asks(url, version, req.next().is_some()) {
         return Err(BAD);
     }
     let mut height = None;
-    let mut length = None;
     let mut form = false;
-    let mut chunked = false;
+    let mut size = Body::EMPTY;
     for line in lines.take_while(|s| !s.is_empty()) {
         let (name, val) = line.split_once(':').ok_or(BAD)?;
         if name.trim() != name || name.is_empty() {
             return Err(BAD);
         }
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            if chunked || !val.trim().eq_ignore_ascii_case("chunked") {
-                return Err(BAD);
-            }
-            chunked = true;
+        let (name, val) = (head_rows::name(name), val.trim());
+        size = size.add(name, val)?;
+        if name == Name::Height && height.is_none() {
+            height = Some(val);
         }
-        if name.eq_ignore_ascii_case("x-cosmos-block-height") && height.is_none() {
-            height = Some(val.trim());
-        }
-        if name.eq_ignore_ascii_case("content-type") {
-            form = val.trim().starts_with("application/x-www-form-urlencoded")
-        }
-        if name.eq_ignore_ascii_case("content-length") {
-            if length.is_some() || !val.trim().bytes().all(|c| c.is_ascii_digit()) {
-                return Err(BAD);
-            }
-            length = Some(val.trim().parse::<usize>().map_err(|_| BAD)?);
+        if name == Name::Form {
+            form = val.starts_with("application/x-www-form-urlencoded")
         }
     }
-    if chunked && (length.is_some() || version != Some("HTTP/1.1") || method != "POST") {
+    if !size.fits(method, version) {
         return Err(BAD);
     }
     if rest {
@@ -140,37 +122,25 @@ fn request(head: &str, input: &mut impl Read, rest: bool) -> Res<Vec<u8>> {
         if let Some(h) = height {
             crate::proto::bytes(&mut raw, 3, h.as_bytes())
         }
-        let body = read_body(input, chunked, length.unwrap_or_default(), 64 << 20)?;
+        let body = read_body(input, size.chunked, size.size.unwrap_or_default(), 64 << 20)?;
         crate::proto::bytes(&mut raw, 4, &body);
         return Ok(raw);
     }
-    match method {
-        "GET" if length.unwrap_or(0) == 0 => Ok(url.as_bytes().to_vec()),
-        "GET" => Err(BAD),
-        "POST" => {
-            let mut body = read_body(
-                input,
-                chunked,
-                if chunked {
-                    0
-                } else {
-                    length.ok_or("411 Length Required")?
-                },
-                BODY_LIMIT,
-            )?;
-            if url == "/" {
-                if body.starts_with(b"/") {
-                    body.insert(0, b' ')
-                }
-                return Ok(body);
-            }
-            if form && !body.is_empty() {
-                Ok(http_rows::form(url.as_bytes(), &body))
-            } else {
-                Ok(url.as_bytes().to_vec())
-            }
+    let count = size.wants(method)?;
+    if method == "GET" {
+        return Ok(url.as_bytes().to_vec());
+    }
+    let mut body = read_body(input, size.chunked, count, BODY_LIMIT)?;
+    if url == "/" {
+        if body.starts_with(b"/") {
+            body.insert(0, b' ')
         }
-        _ => Err("405 Method Not Allowed"),
+        return Ok(body);
+    }
+    if form && !body.is_empty() {
+        Ok(http_rows::form(url.as_bytes(), &body))
+    } else {
+        Ok(url.as_bytes().to_vec())
     }
 }
 
@@ -278,7 +248,7 @@ fn serve(
     };
     let kind = if html {
         Kind::Page
-    } else if body == b"404 page not found\n" {
+    } else if body == b"404 page not found\n" || body == b"400 Bad Request" {
         Kind::Plain
     } else if body.is_empty() {
         Kind::Nothing
@@ -366,29 +336,24 @@ pub fn checkpoint_get(addr: &str, method: &str, height: usize) -> Res<Vec<u8>> {
     if lines.next().and_then(|line| line.split_whitespace().nth(1)) != Some("200") {
         return Err("checkpoint RPC failed");
     }
-    let mut length = None;
-    let mut chunked = false;
+    let mut body = Body::EMPTY;
     for line in lines.take_while(|s| !s.is_empty()) {
         let (name, value) = line.split_once(':').ok_or(BAD)?;
-        if name.eq_ignore_ascii_case("content-length") {
-            if length
-                .replace(value.trim().parse::<usize>().map_err(|_| BAD)?)
-                .is_some()
-            {
-                return Err(BAD);
+        match head_rows::name(name) {
+            Name::Length => {
+                let size = value.trim().parse::<usize>().map_err(|_| BAD)?;
+                if body.size.replace(size).is_some() {
+                    return Err(BAD);
+                }
             }
-        }
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            if chunked || !value.trim().eq_ignore_ascii_case("chunked") {
-                return Err(BAD);
-            }
-            chunked = true;
+            Name::Coding => body = body.add(Name::Coding, value.trim())?,
+            _ => {}
         }
     }
-    if chunked == length.is_some() {
+    if !body.ends() {
         return Err("expected length or chunked checkpoint response");
     }
-    read_body(&mut reader, chunked, length.unwrap_or_default(), 64 << 20)
+    read_body(&mut reader, body.chunked, body.size.unwrap_or_default(), 64 << 20)
 }
 
 #[cfg(test)]

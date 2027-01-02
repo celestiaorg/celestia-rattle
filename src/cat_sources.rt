@@ -1,0 +1,269 @@
+// What one connection of the small node asks of its peers: who announced a
+// transaction, which peer we ask for it, and the messages for that. `cat.rt`
+// has the pool and the clock.
+use crate::{
+    cat_state::score,
+    maps::{BTreeMap, BTreeSet},
+    proto::{Msg, bytes, integer, message},
+};
+use std::time::Instant;
+ghost { use Rattle.app.specs.CatSources as spec };
+ghost { use Rattle.app.specs.Proto as proto };
+
+type Res<T> = Result<T, &'static str>;
+pub type Key = Vec<u8>;
+// Reserve one source per transaction across this node's connections.
+// Retain the original per-peer slot for late replies after reassignment.
+const RETRY: u128 = 60_000_000_000;
+const EXPIRE: u128 = 3_600_000_000_000;
+// So many peers get each announcement.
+const PEERS: usize = 15;
+// So many announcements of one peer wait, and so many requests go to it.
+const WAITING: usize = 1024;
+const ASKED: usize = 30;
+
+#[derive(Default)]
+pub struct Requests {
+    active: BTreeMap<Key, (usize, Instant)>,
+    serial: usize,
+    pub sources: BTreeMap<String, BTreeSet<Key>>,
+}
+
+// Whether the other peer gets the announcement before this one.
+#[total]
+fn before(signer: &[u8], key: &[u8], peer: &str, mine: u64, other: &str, seen: &BTreeSet<Key>) -> bool
+    ensures { result ≡ spec.before signer.now key.now peer.now mine (other.now, seen.now) }
+{
+    if crate::rules::same(other.as_bytes(), peer.as_bytes()) || seen.contains(key) {
+        return false;
+    }
+    let their = score(signer, other, b"");
+    their > mine || (their == mine && crate::coins::before(other.as_bytes(), peer.as_bytes()))
+}
+
+impl Requests {
+    // The default CAT salt is empty. Loopback connections have no
+    // persistent-peer designation, so all use the natural top fifteen.
+    #[total]
+    pub fn selected(&self, peer: &str, signer: &[u8], key: &[u8]) -> bool
+        ensures { result ≡ spec.selected signer.now key.now peer.now self.now.sources }
+    {
+        if self.sources.len() <= PEERS {
+            return true;
+        }
+        let mine = score(signer, peer, b"");
+        let mut ahead = 0usize;
+        for entry in self.sources.iter() {
+            if before(signer, key, peer, mine, entry.0, entry.1) {
+                ahead += 1;
+                if ahead == PEERS {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    // Nothing when another connection asked for this a short time ago.
+    #[total]
+    pub fn reserve(&mut self, key: &Key, now: Instant) -> Option<(usize, Instant)>
+        ensures { spec.Reserves key.now now self.old result self.new }
+    {
+        if let Some(slot) = self.active.get(key) {
+            if now.saturating_duration_since(slot.1).as_nanos() < RETRY {
+                return None;
+            }
+        }
+        self.serial = self.serial.wrapping_add(1);
+        let slot = (self.serial, now);
+        self.active.insert(key.clone(), slot);
+        Some(slot)
+    }
+    // A newer reservation stays.
+    #[total]
+    pub fn release(&mut self, key: &Key, serial: usize)
+        ensures active { spec.Releases key.now serial self.old.active self.new.active }
+        ensures rest { (self.new.serial ≡ self.old.serial) × (self.new.sources ≡ self.old.sources) }
+    {
+        let ours = match self.active.get(key) {
+            Some(slot) => slot.0 == serial,
+            None => false,
+        };
+        if ours {
+            self.active.remove(key);
+        }
+    }
+    // False when the peer is here already.
+    #[total]
+    pub fn join(&mut self, peer: &str) -> bool
+        ensures known { result ≡ false → (spec.is_here peer.now self.old.sources ≡ true) × (self.new ≡ self.old) }
+        ensures new { result ≡ true → (spec.is_here peer.now self.old.sources ≡ false) × (spec.find peer.now self.new.sources ≡ Some []) }
+        ensures others { spec.Others peer.now self.old.sources self.new.sources }
+        ensures active { self.new.active ≡ self.old.active }
+    {
+        if self.sources.contains_key(peer) {
+            return false;
+        }
+        self.sources.insert(peer.to_string(), BTreeSet::new());
+        true
+    }
+    #[total]
+    pub fn leave(&mut self, peer: &str)
+        ensures gone { spec.is_here peer.now self.new.sources ≡ false }
+        ensures others { spec.Others peer.now self.old.sources self.new.sources }
+        ensures active { self.new.active ≡ self.old.active }
+    {
+        self.sources.remove(peer);
+    }
+    // The peer has this transaction.
+    #[total]
+    pub fn heard(&mut self, peer: &str, key: &[u8])
+        ensures heard { spec.is_here peer.now self.old.sources ≡ true → spec.Has peer.now key.now self.new.sources }
+        ensures unknown { spec.is_here peer.now self.old.sources ≡ false → self.new ≡ self.old }
+        ensures others { spec.Others peer.now self.old.sources self.new.sources }
+        ensures active { self.new.active ≡ self.old.active }
+    {
+        if let Some(seen) = self.sources.get_mut(peer) {
+            seen.insert(key.to_vec());
+        }
+    }
+}
+
+// An answer can still come so long after the request.
+#[total]
+pub fn in_time(now: Instant, asked: Instant) -> bool
+    ensures { result ≡ spec.within 3600000000000 now asked }
+{
+    now.saturating_duration_since(asked).as_nanos() < EXPIRE
+}
+// Whether the peer can owe us one more transaction.
+#[total]
+pub fn can_ask(asked: usize) -> bool
+    ensures { result ≡ true ↔ asked < 30 }
+{
+    asked < ASKED
+}
+// Whether one more announcement of the peer can wait.
+#[total]
+pub fn can_wait(waiting: usize) -> bool
+    ensures { result ≡ true ↔ waiting < 1024 }
+{
+    waiting < WAITING
+}
+
+// The messages: a transaction that we have, one that we want, and the bytes
+// of one.
+#[total]
+pub fn have(key: &[u8], owner: &[u8], sequence: usize) -> Vec<u8>
+    ensures { result ≡ proto.bytes 2 (proto.bytes 1 key.now ++ proto.integer 2 sequence ++ proto.bytes 3 owner.now) }
+{
+    let mut seen = message(1, key);
+    integer(&mut seen, 2, sequence);
+    bytes(&mut seen, 3, owner);
+    message(2, &seen)
+}
+#[total]
+pub fn want(key: &[u8]) -> Vec<u8>
+    ensures { result ≡ proto.bytes 3 (proto.bytes 1 key.now) }
+{
+    message(3, &message(1, key))
+}
+#[total]
+pub fn sent(tx: &[u8]) -> Vec<u8>
+    ensures { result ≡ proto.bytes 1 (proto.bytes 1 tx.now) }
+{
+    message(1, &message(1, tx))
+}
+
+// The key, the signer and the sequence number of an announcement.
+#[total]
+pub fn announced<'a>(data: &Msg<'a>) -> Res<(&'a [u8], &'a [u8], usize)>
+    ensures { spec.Announced data.now.fields result }
+{
+    data.check_tags(&[10, 16, 26], &[])?;
+    let key = data.b(1);
+    let owner = data.b(3);
+    if key.len() != 32 || owner.is_empty() || owner.len() > 64 {
+        return Err("invalid CAT announcement");
+    }
+    Ok((key, owner, data.n(2)))
+}
+#[total]
+pub fn wanted<'a>(data: &Msg<'a>) -> Res<&'a [u8]>
+    ensures { spec.Wanted data.now.fields result }
+{
+    data.check_tags(&[10], &[])?;
+    let key = data.b(1);
+    if key.len() != 32 {
+        return Err("invalid CAT request");
+    }
+    Ok(key)
+}
+#[total]
+pub fn received<'a>(data: &Msg<'a>) -> Res<&'a [u8]>
+    ensures { spec.Received data.now.fields result }
+{
+    data.check_tags(&[10], &[])?;
+    let tx = data.b(1);
+    if tx.is_empty() {
+        return Err("empty CAT transaction");
+    }
+    Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn one_connection_asks_at_a_time() {
+        let now = Instant::now();
+        let mut r = Requests::default();
+        let key = vec![1; 32];
+        let first = r.reserve(&key, now).unwrap();
+        assert!(r.reserve(&key, now + Duration::from_secs(59)).is_none());
+        let second = r.reserve(&key, now + Duration::from_secs(60)).unwrap();
+        assert_eq!((first.0, second.0), (1, 2));
+        r.release(&key, first.0);
+        assert!(r.reserve(&key, now + Duration::from_secs(61)).is_none());
+        r.release(&key, second.0);
+        assert!(r.reserve(&key, now + Duration::from_secs(61)).is_some());
+    }
+
+    #[test]
+    fn fifteen_peers_get_an_announcement() {
+        let mut r = Requests::default();
+        let ids: Vec<String> = (0..20).map(|i| format!("p{i}")).collect();
+        for id in &ids {
+            assert!(r.join(id) && !r.join(id));
+        }
+        let count = |r: &Requests| ids.iter().filter(|id| r.selected(id, b"s", b"k")).count();
+        assert_eq!(count(&r), 15);
+        // A peer that has the transaction does not take a place.
+        let first = ids.iter().find(|id| r.selected(id, b"s", b"k")).unwrap();
+        r.heard(first, b"k");
+        r.heard("unknown", b"k");
+        assert_eq!(count(&r), 16);
+        for id in &ids[..5] {
+            r.leave(id);
+        }
+        assert_eq!(count(&r), 20);
+    }
+
+    #[test]
+    fn messages_are_read_again() {
+        let body = |raw: &[u8], id: usize| Msg::parse(raw).unwrap().b(id).to_vec();
+        let (key, tx) = ([1; 32], [2; 5]);
+        let raw = body(&have(&key, b"me", 7), 2);
+        assert_eq!(announced(&Msg::parse(&raw).unwrap()), Ok((&key[..], &b"me"[..], 7)));
+        assert!(received(&Msg::parse(&raw).unwrap()).is_err());
+        let raw = body(&want(&key), 3);
+        assert_eq!(wanted(&Msg::parse(&raw).unwrap()), Ok(&key[..]));
+        let raw = body(&sent(&tx), 1);
+        assert_eq!(received(&Msg::parse(&raw).unwrap()), Ok(&tx[..]));
+        assert!(wanted(&Msg::parse(&raw).unwrap()).is_err());
+        assert!(received(&Msg::parse(b"").unwrap()).is_err());
+        let raw = body(&have(&key, &[1; 65], 7), 2);
+        assert!(announced(&Msg::parse(&raw).unwrap()).is_err());
+    }
+}

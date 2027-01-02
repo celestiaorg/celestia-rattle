@@ -19,6 +19,7 @@ use crate::{
     hosts::{AnyClock, AnyExecutor, AnyPropagator, AnySigner, AnyWal},
     lock::Cast,
     outbox::{Line, Outbox},
+    plans::{self, Due, Report, Start},
     sha256::hash,
     stage::{self, Precommitted, Prevoted, Stage},
     ticker::{self, Ticker, Timeout},
@@ -31,20 +32,6 @@ pub use crate::pace::{
 use std::sync::Arc;
 
 const MS: i64 = 1_000_000;
-
-fn step_name(step: usize) -> &'static str {
-    match step {
-        NEW_HEIGHT => "RoundStepNewHeight",
-        NEW_ROUND => "RoundStepNewRound",
-        PROPOSE => "RoundStepPropose",
-        PREVOTED => "RoundStepPrevote",
-        PREVOTE_WAIT => "RoundStepPrevoteWait",
-        PRECOMMITTED => "RoundStepPrecommit",
-        PRECOMMIT_WAIT => "RoundStepPrecommitWait",
-        COMMIT => "RoundStepCommit",
-        _ => "RoundStepUnknown",
-    }
-}
 
 pub trait Clock: Send {
     // The time in nanoseconds since 1970. It must not go back by much.
@@ -320,14 +307,6 @@ pub struct Core {
     failure: Option<String>,
 }
 
-fn message_height(message: &Message) -> i64 {
-    match message {
-        Message::Proposal(p) => p.height,
-        Message::Part(height, ..) => *height,
-        Message::Vote(v) => v.height,
-    }
-}
-
 impl Core {
     // Prepare the height after the state. The block store must have the commit
     // of the last height.
@@ -435,11 +414,7 @@ impl Core {
             ));
             return Ok(());
         }
-        let last = if self.stage.height() == self.state.initial_height {
-            0
-        } else {
-            self.stage.height().wrapping_sub(1)
-        };
+        let last = plans::ended(self.stage.height(), self.state.initial_height);
         let Some(mut records) = self.wal.after(last)? else {
             // Block sync does not write to the log. Go then never replays this
             // height, and forgets its lock when it restarts. The missing marker
@@ -483,21 +458,16 @@ impl Core {
             Message::Proposal(p) if peer.is_empty() => p.round,
             _ => vote.as_ref().map_or(0, |v| v.round),
         };
-        if message_height(&message) == self.stage.height() {
+        if plans::height(&message) == self.stage.height() {
             self.catch_round(round);
         }
         self.handle(peer, message);
         let Some(vote) = vote else {
             return;
         };
-        if vote.kind != PRECOMMIT
-            || vote.id.nil()
-            || vote.height != self.stage.height()
-            || vote.address != self.address
-        {
-            return;
+        if plans::proves_lock(&vote, self.stage.height(), &self.address) {
+            self.stage.restore(vote.round as usize, &vote.id, vote.time);
         }
-        self.stage.restore(vote.round as usize, &vote.id, vote.time);
     }
 
     // The votes that moved us to a later round are usually not in the log. Go
@@ -520,10 +490,7 @@ impl Core {
             let Some(raw) = self.executor.seen_commit(height, extended)? else {
                 continue;
             };
-            if bft_votes::commit_votes(&raw, extended)?
-                .iter()
-                .any(|v| !v.id.nil() && v.address == self.address)
-            {
+            if plans::signed(&bft_votes::commit_votes(&raw, extended)?, &self.address) {
                 return Err("this key signed a recent block");
             }
         }
@@ -566,7 +533,7 @@ impl Core {
     // block, end it. Go waits, so a Go node that is behind can stay behind.
     fn hasten(&mut self, vote: &Arc<Vote>) {
         if let Some(delay) = &mut self.delay
-            && (vote.kind, vote.height, vote.round) == (PRECOMMIT, delay.height, delay.round)
+            && plans::precommits(vote, delay.height, delay.round)
             && delay.votes.add(vote).0
             && delay.votes.majority().is_some_and(|id| !id.nil())
         {
@@ -606,12 +573,15 @@ impl Core {
         if self.stopped() || self.stage.round() != 0 || self.delay.is_some() {
             return;
         }
-        if self.stage.step() == NEW_HEIGHT && !self.need_proof_block() {
-            // One millisecond more puts this timeout after the NewHeight one.
-            let wait = self.start_time.wrapping_sub(self.clock.now()).wrapping_add(MS as i128);
-            self.schedule(wait, self.stage.height(), 0, NEW_ROUND);
-        } else if self.stage.step() == NEW_ROUND {
-            self.enter_propose(self.stage.height(), 0);
+        let proof = self.stage.step() == NEW_HEIGHT && self.need_proof_block();
+        match plans::on_transaction(self.stage.step(), proof) {
+            Start::Nothing => {}
+            Start::Later => {
+                // One millisecond more puts this timeout after the NewHeight one.
+                let wait = self.start_time.wrapping_sub(self.clock.now()).wrapping_add(MS as i128);
+                self.schedule(wait, self.stage.height(), 0, NEW_ROUND);
+            }
+            Start::Now => self.enter_propose(self.stage.height(), 0),
         }
         self.drain();
     }
@@ -751,7 +721,7 @@ impl Core {
         if !self.started || self.replaying {
             return;
         }
-        let record = Record::Step(self.stage.height(), self.stage.round(), step_name(self.stage.step()).to_string());
+        let record = Record::Step(self.stage.height(), self.stage.round(), plans::step_name(self.stage.step()).to_string());
         if let Err(why) = self.wal.write(self.clock.now(), &[record]) {
             self.warn(format!("consensus WAL: {why}"));
         }
@@ -820,14 +790,10 @@ impl Core {
             return false;
         }
         let height = self.stage.height();
-        for i in 0..found.header.total {
-            if have.part(i).is_none() {
-                if let Some(part) = found.part(i) {
-                    let message = Message::Part(height, round, part.clone());
-                    let size = message.size();
-                    self.queue.hurry((String::new(), message), size);
-                }
-            }
+        for part in plans::lacking(&found, have).iter().filter_map(|i| found.part(*i)) {
+            let message = Message::Part(height, round, part.clone());
+            let size = message.size();
+            self.queue.hurry((String::new(), message), size);
         }
         true
     }
@@ -876,13 +842,13 @@ impl Core {
             return;
         }
         self.catch_round(t.round);
-        match t.step {
-            NEW_HEIGHT => self.enter_new_round(t.height, 0),
-            NEW_ROUND => self.enter_propose(t.height, t.round),
-            PROPOSE => self.enter_prevote(t.height, t.round),
-            PREVOTE_WAIT => self.enter_precommit(t.height, t.round, Next::Nothing),
-            PRECOMMIT_WAIT => self.enter_precommit(t.height, t.round, Next::NewRound),
-            _ => self.fail("invalid timeout step".to_string()),
+        match plans::due(t.step) {
+            Due::Round => self.enter_new_round(t.height, 0),
+            Due::Propose => self.enter_propose(t.height, t.round),
+            Due::Prevote => self.enter_prevote(t.height, t.round),
+            Due::Precommit => self.enter_precommit(t.height, t.round, Next::Nothing),
+            Due::Next => self.enter_precommit(t.height, t.round, Next::NewRound),
+            Due::Unknown => self.fail("invalid timeout step".to_string()),
         }
     }
 
@@ -940,8 +906,8 @@ impl Core {
         self.votes.advance(round.saturating_add(1));
         self.announce_round();
         let interval = self.config.empty_blocks_interval;
-        let wait = !self.config.empty_blocks || interval > 0;
-        if wait && round == 0 && !self.need_proof_block() {
+        let wait = plans::can_wait(self.config.empty_blocks, interval, round);
+        if wait && !self.need_proof_block() {
             if interval > 0 {
                 self.schedule(interval as i128, height, round, NEW_ROUND);
             }
@@ -1367,20 +1333,16 @@ impl Core {
 
     fn try_vote(&mut self, vote: &Arc<Vote>, peer: &str) -> bool {
         let (added, error) = self.add_vote(vote, peer);
-        match error {
-            Some(VoteError::Conflict(old)) => {
-                if vote.address == self.address {
-                    self.warn("conflicting vote from this validator".to_string());
-                } else {
+        let ours = vote.address == self.address;
+        match plans::report(&error, ours, !peer.is_empty(), self.replaying) {
+            Report::Nothing => {}
+            Report::Ourselves => self.warn("conflicting vote from this validator".to_string()),
+            Report::Evidence => {
+                if let Some(VoteError::Conflict(old)) = error {
                     self.executor.conflict(&old, vote);
                 }
             }
-            // Only the core signature counts. Block sync does not check the
-            // extensions, so an honest peer can have a wrong one.
-            Some(VoteError::Signature) if !peer.is_empty() && !self.replaying => {
-                self.events.push(Event::BadPeer(peer.to_string()));
-            }
-            _ => {}
+            Report::Peer => self.events.push(Event::BadPeer(peer.to_string())),
         }
         added
     }
@@ -1428,11 +1390,7 @@ impl Core {
             Extension::Wrong => return Some(VoteError::Extension),
             Extension::Check => {}
         }
-        let member = usize::try_from(vote.index)
-            .ok()
-            .and_then(|i| self.validators.members.get(i))
-            .filter(|m| m.address == vote.address);
-        let Some(member) = member else {
+        let Some(member) = plans::voter(&self.validators.members, vote) else {
             return Some(VoteError::Other("invalid validator index"));
         };
         // Check both signatures before the application sees the extension.

@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-363 modules have contracts too. Their functions do what `specs/` says.
+388 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -161,6 +161,15 @@ for a good tree, as its row says:
 | `remit.rt` | The gas of a transfer: the lengths that the bank reads and writes for each coin, in its order. An account keeps at least its locked part (`specs/Remit.antt`). |
 | `admit.rt` | The checks of a transaction that need no store: the coins of the fee, the search for utia, the size of the record of a signer, and the shares that the blobs need (`specs/Admit.antt`). That `gas.rt` refuses a transaction on their result is tested only. |
 | `intake.rt` | What a peer sends on a connection. A length has five bytes at most and is never above its limit. A packet has the fields that its bytes give. A complete message has all bytes of its packets, and a channel never keeps more bytes than the limit of its message and its own capacity (`specs/Intake.antt`). The sockets, the threads and the rates of `mconn.rt` are tested only. |
+| `pex_rows.rt` | The rules and the texts of the address book (`specs/PexRows.antt`). |
+| `head_rows.rt` | The lines at the start of an HTTP message (`specs/HeadRows.antt`). |
+| `sign_rows.rt` | The messages between a node and the signer of its votes (`specs/SignRows.antt`). |
+| `lossy.rt` | Bytes as text, with a mark for bad bytes (`specs/Lossy.antt`). |
+| `link_rows.rt` | What two nodes tell each other when they connect (`specs/LinkRows.antt`). |
+| `disk_rows.rt` | The names and the heads of the files of a node (`specs/DiskRows.antt`). |
+| `image_rows.rt` | The checks of a snapshot while a node reads it (`specs/ImageRows.antt`). |
+| `round_rows.rt` | The messages between validators with fixed links (`specs/RoundRows.antt`). |
+| `dialing.rt` | When to dial a peer, and what a failure means (`specs/Dialing.antt`). |
 | `home_rows.rt` | The small files of a node: the ID and the key file, the checkpoint of a state sync, and the trust period with its units (`specs/HomeRows.antt`). |
 | `http_rows.rt` | The text of HTTP for the RPC server: the status, the head of an answer, the size of a chunk, and the address with the fields of a form. The sockets and the headers of a request are tested only (`specs/HttpRows.antt`). |
 | `frames.rt` | The frames of a WebSocket: the head, the sizes, the mask, the order of the frames of a message, and the codes that close a connection. The sockets and the upgrade are tested only (`specs/Frames.antt`). |
@@ -228,6 +237,13 @@ for a good tree, as its row says:
 | `evidence_table.rt` | The evidence that waits for a block, and the evidence in blocks. At most 10,000 items with 32 MiB wait, and the number of bytes is exact. Evidence in a block never waits again. What is expired is forgotten, and nothing else. A proposal gets the first items that fit its limit. |
 | `vote_rounds.rt` | The vote sets of one height, by round and type. Each set has the height, the round and the type of its place, and its round is open, so peers cannot make more sets than they can open rounds. A vote changes only its own set. The majority round is the latest one that has a prevote majority. |
 | `vote_sets.rt` | The steps around the check of a vote. Only a vote from the validator with its index and address, and that the set does not have, goes to the check. The claim that the signature must cover has the validator, the block, the type, the height and the round of the vote. A vote that is refused changes no set. |
+| `light_trust.rt` | The first header that a light client trusts, and its steps to a later height |
+| `compact_text.rt` | The pieces of the compact text of a message: quoted bytes, labels, numbers and the names of enums |
+| `form_words.rt` | The words of Go for what is wrong with a vote or a proposal, and the vote as a commit has it |
+| `promise_times.rt` | The parameters of Fibre, and the times that they give: when a promise is too old, too early or expired, and when a withdrawal is ready |
+| `escrow.rt` | The records of Fibre in the store: the accounts of escrow, the withdrawals and the paid promises, with their keys and amounts |
+| `plans.rt` | Small decisions of `bft_state.rt`: what a timeout or a transaction starts, which vote proves a lock, which parts are missing, and what to do about a refused vote |
+| `cat_sources.rt` | What the small node asks of its peers (`cat.rt`): the 15 peers with the highest scores get an announcement, one connection at a time asks for a transaction, and each message is as the contract says |
 | `evidence_asks.rt` | the records of the evidence pool, and what it asks and says about evidence |
 | `vote_entries.rt` | the names of blocks and the entries of a commit in the vote sets of the tools |
 | `assembly.rt` | the parts of a block that the tools put together, and the parts that the pieces of a block cover |
@@ -459,7 +475,16 @@ for a good tree, as its row says:
 | `net_json.rt` | The JSON texts of the peers and listeners in `net_info`. |
 | `solo_text.rt` | The errors of the solo machine light client, and the check that a signature is not older than the last one. |
 | `call_rules.rt` | The RPC methods for which Go counts the arguments or reads one block, and the texts around a reply. |
-| `rest_text.rt` | The status of HTTP for a code of gRPC, and the errors of the REST gateway. |
+| `rest_text.rt` | The status of HTTP for a code of gRPC, the errors of the REST gateway, and the first bad escape of a query. |
+| `genesis_read.rt` | The parts of a genesis document: its strings, numbers and words, the place of an error, and the errors for its sections. |
+| `export_rows.rt` | The rows of an exported genesis: accounts, grants, channels, packets, block limits, and the state of a validator. |
+| `wire_rules.rt` | The errors of a query with a bad key or a bad wire type, as Rust and Go write them. |
+| `node_rows.rt` | The limits of a page, and the answers about blocks, validators, keys and the state of a transaction. |
+| `search_rules.rt` | The order of a search, its page, its height, and its errors. |
+| `observer_rules.rt` | The steps and time limits of a node that follows a round, and when a proposal is for it. |
+| `probe_rules.rt` | What the test tools compute: random numbers, damaged bytes and bad messages. Also the next height that a light client tries. |
+| `text_lists.rt` | Lists and maps as Go prints them, and what can start a JSON value. |
+| `tx_events.rt` | The single events of payments, delegations, fee allowances and the ante handler. |
 | `share_json.rt` | The JSON text of the proof that shares are in a block. It has the fields of the decoded messages in the order of Go, numbers and bytes in the form of Go, and no field that Go leaves out. |
 
 The proofs do not cover:
