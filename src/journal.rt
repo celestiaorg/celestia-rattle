@@ -4,6 +4,7 @@ use crate::{
     Res,
     abci::{App, receive},
     disk_rows,
+    journal_rows::{self, Pending, Play, Turn},
     proto::{Msg, message},
     sha256::hash,
     stored,
@@ -12,13 +13,10 @@ use crate::{
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 
-// A private journal variant for multiple working flushes under one
-// commit. Single-request records retain their original wire format.
-const BATCH: usize = 100;
 pub struct Journal {
     file: File,
     previous: Vec<u8>,
-    finalized: Vec<u8>,
+    finalized: Pending,
 }
 
 impl Journal {
@@ -40,7 +38,7 @@ impl Journal {
         Ok(Self {
             file,
             previous,
-            finalized: Vec::new(),
+            finalized: Pending::new(),
         })
     }
 
@@ -67,35 +65,27 @@ impl Journal {
         while let Some(packet) = receive(file)? {
             let (request, expected) = stored::unseal(&mut previous, &packet)?;
             let (kind, body) = disk_rows::entry(request)?;
-            match kind {
-                11 if crate::verifier().is_some() => {
+            let signed = crate::verifier().is_some();
+            match journal_rows::play(kind, signed, app.vacant(), chain.is_some())? {
+                Play::Handle => {
                     app.handle(request, None)?;
                 }
-                5 | 20 => {
+                Play::Commit => {
                     app.handle(request, None)?;
-                    if kind == 20 {
-                        app.handle(&message(11, &[]), None)?;
-                    }
+                    app.handle(&message(11, &[]), None)?;
                 }
-                BATCH if crate::verifier().is_some() => {
+                Play::Batch => {
                     let mut requests = Reader { rest: body };
                     let mut empty = true;
                     while !requests.rest.is_empty() {
                         let raw = requests.bytes()?;
-                        match Msg::parse(raw)?.variant()?.0 {
-                            20 => match app.handle(raw, None) {
-                                Ok(_) | Err(crate::abci::MISSING_FIBRE) => (),
-                                Err(err) => return Err(err),
-                            },
-                            5 if !app.vacant() => {
-                                if !app
-                                    .handle(raw, None)
-                                    .is_err_and(crate::app_rules::repeated_init_error)
-                                {
-                                    return Err("invalid repeated initialization");
-                                }
-                            }
-                            _ => return Err("invalid finalized batch"),
+                        let kind = Msg::parse(raw)?.variant()?.0;
+                        let again = journal_rows::again(kind, app.vacant())?;
+                        match app.handle(raw, None) {
+                            Err(why) if again && crate::app_rules::repeated_init_error(why) => (),
+                            _ if again => return Err("invalid repeated initialization"),
+                            Ok(_) | Err(crate::abci::MISSING_FIBRE) => (),
+                            Err(why) => return Err(why),
                         }
                         empty = false;
                     }
@@ -104,10 +94,10 @@ impl Journal {
                     }
                     app.handle(&message(11, &[]), None)?;
                 }
-                15 if app.vacant() && chain.is_some() => {
-                    *app = crate::snapshot::recover(body, expected, chain.unwrap().as_bytes())?;
+                Play::Restore => {
+                    let chain = chain.unwrap_or_default().as_bytes();
+                    *app = crate::snapshot::recover(body, expected, chain)?;
                 }
-                _ => return Err("invalid journal transition"),
             }
             if app.committed.as_slice() != expected {
                 return Err("journal app hash mismatch");
@@ -119,34 +109,13 @@ impl Journal {
     // A rejected repeated InitChain can still write to the working
     // branch. Publish the request only when that branch commits.
     pub fn stage(&mut self, request: &[u8]) -> Res<()> {
-        wire::frame(&mut self.finalized, request);
-        if self.finalized.len() > 128 * 1024 * 1024 {
-            return Err("oversized journal record");
-        }
-        Ok(())
+        self.finalized.stage(request)
     }
     pub fn record(&mut self, request: &[u8], commitment: &[u8]) -> Res<()> {
-        let (kind, _) = Msg::parse(request)?.variant()?;
-        let mut packet = Vec::new();
-        match kind {
-            5 => wire::frame(&mut packet, request),
-            20 => return self.stage(request),
-            11 => {
-                if self.finalized.is_empty() {
-                    // Commit directly after InitChain has no block to replay.
-                    wire::frame(&mut packet, request);
-                    return self.append(packet, commitment);
-                }
-                if disk_rows::single(&self.finalized)? {
-                    packet = std::mem::take(&mut self.finalized);
-                } else {
-                    packet = disk_rows::batch(&self.finalized);
-                }
-                self.finalized.clear();
-            }
-            _ => return Ok(()),
+        match self.finalized.record(request)? {
+            Turn::Write(packet) => self.append(packet, commitment),
+            Turn::Wait | Turn::Nothing => Ok(()),
         }
-        self.append(packet, commitment)
     }
 
     // A successful restore is one atomic record. Partial attempts and

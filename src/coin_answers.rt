@@ -1,0 +1,497 @@
+// The sums, the shares and the checks of coins that the bank, the rewards and
+// the governance use. None of these rules reads the store.
+use crate::{
+    actions::one_of,
+    capped::{balance_difference, decimal_add},
+    coin_lists::{add_digits, decimal},
+    coins::{denom, denom_key},
+    fixed::Value,
+    go_quote::quote,
+    govern::{self, Coin},
+    limits::Limits,
+    minting,
+    proto::{Msg, bytes, message},
+    rewards::product,
+    rules::same,
+    scan::{get, text},
+    vesting::locked_digits,
+};
+ghost { use Rattle.app.specs.CoinAnswers as spec };
+ghost { use Rattle.app.specs.Allowance as allowance };
+ghost { use Rattle.app.specs.Coins as coins };
+ghost { use Rattle.app.specs.Govern as govern };
+ghost { use Rattle.app.specs.SdkValue as sdk };
+ghost { from std.List use [], map, ◌++◌ };
+
+type Res<T> = Result<T, &'static str>;
+type Change = (Vec<u8>, Option<Vec<u8>>);
+
+// ---- sums
+
+// Add the coins of a record, each amount times a number.
+#[total]
+fn gather(totals: &mut Limits, raw: &[u8], factor: u128) -> Res<()>
+    ensures { result ≡ Ok tt → (rows : _) × spec.Dues factor raw.now rows × ((before : _) → ((d : _) → coins.held d totals.old ≡ coins.sum d before) → (d : _) → coins.held d totals.new ≡ coins.sum d (before ++ rows)) }
+{
+    for item in Msg::parse(raw)?.many(1) {
+        let coin = Msg::parse(item)?;
+        let n = product(coin.b(2), factor)?;
+        let all = match totals.get(coin.b(1)) {
+            Some(old) => decimal_add(old, &n)?,
+            None => decimal_add(b"0", &n)?,
+        };
+        totals.insert(coin.b(1).to_vec(), all);
+    }
+    Ok(())
+}
+
+#[total]
+fn written(totals: &Limits) -> Vec<u8>
+    ensures { result ≡ spec.written totals.now }
+{
+    let mut out = Vec::new();
+    for (d, n) in totals.iter() {
+        add_digits(&mut out, d, n);
+    }
+    out
+}
+
+// The coins of both records. Each amount of the second one is times `factor`.
+#[total]
+pub fn combine(a: &[u8], b: &[u8], factor: u128) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Combines a.now b.now factor out }
+{
+    let mut totals = Limits::new();
+    gather(&mut totals, a, 1)?;
+    gather(&mut totals, b, factor)?;
+    Ok(written(&totals))
+}
+
+// ---- texts
+
+// The coins of an event.
+#[total]
+pub fn listed(coins: Vec<&(Vec<u8>, Vec<u8>)>) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Listed (map (λ it. it.now) coins) out }
+{
+    let mut out = Vec::new();
+    for coin in coins {
+        if !out.is_empty() {
+            out.push(44);
+        }
+        out.extend_from_slice(minting::decimal(&coin.1)?.as_bytes());
+        out.extend_from_slice(&coin.0);
+    }
+    Ok(out)
+}
+
+// ---- balances
+
+#[total]
+fn free(denom: &[u8], value: &[u8], account: Option<&[u8]>, time: usize) -> Res<Vec<u8>>
+    ensures { (n : _) → result ≡ Ok n → spec.Free value.now (elim account [ None ↦ None | Some it ↦ Some it.now ]) time denom.now n }
+{
+    let Some(raw) = account else {
+        return Ok(value.to_vec());
+    };
+    match balance_difference(value, &locked_digits(raw, time, denom)?)? {
+        Some(n) => Ok(n),
+        None => Ok(vec![48]),
+    }
+}
+
+// A balance without its locked part, if the record of the account is given.
+#[total]
+pub fn coin_response(denom: &[u8], value: &[u8], account: Option<&[u8]>, time: usize) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Answer denom.now value.now (elim account [ None ↦ None | Some it ↦ Some it.now ]) time out }
+{
+    let mut out = message(1, denom);
+    bytes(&mut out, 2, &free(denom, value, account, time)?);
+    Ok(out)
+}
+
+// ---- the least deposit
+
+// The part of a least amount, or why there is none.
+#[total]
+fn part(n: &[u8], ratio: &Value) -> Res<Result<Value, String>>
+    ensures { (v : _) → result ≡ Ok (Ok v) → spec.Part ratio.now n.now v }
+{
+    let n = Value::digits(n, false)?;
+    if n.fixed_integer(ratio).is_err() {
+        return Ok(Err("Int overflow".to_string()));
+    }
+    let share = n.fixed_product(ratio)?;
+    if share.negative() {
+        return Ok(Err(format!("negative coin amount: {}", share.text(false))));
+    }
+    Ok(Ok(share))
+}
+
+#[total]
+fn under(coins: &[Coin], denom: &[u8], share: &Value) -> Res<bool>
+    ensures yes { result ≡ Ok true → spec.Under coins.now denom.now share.now }
+    ensures no { result ≡ Ok false → (n : _) × (p : _) × govern.Found denom.now coins.now n × sdk.Number false n p × (spec.Less p share.now → ⊥) }
+{
+    match govern::amount(coins, denom) {
+        Some(paid) => Ok(Value::digits(paid, false)?.less(share)),
+        None => Ok(true),
+    }
+}
+
+// Whether one coin has at least the part of its least amount, or what is wrong
+// with such a part.
+#[total]
+pub fn reaches(coins: &[Coin], min: &[Coin], ratio: &Value) -> Res<Result<bool, String>>
+    ensures { (out : _) → result ≡ Ok (Ok out) → spec.Reaches coins.now ratio.now min.now out }
+{
+    for (d, n) in min {
+        let share = match part(n, ratio)? {
+            Ok(share) => share,
+            Err(why) => return Ok(Err(why)),
+        };
+        if !under(coins, d, &share)? {
+            return Ok(Ok(true));
+        }
+    }
+    Ok(Ok(false))
+}
+
+// ---- what can be sent
+
+#[total]
+fn unfit(label: &str, d: &[u8]) -> Vec<u8>
+    ensures { spec.Ends d.now result }
+{
+    let mut error = format!("invalid {label} denom {}: invalid denom: ", quote(d)).into_bytes();
+    error.extend_from_slice(d);
+    error.extend_from_slice(b": invalid request");
+    error
+}
+
+#[total]
+fn switches(items: Vec<&[u8]>, changes: &mut Vec<Change>) -> Res<Option<Vec<u8>>>
+    ensures { result ≡ Ok None → (new : _) × spec.Each spec.Switch (map (λ it. it.now) items) new × spec.Different new × (changes.new ≡ changes.old ++ new) }
+{
+    let mut seen: Vec<&[u8]> = Vec::new();
+    for item in items {
+        let entry = Msg::parse(item)?;
+        let d = entry.b(1);
+        if one_of(d, &seen) {
+            let text = format!("duplicate denom entries found for {}: invalid request", quote(d));
+            return Ok(Some(text.into_bytes()));
+        }
+        seen.push(d);
+        if denom(d).is_err() {
+            return Ok(Some(unfit("SendEnabled", d)));
+        }
+        let value = if entry.n(2) == 0 { vec![] } else { vec![8, 1] };
+        changes.push((denom_key(4, d), Some(value)));
+    }
+    Ok(None)
+}
+
+#[total]
+fn defaults(items: Vec<&[u8]>, changes: &mut Vec<Change>) -> Option<Vec<u8>>
+    ensures { result ≡ None → (new : _) × spec.Each spec.Default (map (λ it. it.now) items) new × (changes.new ≡ changes.old ++ new) }
+{
+    for d in items {
+        if denom(d).is_err() {
+            return Some(unfit("UseDefaultFor", d));
+        }
+        changes.push((denom_key(4, d), None));
+    }
+    None
+}
+
+// The changes of a message that says which denominations can be sent, or why
+// it is refused.
+#[total]
+pub fn send_settings(m: &Msg, changes: &mut Vec<Change>) -> Res<Option<Vec<u8>>>
+    ensures { result ≡ Ok None → (on gone : _) × spec.Each spec.Switch (allowance.parts 2 m.now.fields) on × spec.Different on × spec.Each spec.Default (allowance.parts 3 m.now.fields) gone × (changes.new ≡ (changes.old ++ on) ++ gone) }
+{
+    if let Some(why) = switches(m.many(2), changes)? {
+        return Ok(Some(why));
+    }
+    Ok(defaults(m.many(3), changes))
+}
+
+// ---- the least price
+
+// The price of the genesis as a whole number of units of 10 ^ -18.
+#[total]
+pub fn price(section: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Price section.now out }
+{
+    match get(section, b"network_min_gas_price") {
+        Ok(value) => {
+            if same(value, b"null") {
+                return Ok(b"0".to_vec());
+            }
+            decimal(text(value)?)
+        }
+        Err(_) => Ok(b"0".to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Limits, Msg, Value, bytes, message};
+    use crate::proto::integer;
+
+    type Row = (Vec<u8>, Vec<u8>);
+
+    // The functions before the move. The third check gives its error as text.
+    mod old {
+        use super::{Row, Value};
+        use crate::{
+            Res,
+            capped::{balance_difference, decimal_add},
+            coin_lists::{add_digits, decimal},
+            coins::{denom, denom_key},
+            govern::{self, Coin},
+            proto::{Msg, bytes, message},
+            rewards, scan as json,
+        };
+
+        fn quoted_denom(d: &[u8]) -> String {
+            crate::go_quote::quote(d)
+        }
+
+        pub fn combine(a: &[u8], b: &[u8], scale: u128) -> Res<Vec<u8>> {
+            let mut totals = std::collections::BTreeMap::new();
+            for (raw, mul) in [(a, 1), (b, scale)] {
+                for c in Msg::parse(raw)?.many(1) {
+                    let coin = Msg::parse(c)?;
+                    let n = rewards::product(coin.b(2), mul)?;
+                    let value = totals.entry(coin.b(1).to_vec()).or_insert(vec![48]);
+                    *value = decimal_add(value, &n)?;
+                }
+            }
+            let mut out = vec![];
+            for (d, n) in totals {
+                add_digits(&mut out, &d, &n)
+            }
+            Ok(out)
+        }
+
+        pub fn reward_text(values: &Vec<Row>) -> Res<Vec<u8>> {
+            let mut text = vec![];
+            let mut sorted = values.iter().filter(|(_, n)| n != b"0").collect::<Vec<_>>();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            for (d, n) in sorted {
+                if !text.is_empty() {
+                    text.push(44);
+                }
+                text.extend_from_slice(crate::minting::decimal(n)?.as_bytes());
+                text.extend_from_slice(d);
+            }
+            Ok(text)
+        }
+
+        pub fn coin_response(d: &[u8], value: &[u8], record: Option<&[u8]>, time: usize) -> Res<Vec<u8>> {
+            let mut c = message(1, d);
+            if let Some(raw) = record {
+                let locked = crate::vesting::locked_digits(raw, time, d)?;
+                let available = balance_difference(value, &locked)?.unwrap_or(vec![48]);
+                bytes(&mut c, 2, &available);
+            } else {
+                bytes(&mut c, 2, value);
+            }
+            Ok(c)
+        }
+
+        pub fn reaches(coins: &[Coin], min: &[Coin], ratio: &Value) -> Res<Result<bool, String>> {
+            for (d, n) in min {
+                let n = Value::digits(n, false)?;
+                if n.fixed_integer(ratio).is_err() {
+                    return Ok(Err("Int overflow".to_string()));
+                }
+                let share = n.fixed_product(ratio)?;
+                if share.negative() {
+                    let why = format!("negative coin amount: {}", share.text(false));
+                    return Ok(Err(why));
+                }
+                if let Some(paid) = govern::amount(coins, d) {
+                    if !Value::digits(paid, false)?.less(&share) {
+                        return Ok(Ok(true));
+                    }
+                }
+            }
+            Ok(Ok(false))
+        }
+
+        pub fn send_settings(
+            m: &Msg,
+            changes: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        ) -> Res<Option<Vec<u8>>> {
+            let mut seen = Vec::new();
+            for (tag, label) in [(2, "SendEnabled"), (3, "UseDefaultFor")] {
+                for item in m.many(tag) {
+                    let (d, value) = if tag == 2 {
+                        let entry = Msg::parse(item)?;
+                        let d = entry.b(1);
+                        if seen.contains(&d) {
+                            return Ok(Some(
+                                format!(
+                                    "duplicate denom entries found for {}: invalid request",
+                                    quoted_denom(d)
+                                )
+                                .into_bytes(),
+                            ));
+                        }
+                        seen.push(d);
+                        (d, Some(if entry.n(2) == 0 { vec![] } else { vec![8, 1] }))
+                    } else {
+                        (item, None)
+                    };
+                    if denom(d).is_err() {
+                        let mut error =
+                            format!("invalid {label} denom {}: invalid denom: ", quoted_denom(d))
+                                .into_bytes();
+                        error.extend_from_slice(d);
+                        error.extend_from_slice(b": invalid request");
+                        return Ok(Some(error));
+                    }
+                    changes.push((denom_key(4, d), value));
+                }
+            }
+            Ok(None)
+        }
+
+        pub fn price(section: &[u8]) -> Res<Vec<u8>> {
+            let value = json::get(section, b"network_min_gas_price").unwrap_or(b"null");
+            if value == b"null" {
+                return Ok(b"0".to_vec());
+            }
+            decimal(json::text(value)?)
+        }
+    }
+
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+        fn pick<'a>(&mut self, list: &[&'a [u8]]) -> &'a [u8] {
+            list[self.roll(list.len())]
+        }
+        fn name(&mut self) -> Vec<u8> {
+            self.pick(&[b"utia", b"stake", b"ibc/AB", b"u", b"", b"bad denom", b"\xff\"x", b"foo"]).to_vec()
+        }
+        fn amount(&mut self) -> Vec<u8> {
+            self.pick(&[
+                b"0", b"1", b"7", b"00", b"", b"x", b"-3", b"1000000000000000000", b"999999999999999999999999",
+                b"115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                b"115792089237316195423570985008687907853269984665640564039457584007913129639935999999999999999999",
+            ])
+            .to_vec()
+        }
+        fn coins(&mut self) -> Vec<u8> {
+            let mut out = Vec::new();
+            for _ in 0..self.roll(5) {
+                let mut coin = message(1, &self.name());
+                bytes(&mut coin, 2, &self.amount());
+                if self.roll(20) == 0 {
+                    coin.push(255);
+                }
+                bytes(&mut out, 1, &coin);
+            }
+            out
+        }
+        fn rows(&mut self) -> Vec<Row> {
+            (0..self.roll(5)).map(|_| (self.name(), self.amount())).collect()
+        }
+    }
+
+    #[test]
+    fn sums_as_before() {
+        let mut dice = Dice(7);
+        for i in 0..4000 {
+            let (a, b) = (dice.coins(), dice.coins());
+            let factor = [0, 1, 3, 1_000_000_000_000_000_000][i % 4];
+            assert_eq!(old::combine(&a, &b, factor), super::combine(&a, &b, factor));
+        }
+        assert!(super::written(&Limits::new()).is_empty());
+    }
+
+    #[test]
+    fn texts_as_before() {
+        let mut dice = Dice(9);
+        for _ in 0..4000 {
+            let rows = dice.rows();
+            let mut sorted = rows.iter().filter(|(_, n)| n != b"0").collect::<Vec<_>>();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(old::reward_text(&rows), super::listed(sorted));
+        }
+    }
+
+    #[test]
+    fn balances_as_before() {
+        let mut dice = Dice(11);
+        for _ in 0..4000 {
+            let (d, value, time) = (dice.name(), dice.amount(), dice.roll(40));
+            // A delayed vesting account
+            let mut base = message(1, &[]);
+            let mut coin = message(1, &dice.name());
+            bytes(&mut coin, 2, &dice.amount());
+            bytes(&mut base, 2, &coin);
+            integer(&mut base, 5, dice.roll(40));
+            let mut raw = message(1, b"/cosmos.vesting.v1beta1.DelayedVestingAccount");
+            bytes(&mut raw, 2, &message(1, &base));
+            for record in [None, Some(&raw[..]), Some(&b"\xff"[..])] {
+                assert_eq!(old::coin_response(&d, &value, record, time), super::coin_response(&d, &value, record, time));
+            }
+        }
+    }
+
+    #[test]
+    fn least_deposit_as_before() {
+        let mut dice = Dice(13);
+        for _ in 0..4000 {
+            let (coins, min) = (dice.rows(), dice.rows());
+            let ratio = Value::digits(dice.pick(&[b"0", b"1", b"10000000000000000", b"500000000000000000", b"1000000000000000000", b"-500000000000000000"]), true);
+            let Ok(ratio) = ratio else { continue };
+            assert_eq!(old::reaches(&coins, &min, &ratio), super::reaches(&coins, &min, &ratio));
+        }
+    }
+
+    #[test]
+    fn settings_as_before() {
+        let mut dice = Dice(15);
+        for _ in 0..4000 {
+            let mut raw = Vec::new();
+            for _ in 0..dice.roll(6) {
+                let d = dice.name();
+                if dice.roll(3) == 0 {
+                    bytes(&mut raw, 3, &d);
+                } else {
+                    let mut entry = message(1, &d);
+                    integer(&mut entry, 2, dice.roll(2));
+                    if dice.roll(20) == 0 {
+                        entry.push(255);
+                    }
+                    bytes(&mut raw, 2, &entry);
+                }
+            }
+            let m = Msg::parse(&raw).unwrap();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            assert_eq!(old::send_settings(&m, &mut a), super::send_settings(&m, &mut b));
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn price_as_before() {
+        for value in ["null", "\"0.5\"", "\"1\"", "\"-1\"", "\"\"", "7", "\"x\"", "{}"] {
+            let raw = format!("{{\"a\":1,\"network_min_gas_price\":{value}}}");
+            assert_eq!(old::price(raw.as_bytes()), super::price(raw.as_bytes()));
+        }
+        for raw in ["{}", "[]", "", "{\"a\":2}"] {
+            assert_eq!(old::price(raw.as_bytes()), super::price(raw.as_bytes()));
+        }
+    }
+}

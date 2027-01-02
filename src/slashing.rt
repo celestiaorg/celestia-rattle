@@ -6,105 +6,36 @@ use crate::{
     cache::Cache,
     json,
     mint::amount,
-    params::decimal,
-    proto::{Msg, bytes, first, integer, message, scalar},
+    proto::{Msg, bytes, integer, message, scalar},
+    sign_info,
     state::Tree,
     window,
 };
+pub use crate::sign_info::Rules;
 
 
 pub fn genesis(section: &[u8]) -> Res<Cache> {
     let mut cache = Cache::new();
     let p = json::get(section, b"params").unwrap_or(b"{}");
-    let window = amount(json::text(
-        json::get(p, b"signed_blocks_window").unwrap_or(br#""0""#),
-    )?)?;
-    if window > i64::MAX as u128 {
-        return Err("invalid signing window");
-    }
-    let mut raw = Vec::new();
-    integer(&mut raw, 1, window as usize);
-    for (id, name) in [
-        (2, &b"min_signed_per_window"[..]),
-        (3, &b"downtime_jail_duration"[..]),
-        (4, &b"slash_fraction_double_sign"[..]),
-        (5, &b"slash_fraction_downtime"[..]),
-    ] {
-        if id == 3 {
-            let duration = match json::get(p, name) {
-                Ok(v) => crate::proto_json::duration(v)?,
-                Err(_) => Vec::new(),
-            };
-            bytes(&mut raw, id, &duration);
-        } else {
-            let value = json::text(json::get(p, name).unwrap_or(br#""0""#))?;
-            let fraction = decimal(value)?;
-            if amount(&fraction)? > 1_000_000_000_000_000_000 {
-                return Err("invalid slashing fraction");
-            }
-            bytes(&mut raw, id, &fraction);
-        }
-    }
-    cache.set(vec![0], Some(raw));
-    let number = |row: &[u8], name: &[u8]| -> Res<usize> {
-        let raw = json::text(json::get(row, name).unwrap_or(br#""0""#))?;
-        std::str::from_utf8(raw)
-            .map_err(|_| "invalid signing integer")?
-            .parse::<i64>()
-            .map(|n| n as usize)
-            .map_err(|_| "invalid signing integer")
-    };
-    let flag = |row: &[u8], name: &[u8]| -> Res<bool> {
-        match json::get(row, name).unwrap_or(b"false") {
-            b"false" => Ok(false),
-            b"true" => Ok(true),
-            _ => Err("invalid signing flag"),
-        }
-    };
+    cache.set(vec![0], Some(sign_info::params(p)?));
     let empty = Tree::new();
     for row in json::array(json::get(section, b"missed_blocks").unwrap_or(b"[]"))? {
-        let text = json::text(json::get(row, b"address")?)?;
-        let addr = address::decode(text)?;
-        if address::prefixed(&addr, b"celestiavalcons") != text {
-            return Err("invalid signing address");
-        }
+        let (_, addr) = sign_info::signer(row)?;
         for entry in json::array(json::get(row, b"missed_blocks").unwrap_or(b"[]"))? {
-            let index = number(entry, b"index")?;
-            if (index as i64) < 0 {
-                return Err("negative bitmap index");
-            }
+            let (index, missed) = sign_info::bit(entry)?;
             // Genesis writes a chunk even for an explicit false bit.
             bitmap(
                 &mut cache,
                 &empty,
                 &addr,
                 index,
-                flag(entry, b"missed")?,
+                missed,
                 true,
             )?;
         }
     }
     for row in json::array(json::get(section, b"signing_infos").unwrap_or(b"[]"))? {
-        let text = json::text(json::get(row, b"address")?)?;
-        let addr = address::decode(text)?;
-        let source = json::get(row, b"validator_signing_info")?;
-        if address::prefixed(&addr, b"celestiavalcons") != text
-            || json::text(json::get(source, b"address")?)? != text
-        {
-            return Err("invalid signing address");
-        }
-        let mut info = message(1, text);
-        integer(&mut info, 2, number(source, b"start_height")?);
-        let index = number(source, b"index_offset")?;
-        if (index as i64) < 0 {
-            return Err("negative signing offset");
-        }
-        integer(&mut info, 3, index);
-        let until =
-            json::utc(json::get(source, b"jailed_until").unwrap_or(br#""0001-01-01T00:00:00Z""#))?;
-        bytes(&mut info, 4, &until);
-        integer(&mut info, 5, flag(source, b"tombstoned")? as usize);
-        integer(&mut info, 6, number(source, b"missed_blocks_counter")?);
+        let (addr, info) = sign_info::import(row)?;
         cache.set(consensus_key(1, &addr)?, Some(info));
     }
     Ok(cache)
@@ -156,30 +87,10 @@ pub struct Penalty {
     pub power: usize,
 }
 
-// The parameters that count the votes of a block.
-pub struct Rules {
-    size: usize,
-    min: usize,
-    factor: Vec<u8>,
-    delay: (usize, usize),
-}
-
 impl Rules {
     pub fn load(cache: &Cache, tree: &Tree, req: &Msg) -> Res<Self> {
         let raw = cache.read(tree, &[0]).ok_or("missing slashing params")?;
-        let params = Msg::parse(raw)?;
-        let size = params.n(1);
-        if size == 0 && !Msg::parse(req.b(2))?.many(2).is_empty() {
-            return Err("invalid signing window");
-        }
-        let min = window::least(amount(params.b(2))?, size).ok_or("signing window overflow")?;
-        let delay = Msg::parse(params.b(3))?;
-        Ok(Rules {
-            size,
-            min: min as usize,
-            factor: params.b(5).to_vec(),
-            delay: (delay.n(1), delay.n(2)),
-        })
+        sign_info::rules(raw, req.b(2))
     }
 
     // Count one vote. The caller applies a penalty before it counts the next
@@ -230,15 +141,7 @@ impl Rules {
             let factor = amount(&self.factor)?;
             let burned = window::burned(power as u128, factor).ok_or("penalty overflow")?;
             let time = Msg::parse(req.b(6))?;
-            let (seconds, nanos) =
-                window::later((time.n(1), time.n(2)), self.delay).ok_or("jail overflow")?;
-            let mut until = Vec::new();
-            integer(&mut until, 1, seconds);
-            integer(&mut until, 2, nanos);
-            let mut next = first(1, info.b(1));
-            integer(&mut next, 2, info.n(2));
-            bytes(&mut next, 4, &until);
-            integer(&mut next, 5, info.n(5));
+            let next = sign_info::confined(&info, &time, self.delay)?;
             cache.set(k, Some(next));
             for bitmap in cache.prefix_keys(tree, &consensus_key(0x12, addr)?) {
                 cache.set(bitmap, None);
@@ -250,16 +153,7 @@ impl Rules {
                 power,
             }));
         }
-        let mut next = first(1, info.b(1));
-        integer(&mut next, 2, info.n(2));
-        integer(
-            &mut next,
-            3,
-            index.checked_add(1).ok_or("signing offset overflow")?,
-        );
-        bytes(&mut next, 4, info.b(4));
-        integer(&mut next, 5, info.n(5));
-        integer(&mut next, 6, count);
+        let next = sign_info::stepped(&info, count)?;
         cache.set(k, Some(next));
         Ok(None)
     }
@@ -317,12 +211,7 @@ pub use crate::actions::SLASHING_UNJAIL as UNJAIL;
 pub fn bonded(cache: &mut Cache, tree: &Tree, cons: &[u8], height: usize) -> Res<()> {
     let k = consensus_key(1, cons)?;
     let old = Msg::parse(cache.read(tree, &k).unwrap_or(&[]))?;
-    let mut next = first(1, &address::prefixed(cons, b"celestiavalcons"));
-    integer(&mut next, 2, height);
-    integer(&mut next, 3, old.n(3));
-    bytes(&mut next, 4, old.b(4));
-    integer(&mut next, 5, old.n(5));
-    integer(&mut next, 6, old.n(6));
+    let next = sign_info::again(&old, cons, height);
     cache.set(k, Some(next));
     Ok(())
 }
@@ -400,14 +289,7 @@ pub fn evidence(
             validator.n(3),
             true,
         ));
-        let mut until = Vec::new();
-        integer(&mut until, 1, 253_402_300_799);
-        let mut next = first(1, info.b(1));
-        integer(&mut next, 2, info.n(2));
-        integer(&mut next, 3, info.n(3));
-        bytes(&mut next, 4, &until);
-        integer(&mut next, 5, 1);
-        integer(&mut next, 6, info.n(6));
+        let next = sign_info::gone(&info);
         cache.set(k, Some(next));
 
         record(
@@ -437,7 +319,7 @@ pub fn query_evidence(
             if s.is_empty() {
                 return Ok(Err((18,"rpc error: code = InvalidArgument desc = invalid request; hash is empty: invalid request".into())));
             }
-            if let Some(why) = crate::query_args::hex_problem(s) {
+            if let Some(why) = crate::wire::hex_problem(s) {
                 return Ok(Err((
                     18,
                     format!("invalid evidence hash: {why}: invalid request"),

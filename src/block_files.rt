@@ -4,6 +4,7 @@
 // Record: data length (8), height (8), data, SHA-256 of everything before it.
 use crate::{
     Res,
+    block_spans::{Span, Spans},
     disk_rows::{self, Found},
     stored::{digest, header},
     table::{head, tail},
@@ -26,17 +27,10 @@ pub struct Place {
     length: usize,
 }
 
-struct Segment {
-    first: usize,
-    // Offset and data length of each block.
-    blocks: Vec<(usize, usize)>,
-    size: usize,
-}
 
 pub struct BlockFiles {
     path: PathBuf,
-    span: usize,
-    segments: Vec<Segment>,
+    spans: Spans,
     output: Option<File>,
 }
 
@@ -71,8 +65,7 @@ impl BlockFiles {
         std::fs::create_dir_all(path).map_err(|_| "cannot create block directory")?;
         let mut store = Self {
             path: path.to_path_buf(),
-            span: span.max(1),
-            segments: Vec::new(),
+            spans: Spans::new(span),
             output: None,
         };
         let mut firsts: Vec<usize> = Vec::new();
@@ -90,20 +83,20 @@ impl BlockFiles {
         firsts.sort();
         let count = firsts.len();
         for (i, first) in firsts.into_iter().enumerate() {
-            let segment = store.scan(first, i.wrapping_add(1) == count)?;
-            if store.tip() != 0 && first != store.tip().wrapping_add(1) {
+            let span = store.scan(first, i.wrapping_add(1) == count)?;
+            if !store.spans.joins(first) {
                 return Err("missing block file");
             }
-            if segment.blocks.is_empty() {
+            if span.is_empty() {
                 std::fs::remove_file(store.file(first)).map_err(|_| "cannot remove block file")?;
             } else {
-                store.segments.push(segment);
+                store.spans.take(span);
             }
         }
         Ok(store)
     }
 
-    fn scan(&self, first: usize, last: bool) -> Res<Segment> {
+    fn scan(&self, first: usize, last: bool) -> Res<Span> {
         let path = self.file(first);
         let mut file = OpenOptions::new()
             .read(true)
@@ -111,69 +104,55 @@ impl BlockFiles {
             .open(&path)
             .map_err(|_| "cannot open block file")?;
         let size = file.metadata().map_err(|_| "block metadata")?.len() as usize;
-        let mut segment = Segment {
-            first,
-            blocks: Vec::new(),
-            size: 0,
-        };
-        while size.wrapping_sub(segment.size) >= HEADER + TRAILER {
-            let height = first.wrapping_add(segment.blocks.len());
+        let mut span = Span::new(first);
+        while let Some(left) = span.left(size) {
             let mut raw = [0; HEADER];
-            file.seek(SeekFrom::Start(segment.size as u64))
+            file.seek(SeekFrom::Start(span.size() as u64))
                 .map_err(|_| "block seek")?;
             file.read_exact(&mut raw).map_err(|_| "block read")?;
-            let length = match disk_rows::block(&raw, height, size.wrapping_sub(segment.size)) {
+            let length = match disk_rows::block(&raw, span.next(), left) {
                 Found::Block(length) => length,
                 Found::End => break,
                 Found::Wrong => return Err("invalid block file"),
             };
-            segment.blocks.push((segment.size, length));
-            segment.size = segment
-                .size
-                .wrapping_add(length)
-                .wrapping_add(HEADER + TRAILER);
+            span.add(length);
         }
         // Only the newest record can be incomplete after a crash.
-        if last && let Some((offset, length)) = segment.blocks.last().copied() {
+        if last && let Some((height, offset, length)) = span.last() {
             let place = Place {
                 file: path,
-                height: first.wrapping_add(segment.blocks.len()).wrapping_sub(1),
+                height,
                 offset,
                 length,
             };
             if place.read().is_err() {
-                segment.blocks.pop();
-                segment.size = offset;
+                span.cut();
             }
         }
-        if segment.size != size {
+        if span.size() != size {
             if !last {
                 return Err("invalid block file");
             }
-            file.set_len(segment.size as u64)
+            file.set_len(span.size() as u64)
                 .and_then(|_| file.sync_all())
                 .map_err(|_| "cannot repair block file")?;
         }
-        Ok(segment)
+        Ok(span)
     }
 
     // Lowest and highest stored heights, or zero for an empty store.
     pub fn base(&self) -> usize {
-        self.segments.first().map_or(0, |s| s.first)
+        self.spans.base()
     }
 
     pub fn tip(&self) -> usize {
-        self.segments
-            .last()
-            .map_or(0, |s| s.first.wrapping_add(s.blocks.len()).wrapping_sub(1))
+        self.spans.tip()
     }
 
     pub fn place(&self, height: usize) -> Option<Place> {
-        let i = self.segments.partition_point(|s| s.first <= height);
-        let segment = self.segments.get(i.checked_sub(1)?)?;
-        let (offset, length) = *segment.blocks.get(height.wrapping_sub(segment.first))?;
+        let (first, offset, length) = self.spans.find(height)?;
         Some(Place {
-            file: self.file(segment.first),
+            file: self.file(first),
             height,
             offset,
             length,
@@ -185,31 +164,22 @@ impl BlockFiles {
         if !disk_rows::follows(self.tip(), height, data.len()) {
             return Err("unexpected block height or size");
         }
-        if self
-            .segments
-            .last()
-            .is_none_or(|s| s.blocks.len() >= self.span)
-        {
+        if self.spans.full() {
             self.output = None;
             let file = File::create(self.file(height)).map_err(|_| "cannot create block file")?;
             File::open(&self.path)
                 .and_then(|d| d.sync_all())
                 .map_err(|_| "block directory sync")?;
             self.output = Some(file);
-            self.segments.push(Segment {
-                first: height,
-                blocks: Vec::new(),
-                size: 0,
-            });
+            self.spans.take(Span::new(height));
         }
-        let path = self.file(self.segments[self.segments.len() - 1].first);
-        let segment = self.segments.last_mut().unwrap();
+        let (first, size) = self.spans.open().ok_or("missing block file")?;
         if self.output.is_none() {
             let mut file = OpenOptions::new()
                 .write(true)
-                .open(path)
+                .open(self.file(first))
                 .map_err(|_| "cannot open block file")?;
-            file.seek(SeekFrom::Start(segment.size as u64))
+            file.seek(SeekFrom::Start(size as u64))
                 .map_err(|_| "block seek")?;
             self.output = Some(file);
         }
@@ -220,20 +190,18 @@ impl BlockFiles {
         let file = self.output.as_mut().unwrap();
         file.write_all(&raw).map_err(|_| "block write")?;
         file.sync_data().map_err(|_| "block sync")?;
-        segment.blocks.push((segment.size, data.len()));
-        segment.size = segment.size.wrapping_add(raw.len());
+        self.spans.add(data.len());
         Ok(())
     }
 
     // The first height that stays when the oldest file is deleted.
     pub fn second(&self) -> Option<usize> {
-        self.segments.get(1).map(|s| s.first)
+        self.spans.second()
     }
 
     // Delete the files whose blocks are all below a height.
     pub fn prune(&mut self, retain: usize) -> Res<()> {
-        while self.segments.len() > 1 && self.segments[1].first <= retain {
-            let first = self.segments.remove(0).first;
+        while let Some(first) = self.spans.prune(retain) {
             std::fs::remove_file(self.file(first)).map_err(|_| "cannot remove block file")?;
         }
         Ok(())

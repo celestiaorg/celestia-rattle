@@ -1,4 +1,5 @@
 pub use crate::precheck::sender;
+use crate::coin_answers::{combine, listed};
 use crate::coin_lists::{add_digits, add_number, decimals, find, whole_and_dust};
 use crate::records::{period_key, reward_key, slash_key, slash_value};
 use crate::stakes::named;
@@ -11,7 +12,7 @@ use crate::{
     mint::amount,
     params::decimal,
     proto::{Msg, bytes, first, integer, message, scalar},
-    rewards,
+    reward_rows, rewards,
     state::Tree,
 };
 
@@ -164,9 +165,7 @@ pub fn delegation(
             .read(&tree, &named(0x21, op))
             .ok_or("missing validator")?,
     )?;
-    let stake = Value::stored(shares)?
-        .times(amount(val.b(5))?)?
-        .quotient(&Value::stored(val.b(6))?, true)?;
+    let stake = reward_rows::stake(&val, shares, true)?;
     let current = named(6, op);
     let period = Msg::parse(cache.read(&tree, &current).ok_or("missing reward period")?)?.n(2);
     let old = period_key(op, period.wrapping_sub(1));
@@ -186,11 +185,15 @@ pub fn delegation(
     let mut k = named(4, op);
     k.push(del.len() as u8);
     k.extend_from_slice(del);
-    let mut info = Vec::new();
-    integer(&mut info, 1, period);
-    bytes(&mut info, 2, &stake.encode());
-    cache.set(k, Some(info));
+    cache.set(k, Some(reward_rows::starts(period, &stake, 0)));
     Ok(())
+}
+
+// The coins of an event in their order, without those that are zero.
+fn rewarded(values: &Rewards) -> Vec<&(Vec<u8>, Vec<u8>)> {
+    let mut sorted = values.iter().filter(|(_, n)| n != b"0").collect::<Vec<_>>();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted
 }
 
 fn credit_decimal(cache: &mut Cache, tree: &Tree, k: Vec<u8>, d: &[u8], n: &[u8]) -> Res<()> {
@@ -223,20 +226,6 @@ fn credit_decimal(cache: &mut Cache, tree: &Tree, k: Vec<u8>, d: &[u8], n: &[u8]
 }
 
 type Rewards = Vec<(Vec<u8>, Vec<u8>)>;
-fn reward_text(values: &Rewards) -> Res<Vec<u8>> {
-    let mut text = vec![];
-    let mut sorted = values.iter().filter(|(_, n)| n != b"0").collect::<Vec<_>>();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    for (d, n) in sorted {
-        if !text.is_empty() {
-            text.push(44);
-        }
-        text.extend_from_slice(crate::mint::decimal(n)?.as_bytes());
-        text.extend_from_slice(d);
-    }
-    Ok(text)
-}
-
 pub fn begin(
     cache: &mut Cache,
     tree: &Tree,
@@ -312,7 +301,7 @@ pub fn begin(
     if total > 0 {
         for (op, commission, rewards) in allocated {
             for (name, values) in [(&b"commission"[..], commission), (&b"rewards"[..], rewards)] {
-                let text = reward_text(&values)?;
+                let text = listed(rewarded(&values))?;
                 crate::events::block(
                     out,
                     crate::events::BEGIN,
@@ -475,25 +464,14 @@ fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> 
     let period = current.n(2);
     let old = period_key(op, period.checked_sub(1).ok_or("invalid period")?);
     let prior = Msg::parse(cache.read(tree, &old).ok_or("missing history")?)?;
-    let refs = prior.n(2);
-    let mut previous = Vec::new();
-    let mut next = Vec::new();
-    for raw in prior.many(1) {
-        bytes(&mut previous, 1, raw);
-        bytes(&mut next, 1, raw);
-    }
-    integer(
-        &mut previous,
-        2,
-        refs.checked_sub(1).ok_or("missing reference")?,
-    );
-    integer(&mut next, 2, 2);
+    let previous = reward_rows::released(&prior).ok_or("missing reference")?;
+    let next = reward_rows::used(&prior, 2);
     let rewards = current
         .many(1)
         .into_iter()
         .map(|b| b.to_vec())
         .collect::<Vec<_>>();
-    cache.set(old, if refs == 1 { None } else { Some(previous) });
+    cache.set(old, previous);
     let history = period_key(op, period);
     cache.set(history.clone(), Some(next));
     if tokens == 0 {
@@ -501,16 +479,8 @@ fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> 
         // Go writes both records, also without rewards.
         let outstanding = named(2, op);
         let held = cache.read(tree, &outstanding).unwrap_or_default().to_vec();
-        let mut left = Vec::new();
-        for item in Msg::parse(&held)?.many(1) {
-            let c = Msg::parse(item)?;
-            let moved = rewards.iter().find_map(|raw| {
-                let coin = Msg::parse(raw).ok()?;
-                (coin.b(1) == c.b(1)).then(|| coin.b(2))
-            });
-            let rest = crate::limits::decimal_sub(c.b(2), moved.unwrap_or(b"0"))?;
-            add_digits(&mut left, c.b(1), &rest);
-        }
+        let coins = rewards.iter().map(|raw| raw.as_slice()).collect::<Vec<_>>();
+        let left = reward_rows::without_moved(&held, &coins)?;
         cache.set(outstanding, Some(left));
         let pool = cache.read(tree, &[0]).ok_or("missing community pool")?;
         let pool = pool.to_vec();
@@ -542,13 +512,8 @@ fn close(cache: &mut Cache, tree: &Tree, op: &[u8], tokens: u128) -> Res<usize> 
 }
 fn drop_reference(cache: &mut Cache, tree: &Tree, k: Vec<u8>) -> Res<()> {
     let prior = Msg::parse(cache.read(tree, &k).ok_or("missing previous period")?)?;
-    let left = prior.n(2).checked_sub(1).ok_or("invalid references")?;
-    let mut next = Vec::new();
-    for raw in prior.many(1) {
-        bytes(&mut next, 1, raw);
-    }
-    integer(&mut next, 2, left);
-    cache.set(k, if left == 0 { None } else { Some(next) });
+    let next = reward_rows::released(&prior).ok_or("invalid references")?;
+    cache.set(k, next);
     Ok(())
 }
 
@@ -613,24 +578,12 @@ fn calculate(
     }
     // The truncated products can exceed the present stake by the last places.
     if info.n(3) != height {
-        let stake = Value::stored(Msg::parse(delegation)?.b(3))?
-            .times(amount(validator.b(5))?)?
-            .quotient(&Value::stored(validator.b(6))?, false)?;
+        let stake = reward_rows::stake(validator, Msg::parse(delegation)?.b(3), false)?;
         current = rewards::last_stake(current, stake)?;
     }
     segments.push((current, end));
-    let mut out = vec![];
-    for raw in Msg::parse(&segments.last().ok_or("missing period")?.1)?.many(1) {
-        let c = Msg::parse(raw)?;
-        let d = c.b(1);
-        let mut times = Vec::new();
-        for (stake, record) in &segments {
-            times.push((stake, find(record, d)?));
-        }
-        let reward = rewards::earned(find(&initial, d)?, &times, limits::DECIMAL_MAX)?;
-        add_digits(&mut out, d, &reward);
-    }
-    Ok(out)
+    let last = &segments.last().ok_or("missing period")?.1;
+    reward_rows::earnings(&initial, &segments, last)
 }
 
 pub fn before(
@@ -736,10 +689,7 @@ pub fn after(
             .ok_or("missing reward period")?,
     )?
     .n(2);
-    let mut info = Vec::new();
-    integer(&mut info, 1, period.wrapping_sub(1));
-    bytes(&mut info, 2, &value.encode());
-    integer(&mut info, 3, height);
+    let info = reward_rows::starts(period.wrapping_sub(1), &value, height);
     cache.set(reward_key(4, &op, &del), Some(info));
     Ok(())
 }
@@ -766,22 +716,10 @@ fn commission(cache: &mut Cache, tree: &Tree, op: &[u8]) -> Res<Vec<u8>> {
     }
     let (paid, remainder) = whole_and_dust(raw)?;
     let outstanding = named(2, op);
-    let mut left = Vec::new();
-    for item in Msg::parse(
-        cache
-            .read(tree, &outstanding)
-            .ok_or("missing outstanding")?,
-    )?
-    .many(1)
-    {
-        let c = Msg::parse(item)?;
-        let debit = rewards::product(find(&paid, c.b(1))?, SCALE)?;
-        add_digits(
-            &mut left,
-            c.b(1),
-            &crate::limits::decimal_sub(c.b(2), &debit)?,
-        );
-    }
+    let owed = cache
+        .read(tree, &outstanding)
+        .ok_or("missing outstanding")?;
+    let left = reward_rows::without_paid(owed, &paid)?;
     cache.set(k, Some(remainder));
     cache.set(outstanding, Some(left));
     Ok(paid)
@@ -1450,23 +1388,6 @@ pub fn fund(
     Ok(crate::gas::read(1, old).saturating_add(crate::gas::write(1, new)))
 }
 
-fn combine(a: &[u8], b: &[u8], scale: u128) -> Res<Vec<u8>> {
-    let mut totals = crate::maps::BTreeMap::new();
-    for (raw, mul) in [(a, 1), (b, scale)] {
-        for c in Msg::parse(raw)?.many(1) {
-            let coin = Msg::parse(c)?;
-            let n = rewards::product(coin.b(2), mul)?;
-            let value = totals.entry(coin.b(1).to_vec()).or_insert(vec![48]);
-            *value = crate::limits::decimal_add(value, &n)?;
-        }
-    }
-    let mut out = vec![];
-    for (d, n) in totals {
-        add_digits(&mut out, &d, &n)
-    }
-    Ok(out)
-}
-
 fn rewards_query(
     tree: &Tree,
     root: usize,
@@ -1686,7 +1607,7 @@ pub fn deposit(
     ] {
         out.emit(
             name,
-            &[(b"amount", &reward_text(&coins)?), (b"validator", v.b(1))],
+            &[(b"amount", &listed(rewarded(&coins))?), (b"validator", v.b(1))],
         );
     }
     if v.b(5) != b"0" {

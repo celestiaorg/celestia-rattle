@@ -1,0 +1,264 @@
+// The records of a state file, and how far a checkpoint is. `database.rt` reads
+// and writes the files. Each record has a checksum over it and the one before.
+use crate::{disk_rows, rules::same, sha256::hash, stored};
+ghost { from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌ };
+ghost { from native.List use get_elem?, length };
+ghost { from std.List use [], ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { use Rattle.app.specs.StateLog as spec };
+
+type Res<T> = Result<T, &'static str>;
+
+pub const MAGIC: &[u8] = b"celestia-rattle/state/1\n";
+// Larger than any record. It bounds the memory for a damaged length.
+const RECORD: usize = 1 << 30;
+
+// A file that grows.
+pub struct Output {
+    previous: Vec<u8>,
+    size: usize,
+}
+impl Output {
+    #[total]
+    pub fn new() -> Self
+        ensures { (result.previous ≡ spec.start) × (result.size ≡ 24) }
+    {
+        Output { previous: hash(MAGIC.to_vec()), size: MAGIC.len() }
+    }
+    #[total]
+    pub fn size(&self) -> usize
+        ensures { result ≡ self.now.size }
+    {
+        self.size
+    }
+    // The bytes of the next record in the file.
+    #[total]
+    pub fn next(&mut self, record: &[u8]) -> Res<Vec<u8>>
+        ensures { spec.Writes self.old record.now self.new result }
+    {
+        if record.len() > RECORD {
+            return Err("oversized state record");
+        }
+        self.previous = stored::digest(&self.previous, record);
+        let packet = stored::packet(record, &self.previous);
+        self.size = self.size.saturating_add(packet.len());
+        Ok(packet)
+    }
+}
+
+// A file that the node reads.
+pub struct Input {
+    previous: Vec<u8>,
+    at: usize,
+    size: usize,
+}
+impl Input {
+    // The position after the head of a file of this size.
+    #[total]
+    pub fn new(size: usize) -> Self
+        ensures { (result.previous ≡ spec.start) × (result.at ≡ 24) × (result.size ≡ size) }
+    {
+        Input { previous: hash(MAGIC.to_vec()), at: MAGIC.len(), size }
+    }
+    // Whether another record can follow.
+    #[total]
+    pub fn more(&self) -> bool
+        ensures { result ≡ true ↔ (self.now.at + 40 ≤ self.now.size) }
+    {
+        self.size.saturating_sub(self.at) >= 40
+    }
+    // The length of the next record, from its first 8 bytes.
+    #[total]
+    pub fn length(&self, header: &[u8]) -> Option<usize>
+        ensures { spec.Length self.now header.now result }
+    {
+        disk_rows::record(header, self.size.saturating_sub(self.at))
+    }
+    // Check the record. A wrong checksum is the end of the file when nothing
+    // comes after it, because a record can be there in part.
+    #[total]
+    pub fn accept(&mut self, record: &[u8], sum: &[u8]) -> Res<bool>
+        ensures { spec.Accepts self.old record.now sum.now self.new result }
+    {
+        let expected = stored::digest(&self.previous, record);
+        let end = self.at.saturating_add(record.len()).saturating_add(40);
+        if !same(sum, &expected) {
+            if end == self.size {
+                return Ok(false);
+            }
+            return Err("state checksum mismatch");
+        }
+        self.previous = expected;
+        self.at = end;
+        Ok(true)
+    }
+}
+
+// The slots that a checkpoint copies next, a store at a time. Slot 0 of a store
+// is never in use.
+pub struct Copy {
+    store: usize,
+    slot: usize,
+    // The number of slots of each store when the checkpoint began.
+    counts: Vec<usize>,
+}
+impl Copy {
+    #[total]
+    pub fn new(counts: Vec<usize>) -> Self
+        ensures { (result.store ≡ 0) × (result.slot ≡ 1) × (result.counts ≡ counts) }
+    {
+        Copy { store: 0, slot: 1, counts }
+    }
+    // The store, its next slot and the number of its slots.
+    #[total]
+    pub fn place(&self) -> Option<(usize, usize, usize)>
+        ensures { spec.Place self.now result }
+    {
+        let &count = self.counts.get(self.store)?;
+        Some((self.store, self.slot, count))
+    }
+    // The slots before this one are in the checkpoint.
+    #[total]
+    pub fn copied(&mut self, slot: usize, count: usize)
+        ensures { self.new ≡ spec.copied slot count self.old }
+    {
+        if slot >= count {
+            self.store = self.store.saturating_add(1);
+            self.slot = 1;
+        } else {
+            self.slot = slot;
+        }
+    }
+}
+
+// Whether the log has this height next.
+#[total]
+pub fn follows(last: Option<usize>, height: usize) -> bool
+    ensures { spec.Follows last height result }
+{
+    match last {
+        Some(last) => height == last.wrapping_add(1),
+        None => height == 1,
+    }
+}
+// The number of versions that the node forgets. It keeps one at least.
+#[total]
+pub fn old(count: usize, keep: usize) -> usize
+    ensures { result ≡ spec.old count keep }
+{
+    count.saturating_sub(keep.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::samples::Random;
+
+    // The reader as `database.rt` had it, over bytes in memory.
+    struct Old<'a> {
+        file: &'a [u8],
+        previous: Vec<u8>,
+        at: usize,
+        size: usize,
+    }
+    impl Old<'_> {
+        fn next(&mut self) -> Res<Option<Vec<u8>>> {
+            let rest = self.size.saturating_sub(self.at);
+            if rest < 40 {
+                return Ok(None);
+            }
+            let Some(length) = disk_rows::record(&self.file[self.at..][..8], rest) else {
+                return Ok(None);
+            };
+            let mut record = self.file[self.at + 8..][..length + 32].to_vec();
+            let checksum = record.split_off(length);
+            let expected = stored::digest(&self.previous, &record);
+            if checksum != expected {
+                if length == rest - 40 {
+                    return Ok(None);
+                }
+                return Err("state checksum mismatch");
+            }
+            self.previous = expected;
+            self.at += length + 40;
+            Ok(Some(record))
+        }
+    }
+    fn next(input: &mut Input, file: &[u8]) -> Res<Option<Vec<u8>>> {
+        if !input.more() {
+            return Ok(None);
+        }
+        let at = input.at;
+        let Some(length) = input.length(&file[at..][..8]) else {
+            return Ok(None);
+        };
+        let record = &file[at + 8..][..length];
+        Ok(input.accept(record, &file[at + 8 + length..][..32])?.then(|| record.to_vec()))
+    }
+
+    #[test]
+    fn nothing_changed_when_the_code_moved() {
+        let mut random = Random(23);
+        let mut seen = [0; 3];
+        for _ in 0..600 {
+            let mut file = MAGIC.to_vec();
+            let mut previous = hash(MAGIC.to_vec());
+            let mut output = Output::new();
+            for _ in 0..random.below(5) {
+                let record = random.bytes();
+                previous = stored::digest(&previous, &record);
+                let packet = stored::packet(&record, &previous);
+                assert_eq!(output.next(&record), Ok(packet.clone()));
+                file.extend_from_slice(&packet);
+                assert_eq!(output.size(), file.len());
+            }
+            match random.below(4) {
+                0 => file.truncate(file.len() - (random.below(50) as usize).min(file.len() - 24)),
+                1 if file.len() > 24 => {
+                    let i = 24 + random.below(file.len() - 24) as usize;
+                    file[i] ^= 1;
+                }
+                _ => (),
+            }
+            let size = file.len();
+            let mut old = Old { file: &file, previous: hash(MAGIC.to_vec()), at: 24, size };
+            let mut new = Input::new(size);
+            loop {
+                let (a, b) = (old.next(), next(&mut new, &file));
+                assert_eq!(a, b);
+                assert_eq!((old.at, &old.previous), (new.at, &new.previous));
+                seen[match a { Ok(Some(_)) => 0, Ok(None) => 1, Err(_) => 2 }] += 1;
+                if !matches!(a, Ok(Some(_))) {
+                    break;
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
+    }
+    #[test]
+    fn a_checkpoint_copies_each_slot_once() {
+        let mut copy = Copy::new(vec![3, 0, 2]);
+        let mut seen = vec![];
+        while let Some((store, mut slot, count)) = copy.place() {
+            if slot < count {
+                seen.push((store, slot));
+                slot += 1;
+            }
+            copy.copied(slot, count);
+        }
+        assert_eq!(seen, [(0, 1), (0, 2), (2, 1)]);
+    }
+    #[test]
+    fn a_log_has_each_height() {
+        assert!(follows(None, 1) && !follows(None, 0) && !follows(None, 2));
+        assert!(follows(Some(7), 8) && !follows(Some(7), 7) && follows(Some(usize::MAX), 0));
+        assert_eq!((old(5, 2), old(5, 0), old(1, 3)), (3, 4, 0));
+    }
+    #[test]
+    fn a_large_record_is_not_written() {
+        let mut output = Output::new();
+        assert_eq!(output.next(&vec![0; RECORD + 1]), Err("oversized state record"));
+        assert_eq!((output.size(), output.previous), (24, hash(MAGIC.to_vec())));
+    }
+}
