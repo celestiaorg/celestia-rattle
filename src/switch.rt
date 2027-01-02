@@ -6,6 +6,7 @@
 // therefore delays only the peer that it is working for.
 use crate::{
     Res,
+    dialing,
     hosts::AnyReactor,
     maps::{BTreeMap, BTreeSet},
     mconn::{self, Channel, Connection, Message},
@@ -27,10 +28,8 @@ use std::{
     time::Duration,
 };
 
-pub const BUSY: &str = "peer is already connected or being dialed";
-pub const DUPLICATE: &str = "duplicate peer";
+pub use crate::dialing::{BUSY, DUPLICATE, FULL};
 pub const DUPLICATE_IP: &str = "duplicate peer IP";
-pub const FULL: &str = "too many peers";
 const STOPPED: &str = "switch stopped";
 
 // Handshakes in progress. They hold a thread each before we know the peer.
@@ -175,6 +174,13 @@ struct Registry {
     handshakes: BTreeMap<usize, TcpStream>,
     count: usize,
 }
+impl Registry {
+    // Outbound and inbound peers, without the unconditional ones.
+    fn counts(&self) -> (usize, usize) {
+        let peers = self.peers.values().map(|p| (p.outbound, p.unconditional));
+        dialing::counts(&peers.collect::<Vec<_>>())
+    }
+}
 
 pub struct Switch {
     config: Config,
@@ -199,9 +205,11 @@ impl Drop for Place {
     fn drop(&mut self) {
         let mut registry = lock(&self.switch.registry);
         if let Some(n) = registry.ips.get_mut(&self.ip) {
-            *n = n.wrapping_sub(1);
-            if *n == 0 {
-                registry.ips.remove(&self.ip);
+            match dialing::left(*n) {
+                Some(rest) => *n = rest,
+                None => {
+                    registry.ips.remove(&self.ip);
+                }
             }
         }
     }
@@ -335,9 +343,8 @@ impl Switch {
     // Outbound, inbound and dialing peers, without the unconditional ones.
     pub fn counts(&self) -> (usize, usize, usize) {
         let registry = lock(&self.registry);
-        let counted = registry.peers.values().filter(|p| !p.unconditional);
-        let (out, inbound): (Vec<_>, Vec<_>) = counted.partition(|p| p.outbound);
-        (out.len(), inbound.len(), registry.dialing.len())
+        let (out, inbound) = registry.counts();
+        (out, inbound, registry.dialing.len())
     }
     // Queue a message for every peer with this channel, without waiting for
     // slow ones. The result is the number of peers that took it.
@@ -378,10 +385,7 @@ impl Switch {
         let ip = ip.to_canonical();
         let mut registry = lock(&self.registry);
         let count = registry.ips.entry(ip).or_insert(0);
-        if *count > 0 && !self.config.allow_duplicate_ip {
-            return Err(DUPLICATE_IP);
-        }
-        *count = count.wrapping_add(1);
+        *count = dialing::joined(*count, self.config.allow_duplicate_ip).ok_or(DUPLICATE_IP)?;
         Ok(Place {
             switch: self.clone(),
             ip,
@@ -462,9 +466,7 @@ impl Switch {
             if self.known(&registry, addr) {
                 return Err(BUSY);
             }
-            let peers = registry.peers.values();
-            let outbound = peers.filter(|p| p.outbound && !p.unconditional).count();
-            if outbound.wrapping_add(registry.dialing.len()) >= most {
+            if !dialing::room(registry.counts().0, registry.dialing.len(), most) {
                 return Err(FULL);
             }
             registry.dialing.insert(addr.id.clone());
@@ -530,14 +532,8 @@ impl Switch {
         if registry.peers.contains_key(&peer.id) {
             return Err(DUPLICATE);
         }
-        if !outbound && !peer.unconditional {
-            let inbound = registry
-                .peers
-                .values()
-                .filter(|p| !p.outbound && !p.unconditional);
-            if inbound.count() >= self.config.max_inbound {
-                return Err(FULL);
-            }
+        if dialing::late(outbound, peer.unconditional, registry.counts().1, self.config.max_inbound) {
+            return Err(FULL);
         }
         registry.peers.insert(peer.id.clone(), peer.clone());
         Ok((peer, reader, writer))
@@ -579,11 +575,7 @@ impl Switch {
         lock(&self.registry).peers.remove(&peer.id);
         if let Some(p) = lock(&self.persistent).iter_mut().find(|p| p.id == peer.id) {
             // A peer that drops us at once is tried less and less often.
-            if crate::os::since(start) > Duration::from_secs(60) {
-                p.failures = 0;
-            } else {
-                p.failures = p.failures.saturating_add(1);
-            }
+            p.failures = dialing::failures(crate::os::since(start).as_nanos(), p.failures);
             p.next = crate::os::later(crate::os::after(backoff(p.failures)), jitter(JITTER_MS));
         }
     }
@@ -635,19 +627,8 @@ fn node_info(config: &Config, id: &str, listen: Option<SocketAddr>, channels: &[
         // Go refuses an empty address. Port 0 can never be dialed.
         None => "tcp://0.0.0.0:0".into(),
     };
-    let mut version = vec![];
-    integer(&mut version, 1, 8);
-    integer(&mut version, 2, 11);
-    integer(&mut version, 3, config.app_version);
-    let mut node = message(1, &version);
-    bytes(&mut node, 2, id.as_bytes());
-    bytes(&mut node, 3, address.as_bytes());
-    bytes(&mut node, 4, config.chain.as_bytes());
-    bytes(&mut node, 5, b"0.38.17");
-    bytes(&mut node, 6, channels);
-    bytes(&mut node, 7, config.moniker.as_bytes());
-    bytes(&mut node, 8, &message(1, b"off"));
-    node
+    let (chain, name) = (config.chain.as_bytes(), config.moniker.as_bytes());
+    crate::link_rows::node(id.as_bytes(), address.as_bytes(), chain, channels, name, config.app_version)
 }
 
 #[cfg(test)]

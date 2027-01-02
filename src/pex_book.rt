@@ -8,6 +8,7 @@ use crate::{
     netaddr::NetAddr,
     node_key::random,
     peer_pace::{self, NEVER, word, worthless},
+    pex_rows::{self, Facts, Times},
     proto::Msg,
 };
 use std::{net::IpAddr, path::Path};
@@ -78,17 +79,9 @@ fn parse_time(raw: &[u8]) -> Res<i64> {
         None => {
             let at = s.len().checked_sub(6).ok_or(bad)?;
             let (date, zone) = s.split_at_checked(at).ok_or(bad)?;
-            let digits = |part: Option<&str>| {
-                part.and_then(|p| p.parse::<u8>().ok())
-                    .map(i64::from)
-                    .ok_or(bad)
-            };
-            let minutes = digits(zone.get(1..3))? * 60 + digits(zone.get(4..6))?;
-            match (zone.get(..1), zone.get(3..4)) {
-                (Some("+"), Some(":")) => (date, minutes),
-                (Some("-"), Some(":")) => (date, -minutes),
-                _ => return Err(bad),
-            }
+            let (west, minutes) = pex_rows::zone(zone.as_bytes()).ok_or(bad)?;
+            let minutes = minutes as i64;
+            (date, if west { minutes.wrapping_neg() } else { minutes })
         }
     };
     let stamp = json::utc(format!("\"{date}Z\"").as_bytes())?;
@@ -150,18 +143,11 @@ impl Book {
         }
         for entry in json::array(json::get(book, b"addrs")?)? {
             let old = json::unsigned(json::get(entry, b"bucket_type")?)? == 2;
-            let (count, most) = if old {
-                (OLD, 1)
-            } else {
-                (NEW, NEW_PER_ADDRESS)
-            };
             let mut buckets = vec![];
             for index in json::array(json::get(entry, b"buckets")?)? {
-                let index = json::unsigned(index)?;
-                if index < count && buckets.len() < most && !buckets.contains(&index) {
-                    buckets.push(index);
-                }
+                buckets.push(json::unsigned(index)?);
             }
+            let buckets = pex_rows::buckets(old, &buckets);
             let known = Known {
                 addr: address(json::get(entry, b"addr")?)?,
                 src: address(json::get(entry, b"src")?)?,
@@ -184,27 +170,19 @@ impl Book {
     pub fn encode(&self) -> Res<String> {
         let show = |a: &NetAddr| {
             let (ip, port) = (a.socket.ip(), a.socket.port());
-            format!(r#"{{"id":"{}","ip":"{ip}","port":{port}}}"#, a.id)
+            pex_rows::address(&a.id, &ip.to_string(), port)
         };
         let mut rows = vec![];
         for k in self.known.values() {
-            let buckets = k.buckets.iter().map(usize::to_string).collect::<Vec<_>>();
-            rows.push(format!(
-                "\t\t{{\"addr\":{},\"src\":{},\"buckets\":[{}],\"attempts\":{},\"bucket_type\":{},\"last_attempt\":\"{}\",\"last_success\":\"{}\",\"last_ban_time\":\"{}\"}}",
-                show(&k.addr),
-                show(&k.src),
-                buckets.join(","),
-                k.attempts,
-                k.old as u8 + 1,
-                show_time(k.last_attempt)?,
-                show_time(k.last_success)?,
-                show_time(k.banned_until)?,
-            ));
+            let times = Times {
+                attempt: &show_time(k.last_attempt)?,
+                success: &show_time(k.last_success)?,
+                ban: &show_time(k.banned_until)?,
+            };
+            let (addr, src) = (show(&k.addr), show(&k.src));
+            rows.push(pex_rows::row(&addr, &src, &k.buckets, k.attempts, k.old, &times));
         }
-        let (key, rows) = (&self.key, rows.join(",\n"));
-        Ok(format!(
-            "{{\n\t\"key\":\"{key}\",\n\t\"addrs\":[\n{rows}\n\t]\n}}\n"
-        ))
+        Ok(pex_rows::file(&self.key, &rows.join(",\n")))
     }
 
     pub fn len(&self) -> usize {
@@ -259,13 +237,10 @@ impl Book {
         self.take(id);
     }
     fn oldest(&self, bucket: &BTreeSet<String>) -> Option<String> {
-        let mut oldest: Option<&Known> = None;
-        for known in bucket.iter().filter_map(|id| self.known.get(id)) {
-            if oldest.is_none_or(|k| known.last_attempt < k.last_attempt) {
-                oldest = Some(known);
-            }
-        }
-        oldest.map(|k| k.addr.id.clone())
+        let known: Vec<_> = bucket.iter().filter_map(|id| self.known.get(id)).collect();
+        let times: Vec<_> = known.iter().map(|k| k.last_attempt).collect();
+        let oldest = pex_rows::oldest(&times)?;
+        known.get(oldest).map(|k| k.addr.id.clone())
     }
     fn add_new(&mut self, known: Known, index: usize) {
         let Some(bucket) = self.new.get(index) else {
@@ -297,21 +272,15 @@ impl Book {
     }
 
     pub fn add(&mut self, addr: &NetAddr, src: &NetAddr) -> Res<()> {
-        if !addr.class().valid || addr.socket.port() == 0 {
-            return Err("invalid address");
-        }
-        if self.banned.contains_key(&addr.id) {
-            return Err("banned address");
-        }
-        if self.private.contains(&addr.id) || self.private.contains(&src.id) {
-            return Err("private address");
-        }
-        if addr.id == self.own_id || self.own.contains(&addr.text()) {
-            return Err("own address");
-        }
-        if self.strict && !addr.class().routable {
-            return Err("address is not routable");
-        }
+        let class = addr.class();
+        pex_rows::judge(Facts {
+            valid: class.valid && addr.socket.port() != 0,
+            banned: self.banned.contains_key(&addr.id),
+            private: self.private.contains(&addr.id) || self.private.contains(&src.id),
+            own: addr.id == self.own_id || self.own.contains(&addr.text()),
+            strict: self.strict,
+            routable: class.routable,
+        })?;
         let known = match self.known.get(&addr.id) {
             Some(k) if k.old || k.buckets.len() >= NEW_PER_ADDRESS => return Ok(()),
             // Each further bucket is half as likely as the one before.
@@ -333,7 +302,7 @@ impl Book {
         Ok(())
     }
     fn chance(&self, one_in: u64) -> Res<bool> {
-        Ok(word(&random()?) % one_in.max(1) == 0)
+        Ok(pex_rows::hit(word(&random()?), one_in))
     }
 
     pub fn mark_attempt(&mut self, id: &str) {

@@ -5,79 +5,16 @@ use crate::{
     block::tx_hash,
     maps::{BTreeMap, BTreeSet},
     os::Instant,
-    proto::{Msg, bytes, integer, message},
+    cat_sources::{self as asks, Key},
+    proto::{Msg, message},
     rpc::Server,
 };
-use std::time::Duration;
+pub use crate::cat_sources::Requests;
 
 pub const DATA: usize = 0x31;
 pub const WANTS: usize = 0x32;
 pub const CHANNELS: &[u8] = &[DATA as u8, WANTS as u8];
-type Key = Vec<u8>;
 type Send = Vec<(usize, Vec<u8>)>;
-// Reserve one source per transaction across this node's connections.
-// Retain the original per-peer slot for late replies after reassignment.
-const RETRY: Duration = Duration::from_secs(60);
-const EXPIRE: Duration = Duration::from_secs(3600);
-#[derive(Default)]
-pub struct Requests {
-    active: BTreeMap<Key, (usize, Instant)>,
-    serial: usize,
-    sources: BTreeMap<String, BTreeSet<Key>>,
-}
-impl Requests {
-    // The default CAT salt is empty. Loopback connections have no
-    // persistent-peer designation, so all use the natural top fifteen.
-    fn selected(&self, peer: &str, signer: &[u8], key: &[u8]) -> bool {
-        if self.sources.len() <= 15 {
-            return true;
-        }
-        let score = |id: &str| {
-            let mut input = b"cat/sticky/v1".to_vec();
-            input.extend_from_slice(signer);
-            input.push(0);
-            input.extend_from_slice(id.as_bytes());
-            let digest = crate::sha256::hash(input);
-            let mut prefix = [0u8; 8];
-            crate::table::copy(&mut prefix, crate::table::head(&digest, 8));
-            u64::from_be_bytes(prefix)
-        };
-        let mine = score(peer);
-        let mut ahead = 0usize;
-        for (id, seen) in &self.sources {
-            if id == peer || seen.contains(key) {
-                continue;
-            }
-            let other = score(id);
-            if other > mine || (other == mine && id.as_str() < peer) {
-                ahead = ahead.wrapping_add(1);
-                if ahead == 15 {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn reserve(&mut self, key: &Key) -> Option<(usize, Instant)> {
-        if self
-            .active
-            .get(key)
-            .is_some_and(|(_, at)| crate::os::since(*at) < RETRY)
-        {
-            return None;
-        }
-        self.serial = self.serial.wrapping_add(1);
-        let slot = (self.serial, crate::os::now());
-        self.active.insert(key.clone(), slot);
-        Some(slot)
-    }
-    fn release(&mut self, key: &Key, serial: usize) {
-        if self.active.get(key).is_some_and(|(id, _)| *id == serial) {
-            self.active.remove(key);
-        }
-    }
-}
 
 #[derive(Default)]
 pub struct Peer {
@@ -89,10 +26,9 @@ pub struct Peer {
 }
 impl Peer {
     pub fn open(id: String, requests: &mut Requests) -> Res<Self> {
-        if requests.sources.contains_key(&id) {
+        if !requests.join(&id) {
             return Err("duplicate CAT peer");
         }
-        requests.sources.insert(id.clone(), BTreeSet::new());
         Ok(Self {
             id,
             ..Default::default()
@@ -100,7 +36,7 @@ impl Peer {
     }
 
     pub fn disconnect(&self, requests: &mut Requests) {
-        requests.sources.remove(&self.id);
+        requests.leave(&self.id);
         for (key, (id, _)) in &self.asked {
             requests.release(key, *id);
         }
@@ -117,16 +53,13 @@ impl Peer {
                     && !self.asked.contains_key(key)
                     && server.requests.selected(&self.id, owner, key)
                 {
-                    let mut seen = message(1, key);
-                    integer(&mut seen, 2, sequence);
-                    bytes(&mut seen, 3, owner);
-                    out.push((DATA, message(2, &seen)));
+                    out.push((DATA, asks::have(key, owner, sequence)));
                 }
             }
             self.clock = pool.clock();
         }
         self.asked.retain(|key, (id, at)| {
-            let keep = !pool.contains(key) && crate::os::since(*at) < EXPIRE;
+            let keep = !pool.contains(key) && asks::in_time(crate::os::now(), *at);
             if !keep {
                 server.requests.release(key, *id);
             }
@@ -134,7 +67,7 @@ impl Peer {
         });
         let mut sequences = BTreeMap::new();
         for (key, (owner, sequence)) in &self.waiting {
-            if self.asked.len() >= 30 {
+            if !asks::can_ask(self.asked.len()) {
                 break;
             }
             if pool.contains(key) {
@@ -142,18 +75,17 @@ impl Peer {
             }
             if !sequences.contains_key(owner) {
                 let response = server.app.handle(&message(21, &message(1, owner)), None)?;
-                let env = Msg::parse(&response)?;
-                if env.many(22).is_empty() {
+                let Some(next) = crate::pool_answers::sequence(&response)? else {
                     continue;
-                }
-                sequences.insert(owner.clone(), Msg::parse(env.b(22))?.n(1));
+                };
+                sequences.insert(owner.clone(), next);
             }
             if sequences.get(owner) == Some(sequence) {
-                let Some(slot) = server.requests.reserve(key) else {
+                let Some(slot) = server.requests.reserve(key, crate::os::now()) else {
                     continue;
                 };
                 self.asked.insert(key.clone(), slot);
-                out.push((WANTS, message(3, &message(1, key))));
+                out.push((WANTS, asks::want(key)));
             }
         }
         self.waiting.retain(|key, (owner, seq)| {
@@ -174,44 +106,30 @@ impl Peer {
         let (tag, body) = env.variant()?;
         env.check_tags(&[tag.wrapping_mul(8) + 2], &[])?;
         let data = Msg::parse(body)?;
-        let key = data.b(1);
         let pool = server.pool.as_mut().ok_or("missing CAT pool")?;
         let mut out = vec![];
         match (channel, tag) {
             (DATA, 2) => {
-                data.check_tags(&[10, 16, 26], &[])?;
-                let owner = data.b(3);
-                if key.len() != 32 || owner.is_empty() || owner.len() > 64 {
-                    return Err("invalid CAT announcement");
-                }
-                if !pool.contains(key) && !self.asked.contains_key(key) && self.waiting.len() < 1024
+                let (key, owner, sequence) = asks::announced(&data)?;
+                if !pool.contains(key)
+                    && !self.asked.contains_key(key)
+                    && asks::can_wait(self.waiting.len())
                 {
-                    if let Some(seen) = server.requests.sources.get_mut(&self.id) {
-                        seen.insert(key.to_vec());
-                    }
-                    self.waiting
-                        .insert(key.to_vec(), (owner.to_vec(), data.n(2)));
+                    server.requests.heard(&self.id, key);
+                    self.waiting.insert(key.to_vec(), (owner.to_vec(), sequence));
                 }
             }
             (WANTS, 3) => {
-                data.check_tags(&[10], &[])?;
-                if key.len() != 32 {
-                    return Err("invalid CAT request");
-                }
-                if let Some(tx) = pool.transaction(key) {
-                    out.push((DATA, message(1, &message(1, tx))));
+                if let Some(tx) = pool.transaction(asks::wanted(&data)?) {
+                    out.push((DATA, asks::sent(tx)));
                 }
             }
             (DATA, 1) => {
-                data.check_tags(&[10], &[])?;
-                let tx = data.b(1);
-                if tx.is_empty() {
-                    return Err("empty CAT transaction");
-                }
+                let tx = asks::received(&data)?;
                 let hash = tx_hash(tx);
                 if let Some((serial, at)) = self.asked.remove(&hash) {
                     server.requests.release(&hash, serial);
-                    if crate::os::since(at) < EXPIRE && !pool.contains(&hash) {
+                    if asks::in_time(crate::os::now(), at) && !pool.contains(&hash) {
                         pool.admit(&mut server.app, tx)?;
                         if pool.contains(&hash) {
                             self.announced.insert(hash);
