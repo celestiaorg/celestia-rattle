@@ -69,6 +69,8 @@ def sdk(path, *options, wire=False):
         )
     )
     cases = [(p, h, b"") for p, h in calls] + cases
+    from query_wire import log_as_go
+
     responses = frames(check_output(["target/oracle", "--grpc", *options], input=raw))
     items = []
     for (p, h, data), r in zip(cases, responses, strict=True):
@@ -80,7 +82,7 @@ def sdk(path, *options, wire=False):
                 "height": h,
                 "returned": None if m.get(9) == 2**64 - 1 else m.get(9),
                 "code": m.get(1, 0),
-                "message": m.get(3, b"").decode(errors="replace"),
+                "message": log_as_go(m.get(3, b""), data).decode(errors="replace"),
                 "frames": [m.get(7, b"").hex()],
             }
         )

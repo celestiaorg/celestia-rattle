@@ -1,0 +1,522 @@
+// The signing records of validators, and the parameters of slashing. None of
+// these rules reads the store.
+use crate::{
+    address::{decode, prefixed},
+    coin_lists::decimal,
+    json::utc,
+    json_scalar::duration,
+    minting::amount,
+    proto::{Msg, bytes, first, integer},
+    rules::same,
+    scan::{get, text},
+    window,
+};
+ghost { use Rattle.app.specs.SignInfo as spec };
+ghost { from std.Bool use cond };
+
+type Res<T> = Result<T, &'static str>;
+
+const CONSENSUS: &[u8] = b"celestiavalcons";
+
+// ---- fields of the genesis
+
+// The text of a field, or "0".
+#[total]
+fn text_or<'a>(object: &'a [u8], name: &[u8]) -> Res<&'a [u8]>
+    ensures { (out : _) → result ≡ Ok out → spec.TextOr object.now name.now out.now }
+{
+    let value: &[u8] = match get(object, name) {
+        Ok(value) => value,
+        Err(_) => b"\"0\"",
+    };
+    text(value)
+}
+
+#[total]
+fn flag(object: &[u8], name: &[u8]) -> Res<usize>
+    ensures { (n : _) → result ≡ Ok n → spec.Flag object.now name.now n }
+{
+    match get(object, name) {
+        Ok(value) => {
+            if same(value, b"false") {
+                return Ok(0);
+            }
+            if same(value, b"true") {
+                return Ok(1);
+            }
+            Err("invalid signing flag")
+        }
+        Err(_) => Ok(0),
+    }
+}
+
+#[total]
+fn number(object: &[u8], name: &[u8]) -> Res<usize>
+    ensures { (n : _) → result ≡ Ok n → spec.Number object.now name.now n }
+{
+    let Ok(value) = std::str::from_utf8(text_or(object, name)?) else {
+        return Err("invalid signing integer");
+    };
+    match value.parse::<i64>() {
+        Ok(n) => Ok(n as usize),
+        Err(_) => Err("invalid signing integer"),
+    }
+}
+
+// ---- the parameters
+
+#[total]
+fn fraction(object: &[u8], name: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Fraction object.now name.now out }
+{
+    let out = decimal(text_or(object, name)?)?;
+    if amount(&out)? > 1_000_000_000_000_000_000 {
+        return Err("invalid slashing fraction");
+    }
+    Ok(out)
+}
+
+#[total]
+fn delay(object: &[u8], name: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Delay object.now name.now out }
+{
+    match get(object, name) {
+        Ok(value) => duration(value),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+// The record of the parameters in a genesis file.
+#[total]
+pub fn params(object: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Params object.now out }
+{
+    let size = amount(text_or(object, b"signed_blocks_window")?)?;
+    if size > 9223372036854775807 {
+        return Err("invalid signing window");
+    }
+    let mut raw = Vec::new();
+    integer(&mut raw, 1, size as usize);
+    bytes(&mut raw, 2, &fraction(object, b"min_signed_per_window")?);
+    bytes(&mut raw, 3, &delay(object, b"downtime_jail_duration")?);
+    bytes(&mut raw, 4, &fraction(object, b"slash_fraction_double_sign")?);
+    bytes(&mut raw, 5, &fraction(object, b"slash_fraction_downtime")?);
+    Ok(raw)
+}
+
+// The rules of a block for missed signatures, from the stored parameters.
+pub struct Rules {
+    pub size: usize,
+    pub min: usize,
+    pub factor: Vec<u8>,
+    pub delay: (usize, usize),
+}
+
+// A block without votes needs no window.
+#[total]
+pub fn rules(raw: &[u8], commit: &[u8]) -> Res<Rules>
+    ensures { (r : _) → result ≡ Ok r → spec.Rules raw.now r.size r.min r.factor r.delay }
+    ensures window { (r : _) → result ≡ Ok r → spec.Voted commit.now r.size }
+{
+    let params = Msg::parse(raw)?;
+    let size = params.n(1);
+    if size == 0 && !Msg::parse(commit)?.many(2).is_empty() {
+        return Err("invalid signing window");
+    }
+    let Some(min) = window::least(amount(params.b(2))?, size) else {
+        return Err("signing window overflow");
+    };
+    let delay = Msg::parse(params.b(3))?;
+    Ok(Rules { size, min: min as usize, factor: params.b(5).to_vec(), delay: (delay.n(1), delay.n(2)) })
+}
+
+// ---- records
+
+// The text and the bytes of the address of a validator.
+#[total]
+pub fn signer(row: &[u8]) -> Res<(&[u8], Vec<u8>)>
+    ensures { (out : _) → result ≡ Ok out → spec.Signer row.now out.0.now out.1 }
+{
+    let name = text(get(row, b"address")?)?;
+    let addr = decode(name)?;
+    if !same(&prefixed(&addr, CONSENSUS), name) {
+        return Err("invalid signing address");
+    }
+    Ok((name, addr))
+}
+
+// The place of a block in the window, and whether the validator missed it.
+#[total]
+pub fn bit(row: &[u8]) -> Res<(usize, bool)>
+    ensures { (out : _) → result ≡ Ok out → spec.Bit row.now out.0 (cond out.1 1 0) }
+{
+    let index = number(row, b"index")?;
+    if index > 9223372036854775807 {
+        return Err("negative bitmap index");
+    }
+    Ok((index, flag(row, b"missed")? == 1))
+}
+
+#[total]
+fn info(name: &[u8], start: usize, index: usize, until: &[u8], gone: usize, missed: usize) -> Vec<u8>
+    ensures { result ≡ spec.info name.now start index until.now gone missed }
+{
+    let mut out = first(1, name);
+    integer(&mut out, 2, start);
+    integer(&mut out, 3, index);
+    bytes(&mut out, 4, until);
+    integer(&mut out, 5, gone);
+    integer(&mut out, 6, missed);
+    out
+}
+
+#[total]
+fn until(object: &[u8]) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Jailed object.now out }
+{
+    let value: &[u8] = match get(object, b"jailed_until") {
+        Ok(value) => value,
+        Err(_) => b"\"0001-01-01T00:00:00Z\"",
+    };
+    utc(value)
+}
+
+// The address and the record of a validator in a genesis file.
+#[total]
+pub fn import(row: &[u8]) -> Res<(Vec<u8>, Vec<u8>)>
+    ensures { (out : _) → result ≡ Ok out → spec.Import row.now out.0 out.1 }
+{
+    let name = text(get(row, b"address")?)?;
+    let addr = decode(name)?;
+    let source = get(row, b"validator_signing_info")?;
+    if !same(&prefixed(&addr, CONSENSUS), name) || !same(text(get(source, b"address")?)?, name) {
+        return Err("invalid signing address");
+    }
+    let start = number(source, b"start_height")?;
+    let index = number(source, b"index_offset")?;
+    if index > 9223372036854775807 {
+        return Err("negative signing offset");
+    }
+    let time = until(source)?;
+    let gone = flag(source, b"tombstoned")?;
+    let missed = number(source, b"missed_blocks_counter")?;
+    Ok((addr, info(name, start, index, &time, gone, missed)))
+}
+
+// The record of a validator that is bonded at this height.
+#[total]
+pub fn again(old: &Msg, cons: &[u8], height: usize) -> Vec<u8>
+    ensures { spec.Again old.now.fields cons.now height result }
+{
+    info(&prefixed(cons, CONSENSUS), height, old.n(3), old.b(4), old.n(5), old.n(6))
+}
+
+// The record after a block that does not put the validator in jail.
+#[total]
+pub fn stepped(old: &Msg, count: usize) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → out ≡ spec.stepped old.now.fields count }
+{
+    match old.n(3).checked_add(1) {
+        Some(index) => Ok(info(old.b(1), old.n(2), index, old.b(4), old.n(5), count)),
+        None => Err("signing offset overflow"),
+    }
+}
+
+// The record of a validator that goes to jail at this time.
+#[total]
+pub fn confined(old: &Msg, time: &Msg, delay: (usize, usize)) -> Res<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Confined old.now.fields time.now.fields delay out }
+{
+    let Some((seconds, nanos)) = window::later((time.n(1), time.n(2)), delay) else {
+        return Err("jail overflow");
+    };
+    let mut until = Vec::new();
+    integer(&mut until, 1, seconds);
+    integer(&mut until, 2, nanos);
+    Ok(info(old.b(1), old.n(2), 0, &until, old.n(5), 0))
+}
+
+// The record of a validator that cannot come back.
+#[total]
+pub fn gone(old: &Msg) -> Vec<u8>
+    ensures { result ≡ spec.gone old.now.fields }
+{
+    let mut until = Vec::new();
+    integer(&mut until, 1, 253_402_300_799);
+    info(old.b(1), old.n(2), old.n(3), &until, 1, old.n(6))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::message;
+
+    // The code before it moved here, with the reads and writes of the store
+    // as arguments and results.
+    mod old {
+        use crate::{address, json, minting::amount, coin_lists::decimal, proto::{Msg, bytes, first, integer, message}, window};
+        type Res<T> = Result<T, &'static str>;
+
+        pub fn params(p: &[u8]) -> Res<Vec<u8>> {
+            let window = amount(json::text(
+                json::get(p, b"signed_blocks_window").unwrap_or(br#""0""#),
+            )?)?;
+            if window > i64::MAX as u128 {
+                return Err("invalid signing window");
+            }
+            let mut raw = Vec::new();
+            integer(&mut raw, 1, window as usize);
+            for (id, name) in [
+                (2, &b"min_signed_per_window"[..]),
+                (3, &b"downtime_jail_duration"[..]),
+                (4, &b"slash_fraction_double_sign"[..]),
+                (5, &b"slash_fraction_downtime"[..]),
+            ] {
+                if id == 3 {
+                    let duration = match json::get(p, name) {
+                        Ok(v) => crate::json_scalar::duration(v)?,
+                        Err(_) => Vec::new(),
+                    };
+                    bytes(&mut raw, id, &duration);
+                } else {
+                    let value = json::text(json::get(p, name).unwrap_or(br#""0""#))?;
+                    let fraction = decimal(value)?;
+                    if amount(&fraction)? > 1_000_000_000_000_000_000 {
+                        return Err("invalid slashing fraction");
+                    }
+                    bytes(&mut raw, id, &fraction);
+                }
+            }
+            Ok(raw)
+        }
+
+        fn number(row: &[u8], name: &[u8]) -> Res<usize> {
+            let raw = json::text(json::get(row, name).unwrap_or(br#""0""#))?;
+            std::str::from_utf8(raw)
+                .map_err(|_| "invalid signing integer")?
+                .parse::<i64>()
+                .map(|n| n as usize)
+                .map_err(|_| "invalid signing integer")
+        }
+
+        fn flag(row: &[u8], name: &[u8]) -> Res<bool> {
+            match json::get(row, name).unwrap_or(b"false") {
+                b"false" => Ok(false),
+                b"true" => Ok(true),
+                _ => Err("invalid signing flag"),
+            }
+        }
+
+        pub fn bit(entry: &[u8]) -> Res<(usize, bool)> {
+            let index = number(entry, b"index")?;
+            if (index as i64) < 0 {
+                return Err("negative bitmap index");
+            }
+            Ok((index, flag(entry, b"missed")?))
+        }
+
+        pub fn signer(row: &[u8]) -> Res<Vec<u8>> {
+            let text = json::text(json::get(row, b"address")?)?;
+            let addr = address::decode(text)?;
+            if address::prefixed(&addr, b"celestiavalcons") != text {
+                return Err("invalid signing address");
+            }
+            Ok(addr)
+        }
+
+        pub fn import(row: &[u8]) -> Res<(Vec<u8>, Vec<u8>)> {
+            let text = json::text(json::get(row, b"address")?)?;
+            let addr = address::decode(text)?;
+            let source = json::get(row, b"validator_signing_info")?;
+            if address::prefixed(&addr, b"celestiavalcons") != text
+                || json::text(json::get(source, b"address")?)? != text
+            {
+                return Err("invalid signing address");
+            }
+            let mut info = message(1, text);
+            integer(&mut info, 2, number(source, b"start_height")?);
+            let index = number(source, b"index_offset")?;
+            if (index as i64) < 0 {
+                return Err("negative signing offset");
+            }
+            integer(&mut info, 3, index);
+            let until =
+                json::utc(json::get(source, b"jailed_until").unwrap_or(br#""0001-01-01T00:00:00Z""#))?;
+            bytes(&mut info, 4, &until);
+            integer(&mut info, 5, flag(source, b"tombstoned")? as usize);
+            integer(&mut info, 6, number(source, b"missed_blocks_counter")?);
+            Ok((addr, info))
+        }
+
+        pub fn rules(raw: &[u8], commit: &[u8]) -> Res<(usize, usize, Vec<u8>, (usize, usize))> {
+            let params = Msg::parse(raw)?;
+            let size = params.n(1);
+            if size == 0 && !Msg::parse(commit)?.many(2).is_empty() {
+                return Err("invalid signing window");
+            }
+            let min = window::least(amount(params.b(2))?, size).ok_or("signing window overflow")?;
+            let delay = Msg::parse(params.b(3))?;
+            Ok((size, min as usize, params.b(5).to_vec(), (delay.n(1), delay.n(2))))
+        }
+
+        pub fn again(old: &Msg, cons: &[u8], height: usize) -> Vec<u8> {
+            let mut next = first(1, &address::prefixed(cons, b"celestiavalcons"));
+            integer(&mut next, 2, height);
+            integer(&mut next, 3, old.n(3));
+            bytes(&mut next, 4, old.b(4));
+            integer(&mut next, 5, old.n(5));
+            integer(&mut next, 6, old.n(6));
+            next
+        }
+
+        pub fn stepped(info: &Msg, count: usize) -> Res<Vec<u8>> {
+            let index = info.n(3);
+            let mut next = first(1, info.b(1));
+            integer(&mut next, 2, info.n(2));
+            integer(
+                &mut next,
+                3,
+                index.checked_add(1).ok_or("signing offset overflow")?,
+            );
+            bytes(&mut next, 4, info.b(4));
+            integer(&mut next, 5, info.n(5));
+            integer(&mut next, 6, count);
+            Ok(next)
+        }
+
+        pub fn confined(info: &Msg, time: &Msg, delay: (usize, usize)) -> Res<Vec<u8>> {
+            let (seconds, nanos) =
+                window::later((time.n(1), time.n(2)), delay).ok_or("jail overflow")?;
+            let mut until = Vec::new();
+            integer(&mut until, 1, seconds);
+            integer(&mut until, 2, nanos);
+            let mut next = first(1, info.b(1));
+            integer(&mut next, 2, info.n(2));
+            bytes(&mut next, 4, &until);
+            integer(&mut next, 5, info.n(5));
+            Ok(next)
+        }
+
+        pub fn gone(info: &Msg) -> Vec<u8> {
+            let mut until = Vec::new();
+            integer(&mut until, 1, 253_402_300_799);
+            let mut next = first(1, info.b(1));
+            integer(&mut next, 2, info.n(2));
+            integer(&mut next, 3, info.n(3));
+            bytes(&mut next, 4, &until);
+            integer(&mut next, 5, 1);
+            integer(&mut next, 6, info.n(6));
+            next
+        }
+    }
+
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+        fn pick<'a>(&mut self, all: &[&'a str]) -> &'a str {
+            all[self.roll(all.len())]
+        }
+        // An object that has most of these fields, seldom with a bad value.
+        fn object(&mut self, rows: &[(&str, &[&str])]) -> String {
+            let mut out = String::from("{");
+            for (name, values) in rows {
+                if self.roll(8) != 0 {
+                    let value = if self.roll(12) == 0 { self.pick(&["7", "null", "\"x\"", "\"\"", "[]"]) } else { self.pick(values) };
+                    if out.len() > 1 {
+                        out.push_str(",");
+                    }
+                    out.push_str(&format!("\"{name}\":{value}"));
+                }
+            }
+            out + "}"
+        }
+        fn size(&mut self) -> usize {
+            [0, 1, 5, 999_999_999, 1 << 63, usize::MAX][self.roll(6)]
+        }
+        fn record(&mut self) -> Vec<u8> {
+            let mut out = Vec::new();
+            for id in 1..7 {
+                match (self.roll(5), id) {
+                    (0, _) => {}
+                    (_, 1 | 4) => bytes(&mut out, id, b"some text"),
+                    _ => integer(&mut out, id, self.size()),
+                }
+            }
+            out
+        }
+    }
+
+    const NUMBERS: &[&str] = &["\"0\"", "\"12\"", "\"-1\"", "\"9223372036854775807\"", "\"9223372036854775808\"", "\"+3\""];
+    const PARTS: &[&str] = &["\"0.5\"", "\"1\"", "\"1.000000000000000001\"", "\"0.000000000000000001\""];
+    const FLAGS: &[&str] = &["true", "false"];
+
+    #[test]
+    fn the_genesis_is_read_as_before() {
+        let mut dice = Dice(7);
+        let (mut good, mut bad) = (0, 0);
+        for _ in 0..3000 {
+            let p = dice.object(&[
+                ("signed_blocks_window", &["\"100\"", "\"0\"", "\"5000\"", "\"9223372036854775808\""]),
+                ("min_signed_per_window", PARTS),
+                ("downtime_jail_duration", &["\"60s\"", "\"0.5s\""]),
+                ("slash_fraction_double_sign", PARTS),
+                ("slash_fraction_downtime", PARTS),
+            ]);
+            let new = params(p.as_bytes());
+            assert_eq!(new, old::params(p.as_bytes()), "{p}");
+            let e = dice.object(&[("index", NUMBERS), ("missed", FLAGS)]);
+            assert_eq!(bit(e.as_bytes()), old::bit(e.as_bytes()), "{e}");
+            let names = [(1u8, CONSENSUS), (2, CONSENSUS), (1, b"celestia")].map(|(b, prefix)| {
+                format!("\"{}\"", String::from_utf8(prefixed(&[b; 20], prefix)).unwrap())
+            });
+            let names = [&names[0][..], &names[0], &names[0], &names[0], &names[1], &names[2]];
+            let source = dice.object(&[
+                ("address", &names),
+                ("start_height", NUMBERS),
+                ("index_offset", NUMBERS),
+                ("jailed_until", &["\"1970-01-01T00:00:00Z\"", "\"2025-03-01T10:20:30.5Z\""]),
+                ("tombstoned", FLAGS),
+                ("missed_blocks_counter", NUMBERS),
+            ]);
+            let row = dice.object(&[("address", &names), ("validator_signing_info", &[&source])]);
+            let row = row.as_bytes();
+            assert_eq!(signer(row).map(|(_, addr)| addr), old::signer(row));
+            let new = import(row);
+            assert_eq!(new, old::import(row));
+            if new.is_ok() { good += 1 } else { bad += 1 }
+        }
+        assert!(good > 100 && bad > 100, "{good} {bad}");
+    }
+
+    #[test]
+    fn the_records_are_as_before() {
+        let mut dice = Dice(11);
+        for _ in 0..3000 {
+            let raw = dice.record();
+            let info = Msg::parse(&raw).unwrap();
+            let count = dice.size();
+            assert_eq!(again(&info, &[3; 20], count), old::again(&info, &[3; 20], count));
+            assert_eq!(stepped(&info, count), old::stepped(&info, count));
+            assert_eq!(gone(&info), old::gone(&info));
+            let mut time = Vec::new();
+            integer(&mut time, 1, dice.size());
+            integer(&mut time, 2, dice.size());
+            let delay = (dice.size(), dice.size());
+            let t = Msg::parse(&time).unwrap();
+            assert_eq!(confined(&info, &t, delay), old::confined(&info, &t, delay));
+            let mut raw = Vec::new();
+            integer(&mut raw, 1, dice.size());
+            bytes(&mut raw, 2, [&b"0"[..], b"500000000000000000", b"1000000000000000000", b"x", b""][dice.roll(5)]);
+            bytes(&mut raw, 3, &time);
+            bytes(&mut raw, 5, b"10");
+            let commit = [vec![], message(1, b"a"), message(2, b"a"), vec![255]][dice.roll(4)].clone();
+            let new = rules(&raw, &commit).map(|r| (r.size, r.min, r.factor, r.delay));
+            assert_eq!(new, old::rules(&raw, &commit));
+        }
+    }
+}

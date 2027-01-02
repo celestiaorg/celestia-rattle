@@ -10,18 +10,16 @@ use crate::{
     abci::App,
     disk_rows,
     proto::{Msg, bytes, message},
-    sha256::hash,
     state::{Store, Tree},
+    state_log::{self, Copy, MAGIC, Output},
     stored,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8] = b"celestia-rattle/state/1\n";
 // One checkpoint part bounds both the memory and the delay of a commit.
 const PART: usize = 8 << 20;
-const RECORD: usize = 1 << 30;
 
 pub use crate::stored::Version;
 
@@ -34,8 +32,7 @@ pub struct Recovered {
 // Length-delimited records. Each checksum covers all earlier records too.
 struct Writer {
     file: File,
-    previous: Vec<u8>,
-    size: usize,
+    state: Output,
 }
 
 impl Writer {
@@ -44,17 +41,11 @@ impl Writer {
         file.write_all(MAGIC).map_err(|_| "state write")?;
         Ok(Self {
             file,
-            previous: hash(MAGIC.to_vec()),
-            size: MAGIC.len(),
+            state: Output::new(),
         })
     }
     fn append(&mut self, record: &[u8]) -> Res<()> {
-        if record.len() > RECORD {
-            return Err("oversized state record");
-        }
-        self.previous = stored::digest(&self.previous, record);
-        let packet = stored::packet(record, &self.previous);
-        self.size = self.size.saturating_add(packet.len());
+        let packet = self.state.next(record)?;
         self.file.write_all(&packet).map_err(|_| "state write")?;
         self.file.sync_data().map_err(|_| "state sync")
     }
@@ -62,9 +53,7 @@ impl Writer {
 
 struct Input {
     file: BufReader<File>,
-    previous: Vec<u8>,
-    at: usize,
-    size: usize,
+    place: state_log::Input,
 }
 
 impl Input {
@@ -73,9 +62,7 @@ impl Input {
         let size = file.metadata().map_err(|_| "state metadata")?.len() as usize;
         let mut input = Self {
             file: BufReader::with_capacity(1 << 20, file),
-            previous: hash(MAGIC.to_vec()),
-            at: MAGIC.len(),
-            size,
+            place: state_log::Input::new(size),
         };
         let mut magic = vec![0; MAGIC.len()];
         input
@@ -90,15 +77,14 @@ impl Input {
     // None marks the end or a record that a crash interrupted. Only the last
     // record can be incomplete, so damage before it is an error.
     fn next(&mut self) -> Res<Option<Vec<u8>>> {
-        let rest = self.size.saturating_sub(self.at);
-        if rest < 40 {
+        if !self.place.more() {
             return Ok(None);
         }
         let mut header = [0; 8];
         self.file
             .read_exact(&mut header)
             .map_err(|_| "state read")?;
-        let Some(length) = disk_rows::record(&header, rest) else {
+        let Some(length) = self.place.length(&header) else {
             return Ok(None);
         };
         let mut record = vec![0; length + 32];
@@ -106,25 +92,13 @@ impl Input {
             .read_exact(&mut record)
             .map_err(|_| "state read")?;
         let checksum = record.split_off(length);
-        let expected = stored::digest(&self.previous, &record);
-        if checksum != expected {
-            if length == rest - 40 {
-                return Ok(None);
-            }
-            return Err("state checksum mismatch");
-        }
-        self.previous = expected;
-        self.at += length + 40;
-        Ok(Some(record))
+        Ok(self.place.accept(&record, &checksum)?.then_some(record))
     }
 }
 
 struct Checkpoint {
     output: Writer,
-    // The next store and slot to copy, and the slot counts at the start.
-    store: usize,
-    slot: usize,
-    counts: Vec<usize>,
+    copy: Copy,
 }
 
 pub struct Database {
@@ -253,8 +227,7 @@ impl Database {
             while let Some(record) = input.next()? {
                 let m = Msg::parse(&record)?;
                 let version = Version::decode(m.b(1))?;
-                let last = versions.last().map_or(0, |v: &Version| v.height);
-                if version.height != last.wrapping_add(1) {
+                if !state_log::follows(versions.last().map(|v: &Version| v.height), version.height) {
                     return Err("missing state height");
                 }
                 for (i, raw) in m.many(2).into_iter().enumerate() {
@@ -274,7 +247,7 @@ impl Database {
                 versions.push(version);
             }
         }
-        let old = versions.len().saturating_sub(keep.max(1));
+        let old = state_log::old(versions.len(), keep);
         versions.drain(..old);
         for (i, store) in stores.iter_mut().enumerate() {
             let roots: Vec<usize> = versions
@@ -315,9 +288,7 @@ impl Database {
         sync_directory(&self.path)?;
         self.checkpoint = Some(Checkpoint {
             output,
-            store: 0,
-            slot: 1,
-            counts: stores.iter().map(|s| s.tree.slots()).collect(),
+            copy: Copy::new(stores.iter().map(|s| s.tree.slots()).collect()),
         });
         Ok(())
     }
@@ -327,19 +298,15 @@ impl Database {
         let Some(work) = &mut self.checkpoint else {
             return Ok(());
         };
-        if work.store < work.counts.len() {
+        if let Some((store, mut slot, slots)) = work.copy.place() {
             let mut data = Vec::new();
-            let tree = &stores.get(work.store).ok_or("unknown store")?.tree;
-            let slots = crate::table::at(&work.counts, work.store);
-            while work.slot < slots && data.len() < self.part {
-                tree.save(work.slot, &mut data);
-                work.slot = work.slot.saturating_add(1);
+            let tree = &stores.get(store).ok_or("unknown store")?.tree;
+            while slot < slots && data.len() < self.part {
+                tree.save(slot, &mut data);
+                slot = slot.saturating_add(1);
             }
-            work.output.append(&stored::copied(work.store.saturating_add(1), &data))?;
-            if work.slot >= slots {
-                work.store = work.store.saturating_add(1);
-                work.slot = 1;
-            }
+            work.output.append(&stored::copied(store.saturating_add(1), &data))?;
+            work.copy.copied(slot, slots);
             return Ok(());
         }
         work.output.append(&message(3, b"end"))?;
@@ -388,7 +355,7 @@ impl Database {
         if self.checkpoint.is_some() {
             return self.advance(stores);
         }
-        if log.size > self.limit {
+        if log.state.size() > self.limit {
             return self.begin(app);
         }
         Ok(())

@@ -6,6 +6,7 @@ use crate::{
     peer_link::{self, Link},
     propagation,
     round_rows::{self, request, step},
+    round_state::{self, Certified, Offer, Transition, keep, order},
     proto::{Msg, bytes, integer, message},
     table::{at, put},
     vote_set::Round,
@@ -36,21 +37,7 @@ pub struct Network {
     timeout: Option<u32>,
     committee: usize,
 }
-#[derive(PartialEq)]
-struct Offer {
-    proof: Vec<Vec<u8>>,
-    proposal: Vec<u8>,
-    block: Vec<u8>,
-}
 impl Offer {
-    fn from_reply(raw: &[u8]) -> Res<Self> {
-        let r = Msg::parse(raw)?;
-        Ok(Self {
-            proof: r.many(3).into_iter().map(|v| v.to_vec()).collect(),
-            proposal: r.b(1).to_vec(),
-            block: r.b(2).to_vec(),
-        })
-    }
     // Authenticate the candidate and its prior majority before forwarding.
     // The application runs ProcessProposal separately before signing.
     fn authenticate(&self, context: &Msg, round: usize, proposer: &Msg) -> Res<()> {
@@ -74,15 +61,6 @@ impl Offer {
             )?;
         }
         Ok(())
-    }
-    fn append(&self, q: &mut Vec<u8>, include_proposal: bool) {
-        bytes(q, 4, &self.block);
-        if include_proposal {
-            bytes(q, 5, &self.proposal);
-            for v in &self.proof {
-                bytes(q, 8, v);
-            }
-        }
     }
     fn send(&self, peer: &mut Link, h: usize, round: usize) -> Res<()> {
         peer.channel(DATA, &message(3, &message(1, &self.proposal)))?;
@@ -369,7 +347,7 @@ impl Network {
             }
             match op(i, peer) {
                 Ok(()) => true,
-                Err("peer read" | "peer write") => false,
+                Err(why) if round_state::lost(why) => false,
                 Err(e) => {
                     result = Err(e);
                     true
@@ -514,12 +492,8 @@ impl Network {
             Ok(None)
         })?;
         for candidate in received.into_iter().flatten() {
-            if let Some(local) = offer.as_ref() {
-                if local != &candidate {
-                    return Err("conflicting forwarded proposal");
-                }
-            } else {
-                *offer = Some(candidate);
+            if !keep(offer, candidate) {
+                return Err("conflicting forwarded proposal");
             }
         }
         Ok(())
@@ -554,7 +528,7 @@ impl Network {
                     let (index, peer, result) = rx.next().ok_or("round reader failed")?;
                     let raw = match result {
                         Ok(raw) => raw,
-                        Err("peer read" | "peer write") => {
+                        Err(why) if round_state::lost(why) => {
                             put(&mut failed, index, true);
                             continue;
                         }
@@ -624,7 +598,7 @@ impl Network {
         let mut checked = Round::at(context, round, phase)?;
         // A step marks the end of a batch, independent of the connected
         // count. The step is framing only and carries no voting power.
-        let end = step(h, round, if phase == 1 { 5 } else { 7 });
+        let end = round_state::end(h, round, phase);
         if self.mesh.is_some() {
             let batch = self.direct(
                 |peer| match own {
@@ -701,22 +675,14 @@ impl Network {
         let mut offer = None;
         let mut early_prevote = None;
         let certified = if round > 0 {
-            let certificate = if state.b(7).is_empty() {
-                state.b(6)
-            } else {
-                state.b(7)
-            };
-            self.certified(context, round, certificate)?
+            self.certified(context, round, round_state::certificate(&state))?
         } else {
             None
         };
         if elected {
             let mut proposal = command(32);
             if let Some(cert) = &certified {
-                bytes(&mut proposal, 4, &cert.block);
-                for v in &cert.proof {
-                    bytes(&mut proposal, 8, v);
-                }
+                cert.append(&mut proposal);
             }
             match act(&proposal) {
                 // Once the proposer has timed out it must not go back
@@ -748,10 +714,9 @@ impl Network {
                     receive,
                 )?;
                 for candidate in offers.into_iter().flatten() {
-                    if offer.as_ref().is_some_and(|local| local != &candidate) {
+                    if !keep(&mut offer, candidate) {
                         return Err("multiple round proposals");
                     }
-                    offer = Some(candidate);
                 }
             } else {
                 // Validate the first offer through the normal prevote path
@@ -760,10 +725,9 @@ impl Network {
                 self.stream(receive, |candidate, index, peer, waiting, failed| {
                     let source = candidate.is_some();
                     if let Some(block) = candidate {
-                        if offer.as_ref().is_some_and(|local| local != &block) {
+                        if !keep(&mut offer, block) {
                             return Err("multiple round proposals");
                         }
-                        offer = Some(block);
                     }
                     let Some(block) = &offer else { return Ok(()) };
                     if early_prevote.is_none() {
@@ -772,10 +736,7 @@ impl Network {
                         block.append(&mut q, true);
                         early_prevote = Some(if voting {
                             Some(match act(&q) {
-                                Err(
-                                    "proposal conflicts with locked block"
-                                    | "nil vote already checkpointed",
-                                ) => act(&command(4))?,
+                                Err(why) if round_state::votes_nil(why, 1) => act(&command(4))?,
                                 result => result?,
                             })
                         } else {
@@ -833,26 +794,22 @@ impl Network {
         }
         let mut previous: Vec<Vec<u8>> = vec![];
         for phase in 1..=3 {
-            let mut q = command(if offer.is_some() { phase } else { phase.wrapping_add(3) });
+            let mut q = order(h, phase, offer.is_some(), stamp, round);
             if let Some(block) = &offer {
                 block.append(&mut q, phase < 3);
             }
-            for raw in &previous {
-                bytes(&mut q, 6, raw);
-            }
+            round_state::write(&mut q, 6, &previous);
             // A current-round quorum can renew a lock despite an absent
             // proposer or a different proposal. The certificate supplies
             // bytes only. Stage 3 verifies current-round precommits.
             if phase == 3 {
                 if let Some(cert) = certified
                     .as_ref()
-                    .filter(|cert| offer.as_ref().is_none_or(|o| o.block != cert.block))
+                    .filter(|cert| cert.differs(&offer))
                 {
                     let mut decision = command(3);
                     bytes(&mut decision, 4, &cert.block);
-                    for vote in &previous {
-                        bytes(&mut decision, 6, vote);
-                    }
+                    round_state::write(&mut decision, 6, &previous);
                     match act(&decision) {
                         Ok(raw) => return Ok(Some(message(7, &raw))),
                         Err("missing block majority") => (),
@@ -865,10 +822,8 @@ impl Network {
             // lacks a majority, the timeout path independently verifies
             // the same signatures and requires >2/3 power for any votes.
             let timeout = || {
-                let mut nil = command(phase.wrapping_add(3));
-                for vote in &previous {
-                    bytes(&mut nil, 6, vote);
-                }
+                let mut nil = order(h, phase, false, stamp, round);
+                round_state::write(&mut nil, 6, &previous);
                 nil
             };
             if phase == 3 {
@@ -886,15 +841,9 @@ impl Network {
                     saved
                 } else if self.voting {
                     Some(match act(&q) {
-                        Err("proposal conflicts with locked block")
-                            if phase == 1 && offer.is_some() =>
-                        {
+                        Err(why) if offer.is_some() && round_state::votes_nil(why, phase) => {
                             act(&timeout())?
                         }
-                        Err("nil vote already checkpointed") if offer.is_some() => act(&timeout())?,
-                        Err(
-                            "different precommit already checkpointed" | "missing block majority",
-                        ) if phase == 2 && offer.is_some() => act(&timeout())?,
                         other => other?,
                     })
                 } else {
@@ -1058,13 +1007,7 @@ impl Network {
                     if ch != REPAIR {
                         return Err("expected mesh repair");
                     }
-                    if raw == step(h, 0, 2) {
-                        return Ok(true);
-                    }
-                    if raw == step(h, 0, 1) {
-                        return Ok(false);
-                    }
-                    Err("invalid mesh repair height")
+                    round_state::repairs(&raw, h)
                 },
             )?;
             join |= replies.contains(&true);
@@ -1156,7 +1099,7 @@ impl Network {
                     if heights.len() != count {
                         return Err("mesh disconnected during discovery");
                     }
-                    let tip = heights.iter().fold(0, |most, n| most.max(*n));
+                    let tip = round_state::tip(&heights);
                     let source = round_rows::ahead(&heights, h);
                     let requests = self.gather_indexed(|i, peer| {
                         let height = at(&heights, i);
@@ -1166,13 +1109,7 @@ impl Network {
                         if ch != STATE {
                             return Err("expected mesh sync selection");
                         }
-                        if raw == step(height, 0, 1) {
-                            return Ok(false);
-                        }
-                        if height < h && raw == step(height, 0, 2) {
-                            return Ok(true);
-                        }
-                        Err("invalid mesh sync selection")
+                        round_state::selects(&raw, height, h)
                     })?;
                     if requests.len() != count {
                         return Err("mesh disconnected during selection");
@@ -1242,7 +1179,7 @@ impl Network {
                     read_history(peer, h, chain, set, enable)
                 })();
                 match response {
-                    Err("peer read" | "peer write") => {
+                    Err(why) if round_state::lost(why) => {
                         self.peers.remove(i);
                         if i < heights.len() {
                             heights.remove(i);
@@ -1288,10 +1225,6 @@ impl Network {
 // The group can stop after only some signers persist a round transition.
 // Exchange the last timed-out precommit set on startup. A lagging signer feeds
 // this evidence through the normal quorum check before proposing or voting.
-struct Transition {
-    round: usize,
-    proof: Vec<Vec<u8>>,
-}
 impl Transition {
     fn send(&self, peer: &mut Link, h: usize) -> Res<()> {
         peer.channel(STATE, &step(h, self.round, 1))?;
@@ -1322,11 +1255,8 @@ impl Network {
         let h = context.n(2);
         let raw = act(&[])?;
         let status = Msg::parse(&raw)?;
-        let round = status.n(4);
-        let mut best = Transition {
-            round,
-            proof: status.many(5).into_iter().map(|v| v.to_vec()).collect(),
-        };
+        let mut best = Transition::of(&status);
+        let round = best.round;
         if self.hub {
             let committee = self.committee;
             let receive = |peer: &mut Link| Transition::receive(peer, h, committee);
@@ -1362,14 +1292,7 @@ impl Network {
             if best.round < round {
                 return Err("incompatible validator rounds");
             }
-            let mut advance = vec![];
-            integer(&mut advance, 1, h);
-            integer(&mut advance, 2, 6);
-            integer(&mut advance, 7, best.round - 1);
-            for v in &best.proof {
-                bytes(&mut advance, 6, v);
-            }
-            act(&advance)?;
+            act(&best.advance(h))?;
         }
         if self.hub && self.mesh.is_none() {
             self.relay(|_, peer| best.send(peer, h))?;
@@ -1398,11 +1321,6 @@ fn read_proof(peer: &mut Link, h: usize, round: usize, size: usize) -> Res<Vec<V
 // Exchange earlier blocks before a new proposer drafts. Only the elected
 // proposer uses this hint, after rechecking the certificate and the block.
 // The relay never treats a hint as a committed block or a local lock.
-struct Certified {
-    block: Vec<u8>,
-    proof: Vec<Vec<u8>>,
-    round: usize,
-}
 impl Certified {
     fn send(peer: &mut Link, h: usize, round: usize, cert: Option<&Self>) -> Res<()> {
         if let Some(cert) = cert {
@@ -1440,16 +1358,7 @@ impl Certified {
 impl Network {
     fn certified(&mut self, context: &Msg, round: usize, local: &[u8]) -> Res<Option<Certified>> {
         let h = context.n(2);
-        let mut best = if local.is_empty() {
-            None
-        } else {
-            let lock = Msg::parse(local)?;
-            Some(Certified {
-                block: lock.b(1).to_vec(),
-                round: lock.n(2),
-                proof: lock.many(3).into_iter().map(|v| v.to_vec()).collect(),
-            })
-        };
+        let mut best = Certified::local(local)?;
         if self.hub {
             let committee = self.committee;
             let receive = |peer: &mut Link| Certified::receive(peer, h, round, committee);
@@ -1463,7 +1372,7 @@ impl Network {
                     self.gather(receive)?
                 };
                 for other in certificates.into_iter().flatten() {
-                    if best.as_ref().is_none_or(|b| b.round < other.round) {
+                    if round_state::newer(&best, other.round) {
                         let id =
                             crate::block::candidate(&other.block, context.b(1), context.b(6), h)?;
                         crate::vote_set::prevote_proof(

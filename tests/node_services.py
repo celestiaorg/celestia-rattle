@@ -3,7 +3,7 @@
 from pathlib import Path
 import re
 from protocol import fields, frame, msg, num, oracle
-from query_wire import probes
+from query_wire import as_go, probes
 from signed_check import execute
 from signed_redelegation import history
 
@@ -56,8 +56,11 @@ def run(net):
     responses = oracle(b"".join(map(frame, requests)))
     results = execute(requests, latest_proofs=True)
     errors = []
+    asked = set(qs)
     for q, (_, raw, _), got in zip(requests, responses, results, strict=True):
-        expected = next(fields(raw))
+        # The stream of the chain is not a query.
+        sent = dict(fields(next(fields(q))[1])).get(1, b"") if q in asked else b""
+        expected = as_go(next(fields(raw)), sent)
         if expected != got:
             errors.append((q[:80], expected[1][:155], got[1][:155]))
     print(net, len(requests) - 5, len(errors))

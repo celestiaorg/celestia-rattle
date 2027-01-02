@@ -1,0 +1,198 @@
+// What the journal of a node records, and what it does with each record when it
+// reads them again. `journal.rt` has the file.
+use crate::{disk_rows, proto::Msg, wire};
+ghost { from Rattle.app.specs.Varint use frame };
+ghost { from native.List use length };
+ghost { from std.List use [], ◌++◌ };
+ghost { from std.Path use ◌≡◌ };
+ghost { use Rattle.app.specs.JournalRows as spec };
+
+type Res<T> = Result<T, &'static str>;
+
+const LARGEST: usize = 128 << 20;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Turn {
+    // Write this record now.
+    Write(Vec<u8>),
+    // The request waits for the commit.
+    Wait,
+    // The journal does not have such requests.
+    Nothing,
+}
+
+// The blocks since the last commit.
+pub struct Pending {
+    requests: Vec<u8>,
+}
+impl Pending {
+    #[total]
+    pub fn new() -> Self
+        ensures { result.requests ≡ [] }
+    {
+        Pending { requests: Vec::new() }
+    }
+    #[total]
+    pub fn stage(&mut self, request: &[u8]) -> Res<()>
+        ensures { spec.Stages request.now self.new.requests result }
+        ensures new { self.new.requests ≡ self.old.requests ++ frame request.now }
+    {
+        wire::frame(&mut self.requests, request);
+        if self.requests.len() > LARGEST {
+            return Err("oversized journal record");
+        }
+        Ok(())
+    }
+    // The blocks and their commit are one record.
+    #[total]
+    pub fn record(&mut self, request: &[u8]) -> Res<Turn>
+        ensures { spec.Records self.old.requests request.now self.new.requests result }
+    {
+        let (kind, _) = Msg::parse(request)?.variant()?;
+        if kind == 20 {
+            self.stage(request)?;
+            return Ok(Turn::Wait);
+        }
+        if kind != 5 && kind != 11 {
+            return Ok(Turn::Nothing);
+        }
+        // A commit directly after InitChain has no block to replay.
+        if kind == 5 || self.requests.is_empty() {
+            let mut packet = Vec::new();
+            wire::frame(&mut packet, request);
+            return Ok(Turn::Write(packet));
+        }
+        if disk_rows::single(&self.requests)? {
+            return Ok(Turn::Write(std::mem::take(&mut self.requests)));
+        }
+        let packet = disk_rows::batch(&self.requests);
+        self.requests.clear();
+        Ok(Turn::Write(packet))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Play {
+    // Give the request to the application.
+    Handle,
+    // The same, and then commit.
+    Commit,
+    // Each request of the record, and then commit.
+    Batch,
+    // Start from a snapshot.
+    Restore,
+}
+// What to do with a record of this kind. `signed` tells whether the node checks
+// signatures, and `vacant` whether the application has no state yet.
+#[total]
+pub fn play(kind: usize, signed: bool, vacant: bool, chain: bool) -> Res<Play>
+    ensures { spec.Plays kind signed vacant chain result }
+{
+    if kind == 5 || kind == 11 && signed {
+        return Ok(Play::Handle);
+    }
+    if kind == 20 {
+        return Ok(Play::Commit);
+    }
+    if kind == 100 && signed {
+        return Ok(Play::Batch);
+    }
+    if kind == 15 && vacant && chain {
+        return Ok(Play::Restore);
+    }
+    Err("invalid journal transition")
+}
+// Whether a request of a batch starts the chain again. Only blocks and such a
+// request can be there.
+#[total]
+pub fn again(kind: usize, vacant: bool) -> Res<bool>
+    ensures { spec.Again kind vacant result }
+{
+    if kind == 20 {
+        return Ok(false);
+    }
+    if kind == 5 && !vacant {
+        return Ok(true);
+    }
+    Err("invalid finalized batch")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{message, samples::Random};
+
+    // The function as `journal.rt` had it. It gives the packet to write.
+    fn record(finalized: &mut Vec<u8>, request: &[u8]) -> Res<Turn> {
+        let (kind, _) = Msg::parse(request)?.variant()?;
+        let mut packet = Vec::new();
+        match kind {
+            5 => wire::frame(&mut packet, request),
+            20 => {
+                wire::frame(finalized, request);
+                if finalized.len() > 128 * 1024 * 1024 {
+                    return Err("oversized journal record");
+                }
+                return Ok(Turn::Wait);
+            }
+            11 => {
+                if finalized.is_empty() {
+                    wire::frame(&mut packet, request);
+                    return Ok(Turn::Write(packet));
+                }
+                if disk_rows::single(finalized)? {
+                    packet = std::mem::take(finalized);
+                } else {
+                    packet = disk_rows::batch(finalized);
+                }
+                finalized.clear();
+            }
+            _ => return Ok(Turn::Nothing),
+        }
+        Ok(Turn::Write(packet))
+    }
+
+    #[test]
+    fn nothing_changed_when_the_code_moved() {
+        let mut random = Random(31);
+        let mut seen = [0; 4];
+        for _ in 0..300 {
+            let (mut old, mut new) = (vec![], Pending::new());
+            for _ in 0..8 {
+                let kind = random.one(&[5, 8, 11, 11, 20, 20, 20]);
+                let request = match random.below(6) {
+                    0 => random.bytes(),
+                    _ => message(kind, &random.bytes()),
+                };
+                let (a, b) = (record(&mut old, &request), new.record(&request));
+                assert_eq!(a, b);
+                assert_eq!(old, new.requests);
+                seen[match a { Ok(Turn::Write(_)) => 0, Ok(Turn::Wait) => 1, Ok(Turn::Nothing) => 2, Err(_) => 3 }] += 1;
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 20), "{seen:?}");
+    }
+    #[test]
+    fn each_kind_of_record_has_its_use() {
+        for bits in 0..8 {
+            let (signed, vacant, chain) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            for kind in 0..120 {
+                let expected = match kind {
+                    11 if signed => Ok(Play::Handle),
+                    5 => Ok(Play::Handle),
+                    20 => Ok(Play::Commit),
+                    100 if signed => Ok(Play::Batch),
+                    15 if vacant && chain => Ok(Play::Restore),
+                    _ => Err("invalid journal transition"),
+                };
+                assert_eq!(play(kind, signed, vacant, chain), expected);
+                let expected = match kind {
+                    20 => Ok(false),
+                    5 if !vacant => Ok(true),
+                    _ => Err("invalid finalized batch"),
+                };
+                assert_eq!(again(kind, vacant), expected);
+            }
+        }
+    }
+}

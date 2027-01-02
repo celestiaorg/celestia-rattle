@@ -7,6 +7,7 @@ use crate::{
     node_key::{Pair, generate as identity, id, random},
     packets,
     proto::{Msg, bytes, integer, message},
+    reach::{self, Choice, Reach},
     secret::{FrameReader, FrameWriter, Session, delimited},
     table::{head, tail},
     wire::{Reader, frame},
@@ -44,13 +45,7 @@ impl Link {
         Ok(())
     }
     pub fn mesh_channels(&self, repair: bool) -> Res<()> {
-        let channels = Msg::parse(&self.node)?.b(6);
-        if !channels.contains(&0x38)
-            || channels.contains(&(crate::mesh_topology::REPAIR as u8)) != repair
-        {
-            return Err("incompatible mesh channels");
-        }
-        Ok(())
+        reach::meshes(Msg::parse(&self.node)?.b(6), repair)
     }
     pub fn track_round(&self, size: usize) -> Res<()> {
         *crate::os::lock(&self.stats.consensus) = Some(crate::peer_state::Live::new(size));
@@ -142,8 +137,7 @@ impl Link {
             if data.is_empty() {
                 continue;
             }
-            let packet = Reader { rest: &data }.bytes()?;
-            let (kind, body) = Msg::parse(packet)?.variant()?;
+            let (kind, body) = reach::packet(&data)?;
             match kind {
                 1 => {
                     let mut pong = vec![];
@@ -153,17 +147,17 @@ impl Link {
                 }
                 2 => {}
                 3 => {
-                    let m = Msg::parse(body)?;
-                    if matches!(m.n(1), 32..=35) {
+                    let (channel, data) = reach::part(body)?;
+                    if matches!(channel, 32..=35) {
                         {
                             let mut live = crate::os::lock(&self.stats.consensus);
                             if let Some(state) = live.as_mut() {
                                 // Diagnostics do not decide packet validity.
-                                let _ = state.observe(m.n(1), m.b(3));
+                                let _ = state.observe(channel, data);
                             }
                         }
                     }
-                    return Ok((m.n(1), m.b(3).to_vec()));
+                    return Ok((channel, data.to_vec()));
                 }
                 _ => return Err("invalid packet"),
             }
@@ -362,12 +356,9 @@ fn accept(listener: TcpListener, store: Archive, pair: [u8; 64], local: Vec<u8>)
 // one unexecuted lookahead block regardless of the reported peer tip.
 pub struct Source {
     link: Link,
-    next: usize,
-    lookahead: usize,
-    backups: Vec<String>,
-    active: String,
+    reach: Reach,
+    peers: Choice,
     chain: Vec<u8>,
-    target: Option<usize>,
     server: Option<Shared>,
 }
 
@@ -375,7 +366,7 @@ pub fn dial(address: &str, chain: &[u8], channels: &[u8]) -> Res<Link> {
     let Some((target, seed)) = address.split_once("@pex:") else {
         return direct(address, chain, channels);
     };
-    if target.len() != 40 || !target.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::netaddr::valid_id(target) {
         return Err("expected pinned destination ID");
     }
     let selected = lookup(chain, seed)?
@@ -397,7 +388,7 @@ fn direct(address: &str, chain: &[u8], channels: &[u8]) -> Res<Link> {
     let addr = addr
         .parse::<std::net::SocketAddr>()
         .map_err(|_| "expected numeric address")?;
-    if !addr.ip().is_loopback() || id.len() != 40 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !addr.ip().is_loopback() || !crate::netaddr::valid_id(id) {
         return Err("expected loopback peer with node ID");
     }
     let socket = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
@@ -418,20 +409,20 @@ fn range(link: &mut Link) -> Res<(usize, usize)> {
 
 impl Source {
     fn connect(address: &str, chain: &[u8], first: usize, target: Option<usize>) -> Res<Self> {
+        let mut reach = Reach::new(first, target);
+        let mut peers = Choice::new();
         let Some(seed) = address.strip_prefix("pex:") else {
             let mut link = dial(address, chain, &[64])?;
             let (base, tip) = range(&mut link)?;
-            if !link_rows::covers(base, tip, first, target) {
+            if !reach.moves(base, tip) {
                 return Err("peer lacks requested sync range");
             }
+            peers.replace(address.to_owned());
             return Ok(Self {
                 link,
-                next: first,
-                lookahead: link_rows::last(tip, target),
-                backups: vec![],
-                active: address.to_owned(),
+                reach,
+                peers,
                 chain: chain.to_vec(),
-                target,
                 server: None,
             });
         };
@@ -440,8 +431,6 @@ impl Source {
         let mut candidates = lookup(chain, seed)?;
         candidates.truncate(8);
         let mut best = None;
-        let mut backups = vec![];
-        let mut best_tip = 0;
         for address in candidates {
             let Ok(mut link) = direct(&address, chain, &[64]) else {
                 continue;
@@ -449,32 +438,24 @@ impl Source {
             let Ok((base, tip)) = range(&mut link) else {
                 continue;
             };
-            if !link_rows::covers(base, tip, first, target) {
+            if !reach.moves(base, tip) {
                 continue;
             }
-            if best.is_none() || tip > best_tip {
-                if let Some((prior, _)) = best.replace((address, link)) {
-                    backups.push(prior);
-                }
-                best_tip = tip;
-            } else {
-                backups.push(address);
+            if peers.offer(address, tip) {
+                best = Some((link, reach));
             }
         }
-        let (active, link) = best.ok_or("no discovered peer covers the requested block range")?;
+        let (link, reach) = best.ok_or("no discovered peer covers the requested block range")?;
         Ok(Self {
             link,
-            next: first,
-            lookahead: link_rows::last(best_tip, target),
-            backups,
-            active,
+            reach,
+            peers,
             chain: chain.to_vec(),
-            target,
             server: None,
         })
     }
     pub fn open(address: &str, chain: &[u8], first: usize, target: usize) -> Res<Self> {
-        if first == 0 || first > target || target >= i64::MAX as usize {
+        if !reach::asks(first, target) {
             return Err("invalid sync target");
         }
         Self::connect(address, chain, first, Some(target))
@@ -482,37 +463,38 @@ impl Source {
     // Resume at the first unread height. Keep any child already received
     // so the application checks the parent link across the switch.
     fn replace(&mut self) -> Res<bool> {
-        while let Some(address) = self.backups.pop() {
+        while let Some(address) = self.peers.backup() {
             let Ok(mut link) = direct(&address, &self.chain, &[64]) else {
                 continue;
             };
             let Ok((base, tip)) = range(&mut link) else {
                 continue;
             };
-            if !link_rows::covers(base, tip, self.next, self.target) {
+            let mut reach = self.reach;
+            if !reach.moves(base, tip) {
                 continue;
             }
             if let Some(server) = &self.server {
                 link.register(server, true)?;
             }
             self.link = link;
-            self.active = address;
-            self.lookahead = link_rows::last(tip, self.target);
+            self.peers.replace(address);
+            self.reach = reach;
             return Ok(true);
         }
         Ok(false)
     }
     fn read_block(&mut self) -> Res<Vec<u8>> {
         let mut height = vec![];
-        integer(&mut height, 1, self.next);
+        integer(&mut height, 1, self.reach.next());
         self.link.transmit(&message(1, &height))?;
         self.link.await_sync(3, 132 * 1024 * 1024)
     }
     pub fn next(&mut self) -> Res<Option<Vec<u8>>> {
-        while self.next <= self.lookahead {
+        while self.reach.ready() {
             match self.read_block() {
                 Ok(raw) => {
-                    self.next = self.next.wrapping_add(1);
+                    self.reach.took();
                     return Ok(Some(raw));
                 }
                 Err(reason) => {
@@ -527,7 +509,7 @@ impl Source {
     // Probe one alternative at a time while caught up. Keep the current
     // authenticated connection unless the candidate has the next block.
     fn probe(&mut self) -> Res<()> {
-        let Some(address) = self.backups.pop() else {
+        let Some(address) = self.peers.backup() else {
             return Ok(());
         };
         let Ok(mut link) = direct(&address, &self.chain, &[64]) else {
@@ -536,26 +518,23 @@ impl Source {
         let Ok((base, tip)) = range(&mut link) else {
             return Ok(());
         };
-        if base > self.next || tip < self.next {
-            self.backups.insert(0, address);
+        let mut reach = self.reach;
+        if !reach.passes(base, tip) {
+            self.peers.later(address);
             return Ok(());
         }
         if let Some(server) = &self.server {
             link.register(server, true)?;
         }
-        self.backups
-            .insert(0, std::mem::replace(&mut self.active, address));
+        self.peers.swap(address);
         self.link = link;
-        self.lookahead = tip;
+        self.reach = reach;
         Ok(())
     }
-    fn refresh(&mut self) -> Res<usize> {
+    fn refresh(&mut self) -> Res<()> {
         self.link.transmit(&message(4, &[]))?;
         let (base, tip) = range(&mut self.link)?;
-        if base > self.next {
-            return Err("peer pruned required block");
-        }
-        Ok(tip)
+        self.reach.grows(base, tip)
     }
 }
 
@@ -585,21 +564,18 @@ impl Follower {
                 }
                 continue;
             }
-            match self.source.refresh() {
-                Ok(tip) => self.source.lookahead = tip,
-                Err(reason) => {
-                    if !self.source.replace()? {
-                        return Err(reason);
-                    }
-                }
+            if let Err(reason) = self.source.refresh()
+                && !self.source.replace()?
+            {
+                return Err(reason);
             }
-            if self.source.lookahead < self.source.next
+            if !self.source.reach.ready()
                 && crate::os::since(self.last_probe) >= Duration::from_secs(2)
             {
                 self.source.probe()?;
                 self.last_probe = crate::os::now();
             }
-            if self.source.lookahead < self.source.next {
+            if !self.source.reach.ready() {
                 crate::os::sleep(Duration::from_millis(500));
             }
         }
@@ -708,8 +684,7 @@ fn gossip(link: Link, mut peer: crate::cat::Peer, shared: &Shared) -> Res<()> {
                 Received::Late => continue,
                 Received::Closed => return Err("CAT reader closed"),
             };
-            let raw = Reader { rest: &packet }.bytes()?;
-            let (kind, body) = Msg::parse(raw)?.variant()?;
+            let (kind, body) = reach::packet(&packet)?;
             match kind {
                 1 => {
                     let mut pong = vec![];
@@ -719,10 +694,10 @@ fn gossip(link: Link, mut peer: crate::cat::Peer, shared: &Shared) -> Res<()> {
                 }
                 2 => {}
                 3 => {
-                    let packet = Msg::parse(body)?;
+                    let (channel, data) = reach::part(body)?;
                     let replies = {
                         let mut state = crate::os::lock(&shared);
-                        peer.receive(&mut state, packet.n(1), packet.b(3))?
+                        peer.receive(&mut state, channel, data)?
                     };
                     for (channel, reply) in replies {
                         write_cat(&stats, &mut writer, channel, &reply)?;
@@ -804,7 +779,7 @@ impl RoundListener {
 fn round_relay(address: &str, chain: &[u8], channels: &[u8], failed: Option<&str>) -> Res<Link> {
     let supports_rounds = |link: &Link| -> Res<bool> {
         let node = Msg::parse(&link.node)?;
-        Ok(channels.iter().all(|c| node.b(6).contains(c)))
+        Ok(reach::serves(node.b(6), channels))
     };
     let Some(seed) = address.strip_prefix("pex:") else {
         let link = dial(address, chain, channels)?;
