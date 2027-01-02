@@ -3,41 +3,15 @@ use crate::{
     Res,
     events::Results,
     hyperlane::{Kv, event, id, ism_exists, key, num, owner_error, quote, text},
-    proto::{Msg, bytes, message, scalar},
+    hyper_rules::{ROUTE_CREATE as CREATE, ROUTE_OWNER as OWNER, ROUTE_REMOVE as REMOVE, ROUTE_SET as SET},
+    proto::{Msg, message},
+    ism_routes::{self as routes, Route},
 };
-pub const TYPE: &[u8] = b"/hyperlane.core.interchain_security.v1.RoutingISM";
-const CREATE: &[u8] = b"/hyperlane.core.interchain_security.v1.MsgCreateRoutingIsm";
-const SET: &[u8] = b"/hyperlane.core.interchain_security.v1.MsgSetRoutingIsmDomain";
-const REMOVE: &[u8] = b"/hyperlane.core.interchain_security.v1.MsgRemoveRoutingIsmDomain";
-const OWNER: &[u8] = b"/hyperlane.core.interchain_security.v1.MsgUpdateRoutingIsmOwner";
-pub fn signer(url: &[u8]) -> usize {
-    match url {
-        CREATE => 1,
-        SET | REMOVE => 3,
-        OWNER => 2,
-        _ => 0,
-    }
-}
-fn save(core: &mut Kv, addr: &[u8], owner: &[u8], routes: &[(usize, Vec<u8>)]) -> Res<()> {
-    let mut record = message(1, addr);
-    scalar(&mut record, 2, owner);
-    for (domain, target) in routes {
-        let mut route = message(1, target);
-        crate::proto::integer(&mut route, 2, *domain);
-        bytes(&mut record, 3, &route);
-    }
-    let mut any = message(1, TYPE);
-    bytes(&mut any, 2, &record);
-    core.set(key(&[1, 0], id(addr)?), any);
+pub use crate::{hyper_rules::routing_signer as signer, ism_routes::TYPE};
+
+fn save(core: &mut Kv, addr: &[u8], owner: &[u8], list: &[Route]) -> Res<()> {
+    core.set(key(&[1, 0], id(addr)?), routes::record(addr, owner, list));
     Ok(())
-}
-fn read_routes(record: &Msg) -> Res<Vec<(usize, Vec<u8>)>> {
-    let mut routes = vec![];
-    for raw in record.many(3) {
-        let r = Msg::parse(raw)?;
-        routes.push((r.n(2), r.b(1).to_vec()));
-    }
-    Ok(routes)
 }
 fn set_event(out: &mut Results, owner: &[u8], addr: &[u8], domain: usize, target: &[u8]) {
     event(
@@ -68,7 +42,7 @@ pub fn execute(
     let owner = m.b(signer(url));
     if url == CREATE {
         let (_, addr) = core.next(4, 1)?;
-        let mut routes = Vec::new();
+        let mut list = Vec::new();
         let mut domains = crate::maps::BTreeSet::new();
         for raw in m.many(2) {
             let r = Msg::parse(raw)?;
@@ -87,15 +61,15 @@ pub fn execute(
                     format!("ISM {} not found: unknown ism id", text(r.b(1))?),
                 );
             }
-            routes.push((d, r.b(1).to_vec()));
+            list.push((d, r.b(1).to_vec()));
         }
-        save(core, &addr, owner, &routes)?;
+        save(core, &addr, owner, &list)?;
         event(
             out,
             url,
             &[(b"ism_id", quote(&addr)), (b"owner", quote(owner))],
         );
-        for (d, target) in routes {
+        for (d, target) in list {
             set_event(out, owner, &addr, d, &target);
         }
         return Ok(message(1, &addr));
@@ -123,7 +97,7 @@ pub fn execute(
             ),
         );
     }
-    let mut routes = read_routes(&record)?;
+    let mut list = routes::read(&record)?;
     let mut next = owner;
     if url == OWNER {
         next = m.b(3);
@@ -142,7 +116,7 @@ pub fn execute(
             ],
         );
     } else if url == REMOVE {
-        routes.retain(|(d, _)| *d != m.n(2));
+        list = routes::without(list, m.n(2));
         event(
             out,
             url,
@@ -162,17 +136,11 @@ pub fn execute(
                 format!("ISM {} not found: unknown ism id", text(target)?),
             );
         }
-        if let Some(route) = routes.iter_mut().find(|r| r.0 == domain) {
-            // v9 updates a copy of the route and still emits the event.
-            if !legacy {
-                route.1 = target.to_vec();
-            }
-        } else {
-            routes.push((domain, target.to_vec()));
-        }
+        // v9 updates a copy of the route and still emits the event.
+        routes::put(&mut list, domain, target.to_vec(), legacy);
         set_event(out, owner, addr, domain, target);
     }
-    save(core, record.b(1), next, &routes)?;
+    save(core, record.b(1), next, &list)?;
     Ok(vec![])
 }
 
@@ -189,12 +157,12 @@ pub fn resolve(
         let i = id(&target)?;
         // The type names the module that verifies the message. The number may
         // still belong to an ISM of another module.
-        let routes = crate::table::part(&target, 42, 8) == b"00000001";
+        let routed = crate::table::part(&target, 42, 8) == b"00000001";
         // A route is a pure function of stored state, so a repeated ISM starts
         // the same lap again. Go follows it until the gas runs out. Charge the
         // whole laps at once, then let the last partial lap fail in this loop.
         let start = crate::gas::lend(&core.gas)?.used;
-        if routes && let Some(first) = seen.insert(i, start) {
+        if routed && let Some(first) = seen.insert(i, start) {
             if crate::gas::lend(&core.gas)?.limit == usize::MAX {
                 *code = 4;
                 *why = Some(format!(
@@ -209,7 +177,7 @@ pub fn resolve(
             seen.clear();
         }
         crate::gas::lend(&core.gas)?.charge(10000, "ism verification")?;
-        if !routes {
+        if !routed {
             return Ok(target);
         }
         let raw = core.get(&key(&[1, 0], i))?;
@@ -223,9 +191,9 @@ pub fn resolve(
             return Err("invalid routing ism");
         }
         let record = Msg::parse(any.b(2))?;
-        let routes = read_routes(&record)?;
-        if let Some((_, next)) = routes.into_iter().find(|r| r.0 == origin) {
-            target = next;
+        let mut list = routes::read(&record)?;
+        if let Some(i) = routes::find(&list, origin) {
+            target = list.swap_remove(i).1;
         } else {
             *code = 8;
             *why = Some(format!(
