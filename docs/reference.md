@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-388 modules have contracts too. Their functions do what `specs/` says.
+404 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -212,7 +212,19 @@ for a good tree, as its row says:
 | `prop_room.rt` | What one peer can make the block propagation remember. It is at most 24 proposals of 8 MiB together that wait for a check, 16 heights with 32 rounds each, and 20,000 offers of parts. A waiting proposal never takes the place of one with a lower height. |
 | `prop_block.rt` | A block that the block propagation collects. A part of the block is kept only if its proof leads to the root of the header that was proposed, and only once. A block is complete only if each of its parts is here. |
 | `prop_rounds.rt` | The blocks that the block propagation collects, by height and round. A height has at most 16 blocks. A round has one proposed block, and a second one is refused. |
+| `outcome_json.rt` | The JSON form of a simulation: the gas, the events, and the answer to each message with the fields of its type. Each part has the exact text, and the lists keep their order. |
+| `keeper_params.rt` | The parameters that a vote sets for accounts, rewards, penalties and the least gas price. An accepted record has the fields of the message in the layout of the SDK, and each share in it is from zero to one. The texts of the refusals are tested only. |
+| `query_fault.rt` | The errors of the queries that come from another chain. The end of the reason gives the code, and the answer leaves that end out when it is one of the three common ones. |
+| `state_edit.rt` | Changes of records during an upgrade. One field gets its new value, and the others stay as they are and in their order. A commission goes up to the new minimum only when it is below it. |
+| `account_import.rt` | The records that a genesis file gives for accounts with a schedule, public keys, the metadata of denominations and the parameters of staking. Each record has the values of the file, in its order. |
+| `gov_contents.rt` | Why governance refuses the content of an old proposal or the metadata of a new one. Content passes only with a title, a text, and a good plan, list of changes or client state for its type. |
+| `blob_payment.rt` | What a transaction with blobs agrees with. Its gas is the largest one that a message needs, and each blob has the namespace, version, size and signer that the payment says. |
 | `cat_rules.rt` | The messages and the decisions of the CAT mempool. A key has 32 bytes and a signer 1 to 64. Announced transactions are requested only when they follow without a gap, at most 30 ahead. At most 19 peers get an announcement. |
+| `hyper_views.rt` | What queries show of the stores of Hyperlane, and the records and texts of the module that checks zero-knowledge proofs |
+| `hyper_genesis.rt` | The records of Hyperlane that a genesis file gives as JSON |
+| `hyper_fees.rt` | The numbers of Hyperlane: amounts, the price of gas on the other chain, the limits of fees, and collateral |
+| `ibc_faults.rt` | The errors about IBC packets, channels and proofs, in the words of ibc-go |
+| `ibc_packets.rt` | Records of IBC: packets and transfers that the chain sends, and what it keeps of a packet that it forwards |
 | `hyper_moves.rt` | what the messages of Hyperlane and Warp change |
 | `ibc_upgrades.rt` | the records and the rules of an IBC channel upgrade |
 | `ibc_events.rt` | the events of IBC messages, with the names and the order of ibc-go |
@@ -298,6 +310,10 @@ for a good tree, as its row says:
 | `v046_entry.rt` | The checks of a transaction that need no store, before app version 4. |
 | `v046_bridge.rt` | Records and checks of the bridge of app version 1. |
 | `v046_ibc_rules.rt` | The errors and records of transfers, connections and interchain accounts, before app version 4. |
+| `v046_audits.rt` | The invariants of the crisis module before app version 4, and the texts of the broken ones. |
+| `v046_stake_rules.rt` | The rules for the messages of the staking module before app version 4, and its errors. |
+| `v046_values.rt` | The rules for the values of parameters before app version 4, with the errors of Go. |
+| `v046_openings.rt` | The rules for the messages of connections, channels and packets before app version 4. |
 | `v046_light_rules.rt` | The checks and errors of light clients of ibc-go v6. |
 | `v046_start.rt` | The modules and fields of a genesis file, before app version 4. |
 | `frozen_rules.rt` | The messages and fees of accounts with exposed keys. |

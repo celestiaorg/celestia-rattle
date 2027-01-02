@@ -8,6 +8,7 @@ use crate::{
         self, CLAIM, CONFIG, CREATE, ENROLL, IGP, ISM, MOVE_IGP, NATIVE, NOOP, PAY, REMOTE, SET, SET_TOKEN, SYNTH, TOKEN, UNROLL,
         empty_tree, token_bytes,
     },
+    hyper_fees::{self, below_zero, claimable, coin_error, int, optional, over_fee},
     hyper_moves::{self, Hook, changes_token, next_owner, place},
     mailbox,
     proto::{Msg, bytes, first, integer, message, scalar},
@@ -15,6 +16,7 @@ use crate::{
 };
 
 pub(crate) use crate::hyper_rules::MERKLE;
+pub use crate::hyper_fees::{amount, gas_cost, num, panic, quote};
 // The field with the signer is shared by direct transactions, authz and proposal validation.
 pub use crate::hyper_rules::{FORWARD, PROCESS, derive, owner_error, signer, supports};
 
@@ -60,38 +62,13 @@ impl Block {
 fn string(raw: &[u8]) -> String {
     crate::txdecode::go_string(raw)
 }
-// The text of a Go panic that stops a handler.
-pub fn panic(err: &str) -> Option<&'static str> {
-    match err {
-        "nil integer" => Some("runtime error: invalid memory address or nil pointer dereference"),
-        "SDK number out of range" => Some("integer overflow"),
-        _ => None,
-    }
-}
-
-// Decoding leaves an omitted integer nil. Go panics when it is first used.
-fn int(raw: &[u8]) -> Res<Value> {
-    if raw.is_empty() {
-        return Err("nil integer");
-    }
-    Value::digits(&crate::txdecode::canonical_int(raw)?, false)
-}
 // sdk.NewCoins drops a zero coin and panics on any other invalid one.
 fn coin_set(gas: &RefCell<Meter>, coin: &Msg) -> Res<Value> {
     let n = int(coin.b(2))?;
-    if n.zero() {
-        return Ok(n);
+    match coin_error(coin.b(1), &n) {
+        None => Ok(n),
+        Some(reason) => Err(crate::gas::lend(gas)?.reject(111222, reason)),
     }
-    let name = string(coin.b(1));
-    let shown = format!("{}{name}", n.text(false));
-    let reason = if bank::denom(coin.b(1)).is_err() {
-        format!("invalid denom: {name}")
-    } else if n.cmp(&Value::default()).is_lt() {
-        format!("coin {shown} amount is not positive")
-    } else {
-        return Ok(n);
-    };
-    Err(crate::gas::lend(gas)?.reject(111222, format!("invalid coin set {shown}: {reason}")))
 }
 pub use crate::mailbox::{digest, domain, hex, key};
 pub fn text(raw: &[u8]) -> Res<&str> {
@@ -99,19 +76,6 @@ pub fn text(raw: &[u8]) -> Res<&str> {
 }
 pub fn id(raw: &[u8]) -> Res<usize> {
     mailbox::id(raw).ok_or("invalid Hyperlane address")
-}
-pub fn quote(raw: &[u8]) -> Vec<u8> {
-    crate::amino::quote(raw).into_bytes()
-}
-fn optional(raw: &[u8]) -> Vec<u8> {
-    if raw.is_empty() {
-        b"null".to_vec()
-    } else {
-        quote(raw)
-    }
-}
-pub fn num(n: usize) -> Vec<u8> {
-    n.to_string().into_bytes()
 }
 
 use std::cell::RefCell;
@@ -856,23 +820,6 @@ impl Funds<'_> {
     }
 }
 
-pub fn amount(raw: &[u8]) -> Res<Value> {
-    let n = Value::digits(raw, false)?;
-    if n.cmp(&Value::default()).is_lt() {
-        return Err("negative amount");
-    }
-    Ok(n)
-}
-
-fn claimable<'a>(igp: &Msg<'a>) -> Res<Vec<(&'a [u8], String)>> {
-    let mut coins = Vec::new();
-    for raw in igp.many(4) {
-        let coin = Msg::parse(raw)?;
-        coins.push((bank::denom(coin.b(1))?, amount(coin.b(2))?.text(false)));
-    }
-    Ok(coins)
-}
-
 fn store_igp(core: &mut Kv, igp: &Msg, coins: &[(&[u8], String)]) -> Res<()> {
     let mut v = hyper_rules::igp_record(igp, igp.b(2));
     for (d, n) in coins {
@@ -950,7 +897,7 @@ fn pay_direct(
         (m.b(5).to_vec(), cap)
     } else {
         let (gas, cost, denom) = quote_gas(core, hook, dest, m.b(5), why)?;
-        over_fee(&fee, &cap, &denom, &cost, why)?;
+        check_fee(&fee, &cap, &denom, &cost, why)?;
         (gas.text(false).into_bytes(), cost)
     };
     let raw = core.lookup(&k, why, missing)?;
@@ -1027,15 +974,7 @@ fn claim(
 }
 
 fn collateral(warp: &mut Kv, t: &Msg, n: &str, deposit: bool) -> Res<()> {
-    if t.n(3) != 1 {
-        return Err("unsupported Warp token");
-    }
-    let next = if deposit {
-        crate::limits::add(t.b(6), n.as_bytes())?
-    } else {
-        crate::limits::balance_difference(t.b(6), n.as_bytes())?
-            .ok_or("invalid collateral balance")?
-    };
+    let next = hyper_fees::collateral(t, n, deposit)?;
     let v = token_bytes(t, t.b(2), &next, t.b(7));
     warp.set(key(&[1], id(t.b(1))?), v);
     Ok(())
@@ -1129,7 +1068,7 @@ fn quote_gas(
         format!("remote domain {dest} is not supported")
     })?;
     let (gas, cost) = gas_cost(&raw, &int(limit)?)?;
-    if cost.cmp(&Value::default()).is_lt() {
+    if below_zero(&cost) {
         *why = Some(format!("negative coin amount: {}", cost.text(false)));
         return Err("negative gas payment");
     }
@@ -1137,34 +1076,18 @@ fn quote_gas(
 }
 
 // Go compares coin sets, so a free payment fits any fee denomination.
-fn over_fee(
+fn check_fee(
     fee: &Msg,
     cap: &Value,
     denom: &[u8],
     cost: &Value,
     why: &mut Option<String>,
 ) -> Res<()> {
-    if cost.zero() || (fee.b(1) == denom && !cost.cmp(cap).is_gt()) {
+    if hyper_fees::fits(fee.b(1), cap, denom, cost) {
         return Ok(());
     }
-    *why = Some(format!(
-        "required payment exceeds max hyperlane fee: {}{}",
-        cost.text(false),
-        string(denom)
-    ));
+    *why = Some(over_fee(cost, denom));
     Err("gas payment exceeds max fee")
-}
-
-pub fn gas_cost(raw: &[u8], limit: &Value) -> Res<(Value, Value)> {
-    let cfg = Msg::parse(raw)?;
-    let oracle = Msg::parse(cfg.b(2))?;
-    let gas = limit.int_sum(&int(cfg.b(3))?)?;
-    // The SDK checks the 256-bit bound before dividing by the exchange scale.
-    let cost = gas
-        .int_product(&int(oracle.b(2))?)?
-        .int_product(&int(oracle.b(1))?)?
-        .int_quotient(&int(b"10000000000")?)?;
-    Ok((gas, cost))
 }
 
 fn collect(
@@ -1193,9 +1116,7 @@ fn collect(
     )?;
     let mut coins = claimable(igp)?;
     if let Some(coin) = coins.iter_mut().find(|coin| coin.0 == denom) {
-        coin.1 = amount(coin.1.as_bytes())?
-            .int_sum(&amount(cost.as_bytes())?)?
-            .text(false);
+        coin.1 = hyper_fees::sum(coin.1.as_bytes(), cost.as_bytes())?;
     } else {
         coins.push((denom, cost));
         coins.sort();
@@ -1373,7 +1294,7 @@ fn remote(
                 // App v9 compares only payments in the denomination of the fee.
                 let other = legacy && fee.b(1) != denom;
                 if !other {
-                    over_fee(&fee, &left, &denom, &cost, why)?;
+                    check_fee(&fee, &left, &denom, &cost, why)?;
                     spent = spent.int_sum(&cost)?;
                 }
                 let raw = core.get(&key(&[2, 1], id(hook)?))?;
@@ -1674,20 +1595,12 @@ fn quote_dispatch(
     })?;
     let mb = Msg::parse(&raw)?;
     hooks_set(&mb, why)?;
-    let mut cost = Value::default();
-    let mut denom = b"utia".to_vec();
-    let mut mixed = false;
+    let mut total = hyper_fees::Quote { cost: Value::default(), unit: b"utia".to_vec(), mixed: false };
     for hook in dispatch_hooks(&mb, hook)? {
         match hyper_moves::hook(hook) {
             Some(Hook::Gas) => {
                 let (_, price, unit) = quote_gas(core, hook, dest, limit, why)?;
-                if !price.zero() {
-                    mixed |= !cost.zero() && unit != denom;
-                    denom = unit;
-                    if !mixed {
-                        cost = cost.int_sum(&price)?;
-                    }
-                }
+                total = hyper_fees::with(total, price, unit)?;
             }
             Some(_) => (),
             None => {
@@ -1696,11 +1609,11 @@ fn quote_dispatch(
             }
         }
     }
-    if mixed {
+    if total.mixed {
         *why = Some("multi-denom IGP fees not supported".into());
         return Err("multiple gas denominations");
     }
-    Ok((cost, denom))
+    Ok((total.cost, total.unit))
 }
 
 fn forward(
