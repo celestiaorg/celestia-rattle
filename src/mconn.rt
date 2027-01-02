@@ -3,12 +3,12 @@
 // bounded queues, so a slow peer never blocks the code that feeds it.
 use crate::{
     Res,
+    clocks::{self, Clock, Flow, Link},
     intake::{Input, Packet, parse},
     net_info::Connection as Stats,
-    os::{Instant, Mutex, MutexGuard, Signal, lock},
+    os::{Mutex, MutexGuard, Signal, lock},
     outgoing::Outgoing,
     packing,
-    peer_pace::{Budget, SAMPLE},
     proto::message,
     secret::{FrameReader, FrameWriter, delimited},
     varint, wire,
@@ -59,40 +59,10 @@ impl Default for Config {
 const BATCH: usize = 32;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
-const STATS: Duration = Duration::from_secs(2);
-
-struct Flow {
-    start: Instant,
-    budget: Budget,
-}
-impl Flow {
-    fn new(rate: u64) -> Self {
-        Self {
-            start: crate::os::now(),
-            budget: Budget::new(rate),
-        }
-    }
-    fn add(&mut self, n: usize) {
-        self.budget.add(n);
-    }
-    // The time left until this sample period has room for another packet.
-    fn wait(&mut self, now: Instant) -> Duration {
-        let passed = now.saturating_duration_since(self.start).as_nanos();
-        if passed >= SAMPLE {
-            self.start = now;
-        }
-        Duration::from_nanos(self.budget.wait(passed))
-    }
-}
 
 struct State {
     channels: Outgoing,
-    pong_due: bool,
-    pong_by: Option<Instant>,
-    flush_by: Option<Instant>,
-    closed: Option<&'static str>,
-    // The writer sleeps on its condition variable.
-    idle: bool,
+    link: Link,
 }
 
 pub struct Connection {
@@ -125,14 +95,7 @@ impl Connection {
         Ok(Self {
             config: config.clone(),
             channels: channels.to_vec(),
-            state: Mutex::new(State {
-                channels: queues,
-                pong_due: false,
-                pong_by: None,
-                flush_by: None,
-                closed: None,
-                idle: false,
-            }),
+            state: Mutex::new(State { channels: queues, link: Link::new() }),
             work: Signal::new(),
             room: Signal::new(),
             socket: socket.try_clone().map_err(|_| "peer socket setup")?,
@@ -147,7 +110,7 @@ impl Connection {
     pub fn close(&self, reason: &'static str) {
         {
             let mut state = lock(&self.state);
-            state.closed.get_or_insert(reason);
+            state.link.close(reason);
             self.running.store(false, Ordering::Release);
         }
         let _ = self.socket.shutdown(Shutdown::Both);
@@ -156,11 +119,7 @@ impl Connection {
     }
     // Refuse new messages, send the queued ones and then close.
     pub fn flush_close(&self) {
-        let mut state = lock(&self.state);
-        state
-            .flush_by
-            .get_or_insert(crate::os::after(FLUSH_TIMEOUT));
-        drop(state);
+        lock(&self.state).link.flush(crate::os::after(FLUSH_TIMEOUT));
         self.work.notify_all();
         self.room.notify_all();
     }
@@ -172,7 +131,7 @@ impl Connection {
             return false;
         };
         loop {
-            if state.closed.is_some() || state.flush_by.is_some() {
+            if state.link.refuses() {
                 return false;
             }
             if state.channels.push(i, message) {
@@ -184,7 +143,7 @@ impl Connection {
             }
             state = self.room.wait(&self.state, state, left);
         }
-        let wake = std::mem::take(&mut state.idle);
+        let wake = state.link.wake();
         drop(state);
         if wake {
             self.work.notify_all();
@@ -203,9 +162,9 @@ impl Connection {
 
     // Runs on the writer thread until the connection closes.
     pub fn write_loop(&self, mut writer: FrameWriter) {
-        let mut flow = Flow::new(self.config.send_rate);
-        let mut ping = crate::os::after(self.config.ping);
-        let mut decay = crate::os::after(STATS);
+        let start = crate::os::now();
+        let mut flow = Flow::new(self.config.send_rate, start);
+        let mut clock = Clock::new(start, self.config.ping);
         let mut out = vec![];
         let mut sent: Vec<(u8, usize)> = vec![];
         loop {
@@ -213,27 +172,22 @@ impl Connection {
             sent.clear();
             let mut state = lock(&self.state);
             loop {
-                if state.closed.is_some() {
+                if state.link.closed.is_some() {
                     return;
                 }
                 let now = crate::os::now();
-                if state.pong_by.is_some_and(|by| now >= by) {
+                if state.link.silent(now) {
                     drop(state);
                     return self.close("pong timeout");
                 }
-                if now >= decay {
+                if clock.decays(now) {
                     state.channels.decay();
-                    decay = crate::os::later(now, STATS);
                 }
-                if std::mem::take(&mut state.pong_due) {
+                if state.link.answers() {
                     wire::frame(&mut out, &message(2, &[]));
                 }
-                if now >= ping {
+                if clock.pings(&mut state.link, now, self.config.ping, self.config.pong) {
                     wire::frame(&mut out, &message(1, &[]));
-                    state
-                        .pong_by
-                        .get_or_insert(crate::os::later(now, self.config.pong));
-                    ping = crate::os::later(now, self.config.ping);
                 }
                 let pending = state.channels.pending();
                 let throttle = flow.wait(now);
@@ -248,21 +202,14 @@ impl Connection {
                 if !out.is_empty() {
                     break;
                 }
-                if state.flush_by.is_some_and(|by| !pending || now >= by) {
+                if state.link.finished(pending, now) {
                     drop(state);
                     return self.close("stopped");
                 }
-                let mut until = ping.min(decay);
-                if let Some(by) = state.pong_by {
-                    until = until.min(by);
-                }
-                if pending {
-                    until = until.min(crate::os::later(now, throttle));
-                }
-                state.idle = !pending;
-                let left = until.saturating_duration_since(now);
+                let left = clock.sleep(&state.link, now, pending, throttle);
+                state.link.idle = !pending;
                 state = self.work.wait(&self.state, state, left);
-                state.idle = false;
+                state.link.idle = false;
             }
             drop(state);
             if !sent.is_empty() {
@@ -272,11 +219,10 @@ impl Connection {
                 return self.close(reason);
             }
             flow.add(out.len());
-            let mut control = out.len();
             for (channel, size) in &sent {
                 self.stats.outgoing(*channel as usize, *size);
-                control = control.wrapping_sub(*size);
             }
+            let control = clocks::control(out.len(), &sent);
             if control > 0 {
                 self.stats.outgoing(usize::MAX, control);
             }
@@ -296,7 +242,7 @@ impl Connection {
         for spec in &self.channels {
             input.open(spec.id, spec.capacity);
         }
-        let mut flow = Flow::new(self.config.recv_rate);
+        let mut flow = Flow::new(self.config.recv_rate, crate::os::now());
         let largest = packing::largest(self.config.payload);
         let mut step = || -> Res<()> {
             let throttle = flow.wait(crate::os::now());
@@ -309,10 +255,10 @@ impl Connection {
             self.stats.incoming(size);
             match parse(&raw)? {
                 Packet::Ping => {
-                    lock(&self.state).pong_due = true;
+                    lock(&self.state).link.pong_due = true;
                     self.work.notify_all();
                 }
-                Packet::Pong => lock(&self.state).pong_by = None,
+                Packet::Pong => lock(&self.state).link.pong_by = None,
                 Packet::Data(channel, eof, data) => {
                     let i = input.find(channel)?;
                     if let Some(id) = input.starts(i) {
@@ -328,7 +274,7 @@ impl Connection {
         loop {
             if let Err(reason) = step() {
                 self.close(reason);
-                return lock(&self.state).closed.unwrap_or(reason);
+                return lock(&self.state).link.closed.unwrap_or(reason);
             }
         }
     }
@@ -337,6 +283,7 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os::Instant;
     use crate::outgoing::QUEUE_BYTES;
     use crate::secret::{self, Session};
     use std::{sync::mpsc, thread::JoinHandle};

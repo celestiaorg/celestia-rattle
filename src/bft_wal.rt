@@ -5,10 +5,11 @@
 // oldest files are deleted. #ENDHEIGHT marks that the block store has a block.
 use crate::{
     Res,
-    bft_types::{Message, SECOND, read_stamp, stamp},
+    bft_types::{Message, read_stamp, stamp},
     proto::Msg,
     record::{self, Next},
-    table::{self, at, tail},
+    log_rows::{self, Sizes},
+    table::{self, at},
     ticker::Timeout,
     wal_rows,
 };
@@ -18,9 +19,6 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-
-const BUFFER: usize = 40960;
-const FLUSH: i128 = 2 * SECOND;
 
 pub enum Record {
     // A new step: height, round and name. Replay ignores it.
@@ -237,13 +235,7 @@ pub struct FileWal {
     head: PathBuf,
     file: File,
     buffer: Vec<u8>,
-    // The size of the head on disk, and the part of it that is durable.
-    size: u64,
-    synced: u64,
-    // The rotated files, oldest first.
-    old: Vec<(usize, u64)>,
-    limits: (u64, u64),
-    since: Option<i128>,
+    sizes: Sizes,
     failed: bool,
     checksum: Checksum,
 }
@@ -301,11 +293,7 @@ impl FileWal {
             head: head.to_path_buf(),
             file,
             buffer: vec![],
-            size,
-            synced: size,
-            old,
-            limits,
-            since: None,
+            sizes: Sizes::new(size, old, limits),
             failed: false,
             checksum: Checksum::new(),
         };
@@ -317,7 +305,7 @@ impl FileWal {
     // A new log starts with the end of height 0. Go also writes this marker
     // when only the head is empty, and then hides the records of height 1.
     fn start(&mut self, now: i128) -> Res<()> {
-        if self.size == 0 && self.old.is_empty() {
+        if self.sizes.is_new() {
             self.write(now, &[Record::EndHeight(0)])?;
             self.sync()?;
         }
@@ -342,7 +330,7 @@ impl FileWal {
             .write_all(&self.buffer)
             .map_err(|_| "cannot write consensus WAL")?;
         self.failed = false;
-        self.size = self.size.wrapping_add(self.buffer.len() as u64);
+        self.sizes.wrote(self.buffer.len());
         self.buffer.clear();
         Ok(())
     }
@@ -351,48 +339,50 @@ impl FileWal {
     fn rotate(&mut self) -> Res<()> {
         self.sync()?;
         self.failed = true;
-        let index = self.old.last().map_or(0, |f| f.0.wrapping_add(1));
+        let index = self.sizes.next();
         fs::rename(&self.head, indexed(&self.head, index))
             .map_err(|_| "cannot rotate consensus WAL")?;
-        self.old.push((index, self.size));
-        (self.file, self.size) = open(&self.head)?;
-        self.synced = self.size;
+        self.sizes.rotated(index);
+        let size;
+        (self.file, size) = open(&self.head)?;
+        self.sizes.cut(size);
         self.sync_directory()?;
         self.failed = false;
         self.prune()
     }
     fn prune(&mut self) -> Res<()> {
-        while self.limits.1 > 0 && !self.old.is_empty() && self.total() >= self.limits.1 {
-            match fs::remove_file(indexed(&self.head, self.old[0].0)) {
+        while let Some(index) = self.sizes.excess() {
+            match fs::remove_file(indexed(&self.head, index)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err("cannot remove old consensus WAL");
                 }
                 _ => {}
             }
-            self.old.remove(0);
+            self.sizes.drop_first();
         }
         Ok(())
     }
     pub fn total(&self) -> u64 {
-        self.size
-            .wrapping_add(self.old.iter().fold(0u64, |n, f| n.wrapping_add(f.1)))
+        self.sizes.total()
     }
     pub fn first(&self) -> usize {
-        self.old.first().map_or(0, |f| f.0)
+        self.sizes.first()
     }
     // The head and its durable size. Crash tests damage what follows.
     pub fn durable(&self) -> (PathBuf, u64) {
-        (self.head.clone(), self.synced)
+        (self.head.clone(), self.sizes.durable())
     }
     fn reader(&self, from: usize) -> Res<Reader> {
         let head = File::open(&self.head).map_err(|_| "cannot open consensus WAL")?;
         Ok(Reader {
-            files: tail(&self.old, from)
+            files: self
+                .sizes
+                .from(from)
                 .iter()
                 .map(|f| (indexed(&self.head, f.0), f.1))
                 .collect(),
             next: 0,
-            head: Some(head.take(self.size)),
+            head: Some(head.take(self.sizes.head())),
             current: None,
             checksum: self.checksum.clone(),
             pos: 0,
@@ -402,7 +392,7 @@ impl FileWal {
         self.flush().map_err(WalError::Io)?;
         let mut last = -1;
         // The marker is usually near the end, so start with the newest file.
-        for from in (0..=self.old.len()).rev() {
+        for from in (0..=self.sizes.count()).rev() {
             let mut reader = self.reader(from).map_err(WalError::Io)?;
             loop {
                 match reader.read() {
@@ -417,7 +407,7 @@ impl FileWal {
                     Err(e) => return Err(e),
                 }
             }
-            if last > 0 && last < height {
+            if log_rows::passed(last, height) {
                 break;
             }
         }
@@ -454,13 +444,11 @@ impl Wal for FileWal {
             let mut raw = vec![];
             self.frame(time, record, &mut raw)?;
             self.buffer.extend_from_slice(&raw);
-            self.since.get_or_insert(time);
-            if self.buffer.len() >= BUFFER {
+            self.sizes.waits(time);
+            if Sizes::full(self.buffer.len()) {
                 self.flush()?;
             }
-            if self.limits.0 > 0
-                && self.size.wrapping_add(self.buffer.len() as u64) >= self.limits.0
-            {
+            if self.sizes.rotates(self.buffer.len()) {
                 self.rotate()?;
             }
         }
@@ -468,7 +456,7 @@ impl Wal for FileWal {
     }
     fn sync(&mut self) -> Res<()> {
         self.flush()?;
-        if self.synced < self.size {
+        if self.sizes.behind() {
             // After a failed fsync the kernel can drop the data. A second
             // fsync would then report success for records that are lost.
             self.failed = true;
@@ -476,9 +464,8 @@ impl Wal for FileWal {
                 .sync_all()
                 .map_err(|_| "cannot sync consensus WAL")?;
             self.failed = false;
-            self.synced = self.size;
         }
-        self.since = None;
+        self.sizes.synced();
         Ok(())
     }
     fn after(&mut self, height: i64) -> Result<Option<Reader>, WalError> {
@@ -486,7 +473,7 @@ impl Wal for FileWal {
     }
     fn repair(&mut self) -> Res<()> {
         self.sync()?;
-        let mut reader = self.reader(self.old.len())?;
+        let mut reader = self.reader(self.sizes.count())?;
         let mut good = 0;
         loop {
             match reader.read() {
@@ -495,7 +482,7 @@ impl Wal for FileWal {
                 _ => break,
             }
         }
-        if good == self.size {
+        if good == self.sizes.head() {
             return Ok(());
         }
         // Go rewrites the head from the copy. Cutting it keeps the good
@@ -507,13 +494,12 @@ impl Wal for FileWal {
             .set_len(good)
             .and_then(|_| self.file.sync_all())
             .map_err(|_| "cannot repair consensus WAL")?;
-        self.size = good;
-        self.synced = good;
+        self.sizes.cut(good);
         let now = crate::os::wall().map_or(0, |d| d.as_nanos() as i128);
         self.start(now)
     }
     fn maintain(&mut self, now: i128) -> Res<()> {
-        if self.since.is_some_and(|t| now.wrapping_sub(t) >= FLUSH) {
+        if self.sizes.late(now) {
             return self.sync();
         }
         Ok(())

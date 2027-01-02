@@ -7,10 +7,11 @@ use crate::{
     hosts::AnySource,
     maps::BTreeSet,
     mconn::Channel,
-    os::{Instant, Mutex, Signal, lock},
+    os::{Mutex, Signal, lock},
     proto::{Msg, message},
     snapshot_pool::{FIELDS, Pool, Snapshot},
     switch::{Peer, Reactor, Switch},
+    sync_rows::{self, Search, Talk},
     sync_wire,
 };
 use std::{
@@ -20,7 +21,6 @@ use std::{
 };
 
 const TICK: Duration = Duration::from_millis(50);
-const DISCOVER: Duration = Duration::from_secs(15);
 // Requests that wait for the serving thread, for each peer.
 const WAITING: usize = 4;
 
@@ -36,11 +36,9 @@ enum Ask {
     List,
     Chunk(usize, usize, usize),
 }
-#[derive(Default)]
 struct State {
     pool: Pool,
-    // Whether we look for a snapshot, and when to ask all peers again.
-    discover: Option<Instant>,
+    discover: Search,
     // The peers that may still answer us with large messages.
     asked: BTreeSet<String>,
     asks: VecDeque<(Arc<Peer>, Ask)>,
@@ -59,8 +57,12 @@ impl Snapshots {
     // With `discover`, ask the peers for their snapshots from the start.
     pub fn new(discover: bool) -> Arc<Self> {
         let state = State {
-            discover: discover.then(crate::os::now),
-            ..State::default()
+            pool: Pool::default(),
+            discover: Search::new(discover.then(crate::os::now)),
+            asked: BTreeSet::new(),
+            asks: VecDeque::new(),
+            source: None,
+            stopped: false,
         };
         let snapshots = Arc::new(Self {
             state: Mutex::new(state),
@@ -83,7 +85,7 @@ impl Snapshots {
     // The snapshot is restored. Do not look for others.
     pub fn finish(&self) {
         let mut state = lock(&self.state);
-        state.discover = None;
+        state.discover.stop();
         state.asked.clear();
         state.pool = Pool::default();
     }
@@ -126,10 +128,7 @@ impl Snapshots {
             if state.stopped {
                 return;
             }
-            let discover = state.discover.is_some_and(|at| now >= at);
-            if discover {
-                state.discover = Some(crate::os::later(now, DISCOVER));
-            }
+            let discover = state.discover.asks(now);
             let requests = state.pool.requests(now);
             drop(state);
             if discover {
@@ -232,7 +231,7 @@ impl Reactor for Snapshots {
     }
     fn add_peer(&self, peer: &Arc<Peer>) {
         let mut state = lock(&self.state);
-        if state.discover.is_some() {
+        if state.discover.is_on() {
             state.asked.insert(peer.id.clone());
             drop(state);
             peer.try_send(channels::SNAPSHOT.id, &Arc::new(message(1, &[])));
@@ -249,28 +248,19 @@ impl Reactor for Snapshots {
         dialing::limit(lock(&self.state).asked.contains(&peer.id), own.capacity)
     }
     fn receive(&self, channel: u8, peer: &Arc<Peer>, raw: Vec<u8>) -> Res<()> {
-        let m = Msg::capped(&raw, FIELDS)?;
-        let (tag, body) = m
-            .last_message(&[1, 2, 3, 4])
-            .ok_or("missing or invalid state sync message")?;
-        let snapshots = channel == channels::SNAPSHOT.id;
-        match tag {
-            1 if snapshots => self.ask(peer, Ask::List),
-            2 if snapshots => {
+        match sync_rows::talk(&raw, channel == channels::SNAPSHOT.id)? {
+            Talk::List => self.ask(peer, Ask::List),
+            Talk::Offer(body) => {
                 let snapshot = Snapshot::parse(body)?;
                 let mut state = lock(&self.state);
-                if state.discover.is_some() {
+                if state.discover.is_on() {
                     if let Some(snapshot) = snapshot {
                         state.pool.offer(&peer.id, snapshot);
                     }
                 }
             }
-            3 if !snapshots => {
-                let (height, format, index) = sync_wire::asked(&Msg::capped(body, FIELDS)?)?;
-                self.ask(peer, Ask::Chunk(height, format, index));
-            }
-            4 if !snapshots => self.chunk(peer, body)?,
-            _ => return Err("state sync message on the wrong channel"),
+            Talk::Ask(height, format, index) => self.ask(peer, Ask::Chunk(height, format, index)),
+            Talk::Chunk(body) => self.chunk(peer, body)?,
         }
         Ok(())
     }

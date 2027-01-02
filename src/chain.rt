@@ -3,10 +3,12 @@
 use crate::{
     Res,
     abci::App,
+    chain_checks, chain_rows as rows,
     follow,
     proposer::Committee,
     proto::{Msg, bytes, integer, message, scalar},
     sha256::hash,
+    stage_rules,
     succession::{Facts, Saved, Start, Succession, commit_time, permitted, standard, voted},
     tip::{Head, Tip},
     wire::{Reader, frame},
@@ -56,7 +58,7 @@ impl Chain {
         if !Msg::parse(&report)?.b(2).is_empty() || req.b(4) != crate::light::header_hash(&h) {
             return Err("wrong header hash");
         }
-        if req.n(5) != h.n(3) || req.b(6) != h.b(4) || req.b(7) != h.b(9) {
+        if !chain_checks::consistent(req, &h) {
             return Err("inconsistent block request");
         }
         let head = Head {
@@ -71,10 +73,8 @@ impl Chain {
             params: h.b(10),
         };
         self.line.accepts(&head, h.b(14), req.b(8), req.b(2))?;
-        for k in [2, 3, 4, 5, 6, 7, 8, 20] {
-            if proposal.n(k) != req.n(k) || proposal.many(k) != req.many(k) {
-                return Err("proposal metadata mismatch");
-            }
+        if !chain_checks::same_request(proposal, req) {
+            return Err("proposal metadata mismatch");
         }
         let proposed = proposal.many(1);
         let delivered = req.many(1);
@@ -83,8 +83,7 @@ impl Chain {
         }
         let mut txs = vec![];
         for (raw, tx) in proposed.iter().zip(delivered) {
-            let (inner, kind) = crate::txproof::inner(raw);
-            if tx != if kind == 2 { inner } else { *raw } {
+            if !chain_checks::executes(raw, tx) {
                 return Err("transaction mismatch");
             }
             if data {
@@ -418,34 +417,24 @@ impl Chain {
         if block.b(3).is_empty() {
             return Ok(());
         }
-        let mut context = message(2, self.tip().chain());
-        integer(&mut context, 3, self.tip().height().wrapping_sub(1));
-        integer(
-            &mut context,
-            4,
-            usize::try_from(self.tip().time()).map_err(|_| "unsupported evidence time")?,
-        );
-        integer(&mut context, 5, ev.n(1));
+        let time = usize::try_from(self.tip().time()).map_err(|_| "unsupported evidence time")?;
         let duration = Msg::parse(ev.b(2))?;
-        integer(
-            &mut context,
-            6,
+        let mut context = rows::limits(
+            self.tip().chain(),
+            self.tip().height().wrapping_sub(1),
+            time,
+            ev.n(1),
             duration
                 .n(1)
                 .saturating_mul(1000000000)
                 .saturating_add(duration.n(2)),
         );
-        integer(&mut context, 7, self.tip().height().wrapping_sub(1));
         for r in history {
-            let mut height = vec![];
             // State-synced histories start at H+1.
-            integer(&mut height, 1, Msg::parse(Msg::parse(r.b(1))?.b(1))?.n(3));
-            let mut trusted = height.clone();
-            bytes(&mut trusted, 2, Msg::parse(r.b(1))?.b(1));
-            bytes(&mut trusted, 3, r.b(3));
-            bytes(&mut context, 8, &trusted);
-            bytes(&mut height, 2, r.b(2));
-            bytes(&mut context, 9, &height);
+            let header = Msg::parse(r.b(1))?;
+            let height = Msg::parse(header.b(1))?.n(3);
+            bytes(&mut context, 8, &rows::trusted(height, header.b(1), r.b(3)));
+            bytes(&mut context, 9, &rows::set_at(height, r.b(2)));
         }
         for item in Msg::parse(block.b(3))?.many(1) {
             let mut query = message(1, item);
@@ -478,7 +467,7 @@ fn misbehavior(out: &mut Vec<u8>, tag: usize, list: &[u8]) -> Res<()> {
 // Extension payloads are separate from the seen commit. They appear only
 // in PrepareProposal and must never change the commit hash in the header.
 fn extended(set: &Msg, last: &Msg, chain: &[u8], activate: usize, ext: Vec<&[u8]>) -> Res<Vec<u8>> {
-    let active = activate != 0 && last.n(1) >= activate;
+    let active = rows::extends(last.n(1), activate);
     if ext.len() != if active { set.many(1).len() } else { 0 } {
         return Err("wrong extension count");
     }
@@ -487,17 +476,12 @@ fn extended(set: &Msg, last: &Msg, chain: &[u8], activate: usize, ext: Vec<&[u8]
     for (i, (raw, sig)) in set.many(1).iter().zip(last.many(4)).enumerate() {
         let v = Msg::parse(raw)?;
         let flag = Msg::parse(sig)?.n(1);
-        let mut val = message(1, v.b(1));
-        integer(&mut val, 3, v.n(3));
-        let mut vote = message(1, &val);
+        let mut vote = message(1, &rows::voter(v.b(1), v.n(3)));
         if active {
             let e = Msg::parse(ext.get(i).ok_or("wrong extension count")?)?;
             e.check_tags(&[10, 18], &[])?;
             if flag == 2 {
-                let mut m = vec![];
-                integer(&mut m, 2, last.n(1));
-                integer(&mut m, 3, last.n(2));
-                bytes(&mut m, 9, e.b(1));
+                let m = rows::signed_extension(last.n(1), last.n(2), e.b(1));
                 let doc = crate::validator::extension(&Msg::parse(&m)?, chain);
                 let pk = Msg::parse(v.b(2))?;
                 if e.b(2).len() != 64 || !crate::votes::verify(&pk, v.b(1), &doc, e.b(2)) {
@@ -545,11 +529,7 @@ impl Chain {
         }
         let params = Msg::parse(&self.params)?;
         let limits = Msg::parse(params.b(1))?;
-        let max = if limits.n(1) == usize::MAX {
-            128 * 1024 * 1024
-        } else {
-            limits.n(1)
-        };
+        let max = rows::largest(limits.n(1));
         let (budget, _) =
             crate::consensus::data_budget(max as i64, q.b(3).len() as i64, self.line.current().len());
         if budget < 0 {
@@ -574,9 +554,7 @@ impl Chain {
         if self.tip().height() > 1 && now <= self.tip().time() {
             return Err("non-increasing proposal time");
         }
-        let mut time = vec![];
-        integer(&mut time, 1, sec as usize);
-        integer(&mut time, 2, ns);
+        let time = rows::time(sec as usize, ns);
         let mut req = vec![];
         integer(&mut req, 1, budget as usize);
         if let Some(pool) = pool {
@@ -635,11 +613,8 @@ impl Chain {
         if data.len() > budget as usize {
             return Err("transaction data exceeds proposal budget");
         }
-        integer(&mut data, 5, selected.n(2));
-        bytes(&mut data, 6, selected.b(3));
-        let mut version = vec![];
-        integer(&mut version, 1, 11);
-        integer(&mut version, 2, Msg::parse(params.b(4))?.n(1));
+        data.extend_from_slice(&rows::square(selected.n(2), selected.b(3)));
+        let version = rows::version(Msg::parse(params.b(4))?.n(1));
         let mut header = message(1, &version);
         bytes(&mut header, 2, self.tip().chain());
         integer(&mut header, 3, self.tip().height());
@@ -690,7 +665,8 @@ pub fn transitions(data: &[u8]) -> Res<Vec<u8>> {
         let header = Msg::parse(rd.bytes()?)?;
         let resp = Msg::parse(rd.bytes()?)?;
         let hash = crate::light::header_hash(&header);
-        if header.n(3) != state.tip().height() || header.b(2) != state.tip().chain() || Msg::parse(id)?.b(1) != hash
+        if !chain_checks::next_header(&header, state.tip().height(), state.tip().chain())
+            || Msg::parse(id)?.b(1) != hash
         {
             return Err("wrong state transition target");
         }
@@ -725,17 +701,13 @@ fn calls(record: &Msg, parent: &[u8]) -> Res<[Vec<u8>; 2]> {
     let commit = if h.n(3) > 1 { voted(&Msg::parse(parent)?, &last)? } else { vec![] };
     let mut shared = message(2, &commit);
     misbehavior(&mut shared, 3, block.b(3))?;
-    bytes(&mut shared, 4, &crate::light::header_hash(&h));
-    integer(&mut shared, 5, h.n(3));
-    bytes(&mut shared, 6, h.b(4));
-    bytes(&mut shared, 7, h.b(9));
-    bytes(&mut shared, 8, h.b(14));
+    let hash = crate::light::header_hash(&h);
+    shared.extend_from_slice(&rows::heading(&hash, h.n(3), h.b(4), h.b(9), h.b(14)));
     let txs = d.many(1);
     let build = |tag: usize, stripped: bool| -> Vec<u8> {
         let mut tail = shared.clone();
         if tag == 17 {
-            integer(&mut tail, 9, d.n(5));
-            bytes(&mut tail, 10, d.b(6));
+            tail.extend_from_slice(&rows::asked_square(d.n(5), d.b(6)));
         }
         bytes(&mut tail, 20, block.b(1));
         // Full blocks are large, so write the length first and copy once.
@@ -805,7 +777,7 @@ pub fn verify_extended(
 ) -> Res<Vec<u8>> {
     let ec = Msg::parse(raw)?;
     ec.check_tags(&[8, 16, 26], &[34])?;
-    if enable == 0 || height < enable || height != ec.n(1) {
+    if !rows::extends(height, enable) || height != ec.n(1) {
         return Err("unexpected extended commit");
     }
     let (commit, extensions) = standard(&ec, height)?;
@@ -1010,12 +982,10 @@ impl Chain {
         trace.check_tags(&[58], &[])?;
         let decision = Msg::parse(trace.b(7))?;
         decision.check_tags(&[10, 18, 26], &[])?;
-        let mut record = message(1, decision.b(1));
-        bytes(&mut record, 2, &self.line.current().encode());
-        bytes(&mut record, 3, decision.b(2));
+        let mut record = rows::decision(decision.b(1), &self.line.current().encode(), decision.b(2));
         if !decision.many(3).is_empty() {
             let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-            if enable == 0 || self.tip().height() < enable {
+            if !rows::extends(self.tip().height(), enable) {
                 return Err("unexpected extended commit");
             }
             bytes(&mut record, 6, decision.b(3));
@@ -1058,8 +1028,7 @@ impl Chain {
         let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
         let id = crate::block::verify(r, self.tip().chain(), &self.line.current().root(), self.tip().height())?;
         if observed
-            && enable != 0
-            && self.tip().height() >= enable
+            && rows::extends(self.tip().height(), enable)
             && verify_extended(r.b(6), r.b(2), self.tip().chain(), self.tip().height(), enable)? != r.b(3)
         {
             return Err("inconsistent extended decision");
@@ -1080,13 +1049,8 @@ impl Chain {
         let current = self.line.current().encode();
         let root = self.line.current().root();
         let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-        let mut q = message(1, self.tip().chain());
-        integer(&mut q, 2, self.tip().height());
-        integer(&mut q, 3, trace.n(3));
-        bytes(&mut q, 4, &self.timeouts);
-        bytes(&mut q, 5, &current);
-        bytes(&mut q, 6, &root);
-        integer(&mut q, 7, enable);
+        let (chain, height) = (self.tip().chain(), self.tip().height());
+        let mut q = rows::place(chain, height, trace.n(3), &self.timeouts, &current, &root, enable);
         ctx.inbox.events(
             trace,
             self.tip().height(),
@@ -1216,10 +1180,7 @@ impl Chain {
         if Msg::parse(&own)?.b(1) != Msg::parse(&id)?.b(1) {
             return Err("commit for another block");
         }
-        let mut proof = message(1, r.b(2));
-        bytes(&mut proof, 2, r.b(3));
-        integer(&mut proof, 3, self.tip().height());
-        bytes(&mut proof, 4, &id);
+        let proof = rows::proof(r.b(2), r.b(3), self.tip().height(), &id);
         crate::consensus::verify(&Msg::parse(&proof)?, self.tip().chain(), &self.line.current().root())?;
         Ok(())
     }
@@ -1817,7 +1778,7 @@ impl Chain {
         request: &Msg,
     ) -> Res<Vec<u8>> {
         request.check_tags(&[10, 26], &[])?;
-        if self.tip().height() > 1 && ctx.history.is_empty() {
+        if chain_checks::orphan(self.tip().height(), ctx.history.len()) {
             return Err("missing parent decision for proposal");
         }
         let set = self.line.current().encode();
@@ -1843,9 +1804,7 @@ impl Chain {
         if let Some(last) = history.last() {
             for raw in Msg::parse(last.b(6))?.many(4) {
                 let sig = Msg::parse(raw)?;
-                let mut ext = message(1, sig.b(5));
-                bytes(&mut ext, 2, sig.b(6));
-                bytes(&mut q, 4, &ext);
+                bytes(&mut q, 4, &rows::extension(sig.b(5), sig.b(6)));
             }
         }
         self.propose(
@@ -1876,9 +1835,7 @@ impl Chain {
         if next / 1_000_000_000 > i64::MAX as i128 {
             return Err("vote timestamp overflow");
         }
-        let mut stamp = vec![];
-        integer(&mut stamp, 1, (next / 1_000_000_000) as usize);
-        integer(&mut stamp, 2, (next % 1_000_000_000) as usize);
+        let stamp = rows::time((next / 1_000_000_000) as usize, (next % 1_000_000_000) as usize);
         Ok(message(8, &stamp))
     }
 
@@ -1890,7 +1847,7 @@ impl Chain {
         signer: &mut crate::privval::Signer,
         stamp: &[u8],
     ) -> Res<Vec<u8>> {
-        if self.tip().height() > 1 && ctx.history.is_empty() {
+        if chain_checks::orphan(self.tip().height(), ctx.history.len()) {
             return Err("missing parent decision for proposal");
         }
         let set = self.line.current().encode();
@@ -1912,11 +1869,7 @@ impl Chain {
             let mut r = Reader { rest: &draft };
             r.bytes()?;
             r.bytes()?;
-            let mut raw = vec![];
-            integer(&mut raw, 1, self.tip().height());
-            bytes(&mut raw, 2, r.bytes()?);
-            bytes(&mut raw, 3, stamp);
-            raw
+            chain_checks::lone_step(self.tip().height(), r.bytes()?, stamp)
         };
         let snapshot = checkpoint.clone();
         let pending = Msg::parse(&snapshot)?;
@@ -1925,12 +1878,7 @@ impl Chain {
         let ts = Msg::parse(stamp)?;
         let b = Msg::parse(block)?;
         let h = Msg::parse(b.b(1))?;
-        if h.n(3) != self.tip().height()
-            || h.b(2) != self.tip().chain()
-            || h.b(5) != ctx.prior_id
-            || h.b(14) != elected.b(1)
-            || !b.b(3).is_empty()
-        {
+        if !chain_checks::own_block(&h, b.b(3), self.tip().height(), self.tip().chain(), &ctx.prior_id, elected.b(1)) {
             return Err("invalid local proposal");
         }
         if crate::promise::timestamp(&ts)? <= crate::promise::timestamp(&Msg::parse(h.b(4))?)? {
@@ -1944,16 +1892,10 @@ impl Chain {
         if Msg::parse(Msg::parse(&app.handle(&process, None)?)?.b(18))?.n(1) != 1 {
             return Err("rejected local proposal");
         }
-        let mut q = vec![];
-        integer(&mut q, 1, 65536);
-        bytes(&mut q, 2, block);
-        let encoded = crate::propagation::parts(&Msg::parse(&q)?)?;
+        let encoded = crate::propagation::parts(&Msg::parse(&crate::block_rows::split(block))?)?;
         let parts = Msg::parse(&encoded)?;
-        let mut header = vec![];
-        integer(&mut header, 1, parts.many(2).len());
-        bytes(&mut header, 2, parts.b(1));
-        let mut bid = message(1, &crate::light::header_hash(&h));
-        bytes(&mut bid, 2, &header);
+        let header = chain_checks::parts_header(parts.many(2).len(), parts.b(1));
+        let bid = chain_checks::block_id(&crate::light::header_hash(&h), &header);
         let mut trace = vec![];
         integer(&mut trace, 3, ts.n(1));
         let mut start = vec![];
@@ -1961,30 +1903,16 @@ impl Chain {
         if delay < 0 || delay > i64::MAX as i128 {
             return Err("invalid commit timeout");
         }
-        integer(
-            &mut start,
-            1,
-            if delay == 0 {
-                1_000_000_000
-            } else {
-                delay as usize
-            },
-        );
+        integer(&mut start, 1, chain_checks::pause(delay as usize));
         bytes(&mut trace, 8, &start);
         let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
         for (kind, field) in [(32, 4), (1, 5), (2, 6)] {
-            let mut unsigned = vec![];
-            integer(&mut unsigned, 1, kind);
-            integer(&mut unsigned, 2, self.tip().height());
-            if kind == 32 {
-                integer(&mut unsigned, 4, usize::MAX);
-                bytes(&mut unsigned, 5, &bid);
-                bytes(&mut unsigned, 6, stamp);
+            let height = self.tip().height();
+            let mut unsigned = if kind == 32 {
+                rows::proposal(height, 0, usize::MAX, &bid, stamp)
             } else {
-                bytes(&mut unsigned, 4, &bid);
-                bytes(&mut unsigned, 5, stamp);
-                bytes(&mut unsigned, 6, elected.b(1));
-            }
+                rows::vote(kind, height, 0, &bid, stamp, elected.b(1), 0)
+            };
             let mut signed = if pending.b(field).is_empty() {
                 signer.save_round(&checkpoint)?;
                 let result = signer.consensus(&unsigned, kind == 32)?;
@@ -1996,12 +1924,10 @@ impl Chain {
             if kind == 32 {
                 bytes(&mut trace, 8, &message(4, &signed));
                 for part in parts.many(2) {
-                    let mut event = message(5, part);
-                    integer(&mut event, 6, self.tip().height());
-                    bytes(&mut trace, 8, &event);
+                    bytes(&mut trace, 8, &rows::part(part, height));
                 }
             } else {
-                if kind == 2 && (enable == 0 || self.tip().height() < enable) {
+                if kind == 2 && !rows::extends(height, enable) {
                     bytes(&mut unsigned, 8, Msg::parse(&signed)?.b(8));
                     signed = unsigned;
                 }
@@ -2056,10 +1982,10 @@ impl Chain {
         // erasing the last proposal certified by local prevotes. Keep its
         // original prevotes for a future reproposal, independently of the lock.
         let preserve_valid = |checkpoint: &mut Vec<u8>, keep_lock: bool| {
-            if same_height && !prior.b(14).is_empty() {
-                bytes(checkpoint, 14, prior.b(14));
-            } else if locked && !keep_lock {
-                bytes(checkpoint, 14, carried);
+            match stage_rules::keeps(same_height, !prior.b(14).is_empty(), locked, keep_lock) {
+                0 => {}
+                1 => bytes(checkpoint, 14, prior.b(14)),
+                _ => bytes(checkpoint, 14, carried),
             }
         };
         let set_bytes = if round == 0 {
@@ -2070,11 +1996,7 @@ impl Chain {
         let set = Msg::parse(&set_bytes)?;
         let proposer = Msg::parse(set.b(2))?;
         if stage == 0 {
-            let mut out = vec![];
-            integer(&mut out, 1, self.tip().height());
-            bytes(&mut out, 2, &set_bytes);
-            bytes(&mut out, 3, signer.public());
-            integer(&mut out, 4, round);
+            let mut out = chain_checks::standing(self.tip().height(), &set_bytes, signer.public(), round);
             if round > 0 {
                 for v in prior.many(9) {
                     bytes(&mut out, 5, v);
@@ -2086,10 +2008,7 @@ impl Chain {
                 // without a local lock. Advertise only a complete proof
                 // from an earlier round, never a display-only snapshot.
                 let valid = Msg::parse(prior.b(14))?;
-                if !valid.many(3).is_empty()
-                    && valid.n(2) < round
-                    && (!locked || valid.n(2) > lock.n(2))
-                {
+                if stage_rules::tells(valid.many(3).len(), valid.n(2), round, locked, lock.n(2)) {
                     bytes(&mut out, 7, prior.b(14));
                 }
             }
@@ -2100,12 +2019,7 @@ impl Chain {
                 let signed = Msg::parse(prior.b(10))?;
                 let proof = prior.many(13);
                 if (signed.n(4) == usize::MAX) == proof.is_empty() {
-                    let mut offer = message(1, prior.b(10));
-                    bytes(&mut offer, 2, prior.b(2));
-                    for vote in proof {
-                        bytes(&mut offer, 3, vote);
-                    }
-                    bytes(&mut out, 8, &offer);
+                    bytes(&mut out, 8, &chain_checks::offer(prior.b(10), prior.b(2), &proof));
                 }
             }
             return Ok(out);
@@ -2113,10 +2027,7 @@ impl Chain {
         // A timed-out precommit quorum may come from a future round.
         // No other signing step can skip the local round.
         let proof_round = q.n(7);
-        if q.n(1) != self.tip().height()
-            || (proof_round != round && (stage != 6 || proof_round < round))
-            || !matches!(stage, 32 | 1..=6)
-        {
+        if stage_rules::out_of_step(stage, q.n(1), self.tip().height(), proof_round, round) {
             return Err("unexpected height or step");
         }
         let members = set.many(1);
@@ -2135,7 +2046,7 @@ impl Chain {
         };
         let resume = same_height && !prior.b(3).is_empty();
         let enable = Msg::parse(Msg::parse(&self.params)?.b(5))?.n(1);
-        let extensions = enable != 0 && self.tip().height() >= enable;
+        let extensions = rows::extends(self.tip().height(), enable);
         let envelope = crate::vote_set::context(
             self.tip().chain(),
             self.tip().height(),
@@ -2158,10 +2069,7 @@ impl Chain {
             let precommitted = same_height && !prior.b(6).is_empty();
             let block_vote = precommitted && Msg::parse(prior.b(6))?.b(4) != nil;
             let timeout = prior.b(2).is_empty();
-            if (stage == 4 && same_height && !timeout)
-                || (stage == 5 && block_vote && !timeout)
-                || (stage == 6 && same_height && !timeout && !precommitted)
-            {
+            if stage_rules::abandons(stage, same_height, timeout, block_vote, precommitted) {
                 return Err("cannot abandon a block checkpoint");
             }
             // With no proposal, a polka for the carried lock renews it.
@@ -2191,11 +2099,7 @@ impl Chain {
                         // A quorum for the accepted proposal can arrive after
                         // a split and a nil precommit. Save its proof without
                         // changing the vote or acquiring a lock.
-                        let mut cert = message(1, prior.b(2));
-                        integer(&mut cert, 2, round);
-                        for vote in q.many(6) {
-                            bytes(&mut cert, 3, vote);
-                        }
+                        let cert = chain_checks::certificate(prior.b(2), round, &q.many(6));
                         let mut checkpoint = without_round_field(&saved, 14)?;
                         bytes(&mut checkpoint, 14, &cert);
                         signer.save_round(&checkpoint)?;
@@ -2237,24 +2141,13 @@ impl Chain {
                     return Err("round overflow");
                 }
                 let rotated = Committee::rotate(&set_bytes, proof_round + 1 - round)?;
-                let mut checkpoint = vec![];
-                integer(&mut checkpoint, 1, self.tip().height());
-                integer(&mut checkpoint, 7, proof_round + 1);
-                bytes(&mut checkpoint, 8, &rotated);
-                for v in q.many(6) {
-                    bytes(&mut checkpoint, 9, v);
-                }
+                let mut checkpoint = chain_checks::next_round(self.tip().height(), proof_round + 1, &rotated, &q.many(6));
                 if block_vote {
                     let block = if timeout { lock.b(1) } else { prior.b(2) };
                     if block.is_empty() || prior.many(11).is_empty() {
                         return Err("missing prevote certificate for lock");
                     }
-                    let mut proof = message(1, block);
-                    integer(&mut proof, 2, round);
-                    for vote in prior.many(11) {
-                        bytes(&mut proof, 3, vote);
-                    }
-                    bytes(&mut checkpoint, 12, &proof);
+                    bytes(&mut checkpoint, 12, &chain_checks::certificate(block, round, &prior.many(11)));
                 } else if locked {
                     bytes(&mut checkpoint, 12, carried);
                 }
@@ -2313,10 +2206,6 @@ impl Chain {
                 integer(&mut result, 4, 1);
                 return Ok(result);
             }
-            let mut unsigned = vec![];
-            integer(&mut unsigned, 1, stage - 3);
-            integer(&mut unsigned, 2, self.tip().height());
-            integer(&mut unsigned, 3, round);
             let vote_id = if let Some(id) = relock {
                 if Msg::parse(prior.b(5))?.b(4) != id {
                     return Err("missing local lock prevote");
@@ -2338,10 +2227,8 @@ impl Chain {
             } else {
                 nil.clone()
             };
-            bytes(&mut unsigned, 4, &vote_id);
-            bytes(&mut unsigned, 5, stamp);
-            bytes(&mut unsigned, 6, addr);
-            integer(&mut unsigned, 7, index);
+            let height = self.tip().height();
+            let mut unsigned = rows::vote(stage - 3, height, round, &vote_id, stamp, addr, index);
             signer.save_round(&checkpoint)?;
             let mut signed = signer.consensus(&unsigned, false)?;
             if stage == 5 && vote_id != nil && !extensions {
@@ -2357,50 +2244,37 @@ impl Chain {
         // A proposal can arrive between the local prevote timeout and
         // Precommit. Preserve the prevote and require a current-round
         // majority plus the same validation as an on-time proposal.
-        let late = resume
-            && prior.b(2).is_empty()
-            && stage == 2
-            && !prior.b(5).is_empty()
-            && prior.b(6).is_empty();
-        if resume && prior.b(2).is_empty() && stage != 3 && !late {
+        let empty = prior.b(2).is_empty();
+        let late = stage_rules::late(resume, empty, stage, !prior.b(5).is_empty(), !prior.b(6).is_empty());
+        if stage_rules::voted_nil(resume, empty, stage, late) {
             return Err("nil vote already checkpointed");
         }
         let valid = Msg::parse(if same_height { prior.b(14) } else { &[] })?;
         // Older checkpoints stored a display-only valid block without
         // votes. Never repropose it without a verifiable certificate.
-        let use_valid = stage == 32
-            && !resume
-            && !locked
-            && q.b(4).is_empty()
-            && q.many(8).is_empty()
-            && !valid.many(3).is_empty();
+        // The lists are only read for a proposal.
+        let given = !q.b(4).is_empty();
+        let (proven, votes) = if stage == 32 { (!q.many(8).is_empty(), valid.many(3).len()) } else { (false, 0) };
+        let use_valid = stage_rules::repeats(stage, resume, locked, given || proven, votes);
         let mut generated = vec![];
         let block = if stage == 32 {
             let (_, addr) = member()?;
             if addr != proposer.b(1) {
                 return Err("not the current proposer");
             }
-            if resume {
-                prior.b(2)
-            } else if use_valid {
-                valid.b(1)
-            } else if locked && q.b(4).is_empty() {
-                lock.b(1)
-            } else if !q.b(4).is_empty() {
-                if q.many(8).is_empty() {
-                    return Err("missing reproposal proof");
+            match stage_rules::choice(resume, use_valid, locked, given, proven)? {
+                0 => prior.b(2),
+                1 => valid.b(1),
+                2 => lock.b(1),
+                3 => q.b(4),
+                _ => {
+                    let draft = self.draft(app, ctx, pool, &Msg::parse(&message(1, addr))?)?;
+                    let mut r = Reader { rest: &draft };
+                    r.bytes()?;
+                    r.bytes()?;
+                    generated.extend_from_slice(r.bytes()?);
+                    &generated
                 }
-                q.b(4)
-            } else {
-                if !q.many(8).is_empty() {
-                    return Err("missing reproposal block");
-                }
-                let draft = self.draft(app, ctx, pool, &Msg::parse(&message(1, addr))?)?;
-                let mut r = Reader { rest: &draft };
-                r.bytes()?;
-                r.bytes()?;
-                generated.extend_from_slice(r.bytes()?);
-                &generated
             }
         } else {
             q.b(4)
@@ -2428,16 +2302,11 @@ impl Chain {
         // The proposer may learn a certified block from a peer. Receiving a
         // certificate does not itself lock the recipient. Preserve the proof
         // used for a local proposal so that a retry reproduces it exactly.
-        let proof = if stage != 32 {
-            q.many(8)
-        } else if use_valid {
-            valid.many(3)
-        } else if locked && !replacing {
-            lock.many(3)
-        } else if resume {
-            prior.many(13)
-        } else {
-            q.many(8)
+        let proof = match stage_rules::evidence(stage, use_valid, locked, replacing, resume) {
+            1 => valid.many(3),
+            2 => lock.many(3),
+            3 => prior.many(13),
+            _ => q.many(8),
         };
         let pol = if stage == 32 {
             match proof.first() {
@@ -2447,14 +2316,10 @@ impl Chain {
         } else {
             Msg::parse(q.b(5))?.n(4)
         };
-        if pol == usize::MAX {
-            if header.b(14) != proposer.b(1) || !proof.is_empty() {
-                return Err("unexpected proposer or prevote proof");
-            }
-        } else {
-            if pol >= round {
-                return Err("invalid proof round");
-            }
+        if let Some(why) = stage_rules::wrong_proof(pol, round, header.b(14) == proposer.b(1), proof.len()) {
+            return Err(why);
+        }
+        if pol != usize::MAX {
             crate::vote_set::prevote_proof(
                 &Msg::parse(&envelope)?,
                 pol,
@@ -2482,7 +2347,7 @@ impl Chain {
         // Authenticate a conflicting proposal before telling the network
         // driver to prevote the carried lock. A subsequent current-round
         // majority can authorize a different precommit on the late path.
-        if replacing && !late && (pol == usize::MAX || pol <= lock.n(2)) {
+        if stage_rules::breaks_lock(replacing, late, pol, lock.n(2)) {
             return Err("proposal conflicts with locked block");
         }
         if resume && !late && prior.b(2) != block {
@@ -2547,20 +2412,12 @@ impl Chain {
             if stage == 2 && (!resume || prior.b(5).is_empty()) {
                 return Err("prevote required");
             }
-            let mut unsigned = vec![];
-            integer(&mut unsigned, 1, stage);
-            integer(&mut unsigned, 2, self.tip().height());
-            integer(&mut unsigned, 3, round);
-            if stage == 32 {
-                integer(&mut unsigned, 4, pol);
-                bytes(&mut unsigned, 5, &id);
-                bytes(&mut unsigned, 6, stamp);
+            let height = self.tip().height();
+            let mut unsigned = if stage == 32 {
+                rows::proposal(height, round, pol, &id, stamp)
             } else {
-                bytes(&mut unsigned, 4, &id);
-                bytes(&mut unsigned, 5, stamp);
-                bytes(&mut unsigned, 6, addr);
-                integer(&mut unsigned, 7, index);
-            }
+                rows::vote(stage, height, round, &id, stamp, addr, index)
+            };
             // Keep the accepted proposal separate from our own signature
             // slot, and retain the prevote certificate across restarts.
             if stage != 32 && (!resume || (prior.b(4).is_empty() && prior.b(10).is_empty())) {

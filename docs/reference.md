@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-404 modules have contracts too. Their functions do what `specs/` says.
+431 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -161,6 +161,13 @@ for a good tree, as its row says:
 | `remit.rt` | The gas of a transfer: the lengths that the bank reads and writes for each coin, in its order. An account keeps at least its locked part (`specs/Remit.antt`). |
 | `admit.rt` | The checks of a transaction that need no store: the coins of the fee, the search for utia, the size of the record of a signer, and the shares that the blobs need (`specs/Admit.antt`). That `gas.rt` refuses a transaction on their result is tested only. |
 | `intake.rt` | What a peer sends on a connection. A length has five bytes at most and is never above its limit. A packet has the fields that its bytes give. A complete message has all bytes of its packets, and a channel never keeps more bytes than the limit of its message and its own capacity (`specs/Intake.antt`). The sockets, the threads and the rates of `mconn.rt` are tested only. |
+| `trace_rows.rt` | Events of the consensus packets in a trace, and the step that a vote shows (`specs/TraceRows.antt`). |
+| `shelves.rt` | The addresses in the book of a node and their buckets (`specs/Shelves.antt`). |
+| `sync_rows.rt` | What a peer says in block sync and state sync (`specs/SyncRows.antt`). |
+| `memory_rows.rt` | The messages of the executor in memory that the tests use (`specs/MemoryRows.antt`). |
+| `log_rows.rt` | The sizes of the files of the consensus write-ahead log (`specs/LogRows.antt`). |
+| `clocks.rt` | Pings, limits of the rate and the end of a peer connection (`specs/Clocks.antt`). |
+| `inbox_rows.rt` | What waits for the consensus thread (`specs/InboxRows.antt`). |
 | `pex_rows.rt` | The rules and the texts of the address book (`specs/PexRows.antt`). |
 | `head_rows.rt` | The lines at the start of an HTTP message (`specs/HeadRows.antt`). |
 | `sign_rows.rt` | The messages between a node and the signer of its votes (`specs/SignRows.antt`). |
@@ -220,6 +227,10 @@ for a good tree, as its row says:
 | `gov_contents.rt` | Why governance refuses the content of an old proposal or the metadata of a new one. Content passes only with a title, a text, and a good plan, list of changes or client state for its type. |
 | `blob_payment.rt` | What a transaction with blobs agrees with. Its gas is the largest one that a message needs, and each blob has the namespace, version, size and signer that the payment says. |
 | `cat_rules.rt` | The messages and the decisions of the CAT mempool. A key has 32 bytes and a signer 1 to 64. Announced transactions are requested only when they follow without a gap, at most 30 ahead. At most 19 peers get an announcement. |
+| `ibc_reports.rt` | More events of IBC messages: new clients and channels, and transfers of tokens. |
+| `upgrade_moves.rt` | The steps of a channel upgrade that need no store, and the words of a refusal. |
+| `channel_moves.rt` | The steps of the handshakes for connections and channels that need no store, and the words of a refusal. |
+| `client_moves.rt` | What the messages of the IBC clients do with a client, and the words of a refusal. |
 | `hyper_views.rt` | What queries show of the stores of Hyperlane, and the records and texts of the module that checks zero-knowledge proofs |
 | `hyper_genesis.rt` | The records of Hyperlane that a genesis file gives as JSON |
 | `hyper_fees.rt` | The numbers of Hyperlane: amounts, the price of gas on the other chain, the limits of fees, and collateral |
@@ -233,6 +244,13 @@ for a good tree, as its row says:
 | `inclusion_rules.rt` | The checks and the answers of the queries for an inclusion proof. |
 | `ica_rules.rt` | The values in the JSON of interchain accounts that have a form of their own: hex addresses, zones, times, and values that are absent. |
 | `query_rules.rt` | The checks of the fields of a query before a module sees it: hex, addresses, domains, and the texts of their errors. |
+| `query_checks.rt` | Which checks a query gets before a module sees it, and the texts of the checks of Hyperlane, Fibre and the forwarding module. |
+| `query_routes.rt` | How the application reads the path of a query: the service that answers it, the store that has the data, and the heights that it can use. |
+| `node_rules.rt` | What the node services of the SDK answer to a request, without a client for the RPC server. |
+| `authority_rules.rt` | Which messages only the governance module can send, and what each module says to another signer. |
+| `tx_rules.rt` | The decisions of the application about a transaction in a check, a proposal and a block. |
+| `flow_rules.rt` | The decisions of the application about the genesis, a block and a snapshot, and what the node says about a failure. |
+| `option_rules.rt` | Which options of a node cannot stand together. |
 | `ibc_forms.rt` | Smaller rules of IBC: the packet of a refund, the metadata of interchain accounts and of forwards, and texts for answers. |
 | `promise_rules.rt` | The checks of the messages that pay for a Fibre blob, and of the promise inside them. |
 | `ism_routes.rt` | The routes of an ISM of Hyperlane: how they are read, found, changed and written. |
@@ -420,7 +438,7 @@ for a good tree, as its row says:
 | `iavl.rt` | The state tree does what its specification does: the insertion, deletion and rotations of Go, the hash of each node, reads, and ranges in the order of the keys. A write leaves each older version as it was. Theorems: the pairs of a tree stay sorted, a read after a write gives the new value and no other key changes, and the heights of two siblings differ by one at most. Each version that is still kept has its tree, however many writes, commits and prunings there are (`versions_stay` in `proofs/Links.antt`): a node is freed only when no kept version uses it. Loading keeps the trees of the given roots. No function panics. Each one returns, and does not stop the process through `halt`, when its condition in `specs/IavlEnds.antt` holds: the tree is good and has room, with at most 2^32 slots, fewer than 2^32 leaves and uses of a node, and versions below 2^63 for a hash. That the code which calls these functions always keeps the conditions is not proved, and a damaged tree still stops the process. No proof says that each unused node is freed, or that the file has the right nodes. |
 | `inflation.rt` | The yearly rate of new tokens, with the rounding of Go at each step. It is never above the first rate and never below 1.5 percent, and its calculation never overflows. The part of a year since the last block, and the products and quotients of decimals of 128 bits, are the nearest ones, with ties to the even one. |
 | `table.rt` | Reads and writes at an index that never fail. A read past the end gives the default value, and a write past the end changes nothing. The first items, the last items and a part of a list are exactly those of the list, cut at its end. A power of two below 64 is exact, and a power of ten is exact or the largest number. `copy` has no proof, because it stops the node when there is no room. |
-| `scan.rt` | The JSON reader that `json.rt` gives to the node. White space at the start goes and nothing else (`trim`). A number is one of the JSON grammar in `specs/Scan.antt`. The end of a value is inside the input and after its start, so each loop over values ends. `parse` gives the value at the start of the input with only white space after it. `text` gives the bytes between two quotes. A container has fewer entries than bytes. The bytes of an unescaped string are UTF-8, also after the repair of Go. That a value has the nesting of JSON has tests, not a proof. |
+| `scan.rt` | The JSON reader that `json.rt` gives to the node. White space at the start goes and nothing else (`trim`). A number is one of the JSON grammar in `specs/Scan.antt`. The end of a value is inside the input and after its start, so each loop over values ends. `parse` gives the value at the start of the input with only white space after it. `text` gives the bytes between two quotes. A container has fewer entries than bytes. The bytes of an unescaped string are UTF-8, also after the repair of Go. The end of a value is the one of the rules in `specs/Scan.antt`, with at most 129 levels. `get` gives the first field with the name, and its error says that the reader refuses the text or that the object has no such field. |
 | `sdk_value.rt` | The numbers of the Cosmos SDK that `sdk_math.rt` gives to the modules. A text gives the number of its digits, and the text of a number has these digits, with one zero before the point where there is no other. A 256-bit number has the value of its 32 bytes. An `i64` has the value of the number, or the number is out of range. Powers and roots follow the steps of Go in `specs/SdkValue.antt`, with its rounding at each step. How near a root is to the exact one is not proved. |
 | `minting.rt` | The arithmetic of `mint.rt`. An amount is the number of its digits, and each number below 2^128 is accepted. The rate of a year and the coins of a block are those of `inflation.rt` for the time between two blocks. The store is tested only. |
 | `queue_keys.rt` | The keys and records of the queues in `unbond.rt`, byte for byte. The text of a time is the one of `calendar.rt` for the seconds since 1970. A text that is read as a time is the start of the text of this time, and the places that are not there are zeros. The end of an unbonding is the sum of the time and the delay, with less than a second of nanoseconds. The store is tested only. |
@@ -492,6 +510,15 @@ for a good tree, as its row says:
 | `solo_text.rt` | The errors of the solo machine light client, and the check that a signature is not older than the last one. |
 | `call_rules.rt` | The RPC methods for which Go counts the arguments or reads one block, and the texts around a reply. |
 | `rest_text.rt` | The status of HTTP for a code of gRPC, the errors of the REST gateway, and the first bad escape of a query. |
+| `query_texts.rt` | The texts of the errors of the application for a query, a check and the genesis. |
+| `query_rows.rt` | The answers of the application to a query, the heights that it can read, and when it stops. |
+| `rpc_texts.rt` | The replies and the errors of the RPC server and of its subscriptions, in the JSON of CometBFT. |
+| `grpc_texts.rt` | The replies of the gRPC server, the codes of gRPC in the errors of the SDK, and the parts of a block in a stream. |
+| `route_texts.rt` | The errors of the routing ISMs of Hyperlane, and the gas for the laps of a cycle. |
+| `chain_rows.rt` | The messages that the chain of blocks makes: records, votes before their signature, and parts of a request and of a header. |
+| `chain_checks.rt` | What a block must have in common with the chain and with the requests for it, and what a signer saves before it signs. |
+| `stage_rules.rt` | What a validator does in each step of a round: the block that it takes, the votes that it needs, and the lock that it keeps. |
+| `boot_rules.rt` | The checks of a checkpoint that a node starts from, the state that it makes from one, and the versions of a replay. |
 | `genesis_read.rt` | The parts of a genesis document: its strings, numbers and words, the place of an error, and the errors for its sections. |
 | `export_rows.rt` | The rows of an exported genesis: accounts, grants, channels, packets, block limits, and the state of a validator. |
 | `wire_rules.rt` | The errors of a query with a bad key or a bad wire type, as Rust and Go write them. |
