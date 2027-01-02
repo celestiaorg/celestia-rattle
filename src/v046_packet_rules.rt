@@ -1,0 +1,633 @@
+// What 04-channel of ibc-go v6 decides about a packet: the acknowledgements
+// that this chain writes, the timeouts, the order of the packets, the answers
+// to a packet that is refused, the writes and the events.
+// v046_ibc_packet.rt reads the store.
+use crate::{
+    ack::{self, decode_ack},
+    blob_gas::base64,
+    deadline::{Moment, passed},
+    go_json::digits,
+    go_text::go_string,
+    ibc_faults::byte_list,
+    ibc_records,
+    mailbox,
+    proto::Msg,
+    quoted::quote,
+    sha256,
+    table::tail,
+    v046_accounts::parse,
+    v046_channels::{invalid, not_owned, order_name, out_of_order},
+    v046_delay::Height,
+    v046_ends::Channel,
+    v046_handshakes::message_event,
+    v046_ibc_keys::{self as keys, join, read_height, text},
+    v046_paths::{Turn, turn},
+    v046_reasons::{fail, panic},
+    v046_store::{Ctx, Go},
+    v046_words::glue,
+};
+ghost { from Prim.Native.Nat use ◌<◌, ◌≤◌ };
+ghost { from RattleGenerated.Prelude use Ok };
+ghost { from std.Bool use cond };
+ghost { from std.List use [], ◌++◌, ◌∷◌ };
+ghost { from std.Logic use ◌↔◌, ◌≢◌ };
+ghost { from std.Option use none, some };
+ghost { use Rattle.app.specs.Ack as acks };
+ghost { use Rattle.app.specs.Deadline as deadline };
+ghost { use Rattle.app.specs.Quoted as quoted };
+ghost { use Rattle.app.specs.Sha256 as sha };
+ghost { use Rattle.app.specs.V046ClientRules as clients };
+ghost { use Rattle.app.specs.V046IbcKeys as key_spec };
+ghost { use Rattle.app.specs.V046PacketRules as spec };
+ghost { use Rattle.app.specs.V046Reasons as reasons };
+ghost { use Rattle.app.specs.V046Store as store };
+
+const STORE: &[u8] = b"ibc";
+const CHANNEL: &[u8] = b"channel";
+const ORDERED: usize = 2;
+
+// ---- acknowledgements
+
+// An acknowledgement and if it reports success.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ack {
+    pub ok: bool,
+    pub raw: Vec<u8>,
+}
+impl Ack {
+    #[total]
+    pub fn result(value: &[u8]) -> Self
+        ensures { (result.ok ≡ true) × (result.raw ≡ spec.success value.now) }
+    {
+        Self { ok: true, raw: join(&[b"{\"result\":\"", &base64(value), b"\"}"]) }
+    }
+    #[total]
+    pub fn error(text: &str) -> Self
+        ensures { (result.ok ≡ false) × (result.raw ≡ spec.failure text.now) }
+    {
+        Self { ok: false, raw: join(&[b"{\"error\":", quote(text.as_bytes()).as_bytes(), b"}"]) }
+    }
+    // The acknowledgement of an error has only its code, because the text of
+    // an error is not the same on all nodes.
+    #[total]
+    pub fn refusal(code: usize) -> Self
+        ensures { (result.ok ≡ false) × (result.raw ≡ spec.failure (spec.refusal code)) }
+    {
+        Self::error(&glue(&["ABCI code: ", &digits(code), ": error handling packet: see events for details"]))
+    }
+}
+// An acknowledgement that is JSON must be the JSON that Go writes.
+#[total]
+pub fn readable(ack: &[u8]) -> Go<()>
+    ensures yes { result ≡ Ok tt → spec.Readable ack.now }
+    ensures no { (result ≡ Ok tt → ⊥) → spec.Unreadable ack.now × clients.Answers 16 spec.channel spec.unreadable result }
+{
+    match decode_ack(ack) {
+        Ok(ack::Ack::Empty | ack::Ack::Noncanonical) => {
+            fail(16, CHANNEL, String::from("acknowledgement marshalling error: invalid acknowledgement"))
+        }
+        _ => Ok(()),
+    }
+}
+#[total]
+pub fn answered<T>() -> Go<T>
+    ensures { clients.Answers 17 spec.channel spec.answered result }
+{
+    fail(17, CHANNEL, String::from("acknowledgement for packet already exists"))
+}
+
+// ---- the parts of a packet
+
+#[total]
+pub fn commitment(p: &Msg) -> Go<Vec<u8>>
+    ensures { (out : _) → result ≡ Ok out → spec.Commits p.now out }
+{
+    Ok(ibc_records::commitment(p.b(6), &parse(p.b(7))?, p.n(8)))
+}
+// The bytes that a commitment must have.
+#[total]
+pub fn equal(what: &str, got: &[u8], expected: &[u8]) -> Go<()>
+    ensures yes { result ≡ Ok tt ↔ got.now ≡ expected.now }
+    ensures no { got.now ≢ expected.now → clients.Answers 13 spec.channel (spec.differ what.now got.now expected.now) result }
+{
+    if crate::rules::same(got, expected) {
+        return Ok(());
+    }
+    let why = glue(&[
+        what,
+        " bytes are not equal: got (",
+        &byte_list(got),
+        "), expected (",
+        &byte_list(expected),
+        ")",
+    ]);
+    invalid(why)
+}
+#[total]
+pub fn not_authentic<T>(with: &str, name: &[u8]) -> Go<T>
+    ensures { (shown : _) × clients.Shown name.now shown × clients.Answers 8 spec.channel (spec.not_authentic with.now shown) result }
+{
+    let why = glue(&[
+        "channel capability failed authentication ",
+        with,
+        " capability name ",
+        &go_string(name),
+        ": invalid channel capability",
+    ]);
+    fail(8, CHANNEL, why)
+}
+#[total]
+pub fn foreign_name<T>(name: &[u8]) -> Go<T>
+    ensures { (shown : _) × clients.Shown name.now shown × clients.Answers 9 spec.channel (spec.foreign_name shown) result }
+{
+    not_owned(glue(&["caller does not own capability for channel with capability name ", &go_string(name)]))
+}
+#[total]
+pub fn no_sequence<T>(code: usize, side: &str, what: &str, port: &[u8], id: &[u8]) -> Go<T>
+    ensures { (p : _) × (i : _) × clients.Shown port.now p × clients.Shown id.now i × clients.Answers code spec.channel (spec.no_sequence side.now what.now p i) result }
+{
+    let why = glue(&[
+        side,
+        " port: ",
+        &go_string(port),
+        ", ",
+        side,
+        " channel: ",
+        &go_string(id),
+        ": sequence ",
+        what,
+        " not found",
+    ]);
+    fail(code, CHANNEL, why)
+}
+#[total]
+pub fn no_state<T>(id: &[u8], h: Height) -> Go<T>
+    ensures { (i : _) × (at' : _) × clients.Shown id.now i × key_spec.Height h at' × clients.Answers 7 spec.client (spec.no_state i at') result }
+{
+    fail(7, b"client", glue(&["clientID (", &go_string(id), "), height (", &text(h), "): consensus state not found"]))
+}
+
+// ---- timeouts
+
+#[total]
+fn moment(h: Height, time: usize) -> Moment
+    ensures { result ≡ spec.moment h time }
+{
+    Moment { revision: h.0, height: h.1, time }
+}
+// `who` is the chain that receives the packet.
+#[total]
+pub fn height_left(who: &str, own: Height, limit: Height) -> Go<()>
+    ensures yes { result ≡ Ok tt ↔ (deadline.Passed (spec.moment limit 0) (spec.moment own 0) → ⊥) }
+    ensures no { deadline.Passed (spec.moment limit 0) (spec.moment own 0) → spec.TooHigh who.now own limit result }
+{
+    if !passed(moment(limit, 0), moment(own, 0)) {
+        return Ok(());
+    }
+    let why = glue(&[
+        who,
+        "block height >= packet timeout height (",
+        &text(own),
+        " >= ",
+        &text(limit),
+        "): packet timeout",
+    ]);
+    fail(14, CHANNEL, why)
+}
+#[total]
+pub fn time_is_over(limit: usize, now: usize) -> bool
+    ensures { result ≡ true ↔ (limit ≢ 0) × (limit ≤ now) }
+{
+    passed(moment((0, 0), limit), moment((0, 0), now))
+}
+#[total]
+pub fn too_late<T>(who: &str, now: &str, limit: &str) -> Go<T>
+    ensures { clients.Answers 14 spec.channel (spec.too_late who.now now.now limit.now) result }
+{
+    let why = glue(&[
+        who,
+        "block timestamp >= packet timeout timestamp (",
+        now,
+        " >= ",
+        limit,
+        "): packet timeout",
+    ]);
+    fail(14, CHANNEL, why)
+}
+// A packet times out only when the other chain is at its limit.
+#[total]
+pub fn over(limit: Height, time: usize, h: Height, at: usize) -> Go<()>
+    ensures yes { result ≡ Ok tt ↔ deadline.Passed (spec.moment limit time) (spec.moment h at) }
+    ensures no { (deadline.Passed (spec.moment limit time) (spec.moment h at) → ⊥) → clients.Answers 14 spec.channel spec.not_over result }
+{
+    if passed(moment(limit, time), moment(h, at)) {
+        return Ok(());
+    }
+    fail(14, CHANNEL, String::from("packet timeout has not been reached for height or timestamp: packet timeout"))
+}
+
+// ---- the order of the packets
+
+#[total]
+fn disorder<T>(what: &str, n: usize, next: usize) -> Go<T>
+    ensures { clients.Answers 21 spec.channel (spec.disorder what.now n next) result }
+{
+    out_of_order(glue(&["packet sequence \u{2260} next ", what, " sequence (", &digits(n), " \u{2260} ", &digits(next), ")"]))
+}
+// Whether a packet of an ordered channel is new.
+#[total]
+pub fn in_turn(n: usize, next: usize) -> Go<bool>
+    ensures yes { result ≡ Ok true ↔ n ≡ next }
+    ensures past { result ≡ Ok false ↔ n < next }
+    ensures no { next < n → clients.Answers 21 spec.channel (spec.disorder spec.receive n next) result }
+{
+    match turn(n, next) {
+        Turn::Past => Ok(false),
+        Turn::Next => Ok(true),
+        Turn::Early => disorder("receive", n, next),
+    }
+}
+#[total]
+pub fn next_ack(n: usize, next: usize) -> Go<()>
+    ensures yes { result ≡ Ok tt ↔ n ≡ next }
+    ensures no { n ≢ next → clients.Answers 21 spec.channel (spec.disorder spec.ack n next) result }
+{
+    if n == next {
+        return Ok(());
+    }
+    disorder("ack", n, next)
+}
+// The other chain received a packet of an ordered channel if its next number is higher.
+#[total]
+pub fn came(order: usize, next: usize, n: usize) -> bool
+    ensures { result ≡ true ↔ (order ≡ 2) × (n < next) }
+{
+    order == ORDERED && next > n
+}
+#[total]
+pub fn received<T>(next: usize, n: usize) -> Go<T>
+    ensures { clients.Answers 19 spec.channel (spec.received next n ++ spec.received_end) result }
+{
+    let why = glue(&[
+        "packet already received, next sequence receive > packet sequence (",
+        &digits(next),
+        " > ",
+        &digits(n),
+        "): packet already received",
+    ]);
+    fail(19, CHANNEL, why)
+}
+// The same for a channel that is closed. Go leaves out the last bracket.
+#[total]
+pub fn received_closed<T>(next: usize, n: usize) -> Go<T>
+    ensures { clients.Answers 13 spec.channel (spec.received next n ++ spec.invalid) result }
+{
+    invalid(glue(&["packet already received, next sequence receive > packet sequence (", &digits(next), " > ", &digits(n)]))
+}
+#[total]
+pub fn no_order<T>(order: usize) -> Go<T>
+    ensures { (name : _) × spec.Order order name × reasons.Panics (name ++ spec.no_order) result }
+{
+    panic(&glue(&[&order_name(order), ": invalid channel ordering"]))
+}
+
+// ---- writes
+
+// What this chain keeps of a packet that it sends.
+#[total]
+pub fn write_commitment(ctx: &mut Ctx, port: &[u8], id: &[u8], n: usize, hash: &[u8]) -> Go<()>
+    ensures { result ≡ Ok tt → (k : _) × key_spec.Packet key_spec.commitments port.now id.now n k × store.Writes ctx.old ctx.new clients.name k (some hash.now) }
+    ensures others { store.Apart ctx.old ctx.new clients.name }
+    ensures frame { store.Framed ctx.old ctx.new }
+{
+    ctx.set(STORE, &keys::commitment(port, id, n), hash)
+}
+#[total]
+pub fn clear_commitment(ctx: &mut Ctx, port: &[u8], id: &[u8], n: usize) -> Go<()>
+    ensures { result ≡ Ok tt → (k : _) × key_spec.Packet key_spec.commitments port.now id.now n k × store.Writes ctx.old ctx.new clients.name k none }
+    ensures others { store.Apart ctx.old ctx.new clients.name }
+    ensures frame { store.Framed ctx.old ctx.new }
+{
+    ctx.delete(STORE, &keys::commitment(port, id, n))
+}
+// A receipt is one byte.
+#[total]
+pub fn write_receipt(ctx: &mut Ctx, port: &[u8], id: &[u8], n: usize) -> Go<()>
+    ensures { result ≡ Ok tt → (k : _) × key_spec.Packet spec.receipts port.now id.now n k × store.Writes ctx.old ctx.new clients.name k (some [ 1 ]) }
+    ensures others { store.Apart ctx.old ctx.new clients.name }
+    ensures frame { store.Framed ctx.old ctx.new }
+{
+    ctx.set(STORE, &keys::packet("receipts", port, id, n), &[1])
+}
+#[total]
+pub fn write_ack(ctx: &mut Ctx, port: &[u8], id: &[u8], n: usize, ack: &Ack) -> Go<()>
+    ensures { result ≡ Ok tt → (k : _) × key_spec.Packet spec.acks port.now id.now n k × store.Writes ctx.old ctx.new clients.name k (some (sha.hash ack.now.raw)) }
+    ensures others { store.Apart ctx.old ctx.new clients.name }
+    ensures frame { store.Framed ctx.old ctx.new }
+{
+    ctx.set(STORE, &keys::packet("acks", port, id, n), &sha256::hash(ack.raw.clone()))
+}
+
+// ---- events
+
+#[total]
+fn hex(raw: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.hex raw.now }
+{
+    tail(&mailbox::hex(raw), 2).to_vec()
+}
+type Row<'a> = (&'a [u8], &'a [u8]);
+#[total]
+fn append<'a>(rows: &mut Vec<Row<'a>>, more: &[Row<'a>])
+    ensures { store.pairs rows.new ≡ store.pairs rows.old ++ store.pairs more.now }
+{
+    for row in more {
+        rows.push(*row);
+    }
+}
+#[total]
+fn append_if<'a>(rows: &mut Vec<Row<'a>>, on: bool, more: &[Row<'a>])
+    ensures { store.pairs rows.new ≡ store.pairs rows.old ++ cond on (store.pairs more.now) [] }
+{
+    if on {
+        append(rows, more);
+    }
+}
+// The attributes that an event has besides those of each packet.
+#[derive(Clone, Copy)]
+pub struct Shows {
+    pub data: bool,
+    pub order: bool,
+    pub connection: bool,
+}
+#[total]
+pub fn packet_event(ctx: &mut Ctx, kind: &str, p: &Msg, c: &Channel, shows: Shows, ack: &[u8]) -> Go<()>
+    ensures { result ≡ Ok tt → spec.PacketEvents ctx.old ctx.new kind.now p.now c.now shows ack.now }
+{
+    let (data, ack_hex) = (hex(p.b(6)), hex(ack));
+    let height = text(read_height(p.b(7))?);
+    let (time, n) = (digits(p.n(8)), digits(p.n(1)));
+    let order = order_name(c.order);
+    let hop: &[u8] = if shows.connection { c.hop()? } else { &[] };
+    let mut rows: Vec<Row> = vec![];
+    append_if(&mut rows, shows.data, &[(b"packet_data", p.b(6)), (b"packet_data_hex", &data)]);
+    let all: [Row; 7] = [
+        (b"packet_timeout_height", height.as_bytes()),
+        (b"packet_timeout_timestamp", time.as_bytes()),
+        (b"packet_sequence", n.as_bytes()),
+        (b"packet_src_port", p.b(2)),
+        (b"packet_src_channel", p.b(3)),
+        (b"packet_dst_port", p.b(4)),
+        (b"packet_dst_channel", p.b(5)),
+    ];
+    append(&mut rows, &all);
+    append_if(&mut rows, !ack.is_empty(), &[(b"packet_ack", ack), (b"packet_ack_hex", &ack_hex)]);
+    append_if(&mut rows, shows.order, &[(b"packet_channel_ordering", order.as_bytes())]);
+    append_if(&mut rows, shows.connection, &[(b"packet_connection", hop)]);
+    ctx.emit(kind.as_bytes(), &rows);
+    message_event(ctx);
+    Ok(())
+}
+// A packet of an ordered channel that times out closes the channel.
+#[total]
+pub fn close_event(ctx: &mut Ctx, port: &[u8], id: &[u8], c: &Channel) -> Go<()>
+    ensures { result ≡ Ok tt → spec.Closes ctx.old ctx.new port.now id.now c.now }
+{
+    let order = order_name(c.order);
+    let attrs: [(&[u8], &[u8]); 6] = [
+        (b"port_id", port),
+        (b"channel_id", id),
+        (b"counterparty_port_id", &c.port),
+        (b"counterparty_channel_id", &c.id),
+        (b"connection_id", c.hop()?),
+        (b"packet_channel_ordering", order.as_bytes()),
+    ];
+    ctx.emit(b"channel_close", &attrs);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proto::message,
+        v046_client_rules::tests::{Dice, of, pair, show, unit, with_block},
+    };
+
+    // The code before its parts came here, to compare the answers.
+    mod old {
+        use super::super::*;
+
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum Part {
+            Data,
+            Ordering,
+            Connection,
+        }
+        pub fn event(ctx: &mut Ctx, kind: &str, p: &Msg, c: &Channel, parts: &[Part], ack: &[u8]) -> Go<()> {
+            let hex = |raw: &[u8]| crate::table::tail(&crate::hyperlane::hex(raw), 2).to_vec();
+            let (data, ack_hex) = (hex(p.b(6)), hex(ack));
+            let height = text(read_height(p.b(7))?);
+            let (timeout, n) = (p.n(8).to_string(), p.n(1).to_string());
+            let order = order_name(c.order);
+            let mut attrs: Vec<(&[u8], &[u8])> = vec![];
+            if parts.contains(&Part::Data) {
+                attrs.push((b"packet_data", p.b(6)));
+                attrs.push((b"packet_data_hex", &data));
+            }
+            attrs.extend([
+                (b"packet_timeout_height".as_slice(), height.as_bytes()),
+                (b"packet_timeout_timestamp", timeout.as_bytes()),
+                (b"packet_sequence", n.as_bytes()),
+                (b"packet_src_port", p.b(2)),
+                (b"packet_src_channel", p.b(3)),
+                (b"packet_dst_port", p.b(4)),
+                (b"packet_dst_channel", p.b(5)),
+            ]);
+            if !ack.is_empty() {
+                attrs.push((b"packet_ack", ack));
+                attrs.push((b"packet_ack_hex", &ack_hex));
+            }
+            if parts.contains(&Part::Ordering) {
+                attrs.push((b"packet_channel_ordering", order.as_bytes()));
+            }
+            if parts.contains(&Part::Connection) {
+                attrs.push((b"packet_connection", c.hop()?));
+            }
+            ctx.emit(kind.as_bytes(), &attrs);
+            message_event(ctx);
+            Ok(())
+        }
+        pub fn close(ctx: &mut Ctx, port: &[u8], id: &[u8], c: &Channel) -> Go<()> {
+            ctx.emit(
+                b"channel_close",
+                &[
+                    (b"port_id", port),
+                    (b"channel_id", id),
+                    (b"counterparty_port_id", &c.port),
+                    (b"counterparty_channel_id", &c.id),
+                    (b"connection_id", c.hop()?),
+                    (b"packet_channel_ordering", order_name(c.order).as_bytes()),
+                ],
+            );
+            Ok(())
+        }
+        pub fn result(value: &[u8]) -> Ack {
+            let value = crate::show::lossy(&crate::payment::base64(value));
+            Ack { ok: true, raw: format!("{{\"result\":\"{value}\"}}").into_bytes() }
+        }
+        pub fn error(text: &str) -> Ack {
+            let text = crate::amino::quote(text.as_bytes());
+            Ack { ok: false, raw: format!("{{\"error\":{text}}}").into_bytes() }
+        }
+        pub fn height_left(latest: Height, target: Height) -> Go<()> {
+            if passed(moment(target, 0), moment(latest, 0)) {
+                let log = format!(
+                    "receiving chain block height >= packet timeout height ({} >= {}): packet timeout",
+                    text(latest),
+                    text(target)
+                );
+                return fail(14, b"channel", log);
+            }
+            Ok(())
+        }
+        pub fn in_turn(n: usize, next: usize) -> Go<bool> {
+            match turn(n, next) {
+                Turn::Past => Ok(false),
+                Turn::Next => Ok(true),
+                Turn::Early => out_of_order(format!("packet sequence \u{2260} next receive sequence ({n} \u{2260} {next})")),
+            }
+        }
+        pub fn equal(hash: &[u8], stored: &[u8]) -> Go<()> {
+            if hash != stored {
+                return invalid(format!(
+                    "commitment bytes are not equal: got ({}), expected ({})",
+                    byte_list(hash),
+                    byte_list(stored)
+                ));
+            }
+            Ok(())
+        }
+    }
+    const IDS: &[&[u8]] = &[b"transfer", b"", b"channel-1", b"\xff\x00"];
+
+    #[test]
+    fn the_events_are_as_before() {
+        with_block(1, |ctx| {
+            let mut dice = Dice(1);
+            for _ in 0..2000 {
+                let height = [pair(dice.below(3), dice.below(3)), b"\x0a".to_vec()][[0, 0, 0, 1][dice.below(4)]].clone();
+                let mut raw = pair(dice.below(4), 0);
+                for tag in 2..=6 {
+                    raw.extend(message(tag, dice.of(IDS)));
+                }
+                raw.extend(message(7, &height));
+                let p = Msg::parse(&raw).unwrap();
+                let c = Channel {
+                    state: 3,
+                    order: dice.below(4),
+                    port: dice.of(IDS).to_vec(),
+                    id: dice.of(IDS).to_vec(),
+                    hops: vec![b"connection-0".to_vec(); [1, 1, 1, 0, 2][dice.below(5)]],
+                    version: vec![],
+                };
+                let shows = Shows { data: dice.below(2) == 0, order: dice.below(2) == 0, connection: dice.below(2) == 0 };
+                let mut parts = vec![];
+                for (on, part) in [(shows.data, old::Part::Data), (shows.order, old::Part::Ordering), (shows.connection, old::Part::Connection)] {
+                    if on {
+                        parts.push(part);
+                    }
+                }
+                let ack = dice.of(IDS);
+                let new = unit(packet_event(ctx, "kind", &p, &c, shows, ack));
+                let events = std::mem::take(&mut ctx.events);
+                assert_eq!(new, unit(old::event(ctx, "kind", &p, &c, &parts, ack)));
+                assert_eq!(events, std::mem::take(&mut ctx.events));
+                let new = unit(close_event(ctx, p.b(2), p.b(3), &c));
+                let events = std::mem::take(&mut ctx.events);
+                assert_eq!(new, unit(old::close(ctx, p.b(2), p.b(3), &c)));
+                assert_eq!(events, std::mem::take(&mut ctx.events));
+            }
+        });
+    }
+    #[test]
+    fn the_answers_are_as_before() {
+        let mut dice = Dice(2);
+        for _ in 0..2000 {
+            let value: Vec<u8> = (0..dice.below(8)).map(|_| dice.below(256) as u8).collect();
+            assert_eq!(Ack::result(&value), old::result(&value));
+            let text = ["", "a \"b\" <c>", "\u{2028}\n\\", "x"][dice.below(4)];
+            assert_eq!(Ack::error(text), old::error(text));
+            let (one, two) = ((dice.below(3), dice.below(3)), (dice.below(3), dice.below(3)));
+            assert_eq!(unit(height_left("receiving chain ", one, two)), unit(old::height_left(one, two)));
+            let text = |v: bool| v.to_string();
+            assert_eq!(show(in_turn(one.0, one.1), text), show(old::in_turn(one.0, one.1), text));
+        }
+        for (a, b) in [(&b"ab"[..], &b"ab"[..]), (b"ab", b""), (b"", b"\xff\x00")] {
+            assert_eq!(unit(equal("commitment", a, b)), unit(old::equal(a, b)));
+        }
+    }
+    #[test]
+    fn the_writes_have_the_keys_of_go() {
+        with_block(1, |ctx| {
+            let ack = Ack::result(&[1]);
+            assert_eq!(unit(write_commitment(ctx, b"p", b"c", 7, b"hash")), "ok");
+            assert_eq!(unit(write_receipt(ctx, b"p", b"c", 7)), "ok");
+            assert_eq!(unit(write_ack(ctx, b"p", b"c", 7, &ack)), "ok");
+            let mut get = |kind: &str| {
+                let key = format!("{kind}/ports/p/channels/c/sequences/7");
+                show(ctx.get(b"ibc", key.as_bytes()), |v| format!("{v:?}"))
+            };
+            assert_eq!(get("commitments"), format!("{:?}", Some(b"hash".to_vec())));
+            assert_eq!(get("receipts"), "Some([1])");
+            assert_eq!(get("acks"), format!("{:?}", Some(sha256::hash(ack.raw.clone()))));
+            assert_eq!(unit(clear_commitment(ctx, b"p", b"c", 7)), "ok");
+            assert_eq!(show(ctx.get(b"ibc", b"commitments/ports/p/channels/c/sequences/7"), |v| format!("{v:?}")), "None");
+        });
+    }
+    #[test]
+    fn the_errors_have_the_texts_of_go() {
+        assert_eq!(unit(readable(b"{}")), "16 channel acknowledgement marshalling error: invalid acknowledgement");
+        assert_eq!(unit(readable(b"{ \"result\":\"AQ==\"}")), "16 channel acknowledgement marshalling error: invalid acknowledgement");
+        assert_eq!(unit(readable(&Ack::result(&[1]).raw)), "ok");
+        assert_eq!(unit(readable(b"no json")), "ok");
+        assert_eq!(unit(answered()), "17 channel acknowledgement for packet already exists");
+        assert_eq!(
+            unit(not_authentic("for", b"x")),
+            "8 channel channel capability failed authentication for capability name x: invalid channel capability"
+        );
+        assert_eq!(
+            unit(foreign_name(b"x")),
+            "9 channel caller does not own capability for channel with capability name x: channel capability not found"
+        );
+        assert_eq!(
+            unit(no_sequence(11, "destination", "receive", b"p", b"c")),
+            "11 channel destination port: p, destination channel: c: sequence receive not found"
+        );
+        assert_eq!(unit(no_state(b"x", (1, 2))), "7 client clientID (x), height (1-2): consensus state not found");
+        assert_eq!(unit(height_left("", (1, 2), (0, 0))), "ok");
+        assert_eq!(unit(height_left("", (1, 2), (1, 1))), "14 channel block height >= packet timeout height (1-2 >= 1-1): packet timeout");
+        assert_eq!(unit(too_late("", "a", "b")), "14 channel block timestamp >= packet timeout timestamp (a >= b): packet timeout");
+        assert!(time_is_over(5, 5) && !time_is_over(6, 5) && !time_is_over(0, 5));
+        assert_eq!(unit(over((0, 0), 5, (1, 1), 5)), "ok");
+        assert_eq!(
+            unit(over((1, 2), 0, (1, 1), 5)),
+            "14 channel packet timeout has not been reached for height or timestamp: packet timeout"
+        );
+        assert_eq!(unit(next_ack(1, 2)), "21 channel packet sequence \u{2260} next ack sequence (1 \u{2260} 2): packet sequence is out of order");
+        assert!(came(2, 3, 2) && !came(2, 2, 2) && !came(1, 3, 2));
+        assert_eq!(
+            unit(received(3, 2)),
+            "19 channel packet already received, next sequence receive > packet sequence (3 > 2): packet already received"
+        );
+        assert_eq!(
+            unit(received_closed(3, 2)),
+            "13 channel packet already received, next sequence receive > packet sequence (3 > 2: invalid packet"
+        );
+        assert_eq!(unit(no_order(0)), "panic ORDER_NONE_UNSPECIFIED: invalid channel ordering");
+        let raw = [of(&[(6, b"data"), (7, &pair(1, 2))]), vec![64, 9]].concat();
+        let p = Msg::parse(&raw).unwrap();
+        let hash = crate::ibc::commitment(b"data", &Msg::parse(&pair(1, 2)).unwrap(), 9);
+        assert_eq!(show(commitment(&p), |h| format!("{h:?}")), format!("{hash:?}"));
+    }
+}

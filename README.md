@@ -18,11 +18,11 @@ against the Go releases of [celestia-app](https://github.com/celestiaorg/celesti
 | Sync from the first block | Runs one embedded binary per old app version. | One binary | One binary |
 
 `python3 tests/proof_coverage.py` prints how much of the code has a proof. On
-2027-01-02, 5,665 of 8,945 functions (63.33%) are proved to return without a
-panic, and 5,583 of them (62.41%) have a contract that says what the result is.
+2027-01-02, 5,889 of 9,141 functions (64.42%) are proved to return without a
+panic, and 5,807 of them (63.53%) have a contract that says what the result is.
 Add `--files` for the modules without one.
 
-The 431 proved modules cover:
+The 439 proved modules cover:
 
 - **Consensus:** the steps, the lock and the choice of each vote, the count of
   votes, the checks of a block and of a commit, the turns of the proposers, the rules of

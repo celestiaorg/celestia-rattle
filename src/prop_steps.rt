@@ -1,0 +1,271 @@
+// Small decisions of the block propagation: what the worker does next, which
+// parts to ask for again, and whether a proposal is whole. `prop_reactor.rt`
+// has the locks and the worker, and `prop_state.rt` has the peers.
+use crate::{
+    messages::PartHeader,
+    parts::PartSet,
+    prop_block::Entry,
+    prop_compact::{Compact, Hash, TxRange},
+    prop_room::Key,
+    prop_rounds::Rounds,
+    proto::{Msg, message},
+    rules::same,
+    wants::{Haves, Wants},
+};
+ghost { use Rattle.app.specs.PropSteps as spec };
+ghost { from RattleIntegers.Integer use ◌<ℤ◌ };
+
+type Res<T> = Result<T, &'static str>;
+
+const PART_BYTES: usize = 65_536;
+
+// ---- The worker
+
+pub enum Work {
+    Stop,
+    Apply,
+    Recover(Key),
+    Decode(Key),
+    Flush,
+    Retry,
+}
+
+// The next task of a worker that runs. `apply` tells that a round started, and
+// `late` that it is time to repeat the requests. None means to wait.
+#[total]
+pub fn task(rounds: &Rounds<Compact>, apply: bool, late: bool) -> Option<Work>
+    ensures { spec.Chooses rounds.now apply late result }
+{
+    if apply {
+        return Some(Work::Apply);
+    }
+    if let Some(key) = rounds.to_recover() {
+        return Some(Work::Recover(key));
+    }
+    if let Some(key) = rounds.to_decode() {
+        return Some(Work::Decode(key));
+    }
+    if late { Some(Work::Retry) } else { None }
+}
+
+// ---- Requests
+
+// Whether the block store can answer this request. The block of a lower height
+// is committed.
+#[total]
+pub fn in_store(wants: &Wants, height: i64) -> bool
+    ensures { result ≡ true ↔ (wants.now.prove ≡ true) × (wants.now.height <ℤ height) }
+{
+    wants.prove && wants.height < height
+}
+
+// Whether an offer names parts of this block, and the block needs parts.
+#[total]
+pub fn useful(entry: &Entry<Compact>, haves: &Haves) -> bool
+    ensures yes { result ≡ true → spec.Useful entry.now haves.now }
+    ensures no { result ≡ false → spec.Useless entry.now haves.now }
+{
+    match &entry.layout {
+        Some(layout) => layout.compact.lists(&haves.parts) && !entry.parts.block().complete(),
+        None => false,
+    }
+}
+
+// Whether to ask for this block again. A block that is complete, or that the
+// mempool can still fill, needs no requests.
+#[total]
+pub fn starved(entry: &Entry<Compact>) -> bool
+    ensures { result ≡ true ↔ spec.Starved entry.now }
+{
+    !entry.complete() && entry.missing() != 0 && !entry.recover
+}
+
+// Whether this part has the hash of the compact block. Without one, every part
+// can be right, because it has a proof.
+#[total]
+pub fn belongs(entry: &Entry<Compact>, index: usize, hash: &[u8]) -> bool
+    ensures { result ≡ true ↔ spec.Belongs entry.now index hash.now }
+{
+    match &entry.layout {
+        Some(layout) => layout.compact.names(index, hash),
+        None => true,
+    }
+}
+
+// ---- Our own proposal
+
+// The Ed25519 key in the public key of a proposer.
+#[total]
+pub fn proposer(raw: &[u8]) -> Option<Vec<u8>>
+    ensures { spec.Proposer raw.now result }
+{
+    match Msg::parse(raw) {
+        Ok(m) => {
+            let key = m.b(1);
+            if key.len() == 32 { Some(key.to_vec()) } else { None }
+        }
+        Err(_) => None,
+    }
+}
+
+// Whether all parts of this header are here.
+#[total]
+pub fn whole(parts: &PartSet, header: &PartHeader) -> bool
+    ensures { result ≡ true ↔ spec.Whole parts.now header.now }
+{
+    parts.header.total != 0 && parts.complete() && header.total == parts.header.total && same(&header.root, &parts.header.root)
+}
+
+// The bytes in the last of `n` parts.
+#[total]
+pub fn last(size: usize, n: usize) -> usize
+    ensures { 1 ≤ n → (n - 1) * 65536 ≤ size → size < 2 ^ 64 → result + (n - 1) * 65536 ≡ size }
+{
+    size.wrapping_sub(n.wrapping_sub(1).wrapping_mul(PART_BYTES))
+}
+
+#[total]
+pub fn digest(raw: &[u8]) -> Option<Hash>
+    ensures { spec.Digest raw.now result }
+{
+    match raw.try_into() {
+        Ok(hash) => Some(hash),
+        Err(_) => None,
+    }
+}
+
+// The hash of a part in its proof.
+#[total]
+pub fn leaf(proof: &[u8]) -> Res<Hash>
+    ensures { spec.Leaf proof.now result }
+{
+    match digest(Msg::parse(proof)?.b(3)) {
+        Some(hash) => Ok(hash),
+        None => Err("invalid part proof"),
+    }
+}
+
+// A transaction of the mempool at its place in a block of `n` parts. The block
+// has each transaction with its field header.
+#[total]
+pub fn piece(tx: &TxRange, n: usize, raw: &[u8]) -> Option<(usize, usize, Vec<u8>)>
+    ensures { spec.Piece tx.now n raw.now result }
+{
+    if tx.end <= n.wrapping_mul(PART_BYTES) { Some((tx.start, tx.end, message(1, raw))) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{messages::BlockId, prop_block::Layout, prop_compact::tests::proposal, proto::bytes};
+    use std::sync::Arc;
+
+    fn part_set(size: usize) -> PartSet {
+        PartSet::split(&vec![7; size]).expect("parts")
+    }
+
+    #[test]
+    fn the_worker_has_an_order() {
+        let set = part_set(100_000);
+        let mut rounds: Rounds<Compact> = Rounds::new(3);
+        let name = |work| match work {
+            None => "wait",
+            Some(Work::Stop) => "stop",
+            Some(Work::Apply) => "apply",
+            Some(Work::Recover(_)) => "recover",
+            Some(Work::Decode(_)) => "decode",
+            Some(Work::Flush) => "flush",
+            Some(Work::Retry) => "retry",
+        };
+        assert_eq!(name(task(&rounds, false, false)), "wait");
+        assert_eq!(name(task(&rounds, false, true)), "retry");
+        assert!(rounds.fetch((4, 0), &set.header));
+        let entry = rounds.entries.get_mut(&(4, 0)).expect("an entry");
+        assert!(starved(entry) && !useful(entry, &Haves { height: 4, round: 0, parts: vec![] }));
+        assert!(belongs(entry, 5, b"any"));
+        entry.recover = true;
+        assert!(!starved(entry));
+        assert_eq!(name(task(&rounds, false, true)), "recover");
+        assert_eq!(name(task(&rounds, true, true)), "apply");
+    }
+
+    // The code that `prop_reactor.rt` had before.
+    fn old_task(rounds: &Rounds<Compact>, apply: &mut bool, late: bool) -> Option<Work> {
+        if std::mem::take(apply) {
+            return Some(Work::Apply);
+        }
+        if let Some(key) = rounds.to_recover() {
+            return Some(Work::Recover(key));
+        }
+        if let Some(key) = rounds.to_decode() {
+            return Some(Work::Decode(key));
+        }
+        if late {
+            return Some(Work::Retry);
+        }
+        None
+    }
+
+    #[test]
+    fn the_order_is_the_one_from_before() {
+        let show = |work| match work {
+            None => (0, (0, 0)),
+            Some(Work::Apply) => (1, (0, 0)),
+            Some(Work::Recover(key)) => (2, key),
+            Some(Work::Decode(key)) => (3, key),
+            Some(Work::Retry) => (4, (0, 0)),
+            Some(Work::Stop | Work::Flush) => (5, (0, 0)),
+        };
+        let set = part_set(100_000);
+        for state in 0..256u32 {
+            let bit = |n: u32| state >> n & 1 == 1;
+            let mut rounds: Rounds<Compact> = Rounds::new(3);
+            for round in 0..3 {
+                if bit(round) {
+                    assert!(rounds.fetch((4, round as i32), &set.header));
+                    let entry = rounds.entries.get_mut(&(4, round as i32)).expect("an entry");
+                    entry.recover = bit(3 + round);
+                }
+            }
+            let mut apply = bit(6);
+            let new = show(task(&rounds, apply, bit(7)));
+            assert_eq!(new, show(old_task(&rounds, &mut apply, bit(7))), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_compact_block_names_its_parts() {
+        let set = part_set(100_000);
+        let proposal = proposal(&set, 4, 0);
+        let hashes: Vec<Hash> = (0..4).map(|n| [n; 32]).collect();
+        let compact = Compact { parity_root: [0; 32], txs: vec![], signature: vec![], proposal, last: 1, hashes };
+        let layout = Arc::new(Layout { compact, message: Arc::new(vec![]), proofs: vec![] });
+        let id = BlockId { hash: vec![1; 32], parts: set.header.clone() };
+        let entry = Entry::proposed(&id, &layout);
+        assert!(belongs(&entry, 2, &[2; 32]) && !belongs(&entry, 2, &[3; 32]) && !belongs(&entry, 4, &[4; 32]));
+        let offer = |n| Haves { height: 4, round: 0, parts: vec![(1, vec![n; 32])] };
+        assert!(useful(&entry, &offer(1)) && !useful(&entry, &offer(2)));
+    }
+
+    #[test]
+    fn our_proposal_must_be_whole() {
+        let set = part_set(100_000);
+        assert!(whole(&set, &set.header) && !whole(&PartSet::empty(&set.header), &set.header));
+        assert!(!whole(&set, &part_set(5).header));
+        assert!(!whole(&PartSet::empty(&PartHeader::default()), &PartHeader::default()));
+        assert_eq!((last(100_000, 2), last(65_536, 1), last(65_537, 2)), (34_464, 65_536, 1));
+        let mut proof = message(1, b"x");
+        bytes(&mut proof, 3, &[5; 32]);
+        assert_eq!((leaf(&proof), leaf(&[])), (Ok([5; 32]), Err("invalid part proof")));
+        assert_eq!((proposer(&message(1, &[5; 32])), proposer(&message(1, &[5; 31])), proposer(&[255])), (Some(vec![5; 32]), None, None));
+    }
+
+    #[test]
+    fn a_transaction_must_end_in_the_block() {
+        let tx = |end| TxRange { key: [0; 32], start: 9, end };
+        assert_eq!(piece(&tx(65_536), 1, b"a"), Some((9, 65_536, message(1, b"a"))));
+        assert_eq!(piece(&tx(65_537), 1, b"a"), None);
+        let wants = |prove, height| Wants { parts: crate::bits::Bits::new(1), height, round: 0, prove, missing: 1 };
+        assert!(in_store(&wants(true, 3), 4) && !in_store(&wants(false, 3), 4) && !in_store(&wants(true, 4), 4));
+    }
+}
