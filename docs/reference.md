@@ -98,7 +98,7 @@ refuses to read. To go on after one of these could give a wrong state. For
 does not exist. They are for tables whose size is known. A wrong use would give
 a wrong value and not a panic, and only the tests against Go can find it.
 
-326 modules have contracts too. Their functions do what `specs/` says.
+335 modules have contracts too. Their functions do what `specs/` says.
 Those also never panic and always return. In `iavl.rt` most of them return only
 for a good tree, as its row says:
 
@@ -197,6 +197,15 @@ for a good tree, as its row says:
 | `prop_block.rt` | A block that the block propagation collects. A part of the block is kept only if its proof leads to the root of the header that was proposed, and only once. A block is complete only if each of its parts is here. |
 | `prop_rounds.rt` | The blocks that the block propagation collects, by height and round. A height has at most 16 blocks. A round has one proposed block, and a second one is refused. |
 | `cat_rules.rt` | The messages and the decisions of the CAT mempool. A key has 32 bytes and a signer 1 to 64. Announced transactions are requested only when they follow without a gap, at most 30 ahead. At most 19 peers get an announcement. |
+| `inclusion_rules.rt` | The checks and the answers of the queries for an inclusion proof. |
+| `ica_rules.rt` | The values in the JSON of interchain accounts that have a form of their own: hex addresses, zones, times, and values that are absent. |
+| `query_rules.rt` | The checks of the fields of a query before a module sees it: hex, addresses, domains, and the texts of their errors. |
+| `ibc_forms.rt` | Smaller rules of IBC: the packet of a refund, the metadata of interchain accounts and of forwards, and texts for answers. |
+| `promise_rules.rt` | The checks of the messages that pay for a Fibre blob, and of the promise inside them. |
+| `ism_routes.rt` | The routes of an ISM of Hyperlane: how they are read, found, changed and written. |
+| `hyper_rules.rt` | The rules of Hyperlane and Warp that need no store: the names of the messages, their signers, the identifiers, the address that forwards to another chain, and the records. |
+| `proof_ops.rt` | The parts of an ICS-23 proof, and the steps from the leaf of a store to the root of the tree of all stores. |
+| `zk_rules.rt` | The checks of the messages of the module zkism: the form of a verifying key, the sizes of a proof and of its public values. Also how the public values are read. |
 | `ibc_denoms.rt` | The denominations of coins from other chains: their traces, their names on this chain and what the bank module says of them. Also the checks of a transfer and of the amount in a packet. |
 | `ibc_records.rt` | The records of IBC and their keys: clients, connections, channels, packet commitments, what a solo machine signs, and the choice of a connection version. |
 | `ibc_basic.rt` | The checks of IBC messages before their fees are paid: packets, channels, upgrades of channels, connections, interchain accounts and Tendermint clients. A message that passes has all that `specs/IbcBasic.antt` says of it. |
